@@ -453,7 +453,7 @@ int main(int argc, char **argv)
             CHECK(AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, &sc_man, NULL, NULL, &ch, &ce) == SEC_E_OK, "cached acquire %d", i);
             FreeCredentialsHandle(&ch);
         }
-        /* Two consecutive manual-validation handshakes to "localhost" reuse cached session cleanly */
+        /* Two distinct CredHandles to "localhost" must NOT share/resume each other's TLS session (Win11 contract) */
         CredHandle c1, c2; TimeStamp ce;
         CHECK(AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, &sc_man, NULL, NULL, &c1, &ce) == SEC_E_OK, "reuse cred1");
         CHECK(AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, &sc_man, NULL, NULL, &c2, &ce) == SEC_E_OK, "reuse cred2");
@@ -463,6 +463,7 @@ int main(int argc, char **argv)
         DeleteSecurityContext(&x1); closesocket(s1);
         SOCKET s2 = dial(); CtxtHandle x2; rlen = 0;
         CHECK(handshake(s2, &c2, &x2, "localhost") == SEC_E_OK, "reuse handshake 2");
+        CHECK(resumed(s2, &x2) == 0, "distinct CredHandle must not resume");
         CHECK(roundtrip(s2, &x2, "sess2", 5), "reuse roundtrip 2");
         DeleteSecurityContext(&x2); closesocket(s2);
         FreeCredentialsHandle(&c1); FreeCredentialsHandle(&c2);

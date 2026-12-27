@@ -163,6 +163,7 @@ struct sch_cred {
     EVP_PKEY *pkey = nullptr;
     unsigned raw_gen = 0, eff_gen = 0;
     bool manual = false, no_reconnect = false;
+    DWORD session_lifespan_ms = 0;       /* 0: Schannel default (10 hours = 36000000 ms) */
     DWORD revocation = 0;                /* SCH_CRED_REVOCATION_* and what to ignore; 0: no check */
     std::string ciphers, suites;         /* what is left of ours when the program forbids some; empty: all */
     int min_ver = 0, max_ver = 0;
@@ -191,6 +192,7 @@ struct sch_ctx {
     unsigned trust_gen = 0;
     bool done = false, manual = false, no_reconnect = false, closed = false, peer_closed = false, tried_resume = false;
     SecHandle cred_h = {};               /* credential handle that created this context (SCN-4) */
+    DWORD session_lifespan_ms = 0;       /* as in sch_cred */
     bool pending_out = false;
     DWORD revocation = 0;                /* as in sch_cred */
     bool revocation_known = false;       /* the lists were asked, off the lock: */
@@ -233,8 +235,8 @@ struct sch_ctx {
 
 /* Process-wide SSL_CTX cache (keyed by (min_ver, max_ver)) sharing one initialized X509_STORE
  * from crypt32's unified TLS trust store (rebuilt automatically when trust_generation() bumps),
- * plus a bounded LRU SSL_SESSION cache keyed by (lowercase host, min_ver, max_ver, manual) so
- * verified and manual/unverified sessions are strictly isolated and never cross-reused. */
+ * plus a bounded LRU SSL_SESSION cache keyed by (lowercase host, cred_h, min_ver, max_ver, kind)
+ * matching Win11's CredHandle-scoped Schannel session cache. */
 static pthread_mutex_t ctx_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t cred_attr_lock = PTHREAD_MUTEX_INITIALIZER;
 static void cred_take_cert(const sch_cred *cr, X509 **xc, EVP_PKEY **pk)
@@ -261,46 +263,70 @@ static void init_ssl_ex() { ssl_ex_idx = SSL_get_ex_new_index(0, nullptr, nullpt
 
 static pthread_mutex_t sess_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static constexpr size_t MAX_SESS_CACHE = 64;
+static constexpr int64_t SCH_DEFAULT_LIFESPAN_MS = 36000000ll;   /* Win11 Schannel default: 10 hours */
 /* A resumed handshake carries no Certificate message, so OpenSSL may report no peer chain for it
  * (SSL_get_peer_cert_chain(3)); each entry keeps the chain the full handshake saw, which
  * SECPKG_ATTR_REMOTE_CERT_CONTEXT hands out again on resumption (CertGetCertificateChain needs the
  * intermediates). */
-struct SessEntry { std::string key; SSL_SESSION *sess; STACK_OF(X509) *chain; unsigned trust_gen; int64_t stored_mono_s; };
-static int64_t sch_mono_sec(void)
+struct SessEntry {
+    std::string key;
+    SecHandle cred_h;
+    SSL_SESSION *sess;
+    STACK_OF(X509) *chain;
+    unsigned trust_gen;
+    int64_t expire_mono_ms;
+};
+static int64_t sch_mono_ms(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec;
+    return (int64_t)ts.tv_sec * 1000ll + (int64_t)(ts.tv_nsec / 1000000ll);
 }
+static bool cred_handle_live(SecHandle h);
 static std::list<SessEntry> sess_lru;
 static std::unordered_map<std::string, std::list<SessEntry>::iterator> sess_map;
 
 static void free_chain(STACK_OF(X509) *chain) { if (chain) sk_X509_pop_free(chain, X509_free); }
 
-static std::string sess_key(const std::string &target, int min_ver, int max_ver, int kind)
+/* Prefix stays "<lowercase target>|" so SslEmptyCacheW/A(target) purges across all CredHandles. */
+static std::string sess_key(SecHandle cred_h, const std::string &target, int min_ver, int max_ver, int kind)
 {
     std::string k;
-    k.reserve(target.size() + 24);
+    k.reserve(target.size() + 64);
     for (unsigned char ch : target) k.push_back((char)tt_ascii_tolower(ch));
-    char suf[24];
-    snprintf(suf, sizeof suf, "|%x|%x|%x", min_ver, max_ver, kind);
+    char suf[64];
+    snprintf(suf, sizeof suf, "|%llx|%llx|%x|%x|%x",
+             (unsigned long long)cred_h.dwLower, (unsigned long long)cred_h.dwUpper,
+             min_ver, max_ver, kind);
     k += suf;
     return k;
 }
 
 /* takes ownership of sess and chain */
-static void sess_cache_put(const std::string &key, SSL_SESSION *sess, STACK_OF(X509) *chain, unsigned trust_gen)
+static void sess_cache_put(SecHandle cred_h, const std::string &key, SSL_SESSION *sess, STACK_OF(X509) *chain, unsigned trust_gen, DWORD lifespan_ms)
 {
-    int64_t now_m = sch_mono_sec();
+    int64_t ttl_ms = lifespan_ms ? (int64_t)lifespan_ms : SCH_DEFAULT_LIFESPAN_MS;
+    long to = SSL_SESSION_get_timeout(sess);
+    if (to > 0 && (int64_t)to <= INT64_MAX / 1000ll) {
+        int64_t ossl_ms = (int64_t)to * 1000ll;
+        if (ossl_ms < ttl_ms) ttl_ms = ossl_ms;
+    }
+    int64_t expire_ms = sch_mono_ms() + ttl_ms;
     tt::ScopedLock l(sess_cache_lock);
+    if (!cred_handle_live(cred_h)) {
+        SSL_SESSION_free(sess);
+        free_chain(chain);
+        return;
+    }
     auto it = sess_map.find(key);
     if (it != sess_map.end()) {
         SSL_SESSION_free(it->second->sess);
         free_chain(it->second->chain);
+        it->second->cred_h = cred_h;
         it->second->sess = sess;
         it->second->chain = chain;
         it->second->trust_gen = trust_gen;
-        it->second->stored_mono_s = now_m;
+        it->second->expire_mono_ms = expire_ms;
         sess_lru.splice(sess_lru.begin(), sess_lru, it->second);
         return;
     }
@@ -311,7 +337,7 @@ static void sess_cache_put(const std::string &key, SSL_SESSION *sess, STACK_OF(X
         sess_map.erase(back.key);
         sess_lru.pop_back();
     }
-    sess_lru.push_front({ key, sess, chain, trust_gen, now_m });
+    sess_lru.push_front({ key, cred_h, sess, chain, trust_gen, expire_ms });
     sess_map[key] = sess_lru.begin();
 }
 
@@ -327,7 +353,7 @@ static int on_new_session(SSL *ssl, SSL_SESSION *sess)
 {
     if (ssl_ex_idx < 0 || !sess) return 0;
     sch_ctx *c = (sch_ctx *)SSL_get_ex_data(ssl, ssl_ex_idx);
-    if (!c || c->no_reconnect || c->target.empty()) return 0;
+    if (!c || c->no_reconnect || c->target.empty() || (!c->cred_h.dwLower && !c->cred_h.dwUpper)) return 0;
     if (!c->manual && SSL_get_verify_result(ssl) != X509_V_OK) return 0;
     STACK_OF(X509) *chain = conn_chain(c);
     chain = chain ? X509_chain_up_ref(chain) : nullptr;
@@ -340,7 +366,7 @@ static int on_new_session(SSL *ssl, SSL_SESSION *sess)
         c->pending_sess = sess; c->pending_chain = chain;
         return 1;
     }
-    sess_cache_put(sess_key(c->target, c->min_ver, c->max_ver, c->kind()), sess, chain, c->trust_gen);
+    sess_cache_put(c->cred_h, sess_key(c->cred_h, c->target, c->min_ver, c->max_ver, c->kind()), sess, chain, c->trust_gen, c->session_lifespan_ms);
     return 1;   /* cache took ownership of sess */
 }
 
@@ -351,22 +377,23 @@ static void accept_peer(sch_ctx *c)
     if (c->accepted || SSL_in_init(c->ssl)) return;
     c->accepted = true;
     if (!c->pending_sess) return;
-    sess_cache_put(sess_key(c->target, c->min_ver, c->max_ver, c->kind()), c->pending_sess, c->pending_chain, c->trust_gen);
+    sess_cache_put(c->cred_h, sess_key(c->cred_h, c->target, c->min_ver, c->max_ver, c->kind()), c->pending_sess, c->pending_chain, c->trust_gen, c->session_lifespan_ms);
     c->pending_sess = nullptr; c->pending_chain = nullptr;
 }
 
 /* returns a session reference (and in *chain a chain reference, or null) the caller owns */
-static SSL_SESSION *sess_cache_get(const std::string &target, int min_ver, int max_ver, int kind, unsigned trust_gen, STACK_OF(X509) **chain)
+static SSL_SESSION *sess_cache_get(SecHandle cred_h, const std::string &target, int min_ver, int max_ver, int kind, unsigned trust_gen, STACK_OF(X509) **chain)
 {
     *chain = nullptr;
-    std::string key = sess_key(target, min_ver, max_ver, kind);
+    if (!cred_h.dwLower && !cred_h.dwUpper) return nullptr;
+    std::string key = sess_key(cred_h, target, min_ver, max_ver, kind);
+    int64_t now_ms = sch_mono_ms();
     tt::ScopedLock l(sess_cache_lock);
     auto it = sess_map.find(key);
     if (it == sess_map.end()) return nullptr;
     SSL_SESSION *s = it->second->sess;
-    long to = SSL_SESSION_get_timeout(s);
     if ((kind != 1 && it->second->trust_gen != trust_gen) ||
-        !SSL_SESSION_is_resumable(s) || (to > 0 && sch_mono_sec() - it->second->stored_mono_s >= (int64_t)to)) {
+        !SSL_SESSION_is_resumable(s) || now_ms >= it->second->expire_mono_ms) {
         SSL_SESSION_free(s);
         free_chain(it->second->chain);
         sess_lru.erase(it->second);
@@ -386,9 +413,10 @@ static SSL_SESSION *sess_cache_get(const std::string &target, int min_ver, int m
     return s;
 }
 
-static void sess_cache_evict(const std::string &target, int min_ver, int max_ver, int kind)
+static void sess_cache_evict(SecHandle cred_h, const std::string &target, int min_ver, int max_ver, int kind)
 {
-    std::string key = sess_key(target, min_ver, max_ver, kind);
+    if (!cred_h.dwLower && !cred_h.dwUpper) return;
+    std::string key = sess_key(cred_h, target, min_ver, max_ver, kind);
     tt::ScopedLock l(sess_cache_lock);
     auto it = sess_map.find(key);
     if (it == sess_map.end()) return;
@@ -396,6 +424,22 @@ static void sess_cache_evict(const std::string &target, int min_ver, int max_ver
     free_chain(it->second->chain);
     sess_lru.erase(it->second);
     sess_map.erase(it);
+}
+
+static void sess_cache_clear_cred(SecHandle cred_h)
+{
+    if (!cred_h.dwLower && !cred_h.dwUpper) return;
+    tt::ScopedLock l(sess_cache_lock);
+    for (auto it = sess_lru.begin(); it != sess_lru.end(); ) {
+        if (it->cred_h.dwLower == cred_h.dwLower && it->cred_h.dwUpper == cred_h.dwUpper) {
+            SSL_SESSION_free(it->sess);
+            free_chain(it->chain);
+            sess_map.erase(it->key);
+            it = sess_lru.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 static void sess_cache_clear(const std::string &target)
@@ -545,6 +589,7 @@ static SSL_CTX *get_shared_ssl_ctx(int min_ver, int max_ver, unsigned *out_raw_g
 static void cred_destroy(sch_cred *c)
 {
     if (!c) return;
+    sess_cache_clear_cred(c->handle);
     if (c->ssl_ctx) SSL_CTX_free(c->ssl_ctx);   /* reference-counted: live contexts keep it */
     if (c->cert) X509_free(c->cert);
     if (c->pkey) EVP_PKEY_free(c->pkey);
@@ -655,6 +700,15 @@ template <class T, uint32_t MAGIC_HI, void (*Destroy)(T *)> struct HandleTable {
                 return s.ptr;
         }
     }
+    bool live(SecHandle h)
+    {
+        uint32_t idx = 0, gen = 0;
+        if (!decode(h, &idx, &gen)) return false;
+        Slot *chunk = chunks[idx >> CHUNK_BITS].load(std::memory_order_acquire);
+        if (!chunk) return false;
+        uint64_t st = chunk[idx & CHUNK_MASK].state.load(std::memory_order_acquire);
+        return (uint32_t)(st >> 32) == gen && (st & LIVE_BIT) != 0;
+    }
     bool known(SecHandle h)
     {
         uint32_t idx = 0, gen = 0;
@@ -700,6 +754,7 @@ template <class T, uint32_t MAGIC_HI, void (*Destroy)(T *)> struct HandleTable {
 
 static HandleTable<sch_cred, CRED_MAGIC_HI, cred_destroy> cred_table;
 static HandleTable<sch_ctx, CTX_MAGIC_HI, ctx_destroy> ctx_table;
+static bool cred_handle_live(SecHandle h) { return cred_table.live(h); }
 
 static void cred_unref(sch_cred *c)
 {
@@ -1375,7 +1430,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
     }
     if (!is_schannel(package)) { TT_TRACE("Schannel: AcquireCredentialsHandle(%s): unsupported package\n", package.c_str()); return SEC_E_SECPKG_NOT_FOUND; }
     if (!(use & 3u) || ((use & 1u) && !auth)) return SEC_E_NO_CREDENTIALS;
-    DWORD flags = 0, protocols = 0, cCreds = 0;
+    DWORD flags = 0, protocols = 0, cCreds = 0, session_lifespan_ms = 0;
     const void *paCred = nullptr;
     bool is_v5 = false;
     cipher_limits limits;
@@ -1398,6 +1453,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
             memcpy(&protocols, p + off_prot, sizeof protocols);
             memcpy(&limits.min_bits, p + off_prot + 4, sizeof limits.min_bits);
             memcpy(&limits.max_bits, p + off_prot + 8, sizeof limits.max_bits);
+            memcpy(&session_lifespan_ms, p + off_prot + 12, sizeof session_lifespan_ms);
             memcpy(&flags, p + off_prot + 16, sizeof flags);
         } else if (ver == 5 /* SCH_CREDENTIALS_VERSION */) {
             struct TlsParams {
@@ -1423,6 +1479,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
             memcpy(&sc5, auth, sizeof sc5);
             cCreds = sc5.cCreds;
             paCred = sc5.paCred;
+            session_lifespan_ms = sc5.dwSessionLifespan;
             flags = sc5.dwFlags;
             is_v5 = true;
             if (sc5.cTlsParameters) {
@@ -1521,6 +1578,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
     c->enabled_protocols = protocols;
     c->manual = (flags & SCH_CRED_MANUAL_CRED_VALIDATION) != 0;
     c->no_reconnect = (flags & SCH_CRED_DISABLE_RECONNECTS) != 0;
+    c->session_lifespan_ms = session_lifespan_ms;
     /* no check with SCH_CRED_REVOCATION_CHECK_CACHE_ONLY or SCH_CRED_CACHE_ONLY_URL_RETRIEVAL: they forbid the download, and what Windows
      * answers without a list in its cache is not recorded (TLSB-3) */
     if ((flags & SCH_REVOCATION) && !(flags & 0xC000)) c->revocation = flags & SCH_REVOCATION_HOW;
@@ -1540,6 +1598,13 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
                 SSL_CTX_set_max_proto_version(c->ssl_ctx, dmax);
                 if (dmin == DTLS1_VERSION) SSL_CTX_set_security_level(c->ssl_ctx, 0);
                 SSL_CTX_set_options(c->ssl_ctx, SSL_OP_NO_QUERY_MTU);
+                if (c->no_reconnect) {
+                    SSL_CTX_set_session_cache_mode(c->ssl_ctx, SSL_SESS_CACHE_OFF);
+                    SSL_CTX_set_options(c->ssl_ctx, SSL_OP_NO_TICKET);
+                } else if (c->session_lifespan_ms) {
+                    uint64_t secs = ((uint64_t)c->session_lifespan_ms + 999u) / 1000u;
+                    SSL_CTX_set_timeout(c->ssl_ctx, secs > (uint64_t)LONG_MAX ? LONG_MAX : (long)secs);
+                }
                 SSL_CTX_set_alpn_select_cb(c->ssl_ctx, alpn_select_cb, nullptr);
                 if ((c->cert && SSL_CTX_use_certificate(c->ssl_ctx, c->cert) != 1) ||
                     (c->pkey && SSL_CTX_use_PrivateKey(c->ssl_ctx, c->pkey) != 1)) {
@@ -1571,6 +1636,13 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
             SSL_CTX_set_security_level(c->ssl_ctx, 0);
             SSL_CTX_set_cipher_list(c->ssl_ctx, "DEFAULT:@SECLEVEL=0");
             SSL_CTX_set_options(c->ssl_ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION | SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS);
+            if (c->no_reconnect) {
+                SSL_CTX_set_session_cache_mode(c->ssl_ctx, SSL_SESS_CACHE_OFF);
+                SSL_CTX_set_options(c->ssl_ctx, SSL_OP_NO_TICKET);
+            } else if (c->session_lifespan_ms) {
+                uint64_t secs = ((uint64_t)c->session_lifespan_ms + 999u) / 1000u;
+                SSL_CTX_set_timeout(c->ssl_ctx, secs > (uint64_t)LONG_MAX ? LONG_MAX : (long)secs);
+            }
             SSL_CTX_set_alpn_select_cb(c->ssl_ctx, alpn_select_cb, nullptr);
             if ((c->cert && SSL_CTX_use_certificate(c->ssl_ctx, c->cert) != 1) ||
                 (c->pkey && SSL_CTX_use_PrivateKey(c->ssl_ctx, c->pkey) != 1)) {
@@ -2211,6 +2283,7 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, SecHandle *cred_h, ctx_re
         nc->is_dtls = cr->is_dtls;
         nc->manual = true;
         nc->cred_h = cr->handle;
+        nc->session_lifespan_ms = cr->session_lifespan_ms;
         if (RAND_bytes(nc->sign_key, sizeof nc->sign_key) != 1) {
             explicit_bzero(nc->sign_key, sizeof nc->sign_key);
             delete nc;
@@ -2861,6 +2934,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         nc->min_ver = cr->min_ver; nc->max_ver = cr->max_ver;
         nc->is_dtls = cr->is_dtls;
         nc->cred_h = cr->handle;
+        nc->session_lifespan_ms = cr->session_lifespan_ms;
         nc->manual = cr->manual || (req & ISC_REQ_MANUAL_CRED_VALIDATION);
         if (!nc->manual) nc->revocation = cr->revocation;
         X509 *cred_xc = nullptr; EVP_PKEY *cred_pk = nullptr;
@@ -2936,7 +3010,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         }
         if (!nc->is_dtls && !nc->no_reconnect && !target.empty()) {
             STACK_OF(X509) *chain = nullptr;
-            if (SSL_SESSION *cached = sess_cache_get(target, nc->min_ver, nc->max_ver, nc->kind(), nc->trust_gen, &chain)) {
+            if (SSL_SESSION *cached = sess_cache_get(nc->cred_h, target, nc->min_ver, nc->max_ver, nc->kind(), nc->trust_gen, &chain)) {
                 if (SSL_set_session(nc->ssl, cached) == 1) { nc->tried_resume = true; nc->resume_chain = chain; chain = nullptr; }
                 SSL_SESSION_free(cached);
             }
@@ -3064,7 +3138,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
                 } else {
                     if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) st = SEC_I_CONTINUE_NEEDED;
                     else {
-                        if (c->tried_resume) { sess_cache_evict(c->target, c->min_ver, c->max_ver, c->kind()); c->tried_resume = false; }
+                        if (c->tried_resume) { sess_cache_evict(c->cred_h, c->target, c->min_ver, c->max_ver, c->kind()); c->tried_resume = false; }
                         long vr = SSL_get_verify_result(c->ssl);
                         st = c->revocation_st ? c->revocation_st : verify_error(c->ssl);
                         char buf[256]; ERR_error_string_n(ERR_peek_last_error(), buf, sizeof buf);
@@ -3224,6 +3298,7 @@ __attribute__((noinline)) SECURITY_STATUS tls_open(const SecHandle &h, uint8_t *
         if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) break;   /* the record is used up */
         if (e == SSL_ERROR_ZERO_RETURN) { c->peer_closed = true; st = SEC_I_CONTEXT_EXPIRED; break; }   /* close_notify */
         if (__builtin_expect(tt_debug, 0)) trace_ssl_error("DecryptMessage", e);
+        if (c->tried_resume) { sess_cache_evict(c->cred_h, c->target, c->min_ver, c->max_ver, c->kind()); c->tried_resume = false; }
         if (shut >= 0) SSL_set_shutdown(c->ssl, shut);
         return SEC_E_DECRYPT_FAILURE;
     }
@@ -4038,6 +4113,7 @@ static WINAPI SECURITY_STATUS tt_FreeCredentialsHandle(SecHandle *h)
     if (!h || !tt_mem_readable(h, sizeof(SecHandle)) || !tt_mem_writable(h, sizeof(SecHandle))) return SEC_E_INVALID_HANDLE;
     SecHandle copy = *h;
     if (!cred_table.remove(copy)) return SEC_E_INVALID_HANDLE;
+    sess_cache_clear_cred(copy);
     h->dwUpper = 0;
     h->dwLower = 0;
     return SEC_E_OK;

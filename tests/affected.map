@@ -18239,3 +18239,5 @@ src/ole32_moniker.cpp                ^test_nh_d2_com_1440\b
 src/ole32_storage.cpp                ^test_nh_d2_com_1440\b
 src/usrmarshal.cpp                   ^test_nh_d2_com_1440\b
 tests/test_nh_d2_com_1440.c          ^test_nh_d2_com_1440\b
+src/schannel.cpp                     ^test_ubisoft_schannel_1440\b
+tests/test_ubisoft_schannel_1440.c   ^test_ubisoft_schannel_1440\b
