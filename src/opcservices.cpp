@@ -223,10 +223,24 @@ static bool get_uri_raw_u16(IUri *uri, std::u16string &out)
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = uri->GetRawUri(&b); }
     if (hr != S_OK || !b) {
-        if (b) tt_SysFreeString(b);
+        if (b && (uintptr_t)b >= 4 && tt_mem_readable((const uint8_t *)b - 4, 4))
+            tt_SysFreeString(b);
         return false;
     }
-    out.assign((const char16_t *)b, tt_SysStringLen(b));
+    if ((uintptr_t)b < 4 || !tt_mem_readable((const uint8_t *)b - 4, 4))
+        return false;
+    UINT byte_len = 0;
+    if (!tt_peek_copy(&byte_len, (const uint8_t *)b - 4, sizeof(byte_len)))
+        return false;
+    UINT len = byte_len / sizeof(WCHAR);
+    size_t payload = (size_t)len * sizeof(WCHAR);
+    if (payload && !tt_mem_readable(b, payload))
+        return false;
+    if (payload && !tt::try_alloc_probe(payload + sizeof(char16_t))) {
+        tt_SysFreeString(b);
+        return false;
+    }
+    out.assign((const char16_t *)b, len);
     tt_SysFreeString(b);
     return true;
 }

@@ -895,20 +895,24 @@ public:
     }
     HRESULT WINAPI GetSizeMax(ULONGLONG *sz) override
     {
-        if (!sz) return E_POINTER;
+        if (!sz || !tt_mem_writable(sz, sizeof(*sz))) return E_POINTER;
         ULONG s = 256;
-        if (obj_) api<HRESULT (WINAPI *)(ULONG *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD)>("ole32", "CoGetMarshalSizeMax")(
-            &s, &IID_IUnknown_e, obj_, 0, nullptr, 0);
+        if (obj_ && tt_probe_com_iface(obj_, 3, true))
+            api<HRESULT (WINAPI *)(ULONG *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD)>("ole32", "CoGetMarshalSizeMax")(
+                &s, &IID_IUnknown_e, obj_, 0, nullptr, 0);
         *sz = s;
         return S_OK;
     }
     HRESULT WINAPI BindToObject(IBindCtx *, IMoniker *, const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (!obj_) return E_UNEXPECTED_;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+        if (!obj_ || !tt_probe_com_iface(obj_, 3, true)) return E_UNEXPECTED_;
+        GUID g = *riid;
         tt::AppCall app;
-        return obj_->QueryInterface(iid, out);
+        return obj_->QueryInterface(g, out);
     }
     HRESULT WINAPI BindToStorage(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
     {
@@ -916,7 +920,7 @@ public:
     }
     HRESULT WINAPI Reduce(IBindCtx *, DWORD, IMoniker **, IMoniker **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         AddRef(); *out = this;
         return MK_S_REDUCED_TO_SELF_;
     }
@@ -5075,7 +5079,7 @@ static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorage(OLESTREAM_ *os, IStorage 
     if (!olestm_get_u32(os, get_fn, &ver) || !olestm_get_u32(os, get_fn, &fmt) || !olestm_get_u32(os, get_fn, &clen))
         return (HRESULT)0x800401C0; /* CONVERT10_E_OLESTREAM_GET */
     auto olestm_skip = [&](DWORD n) -> bool {
-        char skip[4096];
+        char skip[2048];
         while (n > 0) {
             DWORD ch = n > sizeof(skip) ? (DWORD)sizeof(skip) : n;
             if (olestm_get(os, get_fn, skip, ch) != ch) return false;

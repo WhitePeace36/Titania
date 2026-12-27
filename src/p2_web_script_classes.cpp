@@ -3273,7 +3273,7 @@ public:
         };
         return lookup_dispids(kNames, sizeof(kNames) / sizeof(kNames[0]), names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ex, UINT *) override
     {
         DISPPARAMS one;
         disp_snapshot(p, one);
@@ -3594,7 +3594,7 @@ public:
         };
         return lookup_dispids(kNames, sizeof(kNames) / sizeof(kNames[0]), names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ex, UINT *) override
     {
         DISPPARAMS one;
         disp_snapshot(p, one);
@@ -4221,7 +4221,7 @@ public:
         };
         return lookup_dispids(kNames, sizeof(kNames) / sizeof(kNames[0]), names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ex, UINT *) override
     {
         DISPPARAMS one;
         disp_snapshot(p, one);
@@ -4446,7 +4446,7 @@ public:
         };
         return lookup_dispids(kNames, sizeof(kNames) / sizeof(kNames[0]), names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ex, UINT *) override
     {
         DISPPARAMS one;
         disp_snapshot(p, one);
@@ -5260,7 +5260,7 @@ public:
         static const DispNameEntry kNames[] = { { "Item", 0 }, { "Count", 1 }, { "length", 2 }, { "_NewEnum", -4 } };
         return lookup_dispids(kNames, 4, names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ex, UINT *) override
     {
         if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS))) return E_INVALIDARG;
         DISPPARAMS dp = *p;
@@ -6031,7 +6031,7 @@ public:
         };
         return lookup_dispids(kNames, sizeof(kNames) / sizeof(kNames[0]), names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ex, UINT *) override
     {
         DISPPARAMS one;
         disp_snapshot(p, one);
@@ -7461,7 +7461,12 @@ class RegExpObj final : public IRegExp2_ {
 
         regex_t re;
         int cflags = REG_EXTENDED | (ic ? REG_ICASE : 0) | (ml ? REG_NEWLINE : 0);
-        if (regcomp(&re, ere.c_str(), cflags) != 0) return (HRESULT)0x800A1399; /* JS/VBS invalid regex */
+        int rc_comp = regcomp(&re, ere.c_str(), cflags);
+        if (rc_comp != 0) {
+            if (rc_comp == REG_EBRACK) return (HRESULT)0x800A139B; /* Expected ']' in regular expression */
+            if (rc_comp == REG_EPAREN) return (HRESULT)0x800A139C; /* Expected ')' in regular expression */
+            return (HRESULT)0x800A1399; /* Syntax error in regular expression */
+        }
 
         size_t nsub = re.re_nsub;
         std::vector<regmatch_t> pmatch(nsub + 1);
@@ -7550,7 +7555,7 @@ public:
         };
         return lookup_dispids(kNames, 7, names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ex, UINT *) override
     {
         DISPPARAMS one;
         disp_snapshot(p, one);
@@ -7578,6 +7583,16 @@ public:
             if (h < 0) return h;
             *out_vb = n ? VARIANT_TRUE : VARIANT_FALSE;
             return S_OK;
+        };
+        auto wrap_ex = [&](HRESULT hr) -> HRESULT {
+            if (hr < 0 && ((DWORD)hr & 0xFFFF0000u) == 0x800A0000u) {
+                if (ex && tt_mem_writable(ex, sizeof(EXCEPINFO))) {
+                    memset(ex, 0, sizeof(EXCEPINFO));
+                    ex->scode = hr;
+                }
+                return (HRESULT)0x80020009 /* DISP_E_EXCEPTION */;
+            }
+            return hr;
         };
         const bool is_put = (flags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)) != 0;
         switch (id) {
@@ -7620,7 +7635,7 @@ public:
             tt_SysFreeString(src);
             if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = mc; }
             else if (mc) mc->Release();
-            return hr;
+            return wrap_ex(hr);
         }
         case 10005: { /* Test(src) */
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
@@ -7631,7 +7646,7 @@ public:
             hr = Test(src, &m);
             tt_SysFreeString(src);
             if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = m; }
-            return hr;
+            return wrap_ex(hr);
         }
         case 10006: { /* Replace(src, repl) */
             if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
@@ -7643,7 +7658,7 @@ public:
             tt_SysFreeString(src);
             if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = dst; }
             else if (dst) tt_SysFreeString(dst);
-            return hr;
+            return wrap_ex(hr);
         }
         default:
             return DISP_E_MEMBERNOTFOUND;
@@ -32340,7 +32355,7 @@ public:
         };
         return lookup_dispids(kNames, sizeof(kNames) / sizeof(kNames[0]), names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ex, UINT *) override
     {
         DISPPARAMS one;
         disp_snapshot(p, one);

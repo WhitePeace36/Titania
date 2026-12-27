@@ -17033,3 +17033,16 @@ src/kernel32_ext.cpp                 ^test_s125_w5_k32e_dpi_1440\b
 src/user32_display.cpp               ^test_s125_w5_k32e_dpi_1440\b
 src/avifil32.cpp                     ^test_s125_w5_k32e_dpi_1440\b
 tests/test_s125_w5_k32e_dpi_1440.c   ^test_s125_w5_k32e_dpi_1440\b
+# Sweep-125 W3B (S125-OPEN-22) + Hunt-20 Slice 4 Batch A (H20-S4-08/13/14/16/17/18/19/20/22)
+src/p2_web_script_classes.cpp        ^test_s125_w3b_s4a_1440\b
+src/propsys.cpp                      ^test_s125_w3b_s4a_1440\b
+src/opcservices.cpp                  ^test_s125_w3b_s4a_1440\b
+src/oleaut32_ext.cpp                 ^test_s125_w3b_s4a_1440\b
+src/ole32_ext.cpp                    ^test_s125_w3b_s4a_1440\b
+src/ole32_storage.cpp                ^test_s125_w3b_s4a_1440\b
+src/rpcrt4_ext.cpp                   ^test_s125_w3b_s4a_1440\b
+src/webservices_channel.cpp          ^test_s125_w3b_s4a_1440\b
+src/wmi.cpp                          ^test_s125_w3b_s4a_1440\b
+src/wbemdisp.cpp                     ^test_s125_w3b_s4a_1440\b
+src/jsproxy.cpp                      ^test_s125_w3b_s4a_1440\b
+tests/test_s125_w3b_s4a_1440.c       ^test_s125_w3b_s4a_1440\b

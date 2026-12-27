@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <locale.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <new>
@@ -575,6 +576,12 @@ int parse_weekday_name(std::string_view s) noexcept
 
 /* ---- Lightweight PAC JavaScript Tokenizer & Evaluator ---- */
 
+static double parse_c_double(const char *s) noexcept
+{
+    static const locale_t c_num = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    return c_num ? strtod_l(s, nullptr, c_num) : strtod(s, nullptr);
+}
+
 enum class ValKind { Undef, Null, Bool, Num, Str };
 struct JsVal {
     ValKind kind = ValKind::Undef;
@@ -617,8 +624,11 @@ struct JsVal {
             if (num >= -9007199254740992.0 && num <= 9007199254740992.0 &&
                 (double)(long long)num == num)
                 len = snprintf(buf, sizeof buf, "%lld", (long long)num);
-            else
+            else {
                 len = snprintf(buf, sizeof buf, "%g", num);
+                for (int j = 0; j < len && (size_t)j < sizeof buf; j++)
+                    if (buf[j] == ',') buf[j] = '.';
+            }
             if (len < 0) len = 0;
             if ((size_t)len >= sizeof buf) len = (int)(sizeof buf - 1);
             if (JsStr::try_make(buf, (size_t)len, out)) return true;
@@ -636,7 +646,7 @@ struct JsVal {
         case ValKind::Null:  return 0.0;
         case ValKind::Bool:  return b ? 1.0 : 0.0;
         case ValKind::Num:   return num;
-        case ValKind::Str:   return strtod(str.c_str(), nullptr);
+        case ValKind::Str:   return parse_c_double(str.c_str());
         }
         return 0.0;
     }
@@ -1445,7 +1455,7 @@ struct PacEval {
             }
             double d = (t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X'))
                            ? (double)strtoull(ns, nullptr, 16)
-                           : strtod(ns, nullptr);
+                           : parse_c_double(ns);
             v = JsVal::number(d);
         } else if (at(i).kind == TokKind::Regex) {
             if (!JsStr::try_make(at(i).raw, rx_pat, &wd) ||

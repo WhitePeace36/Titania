@@ -23,8 +23,11 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -1413,7 +1416,6 @@ public:
                 memcpy(&rec_sz, p + voff, 4);
                 if (rec_sz == 0) break;
                 if (rec_sz < 13 || rec_sz > blk_end - voff) { ok = false; break; }
-                if (new_items.size() + new_named.size() >= 65536u) { ok = false; break; }
                 if (is_named) {
                     DWORD cb_name = 0;
                     memcpy(&cb_name, p + voff + 4, 4);
@@ -1565,10 +1567,11 @@ public:
         if (pUnkFactory && !tt_probe_com_slots(pUnkFactory, { 0 }, false)) return E_INVALIDARG_;
         std::vector<PROPERTYKEY> keys;
         if (cKeys > 0) {
-            if (!rgKeys || cKeys > 65536u) return E_INVALIDARG_;
+            if (!rgKeys) return E_INVALIDARG_;
             size_t bytes = 0;
             if (!tt::checked_mul((size_t)cKeys, sizeof(PROPERTYKEY), &bytes) || !tt_mem_readable(rgKeys, bytes))
                 return E_INVALIDARG_;
+            if (!tt::try_alloc_probe(bytes)) return E_OUTOFMEMORY_;
             keys.reserve(cKeys);
             for (UINT i = 0; i < cKeys; i++) keys.push_back(read_pkey(&rgKeys[i]));
         }
@@ -1965,12 +1968,14 @@ int cmp_wstr_flags(const WCHAR *a, const WCHAR *b, int flags)
 
 static WINAPI HRESULT tt_PSCreateMemoryPropertyStore(const GUID *riid, void **ppv)
 {
-    if (!ppv) return E_POINTER_;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
     *ppv = nullptr;
-    if (!riid) return E_INVALIDARG_;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG_;
+    GUID target = {};
+    memcpy(&target, riid, sizeof(target));
     MemoryPropertyStore *store = new (std::nothrow) MemoryPropertyStore();
     if (!store) return E_OUTOFMEMORY_;
-    HRESULT hr = store->QueryInterface(*riid, ppv);
+    HRESULT hr = store->QueryInterface(target, ppv);
     store->Release();
     return hr;
 }
@@ -2859,6 +2864,26 @@ static size_t scalar_elem_size(USHORT vt)
     }
 }
 
+static WCHAR *lpstr_to_bstr(const char *s, size_t len)
+{
+    if (!s || len == 0) return bstr_alloc_len((const WCHAR *)u"", 0);
+    if (len > (size_t)INT_MAX) return nullptr;
+    int need = tt_acp_to_utf16(s, (int)len, nullptr, 0);
+    if (need < 0) return nullptr;
+    if (need == 0) return bstr_alloc_len((const WCHAR *)u"", 0);
+    WCHAR *b = bstr_alloc_len(nullptr, (UINT)need);
+    if (!b) return nullptr;
+    int got = tt_acp_to_utf16(s, (int)len, b, need);
+    if (got < 0) { tt_SysFreeString(b); return nullptr; }
+    if (got != need) {
+        WCHAR *b2 = bstr_alloc_len(b, (UINT)got);
+        tt_SysFreeString(b);
+        return b2;
+    }
+    b[got] = 0;
+    return b;
+}
+
 static WINAPI HRESULT tt_PropVariantToVariant(const PROPVARIANT *pPropVar, void *pVar)
 {
     if (!pPropVar || !pVar || !tt_mem_readable(pPropVar, sizeof(PV)) || !tt_mem_writable(pVar, sizeof(VAR)))
@@ -2896,7 +2921,8 @@ static WINAPI HRESULT tt_PropVariantToVariant(const PROPVARIANT *pPropVar, void 
     }
     case VT_LPWSTR: {
         size_t len = 0;
-        if (v.pwszVal && !tt_safe_cwcsnlen(v.pwszVal, 32u * 1024u * 1024u, &len)) return E_INVALIDARG_;
+        if (v.pwszVal && !tt_peek_len(v.pwszVal, &len)) return E_INVALIDARG_;
+        if (len > (size_t)UINT_MAX) return E_OUTOFMEMORY_;
         const WCHAR *s = v.pwszVal ? v.pwszVal : (const WCHAR *)u"";
         WCHAR *b = bstr_alloc_len(s, (UINT)len);
         if (!b) return E_OUTOFMEMORY_;
@@ -2906,11 +2932,8 @@ static WINAPI HRESULT tt_PropVariantToVariant(const PROPVARIANT *pPropVar, void 
     }
     case VT_LPSTR: {
         size_t len = 0;
-        if (v.pszVal && !tt_safe_cstrnlen(v.pszVal, 32u * 1024u * 1024u, &len)) return E_INVALIDARG_;
-        WCHAR *w = v.pszVal ? tt_u2w(v.pszVal, (int)len) : nullptr;
-        const WCHAR *s = w ? w : (const WCHAR *)u"";
-        WCHAR *b = bstr_alloc_len(s, (UINT)tt_wcslen(s));
-        free(w);
+        if (v.pszVal && !tt_peek_len(v.pszVal, &len)) return E_INVALIDARG_;
+        WCHAR *b = lpstr_to_bstr(v.pszVal, len);
         if (!b) return E_OUTOFMEMORY_;
         out.vt = VT_BSTR; out.bstrVal = b;
         memcpy(pVar, &out, sizeof out);
@@ -2995,7 +3018,8 @@ static WINAPI HRESULT tt_PropVariantToVariant(const PROPVARIANT *pPropVar, void 
                     if (elem_vt == VT_LPWSTR) {
                         const WCHAR *s = ((WCHAR *const *)v.ca.pElems)[i];
                         size_t slen = 0;
-                        if (s && !tt_safe_cwcsnlen(s, 32u * 1024u * 1024u, &slen)) { sa_unaccess(psa); sa_destroy(psa); return E_INVALIDARG_; }
+                        if (s && !tt_peek_len(s, &slen)) { sa_unaccess(psa); sa_destroy(psa); return E_INVALIDARG_; }
+                        if (slen > (size_t)UINT_MAX) { sa_unaccess(psa); sa_destroy(psa); return E_OUTOFMEMORY_; }
                         b = bstr_alloc_len(s ? s : (const WCHAR *)u"", (UINT)slen);
                     } else if (elem_vt == VT_BSTR) {
                         const WCHAR *s = ((WCHAR *const *)v.ca.pElems)[i];
@@ -3005,10 +3029,8 @@ static WINAPI HRESULT tt_PropVariantToVariant(const PROPVARIANT *pPropVar, void 
                     } else if (elem_vt == VT_LPSTR) {
                         const char *s = ((char *const *)v.ca.pElems)[i];
                         size_t slen = 0;
-                        if (s && !tt_safe_cstrnlen(s, 32u * 1024u * 1024u, &slen)) { sa_unaccess(psa); sa_destroy(psa); return E_INVALIDARG_; }
-                        WCHAR *w = s ? tt_u2w(s, (int)slen) : nullptr;
-                        b = bstr_alloc_len(w ? w : (const WCHAR *)u"", w ? (UINT)tt_wcslen(w) : 0);
-                        free(w);
+                        if (s && !tt_peek_len(s, &slen)) { sa_unaccess(psa); sa_destroy(psa); return E_INVALIDARG_; }
+                        b = lpstr_to_bstr(s, slen);
                     } else {
                         WCHAR gw[39];
                         format_guid_w(((const GUID *)v.ca.pElems)[i], gw);
@@ -4432,9 +4454,6 @@ public:
 
 /* IPropertyStore adapter over an IPropertySetStorage (strictly unlocked COM calls) */
 class PropSetStoreAdapter final : public IPropertyStore_ {
-    static constexpr size_t kMaxEnumSets = 65536;
-    static constexpr size_t kMaxEnumKeys = 65536;
-
     LONG refs_ = 1;
     IPropertySetStorage_ps *pss_;
     DWORD mode_;
@@ -4457,8 +4476,8 @@ class PropSetStoreAdapter final : public IPropertyStore_ {
         if (ehr < 0 || !enum_sets) return keys;
         refs.hold(enum_sets, release_safe);
         if (!tt_probe_com_iface(enum_sets, 4, true)) return keys;
-        size_t total_props = 0;
-        for (size_t set_n = 0; set_n < kMaxEnumSets && total_props < kMaxEnumKeys && keys.size() < kMaxEnumKeys; set_n++) {
+        bool oom = false;
+        while (!oom) {
             STATPROPSETSTG_ps set_st = {};
             ULONG got = 0;
             HRESULT nhr;
@@ -4476,7 +4495,7 @@ class PropSetStoreAdapter final : public IPropertyStore_ {
                     if (pehr >= 0 && enum_props) {
                         refs.hold(enum_props, release_safe);
                         if (tt_probe_com_iface(enum_props, 4, true)) {
-                            for (; total_props < kMaxEnumKeys && keys.size() < kMaxEnumKeys; total_props++) {
+                            for (;;) {
                                 STATPROPSTG_ps prop_st = {};
                                 ULONG pgot = 0;
                                 HRESULT pnhr;
@@ -4484,6 +4503,14 @@ class PropSetStoreAdapter final : public IPropertyStore_ {
                                 if (pnhr != S_OK || pgot != 1) break;
                                 if (prop_st.lpwstrName) co_free(prop_st.lpwstrName);
                                 if (prop_st.propid >= 2) {
+                                    if (keys.size() == keys.capacity()) {
+                                        size_t next = keys.capacity() ? keys.capacity() * 2 : 16;
+                                        size_t bytes = 0;
+                                        if (!tt::checked_mul(next, sizeof(PROPERTYKEY), &bytes) || !tt::try_alloc_probe(bytes)) {
+                                            oom = true;
+                                            break;
+                                        }
+                                    }
                                     PROPERTYKEY k = {};
                                     k.fmtid = set_st.fmtid;
                                     k.pid = prop_st.propid;
@@ -5076,7 +5103,7 @@ static WINAPI HRESULT tt_InitPropVariantFromStringAsVector(const WCHAR *psz, PRO
     write_pv(ppropvar, empty);
     if (!psz) return S_OK;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(psz, 65536, &len) || len >= 65536) return E_INVALIDARG_;
+    if (!tt_peek_len(psz, &len)) return E_INVALIDARG_;
     if (len == 0) return S_OK;
     std::vector<std::u16string> parts;
     size_t pos = 0;
@@ -5848,7 +5875,6 @@ static WINAPI HRESULT tt_StgSerializePropVariant(const PROPVARIANT *ppropvar, vo
     *pcb = 0;
     if (!ppropvar || !tt_mem_readable(ppropvar, sizeof(PV))) return E_INVALIDARG_;
     PV v = read_pv(ppropvar);
-    constexpr size_t kMaxStgPropBytes = 64u * 1024u * 1024u;
     size_t total = 4;
     size_t wlen = 0;
     switch (v.vt) {
@@ -5866,22 +5892,23 @@ static WINAPI HRESULT tt_StgSerializePropVariant(const PROPVARIANT *ppropvar, vo
         total = 4 + sizeof(GUID);
         break;
     case VT_LPWSTR: {
-        constexpr size_t kMaxWchars = (kMaxStgPropBytes - 16) / sizeof(WCHAR);
-        if (v.pwszVal) {
-            if (!tt_safe_wcsnlen(v.pwszVal, kMaxWchars + 1, &wlen)) return E_INVALIDARG_;
-            if (wlen > kMaxWchars) return E_OUTOFMEMORY_;
-        }
-        size_t payload = (wlen + 1) * sizeof(WCHAR);
-        size_t padded = (payload + 3u) & ~(size_t)3u;
-        total = 8 + padded;
+        if (v.pwszVal && !tt_peek_len(v.pwszVal, &wlen)) return E_INVALIDARG_;
+        size_t chars = 0, payload = 0, padded = 0;
+        if (!tt::checked_add(wlen, (size_t)1, &chars) ||
+            !tt::checked_mul(chars, sizeof(WCHAR), &payload) ||
+            !tt::checked_add(payload, (size_t)3, &padded))
+            return E_OUTOFMEMORY_;
+        padded &= ~(size_t)3u;
+        if (!tt::checked_add((size_t)8, padded, &total) || total > (size_t)UINT32_MAX) return E_OUTOFMEMORY_;
         break;
     }
     case VT_BLOB: {
         uint32_t cb = v.blob.cbSize;
-        if (cb > kMaxStgPropBytes) return E_OUTOFMEMORY_;
         if (cb && (!v.blob.pBlobData || !tt_mem_readable(v.blob.pBlobData, cb))) return E_INVALIDARG_;
-        size_t padded = ((size_t)cb + 3u) & ~(size_t)3u;
-        total = 8 + padded;
+        size_t padded = 0;
+        if (!tt::checked_add((size_t)cb, (size_t)3, &padded)) return E_OUTOFMEMORY_;
+        padded &= ~(size_t)3u;
+        if (!tt::checked_add((size_t)8, padded, &total) || total > (size_t)UINT32_MAX) return E_OUTOFMEMORY_;
         break;
     }
     default:
@@ -6120,7 +6147,6 @@ static WINAPI HRESULT tt_PSCreateMultiplexPropertyStore(tt::IUnknown **prgpunkSt
     GUID target = read_guid(riid);
     if (cStores) {
         if (!prgpunkStores) return E_INVALIDARG_;
-        if (cStores > 4096u) return E_OUTOFMEMORY_;
         size_t in_bytes = 0;
         if (!tt::checked_mul((size_t)cStores, sizeof(void *), &in_bytes) ||
             !tt_mem_readable(prgpunkStores, in_bytes))
@@ -6130,8 +6156,6 @@ static WINAPI HRESULT tt_PSCreateMultiplexPropertyStore(tt::IUnknown **prgpunkSt
     if (!m) return E_OUTOFMEMORY_;
     tt::CallRefs refs;
     refs.hold(m, ps_com_rel);
-    constexpr DWORD kMaxMultiplexProps = 65536u;
-    DWORD total_added = 0;
     for (DWORD i = 0; i < cStores; i++) {
         void *store_raw = nullptr;
         if (!tt_peek_ptr(prgpunkStores + i, &store_raw)) return E_INVALIDARG_;
@@ -6148,26 +6172,23 @@ static WINAPI HRESULT tt_PSCreateMultiplexPropertyStore(tt::IUnknown **prgpunkSt
                 HRESULT chr = E_FAIL;
                 { tt::AppCall app; chr = ps->GetCount(&cnt); }
                 if (chr >= 0) {
-                    if (cnt > kMaxMultiplexProps) return E_OUTOFMEMORY_;
                     for (DWORD j = 0; j < cnt; j++) {
-                        if (total_added >= kMaxMultiplexProps) return E_OUTOFMEMORY_;
                         PROPERTYKEY k{};
                         HRESULT ahr = E_FAIL;
                         { tt::AppCall app; ahr = ps->GetAt(j, &k); }
-                        if (ahr >= 0) {
-                            PROPVARIANT cur = {};
-                            m->GetValue(&k, &cur);
-                            PV cv = read_pv(&cur);
-                            pv_clear(&cur);
-                            if (cv.vt == VT_EMPTY) {
-                                PROPVARIANT val = {};
-                                HRESULT vhr = E_FAIL;
-                                { tt::AppCall app; vhr = ps->GetValue(&k, &val); }
-                                if (vhr >= 0) {
-                                    m->SetValue(&k, &val);
-                                    pv_clear(&val);
-                                    total_added++;
-                                }
+                        if (ahr < 0) return ahr;
+                        PROPVARIANT cur = {};
+                        m->GetValue(&k, &cur);
+                        PV cv = read_pv(&cur);
+                        pv_clear(&cur);
+                        if (cv.vt == VT_EMPTY) {
+                            PROPVARIANT val = {};
+                            HRESULT vhr = E_FAIL;
+                            { tt::AppCall app; vhr = ps->GetValue(&k, &val); }
+                            if (vhr >= 0) {
+                                HRESULT shr = m->SetValue(&k, &val);
+                                pv_clear(&val);
+                                if (shr < 0) return shr;
                             }
                         }
                     }
@@ -6224,7 +6245,6 @@ static WINAPI HRESULT tt_PSCreatePropertyChangeArray(const PROPERTYKEY *rgpropke
     if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG_;
     if (cChanges > 0) {
         if (!rgpropkey || !rgflags || !rgpropvar) return E_INVALIDARG_;
-        if (cChanges > 65536u) return E_OUTOFMEMORY_;
         size_t kbytes = 0, fbytes = 0, vbytes = 0;
         if (!tt::checked_mul((size_t)cChanges, sizeof(PROPERTYKEY), &kbytes) ||
             !tt::checked_mul((size_t)cChanges, sizeof(DWORD), &fbytes) ||
@@ -6535,8 +6555,13 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadStrAlloc(IPropertyBag_ps *bag, const 
     HRESULT hr = pb_read_var(bag, name, VT_BSTR, &v);
     if (hr < 0) return hr;
     size_t n = 0;
-    if (v.pwszVal && !tt_safe_cwcsnlen(v.pwszVal, 1u << 20, &n)) { pb_var_clear(&v); return E_POINTER_; }
-    WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc((n + 1) * sizeof(WCHAR));
+    if (v.pwszVal && !tt_peek_len(v.pwszVal, &n)) { pb_var_clear(&v); return E_POINTER_; }
+    size_t alloc_chars = 0, alloc_bytes = 0;
+    if (!tt::checked_add(n, (size_t)1, &alloc_chars) || !tt::checked_mul(alloc_chars, sizeof(WCHAR), &alloc_bytes)) {
+        pb_var_clear(&v);
+        return E_OUTOFMEMORY;
+    }
+    WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc(alloc_bytes);
     if (!out) { pb_var_clear(&v); return E_OUTOFMEMORY; }
     if (n) memcpy(out, v.pwszVal, n * sizeof(WCHAR));
     out[n] = 0;
@@ -6549,7 +6574,8 @@ static WINAPI HRESULT tt_PSPropertyBag_WriteStr(IPropertyBag_ps *bag, const WCHA
     WCHAR *b = nullptr;
     if (val) {
         size_t len = 0;
-        if (!tt_safe_cwcsnlen(val, 65536, &len)) return E_INVALIDARG;
+        if (!tt_peek_len(val, &len)) return E_INVALIDARG;
+        if (len > (size_t)UINT_MAX) return E_OUTOFMEMORY;
         b = tt_SysAllocStringLen(val, (UINT)len);
         if (!b) return E_OUTOFMEMORY;
     }
@@ -6598,7 +6624,11 @@ static WINAPI HRESULT tt_PSPropertyBag_WritePropertyKey(IPropertyBag_ps *bag, co
 static bool pb_subname(const WCHAR *name, const char *sfx, std::u16string &out)
 {
     size_t len = 0;
-    if (!name || !tt_safe_wcsnlen(name, 256, &len)) return false;
+    if (!name || !tt_peek_len(name, &len)) return false;
+    size_t sfx_len = strlen(sfx), total = 0, bytes = 0;
+    if (!tt::checked_add(len, sfx_len + 1, &total) || !tt::checked_mul(total, sizeof(char16_t), &bytes) ||
+        !tt::try_alloc_probe(bytes))
+        return false;
     out.assign((const char16_t *)name, len);
     for (; *sfx; sfx++) out.push_back((char16_t)(unsigned char)*sfx);
     return true;

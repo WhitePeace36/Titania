@@ -604,8 +604,8 @@ public:
             case 2: base = (int64_t)in.size; break;
             default: return cfb::STG_E_INVALIDFUNCTION;
             }
-            int64_t np = base + move;
-            if ((move < 0 && np > base) || np < 0) return cfb::STG_E_INVALIDFUNCTION;
+            int64_t np = 0;
+            if (__builtin_add_overflow(base, move, &np) || np < 0) return cfb::STG_E_INVALIDFUNCTION;
             pos = (uint64_t)np;
             out_pos = pos;
         }

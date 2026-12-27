@@ -3161,25 +3161,30 @@ static HRESULT load_picture_file(const WCHAR *path, const GUID &iid, void **out,
     *err = 0;
     auto cf = ext_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
     auto rf = ext_api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
-    auto gfs = ext_api<BOOL (WINAPI *)(HANDLE, int64_t *)>("kernel32", "GetFileSizeEx");
     auto ch = ext_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     auto gle = ext_api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
-    if (!cf || !rf || !gfs || !ch || !gle) return E_FAIL;
+    if (!cf || !rf || !ch || !gle) return E_FAIL;
     HANDLE f = cf(path, 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (f == (HANDLE)(intptr_t)-1) { *err = gle(); return E_FAIL; }
-    int64_t size = 0;
-    uint8_t *buf = nullptr;
-    DWORD rd = 0;
+    std::unique_ptr<uint8_t[]> chunk(new (std::nothrow) uint8_t[65536]);
+    if (!chunk) { ch(f); return E_OUTOFMEMORY; }
+    tt::TryBuf buf;
     HRESULT hr = E_FAIL;
-    if (gfs(f, &size) && size > 0 && size <= (64 << 20) && (buf = (uint8_t *)malloc((size_t)size)) &&
-        rf(f, buf, (DWORD)size, &rd, nullptr) && rd) {
+    bool read_ok = true;
+    for (;;) {
+        DWORD rd = 0;
+        if (!rf(f, chunk.get(), 65536u, &rd, nullptr)) { read_ok = false; break; }
+        if (rd == 0) break;
+        if (!buf.append(chunk.get(), rd)) { ch(f); return E_OUTOFMEMORY; }
+    }
+    ch(f);
+    if (read_ok && buf.size() > 0) {
+        if (!tt::try_alloc_probe(buf.size())) return E_OUTOFMEMORY;
         OlePictureImpl *p = new (std::nothrow) OlePictureImpl();
-        hr = p ? p->load_bytes_locked(buf, rd) : E_OUTOFMEMORY;
+        hr = p ? p->load_bytes_locked(reinterpret_cast<const uint8_t *>(buf.data()), buf.size()) : E_OUTOFMEMORY;
         if (hr >= 0) hr = p->QueryInterface(iid, out);
         if (p) p->Release();
     }
-    free(buf);
-    ch(f);
     return hr;
 }
 
@@ -3187,27 +3192,35 @@ static WINAPI HRESULT tt_OleLoadPicturePath(WCHAR *szURLorPath, IUnknown *punkCa
                                             DWORD clrReserved, const GUID *riid, void **ppvRet)
 {
     (void)punkCaller; (void)dwReserved; (void)clrReserved;
-    if (!szURLorPath || !ppvRet) return E_INVALIDARG;
+    if (!szURLorPath || !ppvRet || !tt_mem_writable(ppvRet, sizeof(*ppvRet))) return E_INVALIDARG;
     *ppvRet = nullptr;
-    if (!*szURLorPath) return (HRESULT)0x800C000D;   /* INET_E_UNKNOWN_PROTOCOL */
-    if (!riid) return E_INVALIDARG;
+    size_t slen = 0;
+    if (!tt_peek_len(szURLorPath, &slen)) return E_INVALIDARG;
+    if (slen == 0) return (HRESULT)0x800C000D;   /* INET_E_UNKNOWN_PROTOCOL */
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    GUID iid = {};
+    memcpy(&iid, riid, sizeof(iid));
+    size_t u16_bytes = 0;
+    if (!tt::checked_mul(slen + 1, sizeof(char16_t), &u16_bytes) || !tt::try_alloc_probe(u16_bytes))
+        return E_OUTOFMEMORY;
+    std::u16string url_snap(reinterpret_cast<const char16_t *>(szURLorPath), slen);
     std::u16string dec, raw;
     bool is_file = false;
-    if (!tt_file_url_to_win_path(std::u16string(reinterpret_cast<const char16_t *>(szURLorPath)), &dec, &raw, &is_file))
+    if (!tt_file_url_to_win_path(url_snap, &dec, &raw, &is_file))
         return (HRESULT)0x800C0005;   /* INET_E_RESOURCE_NOT_FOUND */
     const std::u16string &first = is_file ? dec : raw;
     const std::u16string &second = is_file ? raw : dec;
     DWORD err = 0;
-    HRESULT hr = first.empty() ? (err = 2, E_FAIL) : load_picture_file(reinterpret_cast<const WCHAR *>(first.c_str()), *riid, ppvRet, &err);
+    HRESULT hr = first.empty() ? (err = 2, E_FAIL) : load_picture_file(reinterpret_cast<const WCHAR *>(first.c_str()), iid, ppvRet, &err);
     if (err && !second.empty() && second != first)
-        hr = load_picture_file(reinterpret_cast<const WCHAR *>(second.c_str()), *riid, ppvRet, &err);
+        hr = load_picture_file(reinterpret_cast<const WCHAR *>(second.c_str()), iid, ppvRet, &err);
     return err ? (HRESULT)0x800C0005 /* INET_E_RESOURCE_NOT_FOUND */ : hr;
 }
 
 /* a file name, never a URL: "file:..." is an invalid path */
 static WINAPI HRESULT tt_OleLoadPictureFile(VARIANT varFileName, IDispatch **lplpdispPicture)
 {
-    if (!lplpdispPicture) return E_INVALIDARG;
+    if (!lplpdispPicture || !tt_mem_writable(lplpdispPicture, sizeof(*lplpdispPicture))) return E_INVALIDARG;
     *lplpdispPicture = nullptr;
     VARIANT sv; tt_VariantInit(&sv);
     HRESULT hr = tt_VariantChangeType(&sv, &varFileName, 0, VT_BSTR);

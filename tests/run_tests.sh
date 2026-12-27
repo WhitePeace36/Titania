@@ -7675,6 +7675,7 @@ run "test_s125_w3a_sec_ldr_1440 (Sweep-125 Wave 3A: S125-OPEN-1 SDDL, S125-OPEN-
 run "test_h20_s6_misc_p1_1440 (Hunt 20 Slice 6 P1: elided malloc probes, dstorage IIDs/signal/close, p4_satellites/dbgeng/dirwatch/imagehlp/bcp_exec stack & caps, mscms caps)" "TEST_H20_S6_MISC_P1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h20_s6_misc_p1_1440.exe
 run "test_h20_s5_cry_p2_1440 (Hunt 20 Slice 5 P2: H20-S5-05/08..10/18..21/31/32 ws2/cab/lzms/lzexpand/winhttp/dnsapi/wpcap/credman/dhcp/wevtapi)" "TEST_H20_S5_CRY_P2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h20_s5_cry_p2_1440.exe
 run "test_s125_w5_k32e_dpi_1440 (Sweep-125 Wave 5: S125-OPEN-2/9/18/23 kernel32_ext/user32_display + avifil32 RIFF 256-stream bound)" "TEST_S125_W5_K32E_DPI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s125_w5_k32e_dpi_1440.exe
+run "test_s125_w3b_s4a_1440 (Sweep-125 W3B S125-OPEN-22 RegExp EXCEPINFO + Hunt-20 Slice 4 Batch A H20-S4-08/13/14/16/17/18/19/20/22)" "TEST_S125_W3B_S4A_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s125_w3b_s4a_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

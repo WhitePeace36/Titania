@@ -795,7 +795,7 @@ static void test_h11s_11_unprobed_ptrs(IWbemServices *svc)
             free(vbuf);
         }
 
-        /* 3. 5000-clause AND (~90K WCHARs) -> WBEM_E_INVALID_QUERY (not INVALID_PARAMETER) */
+        /* 3. Valid 5000-clause AND (~90K WCHARs) -> S_OK + C: row (no artificial MAX_WQL_NODES cap) */
         const wchar_t *cpfx = L"SELECT * FROM Win32_LogicalDisk WHERE DeviceID='C:'";
         const wchar_t *ccls = L" AND DeviceID='C:'";
         size_t clen = wcslen(ccls);
@@ -811,18 +811,27 @@ static void test_h11s_11_unprobed_ptrs(IWbemServices *svc)
 
             en = NULL;
             hr = IWbemServices_ExecQuery(svc, wql, q5k, 0, NULL, &en);
-            CHECK(hr == WBEM_E_INVALID_QUERY && en == NULL, "ExecQuery 5000-clause hr=0x%08lx", (unsigned long)hr);
-            if (en) IEnumWbemClassObject_Release(en);
+            CHECK(hr == S_OK && en != NULL, "ExecQuery 5000-clause hr=0x%08lx", (unsigned long)hr);
+            if (en) {
+                IWbemClassObject *row = NULL;
+                ULONG got = 0;
+                hr = IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &row, &got);
+                CHECK(hr == S_OK && got == 1 && row != NULL, "ExecQuery 5000-clause Next hr=0x%08lx got=%lu",
+                      (unsigned long)hr, (unsigned long)got);
+                if (row) IWbemClassObject_Release(row);
+                IEnumWbemClassObject_Release(en);
+            }
 
             ThrowSink ts = { { &g_ts_vtbl }, 1, 0, 0, 0, 0, S_OK };
             hr = IWbemServices_ExecQueryAsync(svc, wql, q5k, 0, NULL, &ts.iface);
-            CHECK(hr == S_OK && ts.status_calls == 1 && ts.last_hr == WBEM_E_INVALID_QUERY,
+            CHECK(hr == S_OK && ts.status_calls == 1 && ts.last_hr == S_OK,
                   "ExecQueryAsync 5000-clause hr=0x%08lx status=%d last=0x%08lx",
                   (unsigned long)hr, ts.status_calls, (unsigned long)ts.last_hr);
 
             ts.status_calls = 0; ts.last_hr = S_OK;
             hr = IWbemServices_ExecNotificationQueryAsync(svc, wql, q5k, 0, NULL, &ts.iface);
-            CHECK(hr == WBEM_E_INVALID_QUERY, "ExecNotificationQueryAsync 5000-clause hr=0x%08lx", (unsigned long)hr);
+            CHECK(hr == S_OK, "ExecNotificationQueryAsync 5000-clause hr=0x%08lx", (unsigned long)hr);
+            if (hr == S_OK) IWbemServices_CancelAsyncCall(svc, &ts.iface);
 
             /* 4. Overlong (>1M WCHARs) readable WQL -> WBEM_E_INVALID_QUERY (WQL) / INVALID_QUERY_TYPE (non-WQL) */
             const size_t huge_n = 1024u * 1024u + 64u;
@@ -847,7 +856,7 @@ static void test_h11s_11_unprobed_ptrs(IWbemServices *svc)
                     if (ISWbemLocator_ConnectServer(swloc, NULL, ns, NULL, NULL, NULL, NULL, 0, NULL, &swsvc) == S_OK && swsvc) {
                         ISWbemObjectSet *set = NULL;
                         hr = ISWbemServices_ExecQuery(swsvc, q5k, wql, 0, NULL, &set);
-                        CHECK(hr == WBEM_E_INVALID_QUERY && set == NULL,
+                        CHECK(hr == S_OK && set != NULL,
                               "SWbemServices ExecQuery 5000-clause hr=0x%08lx", (unsigned long)hr);
                         if (set) ISWbemObjectSet_Release(set);
                         set = NULL;

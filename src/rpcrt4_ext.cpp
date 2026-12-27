@@ -313,11 +313,7 @@ struct GuidHash {
         return (size_t)(a ^ (b * 0x9e3779b97f4a7c15ull));
     }
 };
-constexpr size_t OBJ_TYPES_MAX = 4096;
-constexpr size_t LIVE_EE_MAX = 4096;
-struct ObjTypeEntry { GUID type; std::list<GUID>::iterator lru_it; };
-std::list<GUID> g_obj_types_lru;
-std::unordered_map<GUID, ObjTypeEntry, GuidHash> g_obj_types;
+std::unordered_map<GUID, GUID, GuidHash> g_obj_types;
 struct ServerAuthEntry { std::string princ; void *get_key_fn; void *arg; };
 std::unordered_map<ULONG, ServerAuthEntry> g_server_auth;
 void *g_authz_fn = nullptr;
@@ -788,10 +784,6 @@ static LONG ee_publish_handle(EeChain *c, RPC_ERROR_ENUM_HANDLE_ *h)
 {
     {
         tt::ScopedLock l(g_rpc_ext_lock);
-        if (g_live_ee.size() >= LIVE_EE_MAX) {
-            delete c;
-            return (LONG)RPC_S_OUT_OF_MEMORY_;
-        }
         g_live_ee.insert(c);
     }
     RPC_ERROR_ENUM_HANDLE_ out = { EE_MAGIC, c, c };
@@ -1109,22 +1101,10 @@ static WINAPI LONG tt_RpcObjectSetType(const GUID *obj, const GUID *type)
         t = *type;
     }
     tt::ScopedLock l(g_rpc_ext_lock);
-    auto it = g_obj_types.find(o);
     if (t == nil_g) {
-        if (it != g_obj_types.end()) {
-            g_obj_types_lru.erase(it->second.lru_it);
-            g_obj_types.erase(it);
-        }
-    } else if (it != g_obj_types.end()) {
-        it->second.type = t;
-        g_obj_types_lru.splice(g_obj_types_lru.begin(), g_obj_types_lru, it->second.lru_it);
+        g_obj_types.erase(o);
     } else {
-        while (g_obj_types.size() >= OBJ_TYPES_MAX && !g_obj_types_lru.empty()) {
-            g_obj_types.erase(g_obj_types_lru.back());
-            g_obj_types_lru.pop_back();
-        }
-        g_obj_types_lru.push_front(o);
-        g_obj_types.emplace(o, ObjTypeEntry{ t, g_obj_types_lru.begin() });
+        g_obj_types[o] = t;
     }
     return RPC_S_OK_LOCAL;
 }
@@ -1529,7 +1509,6 @@ struct NdrPipeState {
     bool closed = false;
     unsigned int active_dir = 0;
     void *stub_msg = nullptr;
-    std::list<void *>::iterator lru_it;
 };
 struct TypeGenCookieObj {
     uint32_t magic = 0x5447434Bu; /* 'TGCK' */
@@ -1544,11 +1523,6 @@ struct RpcLogEventRec {
     int ext;
     ULONG flags;
 };
-constexpr size_t NDR_PIPES_MAX = 512;
-constexpr size_t TYPEGEN_MAX = 4096;
-constexpr size_t NS_EXPORTED_KEYS_MAX = 1024;
-constexpr size_t NS_EXPORTED_PER_KEY_MAX = 1024;
-static std::list<void *> g_ndr_pipes_lru;
 static std::unordered_map<void *, NdrPipeState> g_ndr_pipes;
 static std::unordered_set<void *> g_typegen_cookies;
 static std::unordered_set<void *> g_typegen_fmts;
@@ -2181,8 +2155,7 @@ static WINAPI LONG tt_RpcObjectInqType(const GUID *obj_uuid, GUID *type_uuid)
         tt::ScopedLock l(g_rpc_ext_lock);
         auto it = g_obj_types.find(key);
         if (it != g_obj_types.end()) {
-            g_obj_types_lru.splice(g_obj_types_lru.begin(), g_obj_types_lru, it->second.lru_it);
-            found = it->second.type;
+            found = it->second;
             hit = true;
         }
     }
@@ -2402,20 +2375,9 @@ static WINAPI void tt_NdrPipesInitialize(void *sm_v, void *pipes, const void *de
     (void)desc; (void)stack;
     if (!sm_v || !pipes || !tt_mem_writable(sm_v, sizeof(MIDL_STUB_MESSAGE_))) return;
     tt::ScopedLock l(g_rpc_ext_lock);
-    auto it = g_ndr_pipes.find(pipes);
-    if (it != g_ndr_pipes.end()) {
-        g_ndr_pipes_lru.erase(it->second.lru_it);
-        g_ndr_pipes.erase(it);
-    }
-    while (g_ndr_pipes.size() >= NDR_PIPES_MAX && !g_ndr_pipes_lru.empty()) {
-        g_ndr_pipes.erase(g_ndr_pipes_lru.back());
-        g_ndr_pipes_lru.pop_back();
-    }
-    g_ndr_pipes_lru.push_front(pipes);
     NdrPipeState ps;
     ps.stub_msg = sm_v;
-    ps.lru_it = g_ndr_pipes_lru.begin();
-    g_ndr_pipes.emplace(pipes, std::move(ps));
+    g_ndr_pipes[pipes] = std::move(ps);
 }
 static WINAPI void tt_NdrPipesDone(void *sm_v)
 {
@@ -2423,7 +2385,6 @@ static WINAPI void tt_NdrPipesDone(void *sm_v)
     tt::ScopedLock l(g_rpc_ext_lock);
     for (auto it = g_ndr_pipes.begin(); it != g_ndr_pipes.end(); ) {
         if (it->second.stub_msg == sm_v || it->first == sm_v) {
-            g_ndr_pipes_lru.erase(it->second.lru_it);
             it = g_ndr_pipes.erase(it);
         } else ++it;
     }
@@ -2436,7 +2397,6 @@ static WINAPI void tt_NdrIsAppDoneWithPipes(void *pipes)
         tt::ScopedLock l(g_rpc_ext_lock);
         auto it = g_ndr_pipes.find(pipes);
         if (it != g_ndr_pipes.end()) {
-            g_ndr_pipes_lru.splice(g_ndr_pipes_lru.begin(), g_ndr_pipes_lru, it->second.lru_it);
             if (!it->second.closed && it->second.read_pos < it->second.data.size())
                 unfinished = true;
         }
@@ -2452,7 +2412,6 @@ static WINAPI void tt_NdrMarkNextActivePipe(void *pipes, unsigned int dir)
     tt::ScopedLock l(g_rpc_ext_lock);
     auto it = g_ndr_pipes.find(pipes);
     if (it == g_ndr_pipes.end()) return;
-    g_ndr_pipes_lru.splice(g_ndr_pipes_lru.begin(), g_ndr_pipes_lru, it->second.lru_it);
     it->second.active_dir = dir;
     it->second.closed = false;
 }
@@ -2465,7 +2424,6 @@ static WINAPI void tt_NdrPipePull(char *state, void *buf, ULONG max_cnt, ULONG *
         tt::ScopedLock l(g_rpc_ext_lock);
         auto it = g_ndr_pipes.find(state);
         if (it == g_ndr_pipes.end()) return;
-        g_ndr_pipes_lru.splice(g_ndr_pipes_lru.begin(), g_ndr_pipes_lru, it->second.lru_it);
         size_t avail = it->second.data.size() - it->second.read_pos;
         size_t take = avail < (size_t)max_cnt ? avail : (size_t)max_cnt;
         if (take) {
@@ -2489,7 +2447,6 @@ static WINAPI void tt_NdrPipePush(char *state, void *buf, ULONG cnt)
     tt::ScopedLock l(g_rpc_ext_lock);
     auto it = g_ndr_pipes.find(state);
     if (it == g_ndr_pipes.end()) return;
-    g_ndr_pipes_lru.splice(g_ndr_pipes_lru.begin(), g_ndr_pipes_lru, it->second.lru_it);
     if (cnt == 0) {
         it->second.closed = true;
     } else {
@@ -2521,7 +2478,6 @@ static WINAPI void tt_NdrPipeSendReceive(void *sm_v, void *pipes)
         tt::ScopedLock l(g_rpc_ext_lock);
         auto it = g_ndr_pipes.find(pipes);
         if (it != g_ndr_pipes.end()) {
-            g_ndr_pipes_lru.splice(g_ndr_pipes_lru.begin(), g_ndr_pipes_lru, it->second.lru_it);
             if (it->second.data.append(payload.get(), len)) reset_buf = true;
         }
     }
@@ -2634,10 +2590,6 @@ static WINAPI HRESULT tt_NdrpGetTypeFormatString(void *cookie, void **fmt, USHOR
     if (!copy.empty()) memcpy(buf, copy.data(), copy.size());
     {
         tt::ScopedLock l(g_rpc_ext_lock);
-        if (g_typegen_fmts.size() >= TYPEGEN_MAX) {
-            tt_heap_free(buf);
-            return (HRESULT)0x8007000Eu;
-        }
         g_typegen_fmts.insert(buf);
     }
     *fmt = buf;
@@ -2652,10 +2604,6 @@ static WINAPI HRESULT tt_NdrpGetTypeGenCookie(void **cookie)
     if (!c) return (HRESULT)0x8007000Eu;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
-        if (g_typegen_cookies.size() >= TYPEGEN_MAX) {
-            delete c;
-            return (HRESULT)0x8007000Eu;
-        }
         g_typegen_cookies.insert(c);
     }
     *cookie = c;
@@ -2884,15 +2832,7 @@ static WINAPI LONG tt_I_RpcNsInterfaceExported(ULONG syntax, WCHAR *name, void *
     if (!tt_safe_wcsnlen(name, 1024, &nlen) || nlen == 0) return RPC_S_INVALID_ARG;
     std::string key = std::to_string(syntax) + ":" + rpc_from_w(name);
     tt::ScopedLock l(g_rpc_ext_lock);
-    auto it = g_ns_exported_ifs.find(key);
-    if (it == g_ns_exported_ifs.end()) {
-        if (g_ns_exported_ifs.size() >= NS_EXPORTED_KEYS_MAX) return (LONG)RPC_S_OUT_OF_MEMORY_;
-        g_ns_exported_ifs[key].insert(if_spec);
-    } else {
-        if (!it->second.count(if_spec) && it->second.size() >= NS_EXPORTED_PER_KEY_MAX)
-            return (LONG)RPC_S_OUT_OF_MEMORY_;
-        it->second.insert(if_spec);
-    }
+    g_ns_exported_ifs[key].insert(if_spec);
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_I_RpcNsInterfaceUnexported(ULONG syntax, WCHAR *name, void *if_spec)
@@ -3217,7 +3157,6 @@ struct RpcIfGroup_ {
     void *idle_ctx;
 };
 constexpr uint32_t RPC_IFGROUP_MAGIC = 0x52494731u;
-constexpr size_t RPC_IFGROUPS_MAX = 1024;
 std::vector<RpcIfGroup_ *> g_rpc_if_groups;
 bool g_dedicated_thread_pool = false;
 bool g_disable_exc_filter = false;
@@ -3234,10 +3173,6 @@ static WINAPI LONG tt_RpcServerInterfaceGroupCreateA(void *if_arr, ULONG num_if,
     if (!g) return (LONG)RPC_S_OUT_OF_MEMORY_;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
-        if (g_rpc_if_groups.size() >= RPC_IFGROUPS_MAX) {
-            delete g;
-            return (LONG)RPC_S_OUT_OF_MEMORY_;
-        }
         g_rpc_if_groups.push_back(g);
     }
     *out_group = g;

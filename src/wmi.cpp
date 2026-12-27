@@ -21,7 +21,9 @@
 #include "util/io_threads.h"
 #include "util/time64.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/reg_list.h"
+#include "util/stack_room.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -2302,18 +2304,14 @@ static query parse_wql(const std::string &q)
     if (i < q.size() && q[i] == ';') { i++; ws(); if (i == q.size()) { r.ok = true; } return r; }
     if (i < q.size()) {
         if (!take_kw("WHERE")) return r;
-        constexpr size_t MAX_WQL_NODES = 4096;
-        size_t nodes = 0;
         bool bad = false;
         auto new_expr = [&]() -> std::unique_ptr<expr> {
-            if (nodes >= MAX_WQL_NODES) { bad = true; return nullptr; }
-            nodes++;
             std::unique_ptr<expr> e(new (std::nothrow) expr());
             if (!e) bad = true;
             return e;
         };
         auto parse_primary = [&](auto &self_or, int depth) -> std::unique_ptr<expr> {
-            if (depth > 64) { bad = true; return nullptr; }
+            if (tt_stack_ends(16384)) { bad = true; return nullptr; }
             ws();
             if (i < q.size() && q[i] == '(') {
                 i++;
@@ -2383,7 +2381,7 @@ static query parse_wql(const std::string &q)
             return c;
         };
         auto parse_not = [&](auto &self_not, auto &self_or, int depth) -> std::unique_ptr<expr> {
-            if (depth > 64) { bad = true; return nullptr; }
+            if (tt_stack_ends(16384)) { bad = true; return nullptr; }
             if (take_kw("NOT")) {
                 auto sub = self_not(self_not, self_or, depth + 1);
                 if (!sub || bad) { bad = true; return nullptr; }
@@ -5200,19 +5198,21 @@ public:
         deliver_async(sink, flags, hr, std::move(objs));
         return S_OK;
     }
-    /* Probe WQL query text: distinguish bad pointers (WBEM_E_INVALID_PARAMETER) from overlong queries (WBEM_E_INVALID_QUERY). */
-    static constexpr size_t MAX_WQL_CHARS = 1024u * 1024u;
-    enum class WqlProbe { Ok, BadPtr, Empty, TooLong };
+    enum class WqlProbe { Ok, BadPtr, Empty, Oom };
     static WqlProbe probe_wql_text(BSTR text, std::string &utf8_out)
     {
         utf8_out.clear();
         if (!text) return WqlProbe::BadPtr;
         size_t tlen = 0;
-        if (!tt_safe_wcsnlen(text, MAX_WQL_CHARS, &tlen)) return WqlProbe::BadPtr;
+        if (!tt_peek_len(text, &tlen)) return WqlProbe::BadPtr;
         if (tlen == 0) return WqlProbe::Empty;
-        if (tlen >= MAX_WQL_CHARS) return WqlProbe::TooLong;
+        size_t bytes = 0;
+        if (tlen > (size_t)INT_MAX || !tt::checked_mul(tlen + 1, sizeof(char16_t), &bytes) || !tt::try_alloc_probe(bytes))
+            return WqlProbe::Oom;
         std::u16string snap(tlen, u'\0');
         memcpy(&snap[0], text, tlen * sizeof(WCHAR));
+        int need = tt_utf16_to_utf8(reinterpret_cast<const WCHAR *>(snap.data()), (int)snap.size(), nullptr, 0);
+        if (need > 0 && !tt::try_alloc_probe((size_t)need + 1)) return WqlProbe::Oom;
         utf8_out = tt_u16_to_utf8(snap);
         return WqlProbe::Ok;
     }
@@ -5228,8 +5228,9 @@ public:
         tt_set_last_error(0);
         *e = nullptr;
         if (!ieq(tt_u16_to_utf8(lang_u16), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
-        if (tp == WqlProbe::Ok) TT_TRACE("wmi: %s\n", t.c_str());
-        query q = (tp == WqlProbe::Ok) ? parse_wql(t) : query{};
+        if (tp == WqlProbe::Oom) return WBEM_E_OUT_OF_MEMORY;
+        TT_TRACE("wmi: %s\n", t.c_str());
+        query q = parse_wql(t);
         if (!q.ok) {
             TT_TRACE("wmi: cannot parse query\n");
             if (flags & WBEM_FLAG_RETURN_IMMEDIATELY) {
@@ -5250,6 +5251,7 @@ public:
         WqlProbe tp = probe_wql_text(text, t);
         if (tp == WqlProbe::BadPtr) return WBEM_E_INVALID_PARAMETER;
         if (lang && !ieq(tt_u16_to_utf8(lang_u16), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
+        if (tp == WqlProbe::Oom) return WBEM_E_OUT_OF_MEMORY;
         if (tp == WqlProbe::Ok) TT_TRACE("wmi: async %s\n", t.c_str());
         query q = (tp == WqlProbe::Ok) ? parse_wql(t) : query{};
         std::vector<object> objs;
@@ -5273,7 +5275,8 @@ public:
         WqlProbe tp = probe_wql_text(text, t);
         if (tp == WqlProbe::BadPtr || tp == WqlProbe::Empty) return WBEM_E_INVALID_PARAMETER;
         if (!ieq(tt_u16_to_utf8(lang_u16), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
-        if (tp != WqlProbe::Ok || !parse_wql(t).ok) return WBEM_E_INVALID_QUERY;
+        if (tp == WqlProbe::Oom) return WBEM_E_OUT_OF_MEMORY;
+        if (!parse_wql(t).ok) return WBEM_E_INVALID_QUERY;
         if (!sink_addref_guarded(sink)) return S_OK;
         pthread_mutex_lock(&async_lock_);
         notif_sinks_.push_back(sink);
@@ -7091,7 +7094,10 @@ std::vector<unsigned char> smbios_table()
         unsigned char raw[16] = {};
         for (int i = 0, k = 0; i < (int)u.size() && k < 16; i++) {
             if (u[i] == '-') continue;
-            unsigned v; sscanf(u.c_str() + i, "%2x", &v); raw[k++] = (unsigned char)v; i++;
+            unsigned v = 0;
+            if (i + 1 >= (int)u.size() || sscanf(u.c_str() + i, "%2x", &v) != 1) break;
+            raw[k++] = (unsigned char)v;
+            i++;
         }
         unsigned char le[16] = { raw[3], raw[2], raw[1], raw[0], raw[5], raw[4], raw[7], raw[6] };
         memcpy(le + 8, raw + 8, 8);
@@ -7290,7 +7296,7 @@ static bool acpi_table(DWORD id, std::vector<unsigned char> &t, bool allow_synth
         tt_set_last_error((errno == ENOENT || errno == EACCES || errno == EPERM) ? 1168 : tt_errno_to_win(errno));
         return false;
     }
-    unsigned char chunk[4096];
+    unsigned char chunk[2048];
     for (ssize_t n; (n = read(fd, chunk, sizeof chunk)) != 0; ) {
         if (n < 0) { if (errno == EINTR) continue; int e = errno; close(fd); tt_set_last_error(tt_errno_to_win(e)); return false; }
         t.insert(t.end(), chunk, chunk + n);

@@ -12,6 +12,8 @@
 #include "com_moniker.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include <memory>
@@ -496,8 +498,6 @@ static HRESULT make_wbem_typeinfo(UINT iTInfo, const GUID &iid, const char *name
     return S_OK;
 }
 
-static constexpr size_t MAX_WQL_BSTR_CHARS = 1024u * 1024u;
-
 struct DispSnap {
     static constexpr UINT kMaxPos = 14;
     UINT cArgs = 0;
@@ -571,7 +571,7 @@ static bool disp_arg_bstr(const DispSnap &s, UINT idx, BSTR *out, bool *owned)
         }
         if (!b) return true;
         size_t len = 0;
-        if (!tt_safe_cwcsnlen(b, MAX_WQL_BSTR_CHARS, &len)) return false;
+        if (!tt_peek_len(b, &len) || len > (size_t)UINT_MAX) return false;
         BSTR copy = tt_SysAllocStringLen(b, (UINT)len);
         if (!copy) return false;
         *out = copy;
@@ -1877,17 +1877,15 @@ static pthread_mutex_t g_live_obj_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<const void *, SWbemObject *> g_live_objs;
 static void *g_obj_vtbl = nullptr;
 
-static bool probe_bstr_copy(BSTR b, std::u16string *out, size_t max_chars = 65536, bool *too_long = nullptr)
+static bool probe_bstr_copy(BSTR b, std::u16string *out)
 {
     out->clear();
-    if (too_long) *too_long = false;
     if (!b) return true;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(b, max_chars, &len)) return false;
-    if (len >= max_chars) {
-        if (too_long) *too_long = true;
+    if (!tt_peek_len(b, &len)) return false;
+    size_t bytes = 0;
+    if (len > (size_t)UINT_MAX || !tt::checked_mul(len + 1, sizeof(char16_t), &bytes) || !tt::try_alloc_probe(bytes))
         return false;
-    }
     out->assign((const char16_t *)b, len);
     return true;
 }
@@ -2986,11 +2984,8 @@ public:
         if (!set || !tt_mem_writable(set, sizeof(void *))) return E_POINTER;
         *set = nullptr;
         std::u16string sq, sl;
-        bool q_too_long = false;
-        if (!query || (!probe_bstr_copy(query, &sq, MAX_WQL_BSTR_CHARS, &q_too_long) && !q_too_long) ||
-            !probe_bstr_copy(lang, &sl))
+        if (!query || !probe_bstr_copy(query, &sq) || !probe_bstr_copy(lang, &sl))
             return WBEM_E_INVALID_PARAMETER;
-        if (q_too_long) sq = u" ";
         BSTR q_safe = tt_SysAllocStringLen((const WCHAR *)sq.c_str(), (UINT)sq.size());
         BSTR wql = sl.empty() ? tt_SysAllocString((const WCHAR *)u"WQL")
                               : tt_SysAllocStringLen((const WCHAR *)sl.c_str(), (UINT)sl.size());
@@ -3009,11 +3004,8 @@ public:
     {
         if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
         std::u16string sq, sl;
-        bool q_too_long = false;
-        if (!query || (!probe_bstr_copy(query, &sq, MAX_WQL_BSTR_CHARS, &q_too_long) && !q_too_long) ||
-            !probe_bstr_copy(lang, &sl))
+        if (!query || !probe_bstr_copy(query, &sq) || !probe_bstr_copy(lang, &sl))
             return WBEM_E_INVALID_PARAMETER;
-        if (q_too_long) sq = u" ";
         BSTR q_safe = tt_SysAllocStringLen((const WCHAR *)sq.c_str(), (UINT)sq.size());
         BSTR wql = sl.empty() ? tt_SysAllocString((const WCHAR *)u"WQL")
                               : tt_SysAllocStringLen((const WCHAR *)sl.c_str(), (UINT)sl.size());
@@ -3090,11 +3082,8 @@ public:
     {
         if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
         std::u16string sq, sl;
-        bool q_too_long = false;
-        if (!q || (!probe_bstr_copy(q, &sq, MAX_WQL_BSTR_CHARS, &q_too_long) && !q_too_long) ||
-            !probe_bstr_copy(lang, &sl))
+        if (!q || !probe_bstr_copy(q, &sq) || !probe_bstr_copy(lang, &sl))
             return WBEM_E_INVALID_PARAMETER;
-        if (q_too_long) sq = u" ";
         BSTR q_safe = tt_SysAllocStringLen((const WCHAR *)sq.c_str(), (UINT)sq.size());
         BSTR wql = sl.empty() ? tt_SysAllocString((const WCHAR *)u"WQL")
                               : tt_SysAllocStringLen((const WCHAR *)sl.c_str(), (UINT)sl.size());
@@ -3218,11 +3207,8 @@ HRESULT WINAPI SWbemServices::ExecNotificationQuery(BSTR q, BSTR lang, LONG flag
     if (!es || !tt_mem_writable(es, sizeof(void *))) return E_POINTER;
     *es = nullptr;
     std::u16string sq, sl;
-    bool q_too_long = false;
-    if (!q || (!probe_bstr_copy(q, &sq, MAX_WQL_BSTR_CHARS, &q_too_long) && !q_too_long) ||
-        (!q_too_long && sq.empty()) || !probe_bstr_copy(lang, &sl))
+    if (!q || !probe_bstr_copy(q, &sq) || sq.empty() || !probe_bstr_copy(lang, &sl))
         return WBEM_E_INVALID_PARAMETER;
-    if (q_too_long) sq = u" ";
     BSTR q_safe = tt_SysAllocStringLen((const WCHAR *)sq.c_str(), (UINT)sq.size());
     BSTR wql = sl.empty() ? tt_SysAllocString((const WCHAR *)u"WQL")
                           : tt_SysAllocStringLen((const WCHAR *)sl.c_str(), (UINT)sl.size());

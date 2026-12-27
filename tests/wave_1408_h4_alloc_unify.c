@@ -496,9 +496,9 @@ static void test_rpcrt4_ext_bounds(void)
     obj.Data1 = 0x14080000u + 4250;
     CHECK(RpcObjectInqType(&obj, &q) == RPC_S_OK && q.Data1 == 0x24080000u + 4250, "recent RpcObjectInqType mismatch 0x%08lx", (unsigned long)q.Data1);
 
-    /* Oldest entry (1) must be evicted -> nil GUID */
+    /* Oldest entry (1) must remain intact (no artificial eviction cap) */
     obj.Data1 = 0x14080000u + 1;
-    CHECK(RpcObjectInqType(&obj, &q) == RPC_S_OK && q.Data1 == 0, "oldest RpcObjectInqType not evicted: 0x%08lx", (unsigned long)q.Data1);
+    CHECK(RpcObjectInqType(&obj, &q) == RPC_S_OK && q.Data1 == 0x24080000u + 1, "oldest RpcObjectInqType unexpectedly lost: 0x%08lx", (unsigned long)q.Data1);
 
     /* Explicit erase with NULL type */
     obj.Data1 = 0x14080000u + 4250;
@@ -541,10 +541,11 @@ static void test_rpcrt4_ext_bounds(void)
         ULONG got = 0;
         pPull(&dummy_pipes[599], outb, 4, &got);
         CHECK(got == 4 && outb[1] == 0x14 && outb[2] == 0x08, "latest NDR pipe pull failed got=%lu", (unsigned long)got);
-        /* Oldest idle pipe (1) must be evicted (cap 512) -> pulls 0 bytes */
-        got = 99;
+        /* Oldest idle pipe (1) must remain intact (no artificial eviction cap) -> pulls 4 bytes */
+        got = 0;
+        memset(outb, 0, sizeof(outb));
         pPull(&dummy_pipes[1], outb, 4, &got);
-        CHECK(got == 0, "oldest idle NDR pipe 1 not evicted got=%lu", (unsigned long)got);
+        CHECK(got == 4 && outb[0] == 1 && outb[1] == 0x14 && outb[2] == 0x08, "oldest idle NDR pipe 1 unexpectedly lost got=%lu", (unsigned long)got);
         pDone(dummy_sm);
         got = 99;
         pPull(&dummy_pipes[599], outb, 4, &got);

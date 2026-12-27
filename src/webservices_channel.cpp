@@ -1669,8 +1669,6 @@ static HRESULT nmf_read_mbint31(int fd, WsTls *tls, uint32_t *out, int64_t deadl
     return WS_E_ENDPOINT_DISCONNECTED;
 }
 
-static constexpr size_t kMaxChannelMsgBytes = 64u * 1024u * 1024u;
-
 static size_t url_temp_heap_size_ch(ULONG charCount) {
     size_t need = 65536u;
     size_t est = 0;
@@ -2080,9 +2078,9 @@ struct WS_LISTENER {
 
 
 static size_t channel_max_msg_bytes(const WS_CHANNEL *ch) {
-    if (ch && ch->maxBufferedMsgSize > 0 && ch->maxBufferedMsgSize < kMaxChannelMsgBytes)
+    if (ch && ch->maxBufferedMsgSize > 0)
         return (size_t)ch->maxBufferedMsgSize;
-    return kMaxChannelMsgBytes;
+    return SIZE_MAX;
 }
 
 /* Caller MUST hold ch->lock and ch->io.idle() (or be in destructor). */
@@ -3419,7 +3417,7 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
     if (!ch->recvRest.empty() && !raw.append(ch->recvRest.data(), ch->recvRest.size()))
         return E_OUTOFMEMORY;
     ch->recvRest.clear();
-    BYTE buf[4096];
+    BYTE buf[2048];
     size_t scanFrom = 0;
     auto find_hdr_end = [&]() -> size_t {
         if (raw.size() < 4 || scanFrom >= raw.size()) return std::string::npos;
@@ -6678,15 +6676,12 @@ HRESULT WINAPI WsReadMetadata(WS_METADATA *metadata, WS_XML_READER *reader,
     std::unordered_map<std::string, std::vector<PolAlt>> bindingInline;
     std::vector<ParsedEndpoint> parsedEps;
 
-    constexpr size_t kMaxPolAlts = 32;
-    auto add_unique_alt = [](std::vector<PolAlt> &v, const PolAlt &pa, size_t cap) {
-        if (v.size() >= cap) return;
+    auto add_unique_alt = [](std::vector<PolAlt> &v, const PolAlt &pa) {
         for (const auto &x : v)
             if (x.secMask == pa.secMask && x.httpSchemes == pa.httpSchemes) return;
         v.push_back(pa);
     };
     auto add_unique_ref = [](std::vector<std::string> &v, const std::string &ref) {
-        if (v.size() >= 64) return;
         if (std::find(v.begin(), v.end(), ref) == v.end()) v.push_back(ref);
     };
 
@@ -6704,14 +6699,14 @@ HRESULT WINAPI WsReadMetadata(WS_METADATA *metadata, WS_XML_READER *reader,
     auto finish_top_policy = [&]() {
         if (curPolicyAlts.empty()) curPolicyAlts.push_back(PolAlt{});
         std::vector<PolAlt> dedup;
-        for (const auto &pa : curPolicyAlts) add_unique_alt(dedup, pa, kMaxPolAlts);
+        for (const auto &pa : curPolicyAlts) add_unique_alt(dedup, pa);
         if (!topPolicyId.empty()) {
             namedPolicies[topPolicyId] = std::move(dedup);
         } else if (!curPort.empty()) {
-            for (const auto &pa : dedup) add_unique_alt(curPortInline, pa, kMaxPolAlts);
+            for (const auto &pa : dedup) add_unique_alt(curPortInline, pa);
         } else if (!curDefBinding.empty()) {
             auto &v = bindingInline[curDefBinding];
-            for (const auto &pa : dedup) add_unique_alt(v, pa, kMaxPolAlts);
+            for (const auto &pa : dedup) add_unique_alt(v, pa);
         }
         topPolicyDepth = -1;
         topPolicyId.clear();
@@ -6758,12 +6753,8 @@ HRESULT WINAPI WsReadMetadata(WS_METADATA *metadata, WS_XML_READER *reader,
             } else if (xml_str_eq_lit(el->localName, "All")) {
                 ctx.kind = 3;
                 if (topPolicyDepth >= 0 && (exactlyOneDepth < 0 || depth == exactlyOneDepth + 1)) {
-                    if (curPolicyAlts.size() < kMaxPolAlts) {
-                        curPolicyAlts.push_back(PolAlt{});
-                        allAltIndex = (int)curPolicyAlts.size() - 1;
-                    } else {
-                        allAltIndex = -2;
-                    }
+                    curPolicyAlts.push_back(PolAlt{});
+                    allAltIndex = (int)curPolicyAlts.size() - 1;
                 }
             } else if (xml_str_eq_lit(el->localName, "PolicyReference")) {
                 std::string uri = get_attr("URI");
@@ -6889,21 +6880,16 @@ HRESULT WINAPI WsReadMetadata(WS_METADATA *metadata, WS_XML_READER *reader,
     }
 
     /* Resolve policy references from bindings & ports into endpoint WS_POLICY alternatives */
-    auto merge_alts = [&](std::vector<PolAlt> &acc, const std::vector<PolAlt> &add, size_t cap) {
-        if (add.empty() || cap == 0) return;
+    auto merge_alts = [&](std::vector<PolAlt> &acc, const std::vector<PolAlt> &add) {
+        if (add.empty()) return;
         std::vector<PolAlt> next;
         if (acc.empty()) {
-            for (const auto &b : add) {
-                add_unique_alt(next, b, cap);
-                if (next.size() >= cap) break;
-            }
+            for (const auto &b : add) add_unique_alt(next, b);
         } else {
             for (const auto &a : acc) {
                 for (const auto &b : add) {
-                    add_unique_alt(next, PolAlt{ a.secMask | b.secMask, a.httpSchemes | b.httpSchemes }, cap);
-                    if (next.size() >= cap) break;
+                    add_unique_alt(next, PolAlt{ a.secMask | b.secMask, a.httpSchemes | b.httpSchemes });
                 }
-                if (next.size() >= cap) break;
             }
         }
         acc = std::move(next);
@@ -6913,24 +6899,22 @@ HRESULT WINAPI WsReadMetadata(WS_METADATA *metadata, WS_XML_READER *reader,
         WS_POLICY *pol = metadata->endpoints[pe.epIdx].endpointPolicy;
         if (!pol || pol->alternatives.empty()) continue;
         const WS_CHANNEL_BINDING chBind = pol->alternatives[0].binding;
-        const size_t cap = pol->maxAlternatives ? (size_t)pol->maxAlternatives : kMaxPolAlts;
         std::vector<PolAlt> combined;
         if (!pe.bindingName.empty()) {
             if (auto it = bindingRefs.find(pe.bindingName); it != bindingRefs.end())
                 for (const auto &ref : it->second)
                     if (auto pit = namedPolicies.find(ref); pit != namedPolicies.end())
-                        merge_alts(combined, pit->second, cap);
+                        merge_alts(combined, pit->second);
             if (auto it = bindingInline.find(pe.bindingName); it != bindingInline.end())
-                merge_alts(combined, it->second, cap);
+                merge_alts(combined, it->second);
         }
         for (const auto &ref : pe.refs)
             if (auto pit = namedPolicies.find(ref); pit != namedPolicies.end())
-                merge_alts(combined, pit->second, cap);
-        merge_alts(combined, pe.inlineAlts, cap);
+                merge_alts(combined, pit->second);
+        merge_alts(combined, pe.inlineAlts);
         if (!combined.empty()) {
             pol->alternatives.clear();
             for (const auto &pa : combined) {
-                if (pol->alternatives.size() >= cap) break;
                 WS_POLICY::Alternative alt{};
                 alt.binding = chBind;
                 alt.securityBindingsMask = pa.secMask;
