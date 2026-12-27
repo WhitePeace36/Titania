@@ -1999,15 +1999,29 @@ public:
             pthread_mutex_unlock(&mu_);
             return E_INVALIDARG;
         }
-        size_t need = 0, grow_bytes = 0;
+        size_t need = 0;
         if (__builtin_add_overflow(entries_.size(), incoming->size(), &need) ||
-            need > entries_.max_size() ||
-            (need > entries_.capacity() &&
-             (__builtin_mul_overflow(need, sizeof(EntrySlot *), &grow_bytes) || !tt::try_alloc_probe(grow_bytes)))) {
+            need > entries_.max_size()) {
             pthread_mutex_unlock(&mu_);
             return E_OUTOFMEMORY;
         }
-        if (need > entries_.capacity()) entries_.reserve(need);
+        size_t cap = entries_.capacity();
+        if (need > cap) {
+            size_t grow_cap = (cap <= entries_.max_size() / 2 && cap * 2 > need) ? cap * 2 : need;
+            size_t grow_bytes = 0;
+            bool ok = !__builtin_mul_overflow(grow_cap, sizeof(EntrySlot *), &grow_bytes) &&
+                      tt::try_alloc_probe(grow_bytes);
+            if (!ok && grow_cap > need) {
+                grow_cap = need;
+                ok = !__builtin_mul_overflow(grow_cap, sizeof(EntrySlot *), &grow_bytes) &&
+                     tt::try_alloc_probe(grow_bytes);
+            }
+            if (!ok) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
+            entries_.reserve(grow_cap);
+        }
         entries_.insert(entries_.begin() + (ptrdiff_t)before, incoming->begin(), incoming->end());
         incoming->clear();
         pthread_mutex_unlock(&mu_);

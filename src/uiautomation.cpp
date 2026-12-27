@@ -3221,7 +3221,6 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
     std::vector<HWND> prov_ancestors;
     std::vector<int> prov_rt_id;
     if (provider && tt_probe_com_iface(provider, 7, true)) {
-        query_provider_runtime_id(provider, prov_rt_id);
         VARIANT hv = {};
         HRESULT ghr = E_FAIL;
         { tt::AppCall app; ghr = provider->GetPropertyValue(PROP_NativeWindowHandle, &hv); }
@@ -3245,6 +3244,7 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
                 tt::com_release_safe(host);
             }
         }
+        query_provider_runtime_id(provider, prov_rt_id);
         HWND walk = prov_hwnd;
         for (int depth = 0; walk && depth < 32; ++depth) {
             prov_ancestors.push_back(walk);

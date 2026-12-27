@@ -288,9 +288,29 @@ static void test_uiautomation(void)
                     cnt = 0;
                     hr = ((FnGetCount)mvt[3])(pmap, &cnt);
                     CHECK(hr == S_OK && cnt == 256, "ProxyFactoryMapping::get_Count after insert=%u", cnt);
-                    /* Clear back to 0 */
+                    /* Clear back to 0, then verify repeated small-batch InsertEntries (geometric growth, no O(N^2)) */
                     SAFEARRAYBOUND sb0 = { 0, 0 };
                     SAFEARRAY *sa0 = SafeArrayCreate(VT_UNKNOWN, 1, &sb0);
+                    if (sa0) { ((FnSetTable)mvt[6])(pmap, sa0); SafeArrayDestroy(sa0); }
+                    SAFEARRAYBOUND sb1 = { 1, 0 };
+                    SAFEARRAY *sa1 = SafeArrayCreate(VT_UNKNOWN, 1, &sb1);
+                    if (sa1) {
+                        LONG idx0 = 0;
+                        SafeArrayPutElement(sa1, &idx0, entry);
+                        DWORD it0 = GetTickCount();
+                        int ins_ok = 0;
+                        for (UINT k = 0; k < 500; k++) {
+                            if (((FnInsEntries)mvt[7])(pmap, k, sa1) == S_OK) ins_ok++;
+                        }
+                        DWORD idt = GetTickCount() - it0;
+                        cnt = 0;
+                        hr = ((FnGetCount)mvt[3])(pmap, &cnt);
+                        CHECK(ins_ok == 500 && hr == S_OK && cnt == 500 && idt < 2000,
+                              "ProxyFactoryMapping repeated small-batch InsertEntries ok=%d cnt=%u dt=%lu",
+                              ins_ok, cnt, (unsigned long)idt);
+                        SafeArrayDestroy(sa1);
+                    }
+                    sa0 = SafeArrayCreate(VT_UNKNOWN, 1, &sb0);
                     if (sa0) { ((FnSetTable)mvt[6])(pmap, sa0); SafeArrayDestroy(sa0); }
                     SafeArrayDestroy(sa);
                 }
@@ -446,9 +466,7 @@ static void test_cred_protect(void)
     typedef BOOL (WINAPI *FnCredProtW)(BOOL, WCHAR *, DWORD, WCHAR *, DWORD *, DWORD *);
     typedef BOOL (WINAPI *FnCredProtA)(BOOL, char *, DWORD, char *, DWORD *, DWORD *);
     typedef BOOL (WINAPI *FnCredUnpW)(BOOL, WCHAR *, DWORD, WCHAR *, DWORD *);
-    typedef BOOL (WINAPI *FnCredUnpA)(BOOL, char *, DWORD, char *, DWORD *, DWORD *);
-    typedef BOOL (WINAPI *FnCredUnpA_real)(BOOL, char *, DWORD, char *, DWORD *);
-    (void)sizeof(FnCredUnpA);
+    typedef BOOL (WINAPI *FnCredUnpA)(BOOL, char *, DWORD, char *, DWORD *);
 
     HMODULE ha = LoadLibraryA("advapi32.dll");
     CHECK(ha != NULL, "LoadLibrary advapi32.dll");
@@ -456,7 +474,7 @@ static void test_cred_protect(void)
     FnCredProtW pPW = (FnCredProtW)(void *)GetProcAddress(ha, "CredProtectW");
     FnCredProtA pPA = (FnCredProtA)(void *)GetProcAddress(ha, "CredProtectA");
     FnCredUnpW  pUW = (FnCredUnpW)(void *)GetProcAddress(ha, "CredUnprotectW");
-    FnCredUnpA_real pUA = (FnCredUnpA_real)(void *)GetProcAddress(ha, "CredUnprotectA");
+    FnCredUnpA  pUA = (FnCredUnpA)(void *)GetProcAddress(ha, "CredUnprotectA");
     CHECK(pPW && pPA && pUW && pUA, "CredProtect/Unprotect W/A present");
     if (!pPW || !pPA || !pUW || !pUA) { FreeLibrary(ha); return; }
 
@@ -721,14 +739,116 @@ static void test_websocket_snap(void)
     FreeLibrary(hws);
 }
 
-int main(void)
+/* ==================================================================
+ * 8. user32_xproc.cpp: xm_wait_reply & tt_user32::xm_call vector paths
+ * ================================================================== */
+static int run_xproc_child(const char *arg)
 {
+    HWND target = (HWND)(uintptr_t)_strtoui64(arg, NULL, 16);
+    if (!target) return 2;
+
+    /* FindWindowW exercises xm_windows -> xm_wait_reply(..., std::vector<uint8_t> *) */
+    HWND found = FindWindowW(L"SibOomAXProcCls", NULL);
+    if (found != target) {
+        fprintf(stderr, "xproc child: FindWindowW=%p want=%p\n", (void *)found, (void *)target);
+        return 3;
+    }
+
+    /* GetWindowPlacement exercises xproc_get_placement -> tt_user32::xm_call(..., std::vector<uint8_t> *) */
+    WINDOWPLACEMENT wp;
+    memset(&wp, 0, sizeof wp);
+    wp.length = sizeof wp;
+    if (!GetWindowPlacement(target, &wp) || wp.rcNormalPosition.right - wp.rcNormalPosition.left <= 0) {
+        fprintf(stderr, "xproc child: GetWindowPlacement failed gle=%lu\n", (unsigned long)GetLastError());
+        return 4;
+    }
+
+    /* RealGetWindowClassW exercises tt_xproc_real_class -> tt_user32::xm_call(..., std::vector<uint8_t> *) */
+    WCHAR cls[128] = {0};
+    UINT clen = RealGetWindowClassW(target, cls, 128);
+    if (clen == 0 || wcscmp(cls, L"SibOomAXProcCls") != 0) {
+        fprintf(stderr, "xproc child: RealGetWindowClassW clen=%u\n", clen);
+        return 5;
+    }
+
+    /* Cross-process GetWindowTextW with 32 KiB title */
+    WCHAR *tbuf = (WCHAR *)calloc(40000, sizeof(WCHAR));
+    if (!tbuf) return 6;
+    int tlen = GetWindowTextW(target, tbuf, 40000);
+    int ok_txt = (tlen == 32768 && tbuf[0] == L'X' && tbuf[32767] == L'X');
+    free(tbuf);
+    if (!ok_txt) {
+        fprintf(stderr, "xproc child: GetWindowTextW tlen=%d\n", tlen);
+        return 7;
+    }
+    return 0;
+}
+
+static void test_user32_xproc(void)
+{
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"SibOomAXProcCls";
+    RegisterClassW(&wc);
+
+    WCHAR *title = (WCHAR *)malloc(32769 * sizeof(WCHAR));
+    CHECK(title != NULL, "alloc xproc title");
+    if (!title) return;
+    for (int i = 0; i < 32768; i++) title[i] = L'X';
+    title[32768] = 0;
+
+    HWND host = CreateWindowExW(0, wc.lpszClassName, title, WS_OVERLAPPEDWINDOW,
+                                10, 10, 120, 80, NULL, NULL, wc.hInstance, NULL);
+    free(title);
+    CHECK(host != NULL, "CreateWindowExW SibOomAXProcCls");
+    if (!host) return;
+
+    WCHAR self[MAX_PATH] = {0};
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    WCHAR cmd[MAX_PATH + 64];
+    wsprintfW(cmd, L"\"%ls\" --xproc-child %I64x", self, (unsigned long long)(uintptr_t)host);
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    memset(&pi, 0, sizeof pi);
+    si.cb = sizeof si;
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    CHECK(ok, "CreateProcessW xproc child");
+    if (ok) {
+        DWORD start = GetTickCount();
+        while (WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT && GetTickCount() - start < 5000) {
+            MSG msg;
+            while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            MsgWaitForMultipleObjects(1, &pi.hProcess, FALSE, 25, QS_ALLINPUT);
+        }
+        DWORD ec = 99;
+        CHECK(WaitForSingleObject(pi.hProcess, 2000) == WAIT_OBJECT_0, "xproc child exited");
+        GetExitCodeProcess(pi.hProcess, &ec);
+        CHECK(ec == 0, "xproc child exit code=%lu", (unsigned long)ec);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    DestroyWindow(host);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc >= 3 && strcmp(argv[1], "--xproc-child") == 0)
+        return run_xproc_child(argv[2]);
+
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     test_uiautomation();
     test_dde_and_uxtheme_watermarks();
     test_cred_protect();
     test_richedit_tom();
     test_websocket_snap();
+    test_user32_xproc();
     CoUninitialize();
 
     if (g_fails == 0) {
