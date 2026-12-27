@@ -2030,8 +2030,7 @@ static WINAPI HANDLE tt_LoadImageW(HINSTANCE i, LPCWSTR n, UINT t, int cx, int c
 {
     if (t == 0 /* IMAGE_BITMAP */) return load_bitmap(i, n, cx, cy, f);
     if (t == 1 || t == 2) return tt_cursoricon_load(i, n, t, cx, cy, f);
-    tt_set_last_error(ERROR_INVALID_PARAMETER);
-    return NULL;
+    return NULL;   /* Win11 26100: invalid uType leaves LastError untouched */
 }
 static WINAPI HANDLE tt_LoadImageA(HINSTANCE i, LPCSTR n, UINT t, int cx, int cy, UINT f)
 {

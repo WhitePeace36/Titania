@@ -356,7 +356,7 @@ static void test_load(void)
     CHECK(LoadImageA(NULL, "missing.ico", IMAGE_ICON, 0, 0, LR_LOADFROMFILE) == NULL && GetLastError() == ERROR_FILE_NOT_FOUND);
     CHECK(LoadCursorFromFileA("missing.cur") == NULL);
     SetLastError(0xdeadbeef);
-    CHECK(LoadImageA(inst, MAKEINTRESOURCEA(100), 7, 0, 0, 0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(LoadImageA(inst, MAKEINTRESOURCEA(100), 7, 0, 0, 0) == NULL && GetLastError() == 0xdeadbeef);   /* Win11 26100: LastError untouched (own-tests/classified.tsv cursoricon.c:359 & S132-WO-50) */
 
     /* resources: LoadIcon/LoadCursor are shared */
     HICON r1 = LoadIconA(inst, MAKEINTRESOURCEA(100)), r2 = LoadIconA(inst, MAKEINTRESOURCEA(100));

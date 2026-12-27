@@ -31,7 +31,8 @@ enum : UINT {
     SHGFI_EXETYPE = 0x2000, SHGFI_SYSICONINDEX = 0x4000, SHGFI_ATTR_SPECIFIED = 0x20000,
 };
 struct SHFILEINFOW_ { HANDLE hIcon; int iIcon; DWORD dwAttributes; WCHAR szDisplayName[260]; WCHAR szTypeName[80]; };
-constexpr DWORD FILE_ATTRIBUTE_READONLY_ = 1, FILE_ATTRIBUTE_HIDDEN_ = 2, FILE_ATTRIBUTE_DIRECTORY_ = 0x10;
+constexpr DWORD FILE_ATTRIBUTE_READONLY_ = 1, FILE_ATTRIBUTE_HIDDEN_ = 2, FILE_ATTRIBUTE_DIRECTORY_ = 0x10,
+    FILE_ATTRIBUTE_COMPRESSED_ = 0x800, FILE_ATTRIBUTE_ENCRYPTED_ = 0x4000;
 
 ustr U(const char *s) { ustr r; for (; *s; s++) r += (char16_t)(unsigned char)*s; return r; }
 const WCHAR *W(const ustr &s) { return (const WCHAR *)s.c_str(); }
@@ -400,7 +401,13 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
     if (flags & SHGFI_ICONLOCATION) { put(info->szDisplayName, 260, ifile); info->iIcon = iidx; }
     if (flags & SHGFI_ATTRIBUTES) {
         if ((flags & SHGFI_USEFILEATTRIBUTES) && !(flags & SHGFI_PIDL)) {
-            info->dwAttributes = 0;
+            DWORD a = 0;
+            if (it.attrs & FILE_ATTRIBUTE_READONLY_)   a |= 0x00040000u /* SFGAO_READONLY */;
+            if (it.attrs & FILE_ATTRIBUTE_HIDDEN_)     a |= 0x00080000u /* SFGAO_HIDDEN */;
+            if (it.attrs & FILE_ATTRIBUTE_DIRECTORY_)  a |= 0x20000000u /* SFGAO_FOLDER */;
+            if (it.attrs & FILE_ATTRIBUTE_COMPRESSED_) a |= 0x04000000u /* SFGAO_COMPRESSED */;
+            if (it.attrs & FILE_ATTRIBUTE_ENCRYPTED_)  a |= 0x00002000u /* SFGAO_ENCRYPTED */;
+            info->dwAttributes = (flags & SHGFI_ATTR_SPECIFIED) ? (a & info->dwAttributes) : a;
             if (!(flags & (SHGFI_TYPENAME | SHGFI_DISPLAYNAME | SHGFI_ICON | SHGFI_ICONLOCATION | SHGFI_SYSICONINDEX)))
                 tt_set_last_error(ERROR_FILE_NOT_FOUND);
             else

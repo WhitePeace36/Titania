@@ -1387,10 +1387,14 @@ bytes finish(gdi_mf *m)
         if (m->bounds.left > m->bounds.right) m->bounds = { 0, 0, -1, -1 };
         RECT fr = m->frame;
         if (!m->have_frame) {   /* the bounds in .01 mm of the reference device */
-            fr.left = (LONG)((int64_t)m->bounds.left * m->dev_mm.cx * 100 / m->dev_px.cx);
-            fr.top = (LONG)((int64_t)m->bounds.top * m->dev_mm.cy * 100 / m->dev_px.cy);
-            fr.right = (LONG)((int64_t)m->bounds.right * m->dev_mm.cx * 100 / m->dev_px.cx);
-            fr.bottom = (LONG)((int64_t)m->bounds.bottom * m->dev_mm.cy * 100 / m->dev_px.cy);
+            if (m->bounds.left > m->bounds.right || m->bounds.top > m->bounds.bottom) {
+                fr = { 0, 0, -1, -1 };
+            } else {
+                fr.left = (LONG)((int64_t)m->bounds.left * m->dev_mm.cx * 100 / m->dev_px.cx);
+                fr.top = (LONG)((int64_t)m->bounds.top * m->dev_mm.cy * 100 / m->dev_px.cy);
+                fr.right = (LONG)((int64_t)m->bounds.right * m->dev_mm.cx * 100 / m->dev_px.cx);
+                fr.bottom = (LONG)((int64_t)m->bounds.bottom * m->dev_mm.cy * 100 / m->dev_px.cy);
+            }
         }
         bytes desc;
         if (!m->desc.empty()) { for (char16_t c : m->desc) put16(desc, c); while (desc.size() % 4) desc.push_back(0); }
@@ -1653,9 +1657,8 @@ static WINAPI UINT tt_GetEnhMetaFilePaletteEntries(HGDIOBJ h, UINT n, void *out)
     }
     return 0;
 }
-static HGDIOBJ copy_to(int type, const bytes &d, const std::u16string &file)
+static HGDIOBJ copy_to(int type, bytes c, const std::u16string &file)
 {
-    bytes c = d;
     if (type == G_METAFILE && c.size() >= 2) c[0] = 1;
     if (!file.empty()) {
         if (!write_file(file, c)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return nullptr; }
@@ -1667,8 +1670,17 @@ static WINAPI HGDIOBJ tt_CopyMetaFileW(HGDIOBJ h, const WCHAR *file)
     std::u16string fname;
     if (!probe_wstr(file, &fname)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
     bytes d;
-    { gdi_guard g; mf_obj *m = get_mf(h, G_METAFILE); if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; } d = m->data; }
-    return copy_to(G_METAFILE, d, fname);
+    {
+        gdi_guard g;
+        mf_obj *m = get_mf(h, G_METAFILE);
+        if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+        if (!m->data.empty()) {
+            if (!tt::try_alloc_probe(m->data.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+            d.reserve(m->data.size());
+            d.assign(m->data.begin(), m->data.end());
+        }
+    }
+    return copy_to(G_METAFILE, std::move(d), fname);
 }
 static WINAPI HGDIOBJ tt_CopyMetaFileA(HGDIOBJ h, const char *file)
 {
@@ -1681,8 +1693,17 @@ static WINAPI HGDIOBJ tt_CopyEnhMetaFileW(HGDIOBJ h, const WCHAR *file)
     std::u16string fname;
     if (!probe_wstr(file, &fname)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
     bytes d;
-    { gdi_guard g; mf_obj *m = get_mf(h, G_ENHMETAFILE); if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; } d = m->data; }
-    return copy_to(G_ENHMETAFILE, d, fname);
+    {
+        gdi_guard g;
+        mf_obj *m = get_mf(h, G_ENHMETAFILE);
+        if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+        if (!m->data.empty()) {
+            if (!tt::try_alloc_probe(m->data.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+            d.reserve(m->data.size());
+            d.assign(m->data.begin(), m->data.end());
+        }
+    }
+    return copy_to(G_ENHMETAFILE, std::move(d), fname);
 }
 static WINAPI HGDIOBJ tt_CopyEnhMetaFileA(HGDIOBJ h, const char *file)
 {
@@ -2560,6 +2581,11 @@ static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const REC
         }
     }
     if (s->d_len < 88) { emf_enum_unwind(s); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    /* Win11 26100: empty/inverted rclFrame ({0,0,-1,-1}) fails playback/enum onto a DC before callback */
+    if (h && (s32(s->d + 32) < s32(s->d + 24) || s32(s->d + 36) < s32(s->d + 28))) {
+        emf_enum_unwind(s);
+        return FALSE;
+    }
     UINT nobjs = get16(&s->d[56]);
     s->table_n = nobjs + 1;
     s->table = (HGDIOBJ *)tt_heap_alloc((size_t)s->table_n * sizeof(HGDIOBJ), true);

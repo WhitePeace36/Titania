@@ -1258,7 +1258,7 @@ static DWORD replaced_stream_error(LPCSTR replaced, LPCSTR replacement, DWORD e)
 static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, DWORD flags, void *x, void *y)
 {
     (void)x; (void)y;
-    if (!replaced || !replacement) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!replaced || !replacement || (flags & ~7u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     char *ud = nullptr, *us = nullptr, *ub = nullptr;
     if (DWORD e = tt_new_name_resolve_unix(replaced, &ud)) { tt_set_last_error(replaced_stream_error(replaced, replacement, e)); return FALSE; }
     if (DWORD e = tt_ads_resolve_unix(replacement, &us, nullptr, nullptr)) { free(ud); tt_set_last_error(e); return FALSE; }

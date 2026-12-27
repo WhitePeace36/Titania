@@ -3719,7 +3719,7 @@ static WINAPI BOOL tt_SetMailslotInfo(HANDLE h, DWORD timeout)
     mailslot_core *c = nullptr;
     mailslot_handle *mh = o ? mailslot_lookup(o.get(), &c) : nullptr;
     if (!mh) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
+        tt_set_last_error(o ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);
         return FALSE;
     }
     if (!mh->is_server) {

@@ -1012,6 +1012,12 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
             free(p);
             tt_set_last_error(ERROR_FILE_NOT_FOUND_); return nullptr;
         }
+        if (buf.size() == 0) {
+            if (__builtin_expect(tt_debug, 0)) log_cursor_create("LoadFromFile", nullptr, icon, cx, cy, 0, 0, p ? p : u.c_str());
+            free(p);
+            tt_set_last_error(1006 /* ERROR_FILE_INVALID */);
+            return nullptr;
+        }
         tt_set_last_error(0);
         HICON h = from_file_data((const BYTE *)buf.data(), buf.size(), icon, cx, cy, flags);
         if (!h) tt_set_last_error(0);

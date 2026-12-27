@@ -1186,8 +1186,14 @@ static WINAPI BOOL tt_MapDialogRect(HWND h, RECT *r)
 {
     dlg_ref dr = info(h);
     dialog *d = dr.get();
-    if (!d) { tt_set_last_error(is_window(h) ? 1420 /* ERROR_WINDOW_NOT_DIALOG */ : ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!d) {
+        tt_window *tw = tt_window_get(h);
+        if (!tw || tw->destroyed) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+        if (!tw->is_dialog) { tt_set_last_error(1420 /* ERROR_WINDOW_NOT_DIALOG */); return FALSE; }
+    }
     if (!r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(r, sizeof *r)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!d) { *r = {}; return TRUE; }   /* Win11 26100: raw CreateWindowEx("#32770") has (0,0) base units -> TRUE + {0,0,0,0} */
     r->left = dlu_x(d, r->left); r->right = dlu_x(d, r->right);
     r->top = dlu_y(d, r->top); r->bottom = dlu_y(d, r->bottom);
     return TRUE;

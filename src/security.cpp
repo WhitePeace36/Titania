@@ -2174,7 +2174,7 @@ static WINAPI BOOL tt_CreateWellKnownSid(int type, const void *domain, void *sid
     DWORD l = sid_len(b.b);
     DWORD cap = *len;
     if (cap < l) { *len = l; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!sid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* a size that fits but no buffer */
+    if (!sid) { *len = l; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* Win11 26100: writes required size even when pSid == NULL */
     if (!tt_mem_writable(sid, l)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     memcpy(sid, b.b, l); *len = l;
     return TRUE;

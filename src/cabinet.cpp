@@ -222,7 +222,10 @@ static CDECL BOOL tt_FDIIsCabinet(void *h, INT_PTR hf, FDICABINETINFO_ *info)
     bool ok = c.open();
     { tt::AppCall ac; sk(hf, base, 0); }
     tt_set_last_error(saved_err);
-    if (!ok) return FALSE;   /* Win11 26100: not a cabinet is no error, the ERF stays as it was */
+    if (!ok) {
+        if (c.error == "unsupported cabinet version") set_erf(f, FDIERROR_UNKNOWN_CABINET_VERSION);
+        return FALSE;   /* Win11 26100: non-cabinet/short leaves ERF alone; bad version sets FDIERROR_UNKNOWN_CABINET_VERSION (3) */
+    }
     info->cbCabinet = (LONG)c.size; info->cFolders = (USHORT)c.folders.size(); info->cFiles = (USHORT)c.files.size();
     info->setID = c.set_id; info->iCabinet = c.index;
     info->fReserve = (c.flags & 4) != 0; info->hasprev = (c.flags & 1) != 0; info->hasnext = (c.flags & 2) != 0;

@@ -168,6 +168,7 @@ template <class C> static C *WINAPI skip_root(const C *p)
         if (const C *b = schr(a + 1, '\\')) return (C *)b + 1;
         return a[1] ? (C *)a + slen(a) : nullptr;   /* the share alone: its end */
     }
+    if (p[0] == '\\') return (C *)p + 1;
     if (p[0] && p[1] == ':' && p[2] == '\\') return (C *)p + 3;
     return nullptr;
 }
@@ -308,6 +309,7 @@ template <class C> static BOOL WINAPI is_same_root(const C *a, const C *b)
     if (!a || !b) return FALSE;
     const C *start = skip_root(a);
     if (!start) return FALSE;
+    if (start == a + 1) return b[0] == '\\' && b[1] != '\\';
     return (int)(start - a) <= common_prefix(a, b, (C *)nullptr) + 1;
 }
 /* PathCanonicalize: drop "." components and let ".." remove the previous one, never the root or a
