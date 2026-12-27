@@ -1349,43 +1349,76 @@ static WINAPI LONG tt_QueryCredentialsAttributesExW(void *cred, ULONG attr, void
     return query_cred_attr_ex_common(cred, attr, buf, cb, true);
 }
 
+struct SecFnTable_ {
+    ULONG dwVersion;
+    void *fn[29];
+};
+
 static WINAPI LONG tt_SetCredentialsAttributesA(void *cred, ULONG attr, void *buf, ULONG cb)
 {
-    (void)attr;
     if (!cred || !tt_mem_readable(cred, 2 * sizeof(uintptr_t))) return SEC_INVALID_HANDLE_;
     if (cb > 0 && (!buf || !tt_mem_readable(buf, cb))) return SEC_INVALID_PARAM_;
+    auto isi = SAT_API("secur32", InitSecurityInterfaceA, SecFnTable_ *);
+    if (isi) {
+        SecFnTable_ *t = isi();
+        if (t && t->fn[27]) {
+            auto fn = (LONG (WINAPI *)(void *, ULONG, void *, ULONG))t->fn[27];
+            return fn(cred, attr, buf, cb);
+        }
+    }
     return SEC_UNSUPPORTED_;
 }
 
 static WINAPI LONG tt_SetCredentialsAttributesW(void *cred, ULONG attr, void *buf, ULONG cb)
 {
-    (void)attr;
     if (!cred || !tt_mem_readable(cred, 2 * sizeof(uintptr_t))) return SEC_INVALID_HANDLE_;
     if (cb > 0 && (!buf || !tt_mem_readable(buf, cb))) return SEC_INVALID_PARAM_;
+    auto isi = SAT_API("secur32", InitSecurityInterfaceW, SecFnTable_ *);
+    if (isi) {
+        SecFnTable_ *t = isi();
+        if (t && t->fn[27]) {
+            auto fn = (LONG (WINAPI *)(void *, ULONG, void *, ULONG))t->fn[27];
+            return fn(cred, attr, buf, cb);
+        }
+    }
     return SEC_UNSUPPORTED_;
 }
 
 static WINAPI LONG tt_ChangeAccountPasswordA(char *pkg, char *dom, char *acct, char *old_pw, char *new_pw,
                                               BOOLEAN imp, ULONG rsv, void *out)
 {
-    (void)imp; (void)rsv; (void)out;
     std::string tmp;
     if (!read_astr(pkg, 256, tmp) || !read_astr(acct, 512, tmp)) return SEC_INVALID_PARAM_;
     if (dom && !read_astr(dom, 512, tmp)) return SEC_INVALID_PARAM_;
     if (old_pw && !read_astr(old_pw, 512, tmp)) return SEC_INVALID_PARAM_;
     if (new_pw && !read_astr(new_pw, 512, tmp)) return SEC_INVALID_PARAM_;
+    auto isi = SAT_API("secur32", InitSecurityInterfaceA, SecFnTable_ *);
+    if (isi) {
+        SecFnTable_ *t = isi();
+        if (t && t->fn[28]) {
+            auto fn = (LONG (WINAPI *)(char *, char *, char *, char *, char *, BOOLEAN, ULONG, void *))t->fn[28];
+            return fn(pkg, dom, acct, old_pw, new_pw, imp, rsv, out);
+        }
+    }
     return SEC_UNSUPPORTED_;
 }
 
 static WINAPI LONG tt_ChangeAccountPasswordW(WCHAR *pkg, WCHAR *dom, WCHAR *acct, WCHAR *old_pw, WCHAR *new_pw,
                                               BOOLEAN imp, ULONG rsv, void *out)
 {
-    (void)imp; (void)rsv; (void)out;
     std::u16string tmp;
     if (!read_wstr(pkg, 256, tmp) || !read_wstr(acct, 512, tmp)) return SEC_INVALID_PARAM_;
     if (dom && !read_wstr(dom, 512, tmp)) return SEC_INVALID_PARAM_;
     if (old_pw && !read_wstr(old_pw, 512, tmp)) return SEC_INVALID_PARAM_;
     if (new_pw && !read_wstr(new_pw, 512, tmp)) return SEC_INVALID_PARAM_;
+    auto isi = SAT_API("secur32", InitSecurityInterfaceW, SecFnTable_ *);
+    if (isi) {
+        SecFnTable_ *t = isi();
+        if (t && t->fn[28]) {
+            auto fn = (LONG (WINAPI *)(WCHAR *, WCHAR *, WCHAR *, WCHAR *, WCHAR *, BOOLEAN, ULONG, void *))t->fn[28];
+            return fn(pkg, dom, acct, old_pw, new_pw, imp, rsv, out);
+        }
+    }
     return SEC_UNSUPPORTED_;
 }
 
@@ -2613,28 +2646,265 @@ static WINAPI NTSTATUS tt_CredParseUserNameWithType(void *full_name, void *user_
     return ST_OK_;
 }
 
+struct CRED_ATTR_W_ {
+    WCHAR *Keyword;
+    DWORD Flags;
+    DWORD ValueSize;
+    BYTE *Value;
+};
+struct CRED_FILETIME_ { DWORD dwLowDateTime, dwHighDateTime; };
+struct CRED_W_ {
+    DWORD Flags;
+    DWORD Type;
+    WCHAR *TargetName;
+    WCHAR *Comment;
+    CRED_FILETIME_ LastWritten;
+    DWORD CredentialBlobSize;
+    BYTE *CredentialBlob;
+    DWORD Persist;
+    DWORD AttributeCount;
+    CRED_ATTR_W_ *Attributes;
+    WCHAR *TargetAlias;
+    WCHAR *UserName;
+};
+
+static bool read_full_wstr(const WCHAR *s, std::u16string &out)
+{
+    size_t len = 0;
+    if (!s || !tt_peek_len(s, &len)) return false;
+    if (!tt::try_str_reset_resize(out, len)) return false;
+    if (len && !tt_peek_copy(out.data(), s, len * sizeof(WCHAR))) return false;
+    return true;
+}
+
+static bool append_u32_tb(tt::TryBuf &b, uint32_t v) { return b.append(&v, 4); }
+static bool append_wstr_tb(tt::TryBuf &b, const WCHAR *w)
+{
+    if (!w) return append_u32_tb(b, 0xFFFFFFFFu);
+    size_t n = tt_wcslen(w);
+    if (n > 0x7FFFFFFEu) return false;
+    return append_u32_tb(b, (uint32_t)n) && (!n || b.append(w, n * sizeof(WCHAR)));
+}
+
 static WINAPI BOOL tt_CredBackupCredentials(HANDLE tok, const WCHAR *path, void *key, DWORD cb_key, DWORD flags)
 {
     (void)tok; (void)flags;
     std::u16string p;
-    if (!read_wstr(path, 4096, p) || p.empty() || (cb_key > 0 && (!key || !tt_mem_readable(key, cb_key)))) {
+    if (!read_full_wstr(path, p) || p.empty() || (cb_key > 0 && (!key || !tt_mem_readable(key, cb_key)))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    tt_set_last_error(ERR_NOT_SUPPORTED_);
-    return FALSE;
+    std::vector<BYTE> key_copy;
+    if (cb_key > 0) {
+        if (!tt::try_vec_grow(key_copy, cb_key)) { tt_set_last_error(8u); return FALSE; }
+        key_copy.resize(cb_key);
+        memcpy(key_copy.data(), key, cb_key);
+    }
+    struct KeyWipe { std::vector<BYTE> &k; ~KeyWipe() { if (!k.empty()) explicit_bzero(k.data(), k.size()); } } kw{ key_copy };
+
+    auto cred_enum = SAT_API("advapi32", CredEnumerateW, BOOL, const WCHAR *, DWORD, DWORD *, CRED_W_ ***);
+    auto cred_free = SAT_API("advapi32", CredFree, void, void *);
+    struct DATA_BLOB_ { DWORD cbData; BYTE *pbData; };
+    auto prot = SAT_API("crypt32", CryptProtectData, BOOL, DATA_BLOB_ *, const WCHAR *, DATA_BLOB_ *, void *, void *, DWORD, DATA_BLOB_ *);
+    auto cf_w = SAT_API("kernel32", CreateFileW, HANDLE, const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    auto wf   = SAT_API("kernel32", WriteFile, BOOL, HANDLE, const void *, DWORD, DWORD *, void *);
+    auto ch   = SAT_API("kernel32", CloseHandle, BOOL, HANDLE);
+    if (!cred_enum || !cred_free || !prot || !cf_w || !wf || !ch) {
+        tt_set_last_error(ERR_CALL_NOT_IMPL_);
+        return FALSE;
+    }
+
+    DWORD count = 0;
+    CRED_W_ **creds = nullptr;
+    if (!cred_enum(nullptr, 0, &count, &creds)) {
+        DWORD err = tt_get_last_error();
+        if (err != 1168u /* ERROR_NOT_FOUND */) return FALSE;
+        count = 0;
+        creds = nullptr;
+    }
+    struct CredGuard { void (WINAPI *fn)(void *); void *p; ~CredGuard() { if (p) fn(p); } } cg{ cred_free, creds };
+
+    tt::TryBuf plain;
+    struct PlainWipe { tt::TryBuf &b; ~PlainWipe() { if (b.size()) explicit_bzero(const_cast<char *>(b.data()), b.size()); } } pw{ plain };
+    if (!plain.append("TTCB", 4) || !append_u32_tb(plain, 1u) || !append_u32_tb(plain, count)) {
+        tt_set_last_error(8u);
+        return FALSE;
+    }
+    for (DWORD i = 0; i < count; i++) {
+        const CRED_W_ *c = creds[i];
+        if (!c || !append_u32_tb(plain, c->Flags) || !append_u32_tb(plain, c->Type) ||
+            !append_u32_tb(plain, c->Persist) || !append_u32_tb(plain, c->LastWritten.dwLowDateTime) ||
+            !append_u32_tb(plain, c->LastWritten.dwHighDateTime) ||
+            !append_wstr_tb(plain, c->TargetName) || !append_wstr_tb(plain, c->Comment) ||
+            !append_wstr_tb(plain, c->TargetAlias) || !append_wstr_tb(plain, c->UserName) ||
+            !append_u32_tb(plain, c->CredentialBlobSize) ||
+            (c->CredentialBlobSize && (!c->CredentialBlob || !plain.append(c->CredentialBlob, c->CredentialBlobSize))) ||
+            !append_u32_tb(plain, c->AttributeCount)) {
+            tt_set_last_error(8u);
+            return FALSE;
+        }
+        for (DWORD a = 0; a < c->AttributeCount; a++) {
+            const CRED_ATTR_W_ &at = c->Attributes[a];
+            if (!append_wstr_tb(plain, at.Keyword) || !append_u32_tb(plain, at.Flags) ||
+                !append_u32_tb(plain, at.ValueSize) ||
+                (at.ValueSize && (!at.Value || !plain.append(at.Value, at.ValueSize)))) {
+                tt_set_last_error(8u);
+                return FALSE;
+            }
+        }
+    }
+
+    if (plain.size() > 0xFFFFFFFFu) { tt_set_last_error(8u); return FALSE; }
+    DATA_BLOB_ in_b = { (DWORD)plain.size(), (BYTE *)plain.data() };
+    DATA_BLOB_ ent_b = { (DWORD)key_copy.size(), key_copy.empty() ? nullptr : key_copy.data() };
+    DATA_BLOB_ enc_b = {};
+    if (!prot(&in_b, (const WCHAR *)u"CredBackup", key_copy.empty() ? nullptr : &ent_b, nullptr, nullptr, 0x1u, &enc_b))
+        return FALSE;
+    struct EncGuard { DATA_BLOB_ &b; ~EncGuard() { if (b.pbData) { if (b.cbData) explicit_bzero(b.pbData, b.cbData); tt_LocalFree(b.pbData); } } } eg{ enc_b };
+
+    HANDLE hf = cf_w((const WCHAR *)p.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr, 2u /* CREATE_ALWAYS */, 0x80u, nullptr);
+    if (!hf || hf == (HANDLE)(intptr_t)-1) return FALSE;
+    DWORD off = 0;
+    bool ok = true;
+    while (off < enc_b.cbData) {
+        DWORD wr = 0;
+        if (!wf(hf, enc_b.pbData + off, enc_b.cbData - off, &wr, nullptr) || wr == 0) { ok = false; break; }
+        off += wr;
+    }
+    DWORD err = ok ? 0u : tt_get_last_error();
+    ch(hf);
+    if (!ok) { tt_set_last_error(err); return FALSE; }
+    return TRUE;
 }
 
 static WINAPI BOOL tt_CredRestoreCredentials(const WCHAR *path, void *key, DWORD cb_key, DWORD flags)
 {
     (void)flags;
     std::u16string p;
-    if (!read_wstr(path, 4096, p) || p.empty() || (cb_key > 0 && (!key || !tt_mem_readable(key, cb_key)))) {
+    if (!read_full_wstr(path, p) || p.empty() || (cb_key > 0 && (!key || !tt_mem_readable(key, cb_key)))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    tt_set_last_error(ERR_NOT_SUPPORTED_);
-    return FALSE;
+    std::vector<BYTE> key_copy;
+    if (cb_key > 0) {
+        if (!tt::try_vec_grow(key_copy, cb_key)) { tt_set_last_error(8u); return FALSE; }
+        key_copy.resize(cb_key);
+        memcpy(key_copy.data(), key, cb_key);
+    }
+    struct KeyWipe { std::vector<BYTE> &k; ~KeyWipe() { if (!k.empty()) explicit_bzero(k.data(), k.size()); } } kw{ key_copy };
+
+    auto cred_write = SAT_API("advapi32", CredWriteW, BOOL, CRED_W_ *, DWORD);
+    struct DATA_BLOB_ { DWORD cbData; BYTE *pbData; };
+    auto unprot = SAT_API("crypt32", CryptUnprotectData, BOOL, DATA_BLOB_ *, WCHAR **, DATA_BLOB_ *, void *, void *, DWORD, DATA_BLOB_ *);
+    auto cf_w = SAT_API("kernel32", CreateFileW, HANDLE, const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    auto rf   = SAT_API("kernel32", ReadFile, BOOL, HANDLE, void *, DWORD, DWORD *, void *);
+    auto ch   = SAT_API("kernel32", CloseHandle, BOOL, HANDLE);
+    if (!cred_write || !unprot || !cf_w || !rf || !ch) {
+        tt_set_last_error(ERR_CALL_NOT_IMPL_);
+        return FALSE;
+    }
+
+    HANDLE hf = cf_w((const WCHAR *)p.c_str(), 0x80000000u /* GENERIC_READ */, 1u /* FILE_SHARE_READ */, nullptr, 3u /* OPEN_EXISTING */, 0x80u, nullptr);
+    if (!hf || hf == (HANDLE)(intptr_t)-1) return FALSE;
+    tt::TryBuf enc;
+    BYTE chunk[1024];
+    bool rd_ok = true;
+    for (;;) {
+        DWORD got = 0;
+        if (!rf(hf, chunk, sizeof(chunk), &got, nullptr)) { rd_ok = false; break; }
+        if (!got) break;
+        if (!enc.append(chunk, got)) { rd_ok = false; tt_set_last_error(8u); break; }
+    }
+    DWORD err = rd_ok ? 0u : tt_get_last_error();
+    ch(hf);
+    if (!rd_ok || enc.size() == 0 || enc.size() > 0xFFFFFFFFu) { tt_set_last_error(err ? err : 13u /* ERROR_INVALID_DATA */); return FALSE; }
+
+    DATA_BLOB_ in_b = { (DWORD)enc.size(), (BYTE *)enc.data() };
+    DATA_BLOB_ ent_b = { (DWORD)key_copy.size(), key_copy.empty() ? nullptr : key_copy.data() };
+    DATA_BLOB_ plain_b = {};
+    if (!unprot(&in_b, nullptr, key_copy.empty() ? nullptr : &ent_b, nullptr, nullptr, 0x1u, &plain_b))
+        return FALSE;
+    struct PlainGuard { DATA_BLOB_ &b; ~PlainGuard() { if (b.pbData) { if (b.cbData) explicit_bzero(b.pbData, b.cbData); tt_LocalFree(b.pbData); } } } pg{ plain_b };
+
+    const BYTE *d = plain_b.pbData;
+    size_t n = plain_b.cbData, pos = 0;
+    auto rd_u32 = [&](uint32_t &v) -> bool {
+        if (n - pos < 4) return false;
+        memcpy(&v, d + pos, 4); pos += 4; return true;
+    };
+    auto rd_wstr = [&](std::u16string &s, bool &present) -> bool {
+        uint32_t wl = 0;
+        if (!rd_u32(wl)) return false;
+        if (wl == 0xFFFFFFFFu) { present = false; s.clear(); return true; }
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)wl, sizeof(WCHAR), &bytes) || bytes > n - pos) return false;
+        if (!tt::try_str_reset_resize(s, wl)) return false;
+        if (bytes) memcpy(s.data(), d + pos, bytes);
+        pos += bytes;
+        present = true;
+        return true;
+    };
+    if (n < 12 || memcmp(d, "TTCB", 4) != 0) { tt_set_last_error(13u); return FALSE; }
+    pos = 4;
+    uint32_t ver = 0, count = 0;
+    if (!rd_u32(ver) || ver != 1u || !rd_u32(count)) { tt_set_last_error(13u); return FALSE; }
+    for (uint32_t i = 0; i < count; i++) {
+        CRED_W_ cw{};
+        std::u16string target, comment, alias, user;
+        bool ht = false, hc = false, ha = false, hu = false;
+        if (!rd_u32(cw.Flags) || !rd_u32(cw.Type) || !rd_u32(cw.Persist) ||
+            !rd_u32(cw.LastWritten.dwLowDateTime) || !rd_u32(cw.LastWritten.dwHighDateTime) ||
+            !rd_wstr(target, ht) || !rd_wstr(comment, hc) || !rd_wstr(alias, ha) || !rd_wstr(user, hu) ||
+            !rd_u32(cw.CredentialBlobSize) || cw.CredentialBlobSize > n - pos) {
+            tt_set_last_error(13u);
+            return FALSE;
+        }
+        std::vector<BYTE> cblob;
+        if (cw.CredentialBlobSize) {
+            if (!tt::try_vec_grow(cblob, cw.CredentialBlobSize)) { tt_set_last_error(8u); return FALSE; }
+            cblob.assign(d + pos, d + pos + cw.CredentialBlobSize);
+            pos += cw.CredentialBlobSize;
+        }
+        struct CBlobWipe { std::vector<BYTE> &b; ~CBlobWipe() { if (!b.empty()) explicit_bzero(b.data(), b.size()); } } cbw{ cblob };
+        uint32_t acnt = 0;
+        if (!rd_u32(acnt) || acnt > (n - pos) / 12u) { tt_set_last_error(13u); return FALSE; }
+        std::vector<std::u16string> akw;
+        std::vector<std::vector<BYTE>> aval;
+        std::vector<CRED_ATTR_W_> attrs;
+        if (!tt::try_vec_grow(akw, acnt) || !tt::try_vec_grow(aval, acnt) || !tt::try_vec_grow(attrs, acnt)) {
+            tt_set_last_error(8u);
+            return FALSE;
+        }
+        akw.resize(acnt);
+        aval.resize(acnt);
+        attrs.resize(acnt);
+        for (uint32_t a = 0; a < acnt; a++) {
+            bool hk = false;
+            if (!rd_wstr(akw[a], hk) || !rd_u32(attrs[a].Flags) || !rd_u32(attrs[a].ValueSize) ||
+                attrs[a].ValueSize > n - pos) {
+                tt_set_last_error(13u);
+                return FALSE;
+            }
+            if (attrs[a].ValueSize) {
+                if (!tt::try_vec_grow(aval[a], attrs[a].ValueSize)) { tt_set_last_error(8u); return FALSE; }
+                aval[a].assign(d + pos, d + pos + attrs[a].ValueSize);
+                pos += attrs[a].ValueSize;
+            }
+            attrs[a].Keyword = hk ? (WCHAR *)akw[a].c_str() : nullptr;
+            attrs[a].Value = aval[a].empty() ? nullptr : aval[a].data();
+        }
+        cw.TargetName = ht ? (WCHAR *)target.c_str() : nullptr;
+        cw.Comment = hc ? (WCHAR *)comment.c_str() : nullptr;
+        cw.TargetAlias = ha ? (WCHAR *)alias.c_str() : nullptr;
+        cw.UserName = hu ? (WCHAR *)user.c_str() : nullptr;
+        cw.CredentialBlob = cblob.empty() ? nullptr : cblob.data();
+        cw.AttributeCount = acnt;
+        cw.Attributes = attrs.empty() ? nullptr : attrs.data();
+        BOOL ok = cred_write(&cw, 0);
+        if (!cblob.empty()) explicit_bzero(cblob.data(), cblob.size());
+        if (!ok) return FALSE;
+    }
+    return TRUE;
 }
 
 static WINAPI BOOL tt_CredEncryptAndMarshalBinaryBlob(const BYTE *blob, DWORD cb_blob, WCHAR **out_str)
@@ -2853,20 +3123,113 @@ static WINAPI void tt_FreeTransientObjectSecurityDescriptor(void *p_sd)
 static WINAPI DWORD tt_LocalGetConditionForString(const WCHAR *str, BYTE **out, ULONG *out_len)
 {
     std::u16string s;
-    if (!read_wstr(str, 4096, s) || !out || !out_len ||
-        !tt_mem_writable(out, sizeof(*out)) || !tt_mem_writable(out_len, sizeof(*out_len)))
+    if (!out || !out_len || !tt_mem_writable(out, sizeof(*out)) || !tt_mem_writable(out_len, sizeof(*out_len)))
         return ERR_INVALID_PARAM_;
     *out = nullptr;
     *out_len = 0;
-    return ERR_NOT_SUPPORTED_;
+    if (!read_full_wstr(str, s) || s.empty()) return ERR_INVALID_PARAM_;
+    auto fn = SAT_API("advapi32", ConvertStringSecurityDescriptorToSecurityDescriptorW, BOOL,
+                      const WCHAR *, DWORD, void **, ULONG *);
+    if (!fn) return ERR_CALL_NOT_IMPL_;
+
+    std::u16string trimmed = s;
+    while (!trimmed.empty() && (trimmed.front() == u' ' || trimmed.front() == u'\t')) trimmed.erase(trimmed.begin());
+    while (!trimmed.empty() && (trimmed.back() == u' ' || trimmed.back() == u'\t')) trimmed.pop_back();
+    if (trimmed.empty()) return ERR_INVALID_PARAM_;
+    std::u16string sddl = u"D:(XA;;GA;;;WD;(";
+    sddl += trimmed;
+    sddl += u"))";
+
+    void *sd = nullptr;
+    ULONG sd_len = 0;
+    if (!fn((const WCHAR *)sddl.c_str(), 1u, &sd, &sd_len)) {
+        DWORD err = tt_get_last_error();
+        return err ? err : ERR_INVALID_PARAM_;
+    }
+    struct SdFree { void *p; ~SdFree() { if (p) tt_LocalFree(p); } } sf{ sd };
+    const BYTE *b = (const BYTE *)sd;
+    if (sd_len < 20) return ERR_INVALID_PARAM_;
+    DWORD dacl_off = 0;
+    memcpy(&dacl_off, b + 16, 4);
+    if (dacl_off < 20 || dacl_off + 8 > sd_len) return ERR_INVALID_PARAM_;
+    WORD acl_sz = 0, ace_cnt = 0;
+    memcpy(&acl_sz, b + dacl_off + 2, 2);
+    memcpy(&ace_cnt, b + dacl_off + 4, 2);
+    if (ace_cnt < 1 || dacl_off + acl_sz > sd_len || acl_sz < 16) return ERR_INVALID_PARAM_;
+    const BYTE *ace = b + dacl_off + 8;
+    WORD ace_sz = 0;
+    memcpy(&ace_sz, ace + 2, 2);
+    if (ace[0] != 9u || ace_sz < 24 || 8u + ace_sz > acl_sz) return ERR_INVALID_PARAM_;
+    const BYTE *sid = ace + 8;
+    size_t sid_len = 8u + 4u * (size_t)sid[1];
+    if (8u + sid_len >= ace_sz) return ERR_INVALID_PARAM_;
+    size_t cond_len = (size_t)ace_sz - (8u + sid_len);
+    BYTE *res = (BYTE *)tt_LocalAlloc(0, cond_len);
+    if (!res) return 8u /* ERROR_NOT_ENOUGH_MEMORY */;
+    memcpy(res, ace + 8u + sid_len, cond_len);
+    *out = res;
+    *out_len = (ULONG)cond_len;
+    return ERR_OK_;
 }
 
 static WINAPI DWORD tt_LocalGetStringForCondition(const BYTE *cond, ULONG len, WCHAR **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || (len > 0 && (!cond || !tt_mem_readable(cond, len))))
-        return ERR_INVALID_PARAM_;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return ERR_INVALID_PARAM_;
     *out = nullptr;
-    return ERR_NOT_SUPPORTED_;
+    if (len < 4 || !cond || !tt_mem_readable(cond, len)) return ERR_INVALID_PARAM_;
+    auto fn = SAT_API("advapi32", ConvertSecurityDescriptorToStringSecurityDescriptorW, BOOL,
+                      void *, DWORD, DWORD, WCHAR **, ULONG *);
+    if (!fn) return ERR_CALL_NOT_IMPL_;
+
+    if (len > 0xFFFFu - 28u) return ERR_INVALID_PARAM_;
+    size_t pad_len = ((size_t)len + 3u) & ~3u;
+    size_t ace_sz = 8u + 12u + pad_len; /* ACE hdr(8) + WD SID(12) + cond */
+    size_t acl_sz = 8u + ace_sz;
+    if (ace_sz > 0xFFFFu || acl_sz > 0xFFFFu) return ERR_INVALID_PARAM_;
+
+    std::vector<BYTE> sd(20u + acl_sz, 0);
+    sd[0] = 1; /* Revision */
+    WORD ctrl = 0x8004u; /* SE_SELF_RELATIVE | SE_DACL_PRESENT */
+    memcpy(sd.data() + 2, &ctrl, 2);
+    DWORD dacl_off = 20u;
+    memcpy(sd.data() + 16, &dacl_off, 4);
+    BYTE *acl = sd.data() + 20u;
+    acl[0] = 4; /* ACL_REVISION_DS */
+    WORD w_acl_sz = (WORD)acl_sz, w_cnt = 1;
+    memcpy(acl + 2, &w_acl_sz, 2);
+    memcpy(acl + 4, &w_cnt, 2);
+    BYTE *ace = acl + 8;
+    ace[0] = 9; /* ACCESS_ALLOWED_CALLBACK_ACE_TYPE */
+    ace[1] = 0;
+    WORD w_ace_sz = (WORD)ace_sz;
+    memcpy(ace + 2, &w_ace_sz, 2);
+    DWORD mask = 0x10000000u; /* GENERIC_ALL */
+    memcpy(ace + 4, &mask, 4);
+    static const BYTE kWdSid[12] = { 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0 }; /* S-1-1-0 */
+    memcpy(ace + 8, kWdSid, 12);
+    memcpy(ace + 20, cond, len);
+
+    WCHAR *sddl = nullptr;
+    if (!fn(sd.data(), 1u, 4u /* DACL_SECURITY_INFORMATION */, &sddl, nullptr) || !sddl) {
+        DWORD err = tt_get_last_error();
+        return err ? err : ERR_INVALID_PARAM_;
+    }
+    struct SddlFree { WCHAR *p; ~SddlFree() { if (p) tt_LocalFree(p); } } sf{ sddl };
+    size_t slen = tt_wcslen(sddl);
+    size_t semis = 0, cond_start = 0;
+    for (size_t i = 0; i < slen; i++) {
+        if (sddl[i] == u';') {
+            if (++semis == 6) { cond_start = i + 1; break; }
+        }
+    }
+    if (semis < 6 || slen <= cond_start || sddl[slen - 1] != u')') return ERR_INVALID_PARAM_;
+    size_t clen = (slen - 1) - cond_start;
+    WCHAR *res = (WCHAR *)tt_LocalAlloc(0, (clen + 1) * sizeof(WCHAR));
+    if (!res) return 8u;
+    if (clen) memcpy(res, sddl + cond_start, clen * sizeof(WCHAR));
+    res[clen] = 0;
+    *out = res;
+    return ERR_OK_;
 }
 
 static WINAPI DWORD tt_LocalGetReferencedTokenTypesForCondition(const BYTE *cond, ULONG len, DWORD *flags)
@@ -3217,9 +3580,19 @@ static WINAPI DWORD tt_I_ScPnPGetServiceName(HANDLE h_status, WCHAR *buf, ULONG 
 static WINAPI DWORD tt_I_ScQueryServiceConfig(HANDLE svc, void *buf, ULONG *size)
 {
     if (!svc) return ERR_INVALID_HANDLE_;
-    if (size && !tt_mem_writable(size, sizeof(*size))) return ERR_INVALID_PARAM_;
-    (void)buf;
-    return ERR_CALL_NOT_IMPL_;
+    if (!size || !tt_mem_writable(size, sizeof(*size))) return ERR_INVALID_PARAM_;
+    ULONG cb_in = *size;
+    if (cb_in > 0 && (!buf || !tt_mem_writable(buf, cb_in))) return ERR_INVALID_PARAM_;
+    auto qsc = SAT_API("advapi32", QueryServiceConfigW, BOOL, HANDLE, void *, DWORD, DWORD *);
+    if (!qsc) return ERR_CALL_NOT_IMPL_;
+    DWORD needed = 0;
+    if (qsc(svc, buf, cb_in, &needed)) {
+        *size = needed;
+        return ERR_OK_;
+    }
+    DWORD err = tt_get_last_error();
+    *size = needed;
+    return err ? err : ERR_INVALID_PARAM_;
 }
 
 static WINAPI DWORD tt_I_ScRegisterPreshutdownRestart(HANDLE h_status, DWORD action, DWORD delay)

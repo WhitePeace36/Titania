@@ -25,6 +25,7 @@
 #include "util/k32_alloc.h"
 #include "util/str_conv.h"
 #include "util/time64.h"
+#include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "util/wipe.h"
 #include <dirent.h>
@@ -197,13 +198,29 @@ struct ISessionStateChangeTrigger_ : ITrigger_ {
     virtual HRESULT WINAPI put_StateChange(int v) = 0;
 };
 
+struct ITaskNamedValuePair_ : IDispatch {
+    virtual HRESULT WINAPI get_Name(BSTR *v) = 0;
+    virtual HRESULT WINAPI put_Name(BSTR v) = 0;
+    virtual HRESULT WINAPI get_Value(BSTR *v) = 0;
+    virtual HRESULT WINAPI put_Value(BSTR v) = 0;
+};
+
+struct ITaskNamedValueCollection_ : IDispatch {
+    virtual HRESULT WINAPI get_Count(LONG *v) = 0;
+    virtual HRESULT WINAPI get_Item(VARIANT index, ITaskNamedValuePair_ **out) = 0;
+    virtual HRESULT WINAPI get__NewEnum(tt::IUnknown **out) = 0;
+    virtual HRESULT WINAPI Create(BSTR name, BSTR value, ITaskNamedValuePair_ **out) = 0;
+    virtual HRESULT WINAPI Remove(LONG index) = 0;
+    virtual HRESULT WINAPI Clear() = 0;
+};
+
 struct IEventTrigger_ : ITrigger_ {
     virtual HRESULT WINAPI get_Subscription(BSTR *v) = 0;
     virtual HRESULT WINAPI put_Subscription(BSTR v) = 0;
     virtual HRESULT WINAPI get_Delay(BSTR *v) = 0;
     virtual HRESULT WINAPI put_Delay(BSTR v) = 0;
-    virtual HRESULT WINAPI get_ValueQueries(void **out) = 0;
-    virtual HRESULT WINAPI put_ValueQueries(void *) = 0;
+    virtual HRESULT WINAPI get_ValueQueries(ITaskNamedValueCollection_ **out) = 0;
+    virtual HRESULT WINAPI put_ValueQueries(ITaskNamedValueCollection_ *v) = 0;
 };
 
 struct ITimeTrigger_ : ITrigger_ {
@@ -425,6 +442,8 @@ TT_GUID(IID_ITrigger_, 0x09941815, 0xea89, 0x4b5b, 0x89, 0xe0, 0x2a, 0x77, 0x38,
 TT_GUID(IID_IIdleTrigger_, 0xd537d2b0, 0x9fb3, 0x4d34, 0x97, 0x39, 0x1f, 0xf5, 0xce, 0x7b, 0x1e, 0xf3);
 TT_GUID(IID_ILogonTrigger_, 0x72dade38, 0xfae4, 0x4b3e, 0xba, 0xf4, 0x5d, 0x00, 0x9a, 0xf0, 0x2b, 0x1c);
 TT_GUID(IID_ISessionStateChangeTrigger_, 0x754da71b, 0x4385, 0x4475, 0x9d, 0xd9, 0x59, 0x82, 0x94, 0xfa, 0x36, 0x41);
+TT_GUID(IID_ITaskNamedValuePair_, 0x39038068, 0x2b46, 0x4afd, 0x86, 0x62, 0x7b, 0xb6, 0xf8, 0x68, 0xd2, 0x21);
+TT_GUID(IID_ITaskNamedValueCollection_, 0xb4ef826b, 0x63c3, 0x46e4, 0xa5, 0x04, 0xef, 0x69, 0xe4, 0xf7, 0xea, 0x4d);
 TT_GUID(IID_IEventTrigger_, 0xd45b0167, 0x9653, 0x4eef, 0xb9, 0x4f, 0x07, 0x32, 0xca, 0x7a, 0xf2, 0x51);
 TT_GUID(IID_ITimeTrigger_, 0xb45747e0, 0xeba7, 0x4276, 0x9f, 0x29, 0x85, 0xc5, 0xbb, 0x30, 0x00, 0x06);
 TT_GUID(IID_IDailyTrigger_, 0x126c5cd8, 0xb288, 0x41d5, 0x8d, 0xbf, 0xe4, 0x91, 0x44, 0x6a, 0xdc, 0x5c);
@@ -1223,6 +1242,136 @@ struct SessionTrigger final : TriggerT<SessionTrigger, ISessionStateChangeTrigge
         return pe("StateChange", n, 9, v);
     }
 };
+struct TaskNamedValuePair final : Part<TaskNamedValuePair, ITaskNamedValuePair_> {
+    static const GUID &iid() { return IID_ITaskNamedValuePair_; }
+    TaskNamedValuePair(Node *n) : Part(n, "") {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_ITaskNamedValuePair_ }); }
+    HRESULT WINAPI get_Name(BSTR *v) override { return gattr("name", v); }
+    HRESULT WINAPI put_Name(BSTR v) override { return pattr("name", v); }
+    HRESULT WINAPI get_Value(BSTR *v) override
+    {
+        if (!out_ok(v)) return E_POINTER;
+        std::string s;
+        { tt::ScopedLock l(tree_lock); s = p.root->text; }
+        *v = bstr(s);
+        return S_OK;
+    }
+    HRESULT WINAPI put_Value(BSTR v) override
+    {
+        std::string s;
+        if (v && !read_bstr_u8(v, &s)) return E_INVALIDARG;
+        tt::ScopedLock l(tree_lock);
+        p.root->text = std::move(s);
+        return S_OK;
+    }
+};
+
+struct TaskNamedValueCollection final : Part<TaskNamedValueCollection, ITaskNamedValueCollection_> {
+    static const GUID &iid() { return IID_ITaskNamedValueCollection_; }
+    TaskNamedValueCollection(Node *n) : Part(n, "") {}   /* root: EventTrigger; items under root/ValueQueries */
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_ITaskNamedValueCollection_ }); }
+    HRESULT WINAPI get_Count(LONG *v) override
+    {
+        if (!out_ok(v)) return E_POINTER;
+        LONG cnt = 0;
+        {
+            tt::ScopedLock l(tree_lock);
+            Node *q = find(p.root, "ValueQueries");
+            cnt = q ? (LONG)q->kids.size() : 0;
+        }
+        *v = cnt;
+        return S_OK;
+    }
+    HRESULT WINAPI get_Item(VARIANT index, ITaskNamedValuePair_ **out) override
+    {
+        if (!out_ok(out)) return E_POINTER;
+        *out = nullptr;
+        VARIANT iv{};
+        if (fn<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE)>("oleaut32", "VariantChangeType")(&iv, &index, 0, VT_I4) < 0)
+            return E_INVALIDARG;
+        LONG i = iv.lVal;
+        if (i < 1) return E_INVALIDARG;
+        TaskNamedValuePair *item = nullptr;
+        {
+            tt::ScopedLock l(tree_lock);
+            Node *q = find(p.root, "ValueQueries");
+            if (!q || (size_t)i > q->kids.size()) return E_INVALIDARG;
+            item = make_part<TaskNamedValuePair>(q->kids[(size_t)i - 1]);
+        }
+        if (!item) return E_OUTOFMEMORY;
+        *out = item;
+        return S_OK;
+    }
+    HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override
+    {
+        if (!out_ok(out)) return E_POINTER;
+        std::vector<IDispatch *> v;
+        bool oom = false;
+        {
+            tt::ScopedLock l(tree_lock);
+            if (Node *q = find(p.root, "ValueQueries")) {
+                if (!tt::try_vec_grow(v, q->kids.size())) {
+                    oom = true;
+                } else {
+                    for (Node *k : q->kids) {
+                        TaskNamedValuePair *it = make_part<TaskNamedValuePair>(k);
+                        if (!it) { oom = true; break; }
+                        v.push_back(it);
+                    }
+                }
+            }
+        }
+        if (oom) {
+            for (IDispatch *d : v) d->Release();
+            *out = nullptr;
+            return E_OUTOFMEMORY;
+        }
+        EnumVariant *ev = EnumVariant::adopt(v);
+        if (!ev) { *out = nullptr; return E_OUTOFMEMORY; }
+        *out = ev;
+        return S_OK;
+    }
+    HRESULT WINAPI Create(BSTR name, BSTR value, ITaskNamedValuePair_ **out) override
+    {
+        if (!out_ok(out)) return E_POINTER;
+        *out = nullptr;
+        std::string nm, vl;
+        if ((name && !read_bstr_u8(name, &nm)) || (value && !read_bstr_u8(value, &vl))) return E_INVALIDARG;
+        if (nm.empty()) return E_INVALIDARG;
+        TaskNamedValuePair *item = nullptr;
+        {
+            tt::ScopedLock l(tree_lock);
+            Node *q = find(p.root, "ValueQueries", true);
+            if (!q) return E_OUTOFMEMORY;
+            Node *entry = node_new("Value");
+            if (!entry) return E_OUTOFMEMORY;
+            set_attr(entry, "name", nm);
+            entry->text = vl;
+            insert(q, entry);
+            item = make_part<TaskNamedValuePair>(entry);
+        }
+        if (!item) return E_OUTOFMEMORY;
+        *out = item;
+        return S_OK;
+    }
+    HRESULT WINAPI Remove(LONG index) override
+    {
+        if (index < 1) return E_INVALIDARG;
+        tt::ScopedLock l(tree_lock);
+        Node *q = find(p.root, "ValueQueries");
+        if (!q || (size_t)index > q->kids.size()) return E_INVALIDARG;
+        detach(q->kids[(size_t)index - 1]);
+        if (q->kids.empty()) detach(q);
+        return S_OK;
+    }
+    HRESULT WINAPI Clear() override
+    {
+        tt::ScopedLock l(tree_lock);
+        if (Node *q = find(p.root, "ValueQueries")) detach(q);
+        return S_OK;
+    }
+};
+
 struct EventTrigger final : TriggerT<EventTrigger, IEventTrigger_> {
     static const GUID &iid() { return IID_IEventTrigger_; }
     using TriggerT::TriggerT;
@@ -1230,9 +1379,70 @@ struct EventTrigger final : TriggerT<EventTrigger, IEventTrigger_> {
     HRESULT WINAPI get_Subscription(BSTR *v) override { return gs("Subscription", v); }
     HRESULT WINAPI put_Subscription(BSTR v) override { return ps("Subscription", v); }
     DELAY_PROPS
-    /* the named XPath queries are kept in the XML (round trip) but have no object model yet */
-    HRESULT WINAPI get_ValueQueries(void **out) override { if (out_ok(out)) *out = nullptr; TT_FIXME("IEventTrigger::get_ValueQueries\n"); return E_NOTIMPL; }
-    HRESULT WINAPI put_ValueQueries(void *) override { TT_FIXME("IEventTrigger::put_ValueQueries\n"); return E_NOTIMPL; }
+    HRESULT WINAPI get_ValueQueries(ITaskNamedValueCollection_ **out) override
+    {
+        if (!out_ok(out)) return E_POINTER;
+        TaskNamedValueCollection *c = nullptr;
+        { tt::ScopedLock l(tree_lock); c = make_part<TaskNamedValueCollection>(p.root); }
+        if (!c) { *out = nullptr; return E_OUTOFMEMORY; }
+        *out = c;
+        return S_OK;
+    }
+    HRESULT WINAPI put_ValueQueries(ITaskNamedValueCollection_ *coll) override
+    {
+        if (!coll) {
+            tt::ScopedLock l(tree_lock);
+            if (Node *q = find(p.root, "ValueQueries")) detach(q);
+            return S_OK;
+        }
+        if (!tt_probe_com_iface(coll, 13, true)) return E_INVALIDARG;
+        AddRef();
+        tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *x) {
+            static_cast<EventTrigger *>(x)->Release();
+        });
+        std::vector<std::pair<std::string, std::string>> pairs;
+        LONG cnt = 0;
+        HRESULT hr;
+        { tt::AppCall app; hr = coll->get_Count(&cnt); }
+        if (hr < 0) { self_undo.end(); Release(); return hr; }
+        for (LONG i = 1; i <= cnt; i++) {
+            VARIANT idx{}; idx.vt = VT_I4; idx.lVal = i;
+            ITaskNamedValuePair_ *pr = nullptr;
+            { tt::AppCall app; hr = coll->get_Item(idx, &pr); }
+            if (hr < 0 || !pr) { self_undo.end(); Release(); return hr < 0 ? hr : E_FAIL; }
+            tt::CallRefs refs;
+            refs.hold(pr, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+            if (!tt_probe_com_iface(pr, 11, true)) { self_undo.end(); Release(); return E_INVALIDARG; }
+            BSTR bn = nullptr, bv = nullptr;
+            { tt::AppCall app; hr = pr->get_Name(&bn); }
+            if (bn) refs.hold(bn, [](void *x) { tt_SysFreeString((BSTR)x); });
+            if (hr >= 0) { tt::AppCall app; hr = pr->get_Value(&bv); }
+            if (bv) refs.hold(bv, [](void *x) { tt_SysFreeString((BSTR)x); });
+            std::string sn, sv;
+            bool ok = hr >= 0 && (!bn || read_bstr_u8(bn, &sn)) && (!bv || read_bstr_u8(bv, &sv));
+            if (!ok) { self_undo.end(); Release(); return hr < 0 ? hr : E_INVALIDARG; }
+            if (!tt::try_vec_grow(pairs, pairs.size() + 1)) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
+            pairs.emplace_back(std::move(sn), std::move(sv));
+        }
+        {
+            tt::ScopedLock l(tree_lock);
+            if (Node *q = find(p.root, "ValueQueries")) detach(q);
+            if (!pairs.empty()) {
+                Node *q = find(p.root, "ValueQueries", true);
+                if (!q) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
+                for (const auto &kv : pairs) {
+                    Node *entry = node_new("Value");
+                    if (!entry) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
+                    set_attr(entry, "name", kv.first);
+                    entry->text = kv.second;
+                    insert(q, entry);
+                }
+            }
+        }
+        self_undo.end();
+        Release();
+        return S_OK;
+    }
 };
 struct TimeTrigger final : TriggerT<TimeTrigger, ITimeTrigger_> {
     static const GUID &iid() { return IID_ITimeTrigger_; }
@@ -2013,9 +2223,10 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
         if (bad(ps, &a) || bad(pe, &b)) { *count = 0; return E_INVALIDARG; }
         Node *t;
         if (HRESULT hr = load(&t)) return hr;
-        const size_t want = *count ? std::min<size_t>(*count, 100000) : 65000 / sizeof(SYSTEMTIME_);   /* shortcut: Titania's own limit of 100,000, a task without an end has no last run */
+        const size_t want = *count ? (size_t)*count : 65000 / sizeof(SYSTEMTIME_);
         std::vector<int64_t> got;
         auto each = timed(t);   /* a trigger and its next run, which holds until it is over */
+        bool oom = false;
         while (got.size() <= want) {   /* (one more than wanted: are there more?) */
             int64_t x = TS_NEVER;
             for (auto &[k, at] : each) {
@@ -2024,15 +2235,23 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
                 x = std::min(x, at);
             }
             if (x > b) break;
-            for (auto &[k, at] : each) if (at == x) got.push_back(x);   /* (a moment of two triggers: twice) */
+            for (auto &[k, at] : each) {
+                if (at == x) {
+                    if (!tt::try_vec_grow(got, got.size() + 1)) { oom = true; break; }
+                    got.push_back(x);   /* (a moment of two triggers: twice) */
+                }
+            }
+            if (oom) break;
             a = x;
         }
         node_unref(t);
+        if (oom) { *count = 0; return E_OUTOFMEMORY; }
         const bool more = got.size() > want;
         if (more) got.resize(want);
         *count = (DWORD)got.size();
         if (got.empty()) return each.empty() ? SCHED_S_TASK_NOT_SCHEDULED : SCHED_S_TASK_NO_MORE_RUNS;
-        size_t nb = got.size() * sizeof(SYSTEMTIME_);
+        size_t nb = 0;
+        if (!tt::checked_mul(got.size(), sizeof(SYSTEMTIME_), &nb)) { *count = 0; return E_OUTOFMEMORY; }
         *times = (SYSTEMTIME_ *)tt_CoTaskMemAlloc(nb);
         if (!*times) { *count = 0; return E_OUTOFMEMORY; }
         memset(*times, 0, nb);

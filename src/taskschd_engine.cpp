@@ -18,11 +18,16 @@
  * only while the prefix has a session, never through host cron or systemd.
  */
 #include "taskschd.h"
+#include "com.h"
+#include "oleauto.h"
 #include "fingerprint.h"
 #include "ndr.h"
 #include "proclist.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
+#include "util/oleaut_decl.h"
 #include "util/poll_eintr.h"
 #include "util/random.h"
 #include "util/sid.h"
@@ -32,6 +37,7 @@
 #include "util/wipe.h"
 #include <dirent.h>
 #include <fcntl.h>
+#include <memory>
 #include <poll.h>
 #include <signal.h>
 #include <time.h>
@@ -210,10 +216,174 @@ DWORD ts::engine_pid(void)
     return pid;
 }
 
+/* External-linkage COM interfaces for TASK_ACTION_COM_HANDLER (never anonymous namespace) */
+namespace tt_ts_com {
+static constexpr GUID IID_ITaskHandler_       = { 0x839D7762, 0x5121, 0x4009, { 0x92, 0x34, 0x4F, 0x0D, 0x19, 0x39, 0x4F, 0x04 } };
+static constexpr GUID IID_ITaskHandlerStatus_ = { 0xEAEC7A8F, 0x27A0, 0x4DDC, { 0x86, 0x75, 0x14, 0x72, 0x6A, 0x01, 0xA3, 0x8A } };
+
+struct ITaskHandlerStatus_ : tt::IUnknown {
+    virtual HRESULT WINAPI UpdateStatus(short percentComplete, BSTR statusMessage) = 0;
+    virtual HRESULT WINAPI TaskCompleted(HRESULT taskErrCode) = 0;
+};
+
+struct ITaskHandler_ : tt::IUnknown {
+    virtual HRESULT WINAPI Start(tt::IUnknown *pHandlerServices, BSTR data) = 0;
+    virtual HRESULT WINAPI Stop(HRESULT *pRetCode) = 0;
+    virtual HRESULT WINAPI Pause() = 0;
+    virtual HRESULT WINAPI Resume() = 0;
+};
+} // namespace tt_ts_com
+
 /* ================================================================== the service */
 namespace {
 struct STARTUPINFOW_ { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; };
 struct PROCINFO_ { HANDLE process, thread; DWORD pid, tid; };
+
+struct AsyncAction {
+    enum Kind { COM_HANDLER, SHOW_MESSAGE } kind = COM_HANDLER;
+    std::string a1, a2;        /* COM: clsid, data; ShowMessage: title, body */
+    int done_fd = -1;
+    HANDLE thread = nullptr;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    std::atomic<bool> done{ false };
+    bool stop = false;
+    bool completed = false;
+    HRESULT completed_hr = 0;  /* guarded by mu */
+    HRESULT done_hr = 0;       /* written once before done.store(true, release), read after done.load(acquire) */
+    ~AsyncAction() {
+        if (done_fd >= 0) close(done_fd);
+        pthread_cond_destroy(&cv);
+        pthread_mutex_destroy(&mu);
+    }
+    void signal_done(HRESULT hr) {
+        done_hr = hr;
+        done.store(true, std::memory_order_release);
+        if (done_fd >= 0) {
+            uint64_t one = 1;
+            (void)tt_write_all_fd(done_fd, &one, sizeof(one));
+        }
+    }
+    void request_stop() {
+        tt::ScopedLock l(mu);
+        stop = true;
+        pthread_cond_broadcast(&cv);
+    }
+};
+
+struct TaskHandlerStatusImpl final : tt_ts_com::ITaskHandlerStatus_ {
+    LONG refs_ = 1;
+    std::shared_ptr<AsyncAction> act_;
+    explicit TaskHandlerStatusImpl(std::shared_ptr<AsyncAction> a) : act_(std::move(a)) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        GUID g{};
+        memcpy(&g, piid, sizeof(g));
+        if (!memcmp(&g, &IID_IUnknown, sizeof(GUID)) || !memcmp(&g, &tt_ts_com::IID_ITaskHandlerStatus_, sizeof(GUID))) {
+            AddRef();
+            *out = static_cast<tt_ts_com::ITaskHandlerStatus_ *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI UpdateStatus(short, BSTR) override { return S_OK; }
+    HRESULT WINAPI TaskCompleted(HRESULT taskErrCode) override {
+        tt::ScopedLock l(act_->mu);
+        act_->completed_hr = taskErrCode;
+        act_->completed = true;
+        pthread_cond_broadcast(&act_->cv);
+        return S_OK;
+    }
+};
+
+struct AsyncThreadArg {
+    std::shared_ptr<AsyncAction> act;
+};
+
+static WINAPI DWORD async_action_thread(void *param)
+{
+    auto *targ = static_cast<AsyncThreadArg *>(param);
+    std::shared_ptr<AsyncAction> act = std::move(targ->act);
+    delete targ;
+
+    if (act->kind == AsyncAction::SHOW_MESSAGE) {
+        auto mb = fn<int (WINAPI *)(HWND, const WCHAR *, const WCHAR *, UINT)>("user32", "MessageBoxW");
+        if (!mb) {
+            act->signal_done((HRESULT)0x80004001u);
+            return 0;
+        }
+        tt::U16 wt(act->a1.c_str()), wb(act->a2.c_str());
+        mb(nullptr, wb.c_str(), wt.c_str(), 0 /* MB_OK */);
+        act->signal_done(S_OK);
+        return 0;
+    }
+
+    auto co_init = fn<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx");
+    auto co_uninit = fn<void (WINAPI *)(void)>("ole32", "CoUninitialize");
+    auto clsid_from_str = fn<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromString");
+    auto co_create = fn<HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
+    if (!co_init || !co_uninit || !clsid_from_str || !co_create) {
+        act->signal_done((HRESULT)0x80004001u);
+        return 0;
+    }
+    HRESULT init_hr = co_init(nullptr, 0 /* COINIT_MULTITHREADED */);
+    bool need_uninit = (init_hr == S_OK || init_hr == S_FALSE);
+
+    tt::U16 wclsid(act->a1.c_str());
+    GUID clsid{};
+    HRESULT hr = clsid_from_str(wclsid.c_str(), &clsid);
+    if (hr >= 0) {
+        tt_ts_com::ITaskHandler_ *handler = nullptr;
+        GUID iid_th = tt_ts_com::IID_ITaskHandler_;
+        hr = co_create(&clsid, nullptr, 0x17 /* CLSCTX_ALL */, &iid_th, (void **)&handler);
+        if (hr >= 0 && handler) {
+            if (!tt_probe_com_slots(handler, { 3, 4 }, true)) {
+                tt::com_release_safe(handler);
+                hr = E_NOINTERFACE;
+            } else {
+                auto *status = new (std::nothrow) TaskHandlerStatusImpl(act);
+                if (!status) {
+                    tt::com_release_safe(handler);
+                    hr = E_OUTOFMEMORY;
+                } else {
+                    tt::U16 wdata(act->a2.c_str());
+                    BSTR bdata = act->a2.empty() ? nullptr : tt_SysAllocString(wdata.c_str());
+                    { tt::AppCall app; hr = handler->Start(status, bdata); }
+                    if (bdata) tt_SysFreeString(bdata);
+                    if (hr >= 0) {
+                        bool stopped = false;
+                        {
+                            tt::ScopedLock l(act->mu);
+                            while (!act->completed && !act->stop)
+                                tt_cond_wait(&act->cv, &act->mu, nullptr);
+                            if (act->completed) hr = act->completed_hr;
+                            else stopped = true;
+                        }
+                        if (stopped) {
+                            HRESULT stop_hr = SCHED_S_TASK_TERMINATED;
+                            { tt::AppCall app; handler->Stop(&stop_hr); }
+                            hr = stop_hr;
+                        }
+                    }
+                    status->Release();
+                    tt::com_release_safe(handler);
+                }
+            }
+        }
+    }
+    if (need_uninit) co_uninit();
+    act->signal_done(hr);
+    return 0;
+}
 
 struct Inst {
     std::string guid, path;
@@ -221,6 +391,7 @@ struct Inst {
     Node *task = nullptr;      /* the definition it started with */
     size_t action = 0;
     HANDLE proc = nullptr; DWORD pid = 0; int pidfd = -1;
+    std::shared_ptr<AsyncAction> async_act;
     int64_t start = 0, limit = 0;   /* start: the wall time shown; the limit runs on mono_start */
     int64_t mono_start = 0;
     HRESULT result = 0;
@@ -417,7 +588,45 @@ bool start_action(Inst *in)
     Node *acts = find(in->task, "Actions");
     while (acts && in->action < acts->kids.size()) {
         Node *a = acts->kids[in->action];
-        if (a->name != "Exec") {   /* COM handlers run in taskhostw.exe on Windows: not yet */
+        if (a->name == "ComHandler" || a->name == "ShowMessage") {
+            auto act = std::make_shared<AsyncAction>();
+            act->done_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+            if (a->name == "ComHandler") {
+                act->kind = AsyncAction::COM_HANDLER;
+                act->a1 = expand(text(a, "ClassId"));
+                std::string data_sub;
+                if (substitute(expand(text(a, "Data")), in->args, &data_sub, false, SIZE_MAX, nullptr) != SubRes::Ok) {
+                    in->result = E_OUTOFMEMORY;
+                    return false;
+                }
+                act->a2 = std::move(data_sub);
+            } else {
+                act->kind = AsyncAction::SHOW_MESSAGE;
+                std::string t_sub, b_sub;
+                if (substitute(expand(text(a, "Title")), in->args, &t_sub, false, SIZE_MAX, nullptr) != SubRes::Ok ||
+                    substitute(expand(text(a, "Body")), in->args, &b_sub, false, SIZE_MAX, nullptr) != SubRes::Ok) {
+                    in->result = E_OUTOFMEMORY;
+                    return false;
+                }
+                act->a1 = std::move(t_sub);
+                act->a2 = std::move(b_sub);
+            }
+            auto *targ = new (std::nothrow) AsyncThreadArg{ act };
+            if (!targ) { in->result = E_OUTOFMEMORY; return false; }
+            typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+            HANDLE th = fn<ct_t>("kernel32", "CreateThread")(nullptr, 0, async_action_thread, targ, 0, nullptr);
+            if (!th) {
+                delete targ;
+                in->result = TS_HR_WIN32(tt_get_last_error());
+                return false;
+            }
+            act->thread = th;
+            in->async_act = std::move(act);
+            in->pid = (DWORD)getpid();
+            record(in);
+            return true;
+        }
+        if (a->name != "Exec") {
             TT_FIXME("task %s: %s actions are not run\n", in->path.c_str(), a->name.c_str());
             in->result = (HRESULT)0x80004001;   /* E_NOTIMPL */
             in->action++;
@@ -521,6 +730,15 @@ bool start_action(Inst *in)
 }
 void finish(Inst *in)
 {
+    if (in->async_act) {
+        in->async_act->request_stop();
+        if (in->async_act->thread) {
+            fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(in->async_act->thread, 5000);
+            close_handle(in->async_act->thread);
+            in->async_act->thread = nullptr;
+        }
+        in->async_act.reset();
+    }
     { StateLock lk; if (lk.fd >= 0) { TaskState s = load_state(in->path); s.result = in->result; save_state(in->path, s); } }
     unlink((state_dir("run") + "/" + in->guid).c_str());
     if (in->pidfd >= 0) { close(in->pidfd); in->pidfd = -1; }
@@ -534,6 +752,7 @@ void finish(Inst *in)
 void terminate(Inst *in, HRESULT why)
 {
     if (in->proc) fn<BOOL (WINAPI *)(HANDLE, UINT)>("kernel32", "TerminateProcess")(in->proc, (UINT)why);
+    if (in->async_act) in->async_act->request_stop();
     in->result = why; in->stopping = true;
 }
 
@@ -706,6 +925,31 @@ void reap(void)
     typedef DWORD (WINAPI *wait_t)(HANDLE, DWORD);
     for (size_t k = 0; k < running.size();) {
         Inst *in = running[k];
+        if (in->async_act && in->async_act->done.load(std::memory_order_acquire)) {
+            if (in->async_act->done_fd >= 0) { uint64_t v; (void)tt_read_some_fd(in->async_act->done_fd, &v, sizeof v); }
+            if (in->async_act->thread) {
+                fn<wait_t>("kernel32", "WaitForSingleObject")(in->async_act->thread, 5000);
+                close_handle(in->async_act->thread);
+                in->async_act->thread = nullptr;
+            }
+            HRESULT ahr = in->async_act->done_hr;
+            in->async_act.reset();
+            if (!in->stopping) {
+                in->result = ahr;
+                in->action++;
+                if (ahr >= 0 && start_action(in)) { k++; continue; }
+            }
+            std::string path = in->path;
+            finish(in);
+            for (size_t q = 0; q < queued.size(); q++)
+                if (!strcasecmp(queued[q].first.c_str(), path.c_str())) {
+                    auto next = queued[q]; queued.erase(queued.begin() + (long)q);
+                    start_task(next.first, next.second, QUEUED, 0, nullptr);
+                    break;
+                }
+            k = 0;
+            continue;
+        }
         if (in->proc && fn<wait_t>("kernel32", "WaitForSingleObject")(in->proc, 0) == 0) {
             DWORD code = 0;
             fn<BOOL (WINAPI *)(HANDLE, DWORD *)>("kernel32", "GetExitCodeProcess")(in->proc, &code);
@@ -2088,7 +2332,8 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
                 wait_ms = std::min(wait_ms, rem);
             }
             if (in->pidfd >= 0) pfds.push_back({ in->pidfd, POLLIN, 0 });
-            else if (in->proc) wait_ms = std::min<int64_t>(wait_ms, 100);   /* fallback only if pidfd_open failed */
+            else if (in->async_act && in->async_act->done_fd >= 0) pfds.push_back({ in->async_act->done_fd, POLLIN, 0 });
+            else if (in->proc || in->async_act) wait_ms = std::min<int64_t>(wait_ms, 100);   /* fallback only if pidfd_open/eventfd failed */
         }
         int pr = tt_poll_eintr(pfds.data(), (nfds_t)pfds.size(), (int)std::min<int64_t>(wait_ms, INT_MAX));
         if (pr > 0) {

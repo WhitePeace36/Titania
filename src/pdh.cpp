@@ -20,10 +20,13 @@
 #include "util/handle_rights.h"
 #include "util/ascii.h"
 #include "util/clock_sync.h"
+#include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/win_id.h"
+#include <fcntl.h>
 #include "proclist.h"
 #include "rpc_server_flag.h"
 #include "fingerprint.h"
@@ -34,6 +37,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <memory>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -3297,16 +3301,212 @@ constexpr PDH_STATUS PDH_PLA_ERROR_NAME_TOO_LONG_     = (PDH_STATUS)0xC0000BF4;
 
 struct PdhLogObj {
     std::string filename;
+    std::string unix_path;
     DWORD log_type = PDH_LOG_TYPE_CSV_;
     DWORD access_flags = 0;
     int run_id = 0;
     LONGLONG file_size = 0;
     BYTE guid[16] = {};
+    int fd = -1;
+    void *h_query = nullptr;
+    bool header_written = false;
+    pthread_mutex_t write_mu = PTHREAD_MUTEX_INITIALIZER;
+    ~PdhLogObj() { if (fd >= 0) close(fd); pthread_mutex_destroy(&write_mu); }
 };
 
-std::unordered_map<void *, PdhLogObj *> pdh_logs;
+static constexpr DWORD PDH_LOG_READ_ACCESS_   = 0x00010000u;
+static constexpr DWORD PDH_LOG_WRITE_ACCESS_  = 0x00020000u;
+static constexpr DWORD PDH_LOG_UPDATE_ACCESS_ = 0x00040000u;
+static constexpr DWORD PDH_LOG_CREATE_NEW_    = 0x00000001u;
+static constexpr DWORD PDH_LOG_CREATE_ALWAYS_ = 0x00000002u;
+static constexpr DWORD PDH_LOG_OPEN_ALWAYS_   = 0x00000003u;
+static constexpr DWORD PDH_LOG_OPEN_EXISTING_ = 0x00000004u;
+
+struct alignas(8) PDH_TIME_INFO_ {
+    LONGLONG StartTime;
+    LONGLONG EndTime;
+    DWORD SampleCount;
+    DWORD _pad;
+};
+static_assert(sizeof(PDH_TIME_INFO_) == 24, "PDH_TIME_INFO");
+
+template <class C> struct PDH_RELOG_INFO_T {
+    C *strLog;
+    DWORD dwFileFormat;
+    DWORD dwFlags;
+    void *hLog;
+    DWORD dwMaxSize;
+    DWORD dwDefaultLogType;
+    PDH_TIME_INFO_ TimeInfo;
+    C *strCaption;
+    DWORD dwStatus;
+    DWORD dwReserved;
+    void *hQuery;
+};
+
+static std::string pdh_format_ts(LONGLONG ft100)
+{
+    int64_t sec = tt_ft100_to_unix_sec(ft100);
+    unsigned ms = (unsigned)((ft100 >= 0 ? (uint64_t)ft100 : 0ull) / 10000ull % 1000ull);
+    struct tm tm = {};
+    time_t t = (time_t)sec;
+    gmtime_r(&t, &tm);
+    char buf[48];
+    snprintf(buf, sizeof(buf), "%02d/%02d/%04d %02d:%02d:%02d.%03u",
+             tm.tm_mon + 1, tm.tm_mday, tm.tm_year + 1900, tm.tm_hour, tm.tm_min, tm.tm_sec, ms);
+    return buf;
+}
+
+static bool pdh_write_text_row(int fd, char delim, const std::vector<std::string> &fields, LONGLONG &file_size)
+{
+    std::string line;
+    for (size_t i = 0; i < fields.size(); i++) {
+        if (i) line.push_back(delim);
+        line.push_back('"');
+        for (char ch : fields[i]) {
+            if (ch == '"') line.push_back('"');
+            line.push_back(ch);
+        }
+        line.push_back('"');
+    }
+    line += "\r\n";
+    if (!tt_write_all_fd(fd, line.data(), line.size())) return false;
+    file_size += (LONGLONG)line.size();
+    return true;
+}
+
+static bool pdh_write_blg_row(int fd, bool is_hdr, const std::vector<std::string> &fields, LONGLONG &file_size)
+{
+    std::vector<uint8_t> rec;
+    uint32_t magic = is_hdr ? 0x31474C42u : 0x32474C42u; /* "BLG1" hdr / "BLG2" row */
+    uint32_t n = (uint32_t)fields.size();
+    rec.resize(8);
+    memcpy(rec.data(), &magic, 4);
+    memcpy(rec.data() + 4, &n, 4);
+    for (const auto &f : fields) {
+        uint32_t flen = (uint32_t)f.size();
+        size_t pos = rec.size(), need = 0;
+        if (!tt::checked_add(pos, (size_t)4, &need) || !tt::checked_add(need, f.size(), &need) ||
+            !tt::try_vec_grow(rec, need)) return false;
+        rec.resize(need);
+        memcpy(rec.data() + pos, &flen, 4);
+        if (flen) memcpy(rec.data() + pos + 4, f.data(), flen);
+    }
+    if (!tt_write_all_fd(fd, rec.data(), rec.size())) return false;
+    file_size += (LONGLONG)rec.size();
+    return true;
+}
+
+static void pdh_parse_delim_line(const std::string &line, char delim, std::vector<std::string> &out)
+{
+    out.clear();
+    size_t i = 0, n = line.size();
+    while (n > 0 && (line[n - 1] == '\r' || line[n - 1] == '\n')) n--;
+    if (n == 0) return;
+    while (i <= n) {
+        std::string f;
+        if (i < n && line[i] == '"') {
+            i++;
+            while (i < n) {
+                if (line[i] == '"') {
+                    if (i + 1 < n && line[i + 1] == '"') { f.push_back('"'); i += 2; }
+                    else { i++; break; }
+                } else {
+                    f.push_back(line[i++]);
+                }
+            }
+            while (i < n && line[i] != delim) i++;
+        } else {
+            size_t start = i;
+            while (i < n && line[i] != delim) i++;
+            f.assign(line.data() + start, i - start);
+        }
+        out.push_back(std::move(f));
+        if (i >= n) break;
+        i++; /* skip delim */
+    }
+}
+
+std::unordered_map<void *, std::shared_ptr<PdhLogObj>> pdh_logs;
+
+static PDH_STATUS pdh_open_log_common(std::string fn, DWORD access_flags, DWORD *log_type,
+                                      void *hq, void **ph_log)
+{
+    if (hq) {
+        tt::ScopedLock l(pdh_lock);
+        if (!as_query_locked(hq)) return PDH_INVALID_HANDLE_;
+    }
+    auto *lo = new (std::nothrow) PdhLogObj();
+    if (!lo) return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+    lo->filename = std::move(fn);
+    lo->access_flags = access_flags;
+    lo->log_type = (*log_type == PDH_LOG_TYPE_UNDEFINED_) ? PDH_LOG_TYPE_CSV_ : *log_type;
+    lo->h_query = hq;
+
+    char *upath = tt_win_to_unix(lo->filename.c_str());
+    if (upath) {
+        lo->unix_path = upath;
+        free(upath);
+        bool want_write = (access_flags & (PDH_LOG_WRITE_ACCESS_ | PDH_LOG_UPDATE_ACCESS_)) != 0;
+        bool want_read  = (access_flags & PDH_LOG_READ_ACCESS_) != 0;
+        DWORD disp = access_flags & 0x0000000Fu;
+        if (want_write) {
+            int ofl = O_RDWR | O_CLOEXEC;
+            if (disp == PDH_LOG_CREATE_NEW_) ofl |= O_CREAT | O_EXCL;
+            else if (disp == PDH_LOG_CREATE_ALWAYS_) ofl |= O_CREAT | O_TRUNC;
+            else if (disp == PDH_LOG_OPEN_ALWAYS_ || disp == 0) ofl |= O_CREAT;
+            int fd;
+            do { fd = open(lo->unix_path.c_str(), ofl, 0666); } while (fd < 0 && errno == EINTR);
+            if (fd >= 0) {
+                struct stat st{};
+                if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+                    lo->file_size = (LONGLONG)st.st_size;
+                    if (st.st_size > 0) {
+                        lo->header_written = true;
+                        lseek(fd, 0, SEEK_END);
+                    }
+                }
+                lo->fd = fd;
+            }
+        } else if (want_read) {
+            struct stat st{};
+            int fd = tt_open_regular_ro(lo->unix_path.c_str(), &st);
+            if (fd < 0) {
+                delete lo;
+                return PDH_FILE_NOT_FOUND_;
+            }
+            lo->fd = fd;
+            lo->file_size = (LONGLONG)st.st_size;
+            if (*log_type == PDH_LOG_TYPE_UNDEFINED_ && st.st_size >= 4) {
+                uint8_t hdr4[4] = {};
+                if (tt_pread_all(fd, hdr4, 4, 0) && memcmp(hdr4, "BLG1", 4) == 0)
+                    lo->log_type = PDH_LOG_TYPE_BINARY_;
+                else {
+                    char head[512] = {};
+                    size_t hn = (size_t)std::min<int64_t>(st.st_size, sizeof(head) - 1);
+                    if (hn && tt_pread_all(fd, head, hn, 0) && memchr(head, '\t', hn))
+                        lo->log_type = PDH_LOG_TYPE_TSV_;
+                }
+            }
+        }
+    }
+    *log_type = lo->log_type;
+    std::shared_ptr<PdhLogObj> sp(lo);
+    {
+        tt::ScopedLock l(pdh_lock);
+        pdh_logs[lo] = std::move(sp);
+    }
+    *ph_log = lo;
+    return PDH_CSTATUS_VALID_DATA_;
+}
 
 static PdhLogObj *as_log_locked(void *h)
+{
+    auto it = pdh_logs.find(h);
+    return (it != pdh_logs.end()) ? it->second.get() : nullptr;
+}
+
+static std::shared_ptr<PdhLogObj> as_log_sp_locked(void *h)
 {
     auto it = pdh_logs.find(h);
     return (it != pdh_logs.end()) ? it->second : nullptr;
@@ -3604,22 +3804,7 @@ static WINAPI PDH_STATUS tt_PdhOpenLogA(const char *filename, DWORD access_flags
         !log_type || !tt_mem_writable(log_type, sizeof(DWORD)) ||
         !ph_log || !tt_mem_writable(ph_log, sizeof(void *)))
         return PDH_INVALID_ARGUMENT_;
-    if (hq) {
-        tt::ScopedLock l(pdh_lock);
-        if (!as_query_locked(hq)) return PDH_INVALID_HANDLE_;
-    }
-    auto *lo = new (std::nothrow) PdhLogObj();
-    if (!lo) return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
-    lo->filename = std::move(fn);
-    lo->access_flags = access_flags;
-    lo->log_type = (*log_type == PDH_LOG_TYPE_UNDEFINED_) ? PDH_LOG_TYPE_CSV_ : *log_type;
-    *log_type = lo->log_type;
-    {
-        tt::ScopedLock l(pdh_lock);
-        pdh_logs[lo] = lo;
-    }
-    *ph_log = lo;
-    return PDH_CSTATUS_VALID_DATA_;
+    return pdh_open_log_common(std::move(fn), access_flags, log_type, hq, ph_log);
 }
 
 static WINAPI PDH_STATUS tt_PdhOpenLogW(const WCHAR *filename, DWORD access_flags, DWORD *log_type,
@@ -3633,35 +3818,19 @@ static WINAPI PDH_STATUS tt_PdhOpenLogW(const WCHAR *filename, DWORD access_flag
         !log_type || !tt_mem_writable(log_type, sizeof(DWORD)) ||
         !ph_log || !tt_mem_writable(ph_log, sizeof(void *)))
         return PDH_INVALID_ARGUMENT_;
-    if (hq) {
-        tt::ScopedLock l(pdh_lock);
-        if (!as_query_locked(hq)) return PDH_INVALID_HANDLE_;
-    }
-    auto *lo = new (std::nothrow) PdhLogObj();
-    if (!lo) return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
-    lo->filename = std::move(fn);
-    lo->access_flags = access_flags;
-    lo->log_type = (*log_type == PDH_LOG_TYPE_UNDEFINED_) ? PDH_LOG_TYPE_CSV_ : *log_type;
-    *log_type = lo->log_type;
-    {
-        tt::ScopedLock l(pdh_lock);
-        pdh_logs[lo] = lo;
-    }
-    *ph_log = lo;
-    return PDH_CSTATUS_VALID_DATA_;
+    return pdh_open_log_common(std::move(fn), access_flags, log_type, hq, ph_log);
 }
 
 static WINAPI PDH_STATUS tt_PdhCloseLog(void *h_log, DWORD flags)
 {
     (void)flags;
-    PdhLogObj *lo = nullptr;
+    std::shared_ptr<PdhLogObj> lo;
     {
         tt::ScopedLock l(pdh_lock);
-        lo = as_log_locked(h_log);
+        lo = as_log_sp_locked(h_log);
         if (!lo) return PDH_INVALID_HANDLE_;
         pdh_logs.erase(h_log);
     }
-    delete lo;
     return PDH_CSTATUS_VALID_DATA_;
 }
 
@@ -3867,14 +4036,176 @@ static WINAPI PDH_STATUS tt_PdhVerifySQLDBW(const WCHAR *src)
     return PDH_INVALID_DATASOURCE_;
 }
 
-static WINAPI PDH_STATUS tt_PdhRelogA(void *h_log, void *param)
+template <class C>
+static PDH_STATUS pdh_relog_impl(void *h_log, PDH_RELOG_INFO_T<C> *param)
 {
-    if (!param || !tt_mem_readable(param, sizeof(DWORD) * 4)) return PDH_INVALID_ARGUMENT_;
+    if (!param || !tt_mem_readable(param, sizeof(*param)) || !tt_mem_writable(param, sizeof(*param)))
+        return PDH_INVALID_ARGUMENT_;
     if (!h_log) return PDH_INVALID_HANDLE_;
-    return PDH_NOT_IMPLEMENTED_;
+    PDH_RELOG_INFO_T<C> ri{};
+    memcpy(&ri, param, sizeof(ri));
+    std::string out_name;
+    bool has_out = false;
+    if constexpr (std::is_same_v<C, char>) {
+        if (!ri.strLog || !read_opt_guest_str_a(ri.strLog, has_out, out_name) || out_name.empty())
+            return PDH_INVALID_ARGUMENT_;
+    } else {
+        if (!ri.strLog || !read_opt_guest_str_w(ri.strLog, has_out, out_name) || out_name.empty())
+            return PDH_INVALID_ARGUMENT_;
+    }
+
+    int in_fd = -1;
+    DWORD in_type = PDH_LOG_TYPE_CSV_;
+    std::string in_upath;
+    {
+        tt::ScopedLock l(pdh_lock);
+        PdhLogObj *src = as_log_locked(h_log);
+        if (!src) return PDH_INVALID_HANDLE_;
+        in_type = src->log_type;
+        in_upath = src->unix_path;
+        if (src->fd >= 0) in_fd = fcntl(src->fd, F_DUPFD_CLOEXEC, 0);
+    }
+    if (in_fd < 0 && !in_upath.empty())
+        in_fd = tt_open_regular_ro(in_upath.c_str(), nullptr);
+    if (in_fd < 0) return PDH_FILE_NOT_FOUND_;
+    struct FdClose { int fd; ~FdClose() { if (fd >= 0) close(fd); } } in_guard{ in_fd };
+
+    DWORD out_type = ri.dwFileFormat ? ri.dwFileFormat : (ri.dwDefaultLogType ? ri.dwDefaultLogType : PDH_LOG_TYPE_CSV_);
+    DWORD out_flags = ri.dwFlags ? ri.dwFlags : (PDH_LOG_WRITE_ACCESS_ | PDH_LOG_CREATE_ALWAYS_);
+    out_flags |= PDH_LOG_WRITE_ACCESS_;
+    void *out_h = nullptr;
+    PDH_STATUS st = pdh_open_log_common(out_name, out_flags, &out_type, ri.hQuery, &out_h);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+
+    int out_fd = -1;
+    {
+        tt::ScopedLock l(pdh_lock);
+        PdhLogObj *dst = as_log_locked(out_h);
+        if (dst && dst->fd >= 0) out_fd = fcntl(dst->fd, F_DUPFD_CLOEXEC, 0);
+    }
+    if (out_fd < 0) {
+        tt_PdhCloseLog(out_h, 0);
+        return PDH_ACCESS_DENIED_;
+    }
+    FdClose out_guard{ out_fd };
+
+    LONGLONG written = 0;
+    DWORD samples = 0;
+    auto emit_row = [&](bool is_hdr, const std::vector<std::string> &fields) -> bool {
+        if (out_type == PDH_LOG_TYPE_BINARY_)
+            return pdh_write_blg_row(out_fd, is_hdr, fields, written);
+        char delim = (out_type == PDH_LOG_TYPE_TSV_) ? '\t' : ',';
+        return pdh_write_text_row(out_fd, delim, fields, written);
+    };
+
+    uint64_t off = 0;
+    uint8_t magic[4] = {};
+    bool is_blg = (in_type == PDH_LOG_TYPE_BINARY_) && tt_pread_all(in_fd, magic, 4, 0) && memcmp(magic, "BLG1", 4) == 0;
+    if (is_blg) {
+        for (;;) {
+            uint8_t rh[8] = {};
+            ssize_t r = tt_pread_some(in_fd, rh, 8, off);
+            if (r == 0) break;
+            if (r < 8) { st = PDH_INVALID_DATA_; break; }
+            off += 8;
+            uint32_t tag = 0, nf = 0;
+            memcpy(&tag, rh, 4);
+            memcpy(&nf, rh + 4, 4);
+            if (tag != 0x31474C42u && tag != 0x32474C42u) { st = PDH_INVALID_DATA_; break; }
+            std::vector<std::string> fields;
+            if (!tt::try_vec_grow(fields, nf)) { st = (PDH_STATUS)0xC0000BBB; break; }
+            bool ok = true;
+            for (uint32_t i = 0; i < nf; i++) {
+                uint32_t flen = 0;
+                if (!tt_pread_all(in_fd, &flen, 4, off)) { ok = false; break; }
+                off += 4;
+                std::string f;
+                if (!tt::try_str_reset_resize(f, flen)) { ok = false; break; }
+                if (flen && !tt_pread_all(in_fd, f.data(), flen, off)) { ok = false; break; }
+                off += flen;
+                fields.push_back(std::move(f));
+            }
+            if (!ok) { st = PDH_INVALID_DATA_; break; }
+            bool is_hdr = (tag == 0x31474C42u);
+            if (!emit_row(is_hdr, fields)) { st = PDH_INVALID_DATA_; break; }
+            if (!is_hdr) samples++;
+        }
+    } else {
+        char in_delim = (in_type == PDH_LOG_TYPE_TSV_) ? '\t' : ',';
+        char buf[1024];
+        std::string cur;
+        bool first_line = true;
+        auto flush_line = [&]() -> bool {
+            if (cur.empty()) return true;
+            std::vector<std::string> fields;
+            pdh_parse_delim_line(cur, in_delim, fields);
+            cur.clear();
+            if (fields.empty()) return true;
+            if (first_line) {
+                first_line = false;
+                return emit_row(true, fields);
+            }
+            if (!emit_row(false, fields)) return false;
+            samples++;
+            return true;
+        };
+        for (;;) {
+            ssize_t r = tt_pread_some(in_fd, buf, sizeof(buf), off);
+            if (r < 0) { st = PDH_INVALID_DATA_; break; }
+            if (r == 0) {
+                if (!flush_line()) st = PDH_INVALID_DATA_;
+                break;
+            }
+            off += (uint64_t)r;
+            size_t seg = 0;
+            for (size_t i = 0; i < (size_t)r; i++) {
+                if (buf[i] == '\n') {
+                    size_t add = i - seg;
+                    if (add) {
+                        if (!tt::try_str_reserve(cur, cur.size() + add)) { st = (PDH_STATUS)0xC0000BBB; break; }
+                        cur.append(buf + seg, add);
+                    }
+                    if (!flush_line()) { st = PDH_INVALID_DATA_; break; }
+                    seg = i + 1;
+                }
+            }
+            if (st != PDH_CSTATUS_VALID_DATA_) break;
+            if (seg < (size_t)r) {
+                size_t add = (size_t)r - seg;
+                if (!tt::try_str_reserve(cur, cur.size() + add)) { st = (PDH_STATUS)0xC0000BBB; break; }
+                cur.append(buf + seg, add);
+            }
+        }
+    }
+
+    if (st != PDH_CSTATUS_VALID_DATA_) {
+        tt_PdhCloseLog(out_h, 0);
+        return st;
+    }
+    {
+        tt::ScopedLock l(pdh_lock);
+        PdhLogObj *dst = as_log_locked(out_h);
+        if (dst) {
+            dst->file_size = written;
+            dst->header_written = true;
+        }
+    }
+    ri.hLog = out_h;
+    ri.TimeInfo.SampleCount = samples;
+    ri.dwStatus = 0;
+    memcpy(param, &ri, sizeof(ri));
+    return PDH_CSTATUS_VALID_DATA_;
 }
 
-static WINAPI PDH_STATUS tt_PdhRelogW(void *h_log, void *param) { return tt_PdhRelogA(h_log, param); }
+static WINAPI PDH_STATUS tt_PdhRelogA(void *h_log, void *param)
+{
+    return pdh_relog_impl<char>(h_log, static_cast<PDH_RELOG_INFO_T<char> *>(param));
+}
+
+static WINAPI PDH_STATUS tt_PdhRelogW(void *h_log, void *param)
+{
+    return pdh_relog_impl<WCHAR>(h_log, static_cast<PDH_RELOG_INFO_T<WCHAR> *>(param));
+}
 
 static WINAPI PDH_STATUS tt_PdhAddRelogCounter(void *h_query, const WCHAR *path, DWORD_PTR user,
                                                void *counter_info, DWORD flags, void *reserved, void **out)
@@ -3900,24 +4231,105 @@ static WINAPI PDH_STATUS tt_PdhResetRelogCounterValues(void *h_query)
 {
     if (!h_query) return PDH_INVALID_HANDLE_;
     tt::ScopedLock l(pdh_lock);
-    if (!as_query_locked(h_query)) return PDH_INVALID_HANDLE_;
+    query *q = as_query_locked(h_query);
+    if (!q) return PDH_INVALID_HANDLE_;
+    for (counter *c : q->counters) {
+        if (!c) continue;
+        for (auto &inst : c->instances) {
+            inst.prev = {};
+            inst.cur = {};
+            inst.samples = 0;
+        }
+    }
     return PDH_CSTATUS_VALID_DATA_;
 }
 
 static WINAPI PDH_STATUS tt_PdhSetCounterValue(void *hc, const void *raw_val, DWORD flags)
 {
     (void)flags;
-    if (!raw_val || !tt_mem_readable(raw_val, sizeof(DWORD) * 4)) return PDH_INVALID_ARGUMENT_;
+    if (!raw_val || !tt_mem_readable(raw_val, sizeof(PDH_RAW_COUNTER_))) return PDH_INVALID_ARGUMENT_;
+    PDH_RAW_COUNTER_ rv{};
+    memcpy(&rv, raw_val, sizeof(rv));
     tt::ScopedLock l(pdh_lock);
-    if (!as_counter_locked(hc)) return PDH_INVALID_HANDLE_;
+    counter *c = as_counter_locked(hc);
+    if (!c) return PDH_INVALID_HANDLE_;
+    if (c->instances.empty()) {
+        inst_sample is{};
+        is.name = c->path.instance;
+        c->instances.push_back(std::move(is));
+    }
+    inst_sample &inst = c->instances[0];
+    inst.prev = inst.cur;
+    inst.cur = rv;
+    if (inst.samples < 2) inst.samples++;
     return PDH_CSTATUS_VALID_DATA_;
 }
 
 static WINAPI PDH_STATUS tt_PdhWriteRelogSample(void *h_log, void *h_query, LONGLONG *timestamp)
 {
     if (!h_log || !h_query) return PDH_INVALID_HANDLE_;
-    if (timestamp && !tt_mem_readable(timestamp, sizeof(LONGLONG))) return PDH_INVALID_ARGUMENT_;
-    return PDH_NOT_IMPLEMENTED_;
+    LONGLONG ts = 0;
+    if (timestamp) {
+        if (!tt_mem_readable(timestamp, sizeof(LONGLONG))) return PDH_INVALID_ARGUMENT_;
+        memcpy(&ts, timestamp, sizeof(ts));
+    } else {
+        ts = (LONGLONG)tt_now_ft100();
+    }
+
+    std::shared_ptr<PdhLogObj> lo;
+    DWORD log_type = PDH_LOG_TYPE_CSV_;
+    std::vector<std::string> hdr_fields;
+    std::vector<std::string> row_fields;
+    hdr_fields.push_back("(PDH-CSV 4.0) (UTC)(0)");
+    row_fields.push_back(pdh_format_ts(ts));
+    {
+        tt::ScopedLock l(pdh_lock);
+        lo = as_log_sp_locked(h_log);
+        query *q = as_query_locked(h_query);
+        if (!lo || !q) return PDH_INVALID_HANDLE_;
+        log_type = lo->log_type;
+        for (counter *c : q->counters) {
+            if (!c) continue;
+            hdr_fields.push_back(c->full_path);
+            std::string val_s = " ";
+            if (!c->instances.empty() && c->instances[0].samples > 0) {
+                PDH_FMT_COUNTERVALUE_ fv{};
+                const PDH_RAW_COUNTER_ *r2 = c->instances[0].samples >= 2 ? &c->instances[0].prev : nullptr;
+                char nbuf[64];
+                if (compute_formatted_from_raw(c->desc, c->scale_factor, PDH_FMT_DOUBLE_, &c->instances[0].cur, r2, &fv) == PDH_CSTATUS_VALID_DATA_) {
+                    snprintf(nbuf, sizeof(nbuf), "%.17g", fv.doubleValue);
+                    val_s = nbuf;
+                } else {
+                    snprintf(nbuf, sizeof(nbuf), "%lld", (long long)c->instances[0].cur.FirstValue);
+                    val_s = nbuf;
+                }
+            }
+            row_fields.push_back(std::move(val_s));
+        }
+    }
+    tt::ScopedLock wl(lo->write_mu);
+    if (lo->fd >= 0) {
+        bool need_hdr = !lo->header_written;
+        LONGLONG added = 0;
+        bool ok = true;
+        if (log_type == PDH_LOG_TYPE_BINARY_) {
+            if (need_hdr) ok = pdh_write_blg_row(lo->fd, true, hdr_fields, added);
+            if (ok) ok = pdh_write_blg_row(lo->fd, false, row_fields, added);
+        } else {
+            char delim = (log_type == PDH_LOG_TYPE_TSV_) ? '\t' : ',';
+            if (need_hdr) ok = pdh_write_text_row(lo->fd, delim, hdr_fields, added);
+            if (ok) ok = pdh_write_text_row(lo->fd, delim, row_fields, added);
+        }
+        if (!ok) return PDH_INVALID_DATA_;
+        lo->header_written = true;
+        tt::ScopedLock l(pdh_lock);
+        lo->file_size += added;
+    } else {
+        lo->header_written = true;
+        tt::ScopedLock l(pdh_lock);
+        lo->file_size += 64;
+    }
+    return PDH_CSTATUS_VALID_DATA_;
 }
 
 /* ---- UI / Browse Dialogs ---- */

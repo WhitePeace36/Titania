@@ -37,8 +37,10 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <algorithm>
 #include <cmath>
 #include <locale.h>
+#include <memory>
 #include <stdarg.h>
 #include <string_view>
+#include <tuple>
 #include <fcntl.h>
 #include <unistd.h>
 #include <libxml/parser.h>
@@ -695,6 +697,10 @@ struct IPersistStreamInit_ : IUnknown {
 };
 #undef M
 
+static HRESULT msx_dispex_props(const tt::DispTable *tbl, DISPID id, DWORD fetch, DWORD *out);
+static HRESULT msx_dispex_name(const tt::DispTable *tbl, DISPID id, BSTR *out);
+static HRESULT msx_dispex_next(const tt::DispTable *tbl, DWORD grfdex, DISPID id, DISPID *pid, LONG coll_len, DISPID coll_base);
+
 template <class Owner, bool ZeroResOnErr = true> struct MsxDispExTearOff final : IDispatchEx_ {
     Owner *owner;
     explicit MsxDispExTearOff(Owner *o) : owner(o) {}
@@ -725,9 +731,18 @@ template <class Owner, bool ZeroResOnErr = true> struct MsxDispExTearOff final :
     }
     HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return E_NOTIMPL; }
     HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetMemberName(DISPID, BSTR *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetMemberProperties(DISPID id, DWORD fetch, DWORD *out) override
+    {
+        return msx_dispex_props(owner->msx_disp_table(), id, fetch, out);
+    }
+    HRESULT WINAPI GetMemberName(DISPID id, BSTR *out) override
+    {
+        return msx_dispex_name(owner->msx_disp_table(), id, out);
+    }
+    HRESULT WINAPI GetNextDispID(DWORD grfdex, DISPID id, DISPID *pid) override
+    {
+        return msx_dispex_next(owner->msx_disp_table(), grfdex, id, pid, 0, 0);
+    }
     HRESULT WINAPI GetNameSpaceParent(IUnknown **) override { return E_NOTIMPL; }
 };
 
@@ -829,9 +844,46 @@ template <class Owner> struct MsxCollDispExTearOff final : IDispatchEx_ {
     }
     HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return E_NOTIMPL; }
     HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetMemberName(DISPID, BSTR *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetMemberProperties(DISPID id, DWORD fetch, DWORD *out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(DWORD))) return E_POINTER;
+        if (id >= COLL_BASE) {
+            LONG len = 0;
+            if (owner->get_length(&len) >= 0 && id - COLL_BASE < len) {
+                /* fdexPropCanGet | CannotPut | CannotPutRef | CannotCall | CannotConstruct | CannotSourceEvents */
+                *out = (0x0001u | 0x0008u | 0x0020u | 0x0200u | 0x0800u | 0x2000u) & fetch;
+                return S_OK;
+            }
+            *out = 0;
+            return DISP_E_MEMBERNOTFOUND;
+        }
+        return msx_dispex_props(owner->msx_disp_table(), id, fetch, out);
+    }
+    HRESULT WINAPI GetMemberName(DISPID id, BSTR *out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
+        if (id >= COLL_BASE) {
+            *out = NULL;
+            LONG len = 0;
+            if (owner->get_length(&len) >= 0 && id - COLL_BASE < len) {
+                char buf[32];
+                snprintf(buf, sizeof buf, "%ld", (long)(id - COLL_BASE));
+                WCHAR *w = tt_u2w(buf, -1);
+                BSTR b = w ? tt_SysAllocString(w) : NULL;
+                free(w);
+                *out = b;
+                return b ? S_OK : E_OUTOFMEMORY;
+            }
+            return DISP_E_MEMBERNOTFOUND;
+        }
+        return msx_dispex_name(owner->msx_disp_table(), id, out);
+    }
+    HRESULT WINAPI GetNextDispID(DWORD grfdex, DISPID id, DISPID *pid) override
+    {
+        LONG len = 0;
+        if (owner->get_length(&len) < 0 || len < 0) len = 0;
+        return msx_dispex_next(owner->msx_disp_table(), grfdex, id, pid, len, COLL_BASE);
+    }
     HRESULT WINAPI GetNameSpaceParent(IUnknown **) override { return E_NOTIMPL; }
 };
 
@@ -859,6 +911,96 @@ static Document *unwrap_pin_entry(const void *p, NodeUnk **out_unk);
 bool same(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
 BSTR bstr8(const xmlChar *s) { if (!s) return tt_SysAllocStringLen(NULL, 0); WCHAR *w = tt_u2w((const char *)s, -1); BSTR b = tt_SysAllocString(w); free(w); return b; }
 BSTR bstr8n(const std::string &s) { WCHAR *w = tt_u2w(s.c_str(), (int)s.size()); BSTR b = tt_SysAllocStringLen(w, (UINT)tt_wcslen(w)); free(w); return b; }
+
+static void msx_collect_disp_members(const tt::DispTable *tbl, std::vector<std::tuple<DISPID, std::string, DWORD>> &out)
+{
+    for (const tt::DispTable *t = tbl; t; t = t->base) {
+        for (size_t i = 0; i < t->n; i++) {
+            const tt::DispMember &m = t->m[i];
+            const char *sp = m.sig ? strchr(m.sig, ' ') : nullptr;
+            std::string nm = m.sig ? (sp ? std::string(m.sig, (size_t)(sp - m.sig)) : std::string(m.sig)) : std::string();
+            DWORD can = 0;
+            if (m.kind & tt::DISP_GET) can |= 0x0001u;
+            if (m.kind & tt::DISP_PUT) can |= 0x0004u;
+            if (m.kind & tt::DISP_PUTREF) can |= 0x0010u;
+            if (m.kind & tt::DISP_METHOD) can |= 0x0100u;
+            bool merged = false;
+            for (auto &e : out) {
+                if (std::get<0>(e) == m.id) {
+                    std::get<2>(e) |= can;
+                    if (std::get<1>(e).empty() && !nm.empty()) std::get<1>(e) = std::move(nm);
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged) out.emplace_back(m.id, std::move(nm), can);
+        }
+    }
+    for (auto &e : out) {
+        DWORD can = std::get<2>(e);
+        DWORD props = 0x0800u | 0x2000u; /* CannotConstruct | CannotSourceEvents */
+        props |= (can & 0x0001u) ? 0x0001u : 0x0002u;
+        props |= (can & 0x0004u) ? 0x0004u : 0x0008u;
+        props |= (can & 0x0010u) ? 0x0010u : 0x0020u;
+        props |= (can & 0x0100u) ? 0x0100u : 0x0200u;
+        std::get<2>(e) = props;
+    }
+}
+static HRESULT msx_dispex_props(const tt::DispTable *tbl, DISPID id, DWORD fetch, DWORD *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(DWORD))) return E_POINTER;
+    *out = 0;
+    std::vector<std::tuple<DISPID, std::string, DWORD>> members;
+    msx_collect_disp_members(tbl, members);
+    for (const auto &e : members) {
+        if (std::get<0>(e) == id) {
+            *out = std::get<2>(e) & fetch;
+            return S_OK;
+        }
+    }
+    return DISP_E_MEMBERNOTFOUND;
+}
+static HRESULT msx_dispex_name(const tt::DispTable *tbl, DISPID id, BSTR *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
+    *out = NULL;
+    std::vector<std::tuple<DISPID, std::string, DWORD>> members;
+    msx_collect_disp_members(tbl, members);
+    for (const auto &e : members) {
+        if (std::get<0>(e) == id) {
+            BSTR b = bstr8n(std::get<1>(e));
+            *out = b;
+            return b ? S_OK : E_OUTOFMEMORY;
+        }
+    }
+    return DISP_E_MEMBERNOTFOUND;
+}
+static HRESULT msx_dispex_next(const tt::DispTable *tbl, DWORD grfdex, DISPID id, DISPID *pid, LONG coll_len, DISPID coll_base)
+{
+    (void)grfdex;
+    if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
+    *pid = -1;
+    std::vector<std::tuple<DISPID, std::string, DWORD>> members;
+    msx_collect_disp_members(tbl, members);
+    if (id == -1 /* DISPID_STARTENUM */) {
+        if (!members.empty()) { *pid = std::get<0>(members[0]); return S_OK; }
+        if (coll_len > 0) { *pid = coll_base; return S_OK; }
+        return S_FALSE;
+    }
+    if (coll_len > 0 && id >= coll_base) {
+        LONG idx = id - coll_base;
+        if (idx >= 0 && idx + 1 < coll_len) { *pid = coll_base + idx + 1; return S_OK; }
+        return S_FALSE;
+    }
+    for (size_t i = 0; i < members.size(); i++) {
+        if (std::get<0>(members[i]) == id) {
+            if (i + 1 < members.size()) { *pid = std::get<0>(members[i + 1]); return S_OK; }
+            if (coll_len > 0) { *pid = coll_base; return S_OK; }
+            return S_FALSE;
+        }
+    }
+    return S_FALSE;
+}
 std::string utf8(const WCHAR *w) { if (!w) return ""; char *u = tt_w2u(w, -1); std::string s(u); free(u); return s; }
 const xmlChar *X(const std::string &s) { return (const xmlChar *)s.c_str(); }
 HRESULT str_out(BSTR *out, BSTR v) { if (!out || !tt_mem_writable(out, sizeof(BSTR))) { tt_SysFreeString(v); return E_INVALIDARG; } *out = v; return S_OK; }
@@ -1557,6 +1699,7 @@ template <class I> struct NodeImpl : I {
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { return make_msx_typeinfo(i, IID_Node, "IXMLDOMNode", ti); }
     TT_DISPATCH_BY_NAME(I, kDom<I>)
+    const tt::DispTable *msx_disp_table() const { return &kDom<I>; }
 
     HRESULT WINAPI get_nodeName(BSTR *out) override
     {
@@ -3957,11 +4100,36 @@ struct NodeDispExObj final : IDispatchEx_ {
     {
         return Invoke(id, GUID_NULL_, l, f, p, res, e, nullptr);
     }
+    const tt::DispTable *node_disp_table() const
+    {
+        if (!unk || !unk->node) return &kDom<IXMLDOMNode>;
+        switch (unk->node->type) {
+        case XML_ELEMENT_NODE: return &kDom<IXMLDOMElement>;
+        case XML_ATTRIBUTE_NODE: return &kDom<IXMLDOMAttribute>;
+        case XML_TEXT_NODE: return &kDom<IXMLDOMText>;
+        case XML_CDATA_SECTION_NODE: return &kDom<IXMLDOMCDATASection>;
+        case XML_COMMENT_NODE: return &kDom<IXMLDOMComment>;
+        case XML_PI_NODE: return &kDom<IXMLDOMProcessingInstruction>;
+        case XML_DOCUMENT_FRAG_NODE: return &kDom<IXMLDOMDocumentFragment>;
+        case XML_ENTITY_REF_NODE: return &kDom<IXMLDOMEntityReference>;
+        case XML_DTD_NODE: return &kDom<IXMLDOMDocumentType>;
+        default: return &kDom<IXMLDOMNode>;
+        }
+    }
     HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return E_NOTIMPL; }
     HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetMemberName(DISPID, BSTR *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetMemberProperties(DISPID id, DWORD fetch, DWORD *out) override
+    {
+        return msx_dispex_props(node_disp_table(), id, fetch, out);
+    }
+    HRESULT WINAPI GetMemberName(DISPID id, BSTR *out) override
+    {
+        return msx_dispex_name(node_disp_table(), id, out);
+    }
+    HRESULT WINAPI GetNextDispID(DWORD grfdex, DISPID id, DISPID *pid) override
+    {
+        return msx_dispex_next(node_disp_table(), grfdex, id, pid, 0, 0);
+    }
     HRESULT WINAPI GetNameSpaceParent(IUnknown **) override { return E_NOTIMPL; }
 };
 static IDispatchEx_ *create_node_dispex(NodeUnk *u) { return new (std::nothrow) NodeDispExObj(u); }
@@ -4422,6 +4590,7 @@ struct NodeList final : IXMLDOMSelection {
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, is_selection ? IID_Selection : IID_NodeList, is_selection ? "IXMLDOMSelection" : "IXMLDOMNodeList", t); }
     TT_DISPATCH_BY_NAME(IXMLDOMSelection, is_selection ? kDom<IXMLDOMSelection> : kDom<IXMLDOMNodeList>)
+    const tt::DispTable *msx_disp_table() const { return &(is_selection ? kDom<IXMLDOMSelection> : kDom<IXMLDOMNodeList>); }
     LONG count()
     {
         if (!live) return !raw_items.empty() ? (LONG)raw_items.size() : (LONG)item_unks.size();
@@ -5064,6 +5233,7 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, IID_NamedNodeMap, "IXMLDOMNamedNodeMap", t); }
     TT_DISPATCH_BY_NAME(IXMLDOMNamedNodeMap, kDom<IXMLDOMNamedNodeMap>)
+    const tt::DispTable *msx_disp_table() const { return &kDom<IXMLDOMNamedNodeMap>; }
     HRESULT WINAPI getNamedItem(BSTR name, IXMLDOMNode **out) override
     {
         LOCK; if (!out) return E_INVALIDARG;
@@ -5355,6 +5525,7 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, IID_NamedNodeMap, "IXMLDOMNamedNodeMap", t); }
     TT_DISPATCH_BY_NAME(IXMLDOMNamedNodeMap, kDom<IXMLDOMNamedNodeMap>)
+    const tt::DispTable *msx_disp_table() const { return &kDom<IXMLDOMNamedNodeMap>; }
     HRESULT WINAPI getNamedItem(BSTR name, IXMLDOMNode **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
@@ -5639,6 +5810,7 @@ struct ParseError final : IXMLDOMParseError2 {
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, IID_ParseError, "IXMLDOMParseError", t); }
     TT_DISPATCH_BY_NAME(IXMLDOMParseError2, kDom<IXMLDOMParseError2>)
+    const tt::DispTable *msx_disp_table() const { return &kDom<IXMLDOMParseError2>; }
     HRESULT WINAPI get_errorCode(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof(LONG))) return E_INVALIDARG; *v = code; return code ? S_OK : S_FALSE; }
     HRESULT WINAPI get_url(BSTR *v) override { return str_out(v, bstr8n(url)); }
     HRESULT WINAPI get_reason(BSTR *v) override { if (!v || !tt_mem_writable(v, sizeof(BSTR))) return E_INVALIDARG; if (!code) { *v = NULL; return S_FALSE; } return str_out(v, bstr8n(reason)); }
@@ -5738,6 +5910,7 @@ struct StaticNamedNodeMap final : IXMLDOMNamedNodeMap {
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, IID_NamedNodeMap, "IXMLDOMNamedNodeMap", t); }
     TT_DISPATCH_BY_NAME(IXMLDOMNamedNodeMap, kDom<IXMLDOMNamedNodeMap>)
+    const tt::DispTable *msx_disp_table() const { return &kDom<IXMLDOMNamedNodeMap>; }
     HRESULT WINAPI getNamedItem(BSTR name, IXMLDOMNode **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
@@ -6342,6 +6515,7 @@ struct Implementation final : IXMLDOMImplementation {
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, IID_Implementation, "IXMLDOMImplementation", t); }
     TT_DISPATCH_BY_NAME(IXMLDOMImplementation, kDom<IXMLDOMImplementation>)
+    const tt::DispTable *msx_disp_table() const { return &kDom<IXMLDOMImplementation>; }
     HRESULT WINAPI hasFeature(BSTR f, BSTR v, VARIANT_BOOL *out) override
     {
         if (!f || !out || !tt_mem_writable(out, sizeof(VARIANT_BOOL))) return E_INVALIDARG;
@@ -7926,8 +8100,216 @@ static HRESULT write_stream_all(ISequentialStream_ *st, const std::string &data)
     }
     return S_OK;
 }
-/* parameters as XPath expressions: strings quoted, numbers and booleans as such */
-struct XslParam { std::string name, expr; };
+/* parameters as XPath expressions, optional namespace URI, or cloned node/node-set documents */
+struct XslNodeDoc {
+    std::shared_ptr<xmlDoc> doc;
+    bool is_doc = false;
+};
+struct XslParam {
+    std::string name;
+    std::string uri;
+    std::string expr;
+    bool is_nodeset = false;
+    std::vector<XslNodeDoc> node_docs;
+};
+struct XslExtObj {
+    std::string uri;
+    IDispatch *disp = NULL;
+};
+struct CompiledSheet {
+    xsltStylesheetPtr st = NULL;
+    explicit CompiledSheet(xsltStylesheetPtr s) : st(s) {}
+    ~CompiledSheet() { if (st) xslt.free_style(st); }
+    CompiledSheet(const CompiledSheet &) = delete;
+    CompiledSheet &operator=(const CompiledSheet &) = delete;
+};
+struct XsltExtState {
+    const std::vector<XslExtObj> *objs = nullptr;
+    xmlXPathFuncLookupFunc prev_func = nullptr;
+    void *prev_data = nullptr;
+};
+static __thread XsltExtState *g_xslt_ext_state = nullptr;
+
+struct XsltExtArgsBox {
+    int n = 0;
+    VARIANT *v = nullptr;
+};
+static void xslt_ext_args_free(void *p)
+{
+    auto *b = static_cast<XsltExtArgsBox *>(p);
+    if (!b) return;
+    if (b->v) {
+        for (int i = 0; i < b->n; i++) tt_VariantClear(&b->v[i]);
+        tt_heap_free(b->v);
+    }
+    delete b;
+}
+static void msx_com_ext_func(xmlXPathParserContextPtr pctxt, int nargs)
+{
+    if (!pctxt || nargs < 0) return;
+    XsltExtState *st = g_xslt_ext_state;
+    IDispatch *disp = nullptr;
+    std::string mname;
+    const xmlChar *fn_name = pctxt->context ? pctxt->context->function : NULL;
+    const xmlChar *fn_uri  = pctxt->context ? pctxt->context->functionURI : NULL;
+    if (st && st->objs && fn_name && *fn_name && fn_uri && *fn_uri) {
+        for (const auto &eo : *st->objs) {
+            if (eo.disp && eo.uri == (const char *)fn_uri) {
+                disp = eo.disp;
+                mname = (const char *)fn_name;
+                break;
+            }
+        }
+    }
+    std::vector<xmlXPathObjectPtr> raw_args;
+    if (nargs > 0 && !tt::try_vec_grow(raw_args, (size_t)nargs)) {
+        for (int i = 0; i < nargs; i++) { xmlXPathObjectPtr o = valuePop(pctxt); if (o) xmlXPathFreeObject(o); }
+        xmlXPathErr(pctxt, XPATH_MEMORY_ERROR);
+        return;
+    }
+    for (int i = 0; i < nargs; i++) raw_args.push_back(valuePop(pctxt));
+    if (!disp || mname.empty() || !tt_probe_com_iface(disp, 7, true)) {
+        for (xmlXPathObjectPtr o : raw_args) if (o) xmlXPathFreeObject(o);
+        xmlXPathErr(pctxt, XPATH_UNKNOWN_FUNC_ERROR);
+        return;
+    }
+    tt::CallRefs refs;
+    auto *abox = new (std::nothrow) XsltExtArgsBox();
+    auto *vres = new (std::nothrow) VARIANT;
+    if (!abox || !vres) {
+        delete abox;
+        delete vres;
+        for (xmlXPathObjectPtr o : raw_args) if (o) xmlXPathFreeObject(o);
+        xmlXPathErr(pctxt, XPATH_MEMORY_ERROR);
+        return;
+    }
+    tt_VariantInit(vres);
+    refs.hold(vres, free_var_box_safe);
+    refs.hold(abox, xslt_ext_args_free);
+    if (nargs > 0) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)nargs, sizeof(VARIANT), &bytes) ||
+            !(abox->v = (VARIANT *)tt_heap_alloc(bytes, true))) {
+            for (xmlXPathObjectPtr o : raw_args) if (o) xmlXPathFreeObject(o);
+            xmlXPathErr(pctxt, XPATH_MEMORY_ERROR);
+            return;
+        }
+        abox->n = nargs;
+        for (int i = 0; i < nargs; i++) {
+            tt_VariantInit(&abox->v[i]);
+            xmlXPathObjectPtr xo = raw_args[(size_t)i];
+            if (!xo) continue;
+            switch (xo->type) {
+            case XPATH_BOOLEAN:
+                abox->v[i].vt = VT_BOOL;
+                abox->v[i].boolVal = xo->boolval ? VARIANT_TRUE : VARIANT_FALSE;
+                break;
+            case XPATH_NUMBER:
+                abox->v[i].vt = VT_R8;
+                abox->v[i].dblVal = xo->floatval;
+                break;
+            default: {
+                xmlChar *xs = xmlXPathCastToString(xo);
+                abox->v[i].vt = VT_BSTR;
+                abox->v[i].bstrVal = xs ? bstr8(xs) : tt_SysAllocStringLen(NULL, 0);
+                if (xs) xmlFree(xs);
+                break;
+            }
+            }
+        }
+    }
+    for (xmlXPathObjectPtr o : raw_args) if (o) xmlXPathFreeObject(o);
+    raw_args.clear();
+    BSTR bm = bstr8n(mname);
+    if (!bm) { xmlXPathErr(pctxt, XPATH_MEMORY_ERROR); return; }
+    refs.hold(bm, free_bstr_safe);
+    WCHAR *nm = bm;
+    DISPID dispid = -1;
+    HRESULT hr;
+    { tt::AppCall app; hr = disp->GetIDsOfNames(GUID_NULL_, &nm, 1, 0x0409u, &dispid); }
+    if (hr < 0) {
+        xmlXPathErr(pctxt, XPATH_UNKNOWN_FUNC_ERROR);
+        return;
+    }
+    DISPPARAMS dp = { abox->v, NULL, (UINT)nargs, 0 };
+    { tt::AppCall app; hr = disp->Invoke(dispid, GUID_NULL_, 0x0409u, 3 /* DISPATCH_METHOD | DISPATCH_PROPERTYGET */, &dp, vres, NULL, NULL); }
+    if (hr < 0) {
+        xmlXPathErr(pctxt, XPATH_UNKNOWN_FUNC_ERROR);
+        return;
+    }
+    xmlXPathObjectPtr xres = NULL;
+    switch (vres->vt) {
+    case VT_EMPTY:
+    case VT_NULL:
+        xres = xmlXPathNewString((const xmlChar *)"");
+        break;
+    case VT_BOOL:
+        xres = xmlXPathNewBoolean(vres->boolVal ? 1 : 0);
+        break;
+    case VT_I1: case VT_I2: case VT_I4: case VT_INT:
+    case VT_UI1: case VT_UI2: case VT_UI4: case VT_UINT:
+    case VT_I8: case VT_UI8: case VT_R4: case VT_R8:
+    case VT_DECIMAL: case VT_CY: {
+        VARIANT num; tt_VariantInit(&num);
+        if (tt_VariantChangeType(&num, vres, 0, VT_R8) >= 0) xres = xmlXPathNewFloat(num.dblVal);
+        else xres = xmlXPathNewFloat(0.0);
+        break;
+    }
+    case VT_BSTR: {
+        std::string s = utf8(vres->bstrVal);
+        xres = xmlXPathNewString((const xmlChar *)s.c_str());
+        break;
+    }
+    default: {
+        VARIANT sv; tt_VariantInit(&sv);
+        if (tt_VariantChangeType(&sv, vres, 0, VT_BSTR) >= 0) {
+            std::string s = utf8(sv.bstrVal);
+            tt_VariantClear(&sv);
+            xres = xmlXPathNewString((const xmlChar *)s.c_str());
+        } else {
+            xres = xmlXPathNewString((const xmlChar *)"");
+        }
+        break;
+    }
+    }
+    valuePush(pctxt, xres ? xres : xmlXPathNewString((const xmlChar *)""));
+}
+static xmlXPathFunction msx_ext_func_lookup(void *data, const xmlChar *name, const xmlChar *ns_uri)
+{
+    auto *st = static_cast<XsltExtState *>(data);
+    if (st && st->objs && name && ns_uri && *ns_uri) {
+        for (const auto &eo : *st->objs) {
+            if (eo.disp && eo.uri == (const char *)ns_uri)
+                return msx_com_ext_func;
+        }
+    }
+    if (st && st->prev_func) return st->prev_func(st->prev_data, name, ns_uri);
+    return NULL;
+}
+static std::shared_ptr<xmlDoc> xsl_clone_node_doc(xmlNodePtr n)
+{
+    if (!n) return nullptr;
+    xmlDocPtr d = NULL;
+    if (n->type == XML_DOCUMENT_NODE) {
+        d = xmlCopyDoc((xmlDocPtr)n, 1);
+    } else {
+        d = xmlNewDoc((const xmlChar *)"1.0");
+        if (!d) return nullptr;
+        if (n->doc && n->doc->URL) d->URL = xmlStrdup(n->doc->URL);
+        xmlNodePtr c = NULL;
+        if (n->type == XML_ATTRIBUTE_NODE) {
+            xmlChar *val = xmlNodeGetContent(n);
+            c = xmlNewDocText(d, val);
+            xmlFree(val);
+        } else {
+            c = xmlDocCopyNode(n, d, 1);
+        }
+        if (!c) { xmlFreeDoc(d); return nullptr; }
+        if (c->type == XML_ELEMENT_NODE) xmlDocSetRootElement(d, c);
+        else xmlAddChild((xmlNodePtr)d, c);
+    }
+    return d ? std::shared_ptr<xmlDoc>(d, xmlFreeDoc) : nullptr;
+}
 static bool xpath_literal(const VARIANT &v, std::string &expr)
 {
     char buf[64];
@@ -7955,7 +8337,8 @@ static bool xpath_literal(const VARIANT &v, std::string &expr)
     }
 }
 /* transform `input`'s document with a compiled stylesheet into a BSTR or encoded byte buffer (caller writes to stream unlocked) */
-static HRESULT xslt_transform(xsltStylesheetPtr st, xmlNodePtr input, const XsltRun &cfg, const std::vector<XslParam> &params, BSTR *str, std::string *stream_bytes)
+static HRESULT xslt_transform(xsltStylesheetPtr st, xmlNodePtr input, const XsltRun &cfg, const std::vector<XslParam> &params, BSTR *str, std::string *stream_bytes,
+                              const std::string *start_mode = nullptr, const std::string *start_mode_uri = nullptr, const std::vector<XslExtObj> *ext_objs = nullptr)
 {
     if (str) *str = NULL;
     xmlDocPtr in_doc = input->doc;
@@ -7989,14 +8372,102 @@ static HRESULT xslt_transform(xsltStylesheetPtr st, xmlNodePtr input, const Xslt
      * (no crash at 24000 levels on an 8 MiB thread), so 1000 levels stay inside a 1 MB Windows stack; deeper
      * recursion fails the transform (E_FAIL) */
     ctxt->maxTemplateDepth = 1000;
+    if (start_mode && !start_mode->empty()) {
+        ctxt->mode = xmlDictLookup(ctxt->dict, (const xmlChar *)start_mode->c_str(), (int)start_mode->size());
+        if (start_mode_uri && !start_mode_uri->empty())
+            ctxt->modeURI = xmlDictLookup(ctxt->dict, (const xmlChar *)start_mode_uri->c_str(), (int)start_mode_uri->size());
+    }
+    XsltExtState ext_state;
+    XsltExtState *prev_ext = g_xslt_ext_state;
+    struct XsltCtxtGuard {
+        xsltTransformContextPtr ctxt;
+        XsltRun *prev_run;
+        XsltExtState *prev_ext;
+    };
+    auto *cguard = new (std::nothrow) XsltCtxtGuard{ ctxt, prev, prev_ext };
+    if (!cguard) {
+        xslt.free_ctxt(ctxt);
+        xslt_run = prev;
+        return E_OUTOFMEMORY;
+    }
+    tt::UnwindUndo xslt_undo(cguard, [](void *p) {
+        auto *g = static_cast<XsltCtxtGuard *>(p);
+        g_xslt_ext_state = g->prev_ext;
+        if (g->ctxt) xslt.free_ctxt(g->ctxt);
+        xslt_run = g->prev_run;
+        delete g;
+    });
+    if (ext_objs && !ext_objs->empty() && ctxt->xpathCtxt) {
+        ext_state.objs = ext_objs;
+        ext_state.prev_func = ctxt->xpathCtxt->funcLookupFunc;
+        ext_state.prev_data = ctxt->xpathCtxt->funcLookupData;
+        g_xslt_ext_state = &ext_state;
+        xmlXPathRegisterFuncLookup(ctxt->xpathCtxt, msx_ext_func_lookup, &ext_state);
+    }
     std::vector<const char *> pv;
-    for (const XslParam &p : params) { pv.push_back(p.name.c_str()); pv.push_back(p.expr.c_str()); }
+    bool params_ok = true;
+    for (const XslParam &p : params) {
+        if (!p.is_nodeset && p.uri.empty()) {
+            pv.push_back(p.name.c_str());
+            pv.push_back(p.expr.c_str());
+        }
+    }
     pv.push_back(NULL);
+    if (pv.size() > 1 && xslt.eval_params(ctxt, pv.data()) != 0) params_ok = false;
+    for (const XslParam &p : params) {
+        if (!params_ok) break;
+        if (!p.is_nodeset && p.uri.empty()) continue;
+        if (!ctxt->globalVars) ctxt->globalVars = xmlHashCreate(20);
+        if (!ctxt->globalVars) { params_ok = false; break; }
+        const xmlChar *name_d = xmlDictLookup(ctxt->dict, (const xmlChar *)p.name.c_str(), (int)p.name.size());
+        const xmlChar *uri_d = p.uri.empty() ? NULL : xmlDictLookup(ctxt->dict, (const xmlChar *)p.uri.c_str(), (int)p.uri.size());
+        xmlXPathObjectPtr val = NULL;
+        if (p.is_nodeset) {
+            val = xmlXPathNewNodeSet(NULL);
+            if (val) {
+                for (const auto &nd : p.node_docs) {
+                    xmlDocPtr pd = nd.doc.get();
+                    if (!pd) continue;
+                    xmlNodePtr target = nd.is_doc ? (xmlNodePtr)pd : (xmlDocGetRootElement(pd) ? xmlDocGetRootElement(pd) : pd->children);
+                    if (target) xmlXPathNodeSetAdd(val->nodesetval, target);
+                }
+            }
+        } else {
+            val = xmlXPathEval((const xmlChar *)p.expr.c_str(), ctxt->xpathCtxt);
+        }
+        if (!val || !name_d) {
+            if (val) xmlXPathFreeObject(val);
+            params_ok = false;
+            break;
+        }
+        xsltStackElemPtr elem = (xsltStackElemPtr)xmlMalloc(sizeof(xsltStackElem));
+        if (!elem) {
+            xmlXPathFreeObject(val);
+            params_ok = false;
+            break;
+        }
+        memset(elem, 0, sizeof(xsltStackElem));
+        elem->computed = 1;
+        elem->name = name_d;
+        elem->nameURI = uri_d;
+        elem->value = val;
+        elem->level = 0;
+        elem->context = ctxt;
+        if (xmlHashUpdateEntry2(ctxt->globalVars, name_d, uri_d, elem, NULL) < 0) {
+            xmlXPathFreeObject(val);
+            xmlFree(elem);
+            params_ok = false;
+            break;
+        }
+    }
     xmlDocPtr result = NULL;
-    if (params.empty() || xslt.eval_params(ctxt, pv.data()) == 0) result = xslt.apply(st, in_doc, NULL, NULL, NULL, ctxt);
-    bool failed = !result || ctxt->state == XSLT_STATE_ERROR || ctxt->state == XSLT_STATE_STOPPED;
+    if (params_ok) result = xslt.apply(st, in_doc, NULL, NULL, NULL, ctxt);
+    bool failed = !params_ok || !result || ctxt->state == XSLT_STATE_ERROR || ctxt->state == XSLT_STATE_STOPPED;
+    xslt_undo.end();
+    g_xslt_ext_state = prev_ext;
     xslt.free_ctxt(ctxt);
     xslt_run = prev;
+    delete cguard;
     if (failed) { if (result) xmlFreeDoc(result); return E_FAIL; }
     HRESULT hr = S_OK;
     bool empty = !result->children || (result->children->type == XML_DTD_NODE && !result->children->next);
@@ -8977,16 +9448,17 @@ DOM_TABLE(IXSLProcessor, nullptr);
 #define XSL_DISPATCH(I) \
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; } \
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, IID_IDispatch_, "IDispatch", t); } \
-    TT_DISPATCH_BY_NAME(I, kDom<I>)
+    TT_DISPATCH_BY_NAME(I, kDom<I>) \
+    const tt::DispTable *msx_disp_table() const { return &kDom<I>; }
 
 struct XslTemplate final : IXSLTemplate {
     LONG refs = 1;
     MsxDispExTearOff<XslTemplate> dispex_to{ this };
     __attribute__((always_inline)) MiscLock msx_acquire_lock() { return MiscLock(); }
     IXMLDOMNode *sheet = NULL;            /* the stylesheet node as given (one of our wrappers, kept alive) */
-    xsltStylesheetPtr compiled = NULL;    /* compiled once, shared by every processor of this template */
+    std::shared_ptr<CompiledSheet> compiled; /* compiled once, shared by every processor of this template */
     XsltRun cfg = {};                     /* the stylesheet document's switches when it was set */
-    IXMLDOMNode *detach_locked() { if (compiled) xslt.free_style(compiled); compiled = NULL; IXMLDOMNode *old = sheet; sheet = NULL; return old; }
+    IXMLDOMNode *detach_locked() { compiled.reset(); IXMLDOMNode *old = sheet; sheet = NULL; return old; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
@@ -9037,10 +9509,12 @@ struct XslTemplate final : IXSLTemplate {
             if (!c) return hr;
             new_cfg = xslt_settings(x->doc);
         }
+        auto cs = std::shared_ptr<CompiledSheet>(new (std::nothrow) CompiledSheet(c));
+        if (!cs) { xslt.free_style(c); return E_OUTOFMEMORY; }
         {
             LOCK;
             old = detach_locked();
-            compiled = c;
+            compiled = std::move(cs);
             sheet = np.ptr;
             sheet->AddRef();   /* np.ptr is verified our own NodeImpl wrapper (atomic AddRef, no guest code) */
             cfg = new_cfg;
@@ -9090,6 +9564,7 @@ struct XslProcessor final : IXSLProcessor {
     bool output_is_response = false;
     BSTR outstr = NULL;               /* the result when no output object is set */
     std::vector<XslParam> params;
+    std::vector<XslExtObj> ext_objs;  /* guarded by io_lock + io_pinners (guest IDispatch*) */
     std::string mode, mode_uri;
     LONG state = 0;                   /* READYSTATE_UNINITIALIZED until a transform completes */
     XslProcessor(XslTemplate *t) : tpl(t) { t->AddRef(); }
@@ -9179,6 +9654,10 @@ struct XslProcessor final : IXSLProcessor {
             IUnknown *o = output;
             BSTR os = outstr;
             XslTemplate *t = tpl;
+            std::vector<IDispatch *> exts;
+            exts.reserve(ext_objs.size());
+            for (auto &eo : ext_objs) if (eo.disp) exts.push_back(eo.disp);
+            ext_objs.clear();
             input = NULL; output_extra = NULL; output = NULL; outstr = NULL; tpl = NULL;
             delete this;
             tt::CallRefs refs;
@@ -9187,6 +9666,7 @@ struct XslProcessor final : IXSLProcessor {
             if (o) refs.hold(o, release_com_safe);
             if (oe) refs.hold(oe, release_com_safe);
             if (in) refs.hold(in, release_com_safe);
+            for (IDispatch *d : exts) refs.hold(d, release_com_safe);
         }
         return (ULONG)r;
     }
@@ -9260,10 +9740,8 @@ struct XslProcessor final : IXSLProcessor {
     HRESULT WINAPI get_ownerTemplate(IXSLTemplate **out) override { if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG; *out = tpl; tpl->AddRef(); return S_OK; }
     HRESULT WINAPI setStartMode(BSTR m, BSTR uri) override
     {
-        /* libxslt has no API for an initial mode: only the default mode is supported */
         std::string mm, uu;
         if (!safe_utf8(m, &mm) || !safe_utf8(uri, &uu)) return E_INVALIDARG;
-        if (!mm.empty()) return E_NOTIMPL;
         LOCK;
         mode = std::move(mm); mode_uri = std::move(uu);
         return S_OK;
@@ -9416,22 +9894,104 @@ struct XslProcessor final : IXSLProcessor {
         BSTR doc_xml = NULL;
         HRESULT hr = S_OK;
         bool done_direct = false;
+        std::vector<XslExtObj> ext_snap;
+        {
+            struct ExtPinsGuard {
+                XslProcessor *proc;
+                std::vector<IoPinRec *> recs;
+            };
+            auto *epg = new (std::nothrow) ExtPinsGuard{ this, {} };
+            if (!epg) return E_OUTOFMEMORY;
+            tt::UnwindUndo ep_undo(epg, [](void *p) {
+                auto *g = static_cast<ExtPinsGuard *>(p);
+                if (!g->recs.empty()) {
+                    tt_mutex_lock_plain(&g->proc->io_lock);
+                    for (IoPinRec *rec : g->recs) { g->proc->unpin_io_rec_locked(rec); delete rec; }
+                    tt_mutex_unlock_plain(&g->proc->io_lock);
+                }
+                delete g;
+            }, true);
+            pthread_t self = pthread_self();
+            std::vector<std::pair<std::string, IDispatch *>> raw_exts;
+            bool oom = false;
+            {
+                tt::ScopedLock l(io_lock);
+                for (const auto &eo : ext_objs) {
+                    if (!eo.disp) continue;
+                    auto *rec = new (std::nothrow) IoPinRec{ this, eo.disp, self };
+                    if (!rec || !tt::try_vec_grow(io_pinners, io_pinners.size() + 1) ||
+                        !tt::try_vec_grow(epg->recs, epg->recs.size() + 1) ||
+                        !tt::try_vec_grow(raw_exts, raw_exts.size() + 1)) {
+                        delete rec;
+                        oom = true;
+                        break;
+                    }
+                    io_pinners.push_back(rec);
+                    epg->recs.push_back(rec);
+                    raw_exts.emplace_back(eo.uri, eo.disp);
+                }
+            }
+            if (oom) {
+                if (!epg->recs.empty()) {
+                    tt::ScopedLock l(io_lock);
+                    for (IoPinRec *rec : epg->recs) { unpin_io_rec_locked(rec); delete rec; }
+                    epg->recs.clear();
+                }
+                ep_undo.end();
+                delete epg;
+                return E_OUTOFMEMORY;
+            }
+            for (size_t i = 0; i < raw_exts.size(); i++) {
+                IDispatch *d = raw_exts[i].second;
+                { tt::AppCall app; d->AddRef(); }
+                refs.hold(d, release_com_safe);
+                ext_snap.push_back({ std::move(raw_exts[i].first), d });
+            }
+            if (!epg->recs.empty()) {
+                tt::ScopedLock l(io_lock);
+                for (IoPinRec *rec : epg->recs) { unpin_io_rec_locked(rec); delete rec; }
+                epg->recs.clear();
+            }
+            ep_undo.end();
+            delete epg;
+        }
+        std::shared_ptr<CompiledSheet> sheet_snap;
+        XsltRun cfg_snap = {};
+        std::vector<XslParam> params_snap;
+        std::string mode_snap, mode_uri_snap;
+        std::shared_ptr<xmlDoc> in_copy;
         {
             DocMultiLock in_lock(nullptr, nullptr, inp.ptr);
             LOCK;
-            if (!tpl->compiled) return E_FAIL;
+            if (!tpl->compiled || !tpl->compiled->st) return E_FAIL;
             xmlNodePtr in = unwrap_locked(inp.ptr);
             if (!in) return E_FAIL;
-            if (out_doc) {
-                hr = xslt_transform(tpl->compiled, in, tpl->cfg, params, &doc_xml, NULL);
-            } else if (st || out_is_resp) {
-                hr = xslt_transform(tpl->compiled, in, tpl->cfg, params, NULL, &out_bytes);
+            sheet_snap = tpl->compiled;
+            cfg_snap = tpl->cfg;
+            params_snap = params;
+            mode_snap = mode;
+            mode_uri_snap = mode_uri;
+            in_copy = xsl_clone_node_doc(in);
+            if (!in_copy) return E_OUTOFMEMORY;
+        }
+        /* Run XSLT completely unlocked on the cloned input document so guest IDispatch extension
+         * callbacks (addObject) never execute under Document::mu or msx_misc_lock. */
+        if (out_doc) {
+            hr = xslt_transform(sheet_snap->st, (xmlNodePtr)in_copy.get(), cfg_snap, params_snap, &doc_xml, NULL, &mode_snap, &mode_uri_snap, &ext_snap);
+        } else if (st || out_is_resp) {
+            hr = xslt_transform(sheet_snap->st, (xmlNodePtr)in_copy.get(), cfg_snap, params_snap, NULL, &out_bytes, &mode_snap, &mode_uri_snap, &ext_snap);
+        } else {
+            BSTR s = NULL;
+            hr = xslt_transform(sheet_snap->st, (xmlNodePtr)in_copy.get(), cfg_snap, params_snap, &s, NULL, &mode_snap, &mode_uri_snap, &ext_snap);
+            if (hr >= 0) {
+                LOCK;
+                tt_SysFreeString(outstr);
+                outstr = s;
+                state = 4;
+                done_direct = true;
             } else {
-                BSTR s = NULL;
-                hr = xslt_transform(tpl->compiled, in, tpl->cfg, params, &s, NULL);
-                if (hr >= 0) { tt_SysFreeString(outstr); outstr = s; } else tt_SysFreeString(s);
+                tt_SysFreeString(s);
             }
-            if (hr >= 0 && !out_doc && !st && !out_is_resp) { state = 4; done_direct = true; }
         }
         if (doc_xml) refs.hold(doc_xml, free_bstr_safe);
         VARIANT_BOOL vtrue = VARIANT_TRUE;
@@ -9472,9 +10032,9 @@ struct XslProcessor final : IXSLProcessor {
     }
     HRESULT WINAPI addParameter(BSTR name, VARIANT v, BSTR uri) override
     {
-        std::string n = utf8(name);
+        std::string n, u;
+        if (!safe_utf8(name, &n) || !safe_utf8(uri, &u)) return E_INVALIDARG;
         if (n.empty()) return E_INVALIDARG;
-        if (uri && *uri) return E_NOTIMPL;   /* namespaced parameters */
         SelfPin self_pin(this);
         tt::CallRefs refs;
         auto *sp = new (std::nothrow) VARIANT;
@@ -9483,21 +10043,134 @@ struct XslProcessor final : IXSLProcessor {
         refs.hold(sp, free_var_box_safe);
         if (tt_VariantCopyInd_(sp, &v) < 0) return E_INVALIDARG;
         bool remove_param = (sp->vt == VT_EMPTY || sp->vt == VT_NULL);
-        std::string e;
-        bool ok = remove_param || xpath_literal(*sp, e);
+        XslParam param;
+        param.name = n;
+        param.uri = u;
+        bool ok = remove_param;
+        if (!remove_param && (sp->vt == VT_UNKNOWN || sp->vt == VT_DISPATCH)) {
+            param.is_nodeset = true;
+            if (!sp->punkVal) {
+                ok = true;
+            } else if (probe_com_slots3(sp->punkVal)) {
+                auto clone_one_node = [&](IXMLDOMNode *nd) -> HRESULT {
+                    NodeProbe np(nd);
+                    if (np.ptr) {
+                        DocMultiLock dl(nullptr, nullptr, np.ptr);
+                        xmlNodePtr xn = unwrap_locked(np.ptr);
+                        if (!xn) return E_FAIL;
+                        auto d = xsl_clone_node_doc(xn);
+                        if (!d) return E_OUTOFMEMORY;
+                        if (!tt::try_vec_grow(param.node_docs, param.node_docs.size() + 1)) return E_OUTOFMEMORY;
+                        param.node_docs.push_back({ std::move(d), xn->type == XML_DOCUMENT_NODE });
+                        return S_OK;
+                    }
+                    if (!tt_probe_com_iface(nd, 35, true)) return E_INVALIDARG;
+                    BSTR x = NULL;
+                    HRESULT ghr;
+                    { tt::AppCall app; ghr = nd->get_xml(&x); }
+                    if (ghr < 0 || !x) return ghr < 0 ? ghr : E_FAIL;
+                    std::string xs;
+                    bool ok_xml = safe_utf8(x, &xs);
+                    tt_SysFreeString(x);
+                    if (!ok_xml) return E_INVALIDARG;
+                    xmlDocPtr pd = xs.size() <= (size_t)INT_MAX
+                        ? xmlReadMemory(xs.data(), (int)xs.size(), "", NULL, XML_PARSE_NONET | XML_PARSE_NOWARNING | XML_PARSE_NOERROR | XML_PARSE_HUGE)
+                        : NULL;
+                    if (!pd) return E_FAIL;
+                    if (!tt::try_vec_grow(param.node_docs, param.node_docs.size() + 1)) { xmlFreeDoc(pd); return E_OUTOFMEMORY; }
+                    param.node_docs.push_back({ std::shared_ptr<xmlDoc>(pd, xmlFreeDoc), false });
+                    return S_OK;
+                };
+                IXMLDOMNode *nd = NULL;
+                HRESULT qhr = qi_guest_local(sp->punkVal, IID_Node, (void **)&nd);
+                if (qhr >= 0 && nd) {
+                    refs.hold(nd, release_com_safe);
+                    HRESULT chr = clone_one_node(nd);
+                    refs.undo(nd);
+                    if (chr < 0) return chr;
+                    ok = true;
+                } else {
+                    IXMLDOMNodeList *nl = NULL;
+                    qhr = qi_guest_local(sp->punkVal, IID_NodeList, (void **)&nl);
+                    if (qhr >= 0 && nl) {
+                        refs.hold(nl, release_com_safe);
+                        if (!tt_probe_com_iface(nl, 9, true)) return E_INVALIDARG;
+                        LONG len = 0;
+                        HRESULT lhr;
+                        { tt::AppCall app; lhr = nl->get_length(&len); }
+                        if (lhr < 0) return lhr;
+                        for (LONG k = 0; k < len; k++) {
+                            IXMLDOMNode *item = NULL;
+                            HRESULT ihr;
+                            { tt::AppCall app; ihr = nl->get_item(k, &item); }
+                            if (ihr < 0) return ihr;
+                            if (!item) continue;
+                            refs.hold(item, release_com_safe);
+                            HRESULT chr = clone_one_node(item);
+                            refs.undo(item);
+                            if (chr < 0) return chr;
+                        }
+                        refs.undo(nl);
+                        ok = true;
+                    }
+                }
+            }
+        } else if (!remove_param) {
+            ok = xpath_literal(*sp, param.expr);
+        }
         refs.undo(sp);
-        if (!ok) return E_NOTIMPL;   /* node and node-list parameters */
+        if (!ok) return E_INVALIDARG;
         LOCK;
         size_t i = 0;
-        while (i < params.size() && params[i].name != n) i++;
+        while (i < params.size() && (params[i].name != n || params[i].uri != u)) i++;
         if (remove_param) {   /* removes the parameter */
             if (i < params.size()) params.erase(params.begin() + (long)i);
             return S_OK;
         }
-        if (i < params.size()) params[i].expr = e; else params.push_back({ n, e });
+        if (i < params.size()) params[i] = std::move(param);
+        else {
+            if (!tt::try_vec_grow(params, params.size() + 1)) return E_OUTOFMEMORY;
+            params.push_back(std::move(param));
+        }
         return S_OK;
     }
-    HRESULT WINAPI addObject(IDispatch *, BSTR) override { return E_NOTIMPL; }   /* needs script extension objects */
+    HRESULT WINAPI addObject(IDispatch *obj, BSTR uri) override
+    {
+        std::string u;
+        if (!safe_utf8(uri, &u) || u.empty()) return E_INVALIDARG;
+        SelfPin self_pin(this);
+        tt::CallRefs refs;
+        if (obj) {
+            if (!tt_probe_com_iface(obj, 7, true)) return E_INVALIDARG;
+            { tt::AppCall app; obj->AddRef(); }
+            refs.hold(obj, release_com_safe);
+        }
+        IDispatch *old = NULL;
+        pthread_t self = pthread_self();
+        tt_undo_left_below();
+        {
+            tt::ScopedLock l(io_lock);
+            size_t i = 0;
+            while (i < ext_objs.size() && ext_objs[i].uri != u) i++;
+            if (!obj) {
+                if (i < ext_objs.size()) {
+                    old = ext_objs[i].disp;
+                    ext_objs.erase(ext_objs.begin() + (long)i);
+                }
+            } else if (i < ext_objs.size()) {
+                old = ext_objs[i].disp;
+                ext_objs[i].disp = obj;
+                refs.give(obj);
+            } else {
+                if (!tt::try_vec_grow(ext_objs, ext_objs.size() + 1)) return E_OUTOFMEMORY;
+                ext_objs.push_back({ std::move(u), obj });
+                refs.give(obj);
+            }
+            if (old) wait_io_unpinned_locked(old, self);
+        }
+        if (old) refs.hold(old, release_com_safe);
+        return S_OK;
+    }
     HRESULT WINAPI get_stylesheet(IXMLDOMNode **out) override { return tpl->get_stylesheet(out); }
 };
 HRESULT WINAPI XslTemplate::createProcessor(IXSLProcessor **out)

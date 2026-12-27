@@ -12,9 +12,11 @@
 #include "titania.h"
 #include "cfb.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
+#include <openssl/evp.h>
 #include <algorithm>
 #include <climits>
 #include <cstring>
@@ -27,6 +29,8 @@ namespace {
 
 constexpr DWORD ERROR_INSUFFICIENT_BUFFER_ = 122;
 constexpr DWORD TRUST_E_NOSIGNATURE_ = 0x800B0100;
+constexpr DWORD TRUST_E_BAD_DIGEST_ = 0x80096010;
+constexpr DWORD NTE_BAD_ALGID_ = 0x80090008;
 constexpr DWORD CRYPT_E_NO_MATCH_ = 0x80092009;
 constexpr DWORD X509_PKCS7_ENCODING_ = 0x00010001; /* X509_ASN_ENCODING | PKCS_7_ASN_ENCODING */
 
@@ -47,6 +51,12 @@ constexpr BYTE CLSID_MSI_PATCH[16]     = { 0x86, 0x10, 0x0C, 0x00, 0x00, 0x00, 0
 
 struct MSISIP_BLOB { DWORD cbData; BYTE *pbData; };
 struct MSISIP_ALGID { char *pszObjId; MSISIP_BLOB Parameters; };
+struct MSISIP_ATTR_TV { char *pszObjId; MSISIP_BLOB Value; };
+struct MSISIP_INDIRECT_DATA {
+    MSISIP_ATTR_TV Data;
+    MSISIP_ALGID DigestAlgorithm;
+    MSISIP_BLOB Digest;
+};
 
 #pragma pack(push, 8)
 struct MSISIP_SUBJECTINFO {
@@ -89,7 +99,8 @@ struct MSISIP_ADD_NEWPROVIDER {
 struct FdBacking final : cfb::Backing {
     int fd;
     uint64_t sz;
-    FdBacking(int f, uint64_t s) : fd(f), sz(s) {}
+    bool writable;
+    FdBacking(int f, uint64_t s, bool rw = false) : fd(f), sz(s), writable(rw) {}
     HRESULT read(uint64_t off, void *buf, size_t len, size_t *got) override {
         if (off >= sz) { *got = 0; return S_OK; }
         uint64_t rem = sz - off;
@@ -99,9 +110,25 @@ struct FdBacking final : cfb::Backing {
         *got = (size_t)r;
         return S_OK;
     }
-    HRESULT write(uint64_t, const void *, size_t) override { return cfb::STG_E_ACCESSDENIED; }
+    HRESULT write(uint64_t off, const void *buf, size_t len) override {
+        if (!writable) return cfb::STG_E_ACCESSDENIED;
+        if (len && !tt_pwrite_all(fd, buf, len, off)) return cfb::STG_E_WRITEFAULT;
+        if (off + len > sz) sz = off + len;
+        return S_OK;
+    }
     HRESULT size(uint64_t *len) override { *len = sz; return S_OK; }
-    HRESULT set_size(uint64_t) override { return cfb::STG_E_ACCESSDENIED; }
+    HRESULT set_size(uint64_t n) override {
+        if (!writable) return cfb::STG_E_ACCESSDENIED;
+        int r;
+        do { r = ftruncate(fd, (off_t)n); } while (r < 0 && errno == EINTR);
+        if (r < 0) return cfb::STG_E_WRITEFAULT;
+        sz = n;
+        return S_OK;
+    }
+    HRESULT flush() override {
+        if (!writable) return S_OK;
+        return tt_fd_sync(fd, false) == 0 ? S_OK : cfb::STG_E_WRITEFAULT;
+    }
 };
 
 struct SubjectFd {
@@ -130,7 +157,7 @@ struct SubjectFd {
         return out.append(&nul, 1);
     }
 
-    bool open_wname(const WCHAR *wname) {
+    bool open_wname(const WCHAR *wname, bool rw = false) {
         size_t wlen = 0, wbytes = 0;
         if (!wname || !tt_peek_len(wname, &wlen) || !wlen || !tt::checked_mul(wlen, sizeof(WCHAR), &wbytes))
             return false;
@@ -149,7 +176,13 @@ struct SubjectFd {
         char *upath = tt_win_to_unix(u8.data());
         if (!upath) return false;
         struct stat st{};
-        int f = tt_open_regular_ro(upath, &st);
+        int f = -1;
+        if (rw) {
+            do { f = open(upath, O_RDWR | O_NOFOLLOW | O_CLOEXEC); } while (f < 0 && errno == EINTR);
+            if (f >= 0 && (fstat(f, &st) != 0 || !S_ISREG(st.st_mode))) { close(f); f = -1; }
+        } else {
+            f = tt_open_regular_ro(upath, &st);
+        }
         free(upath);
         if (f < 0 || st.st_size < 512) { if (f >= 0) close(f); return false; }
         fd = f;
@@ -158,10 +191,14 @@ struct SubjectFd {
         return true;
     }
 
-    bool open_handle(HANDLE hFile) {
+    bool open_handle(HANDLE hFile, bool rw = false) {
         if (!hFile || hFile == (HANDLE)(intptr_t)-1) return false;
         tt::Ref o = tt::handle(hFile, TT_OBJ_FILE);
         if (!o || o->u.file.fd < 0) return false;
+        if (rw) {
+            int fl = fcntl(o->u.file.fd, F_GETFL);
+            if (fl < 0 || (fl & O_ACCMODE) == O_RDONLY) return false;
+        }
         struct stat st{};
         if (fstat(o->u.file.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 512)
             return false;
@@ -172,6 +209,87 @@ struct SubjectFd {
         return true;
     }
 };
+
+static const EVP_MD *md_for_oid(const char *oid)
+{
+    if (!oid || !*oid || !strcmp(oid, "1.3.14.3.2.26")) return EVP_sha1();
+    if (!strcmp(oid, "2.16.840.1.101.3.4.2.1")) return EVP_sha256();
+    if (!strcmp(oid, "2.16.840.1.101.3.4.2.2")) return EVP_sha384();
+    if (!strcmp(oid, "2.16.840.1.101.3.4.2.3")) return EVP_sha512();
+    if (!strcmp(oid, "1.2.840.113549.2.5")) return EVP_md5();
+    return nullptr;
+}
+
+static std::vector<uint32_t> msi_sorted_children(cfb::File &cf, uint32_t idx)
+{
+    std::vector<uint32_t> kids;
+    cf.kids(idx, kids);
+    auto u16le_bytes = [&](uint32_t i) {
+        std::string b;
+        b.reserve((cf.dir[i].name.size() + 1) * 2);
+        for (char16_t ch : cf.dir[i].name) {
+            b.push_back((char)(ch & 0xFF));
+            b.push_back((char)(ch >> 8));
+        }
+        b.append(2, '\0');
+        return b;
+    };
+    std::sort(kids.begin(), kids.end(), [&](uint32_t x, uint32_t y) {
+        std::string a = u16le_bytes(x), b = u16le_bytes(y);
+        int d = memcmp(a.data(), b.data(), std::min(a.size(), b.size()));
+        return d ? d < 0 : a.size() > b.size();
+    });
+    return kids;
+}
+
+static bool msi_hash_storage(cfb::File &cf, uint32_t idx, EVP_MD_CTX *ctx, int depth, size_t &budget, BYTE *chunk, size_t chunk_sz)
+{
+    if (depth > 64) return false;
+    static const char16_t kSigStream[] = u"\5DigitalSignature";
+    for (uint32_t i : msi_sorted_children(cf, idx)) {
+        if (!budget--) return false;
+        if (depth == 0 && cf.dir[i].name == kSigStream) continue;
+        if (cf.dir[i].type == cfb::T_STREAM) {
+            uint64_t rem = cf.dir[i].size, off = 0;
+            while (rem > 0) {
+                size_t want = rem < chunk_sz ? (size_t)rem : chunk_sz;
+                size_t got = 0;
+                if (cf.read(i, off, chunk, want, &got) < 0 || got == 0) return false;
+                if (EVP_DigestUpdate(ctx, chunk, got) != 1) return false;
+                off += got;
+                rem -= got;
+            }
+        } else if (cf.dir[i].type == cfb::T_STORAGE) {
+            if (!msi_hash_storage(cf, i, ctx, depth + 1, budget, chunk, chunk_sz)) return false;
+        }
+    }
+    return EVP_DigestUpdate(ctx, cf.dir[idx].clsid, 16) == 1;
+}
+
+static bool msi_compute_digest(cfb::File &cf, const EVP_MD *md, std::vector<BYTE> &out)
+{
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx) return false;
+    struct CtxGuard { EVP_MD_CTX *c; ~CtxGuard() { EVP_MD_CTX_free(c); } } cg{ ctx };
+    if (EVP_DigestInit_ex(ctx, md, nullptr) != 1) return false;
+    size_t budget = cf.dir.size() + 16;
+    BYTE chunk[2048];
+    if (!msi_hash_storage(cf, cf.root, ctx, 0, budget, chunk, sizeof(chunk))) return false;
+    BYTE dig[EVP_MAX_MD_SIZE];
+    unsigned dlen = 0;
+    if (EVP_DigestFinal_ex(ctx, dig, &dlen) != 1) return false;
+    out.assign(dig, dig + dlen);
+    return true;
+}
+
+static bool open_subject_fd(const MSISIP_SUBJECTINFO &subj, SubjectFd &sf, bool rw)
+{
+    if (subj.hFile && subj.hFile != (HANDLE)(intptr_t)-1 && sf.open_handle(subj.hFile, rw))
+        return true;
+    if (subj.pwsFileName && sf.open_wname(subj.pwsFileName, rw))
+        return true;
+    return false;
+}
 
 } // namespace
 
@@ -315,6 +433,9 @@ static WINAPI BOOL tt_MsiSIPGetSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
     return TRUE;
 }
 
+static constexpr DWORD ERROR_BAD_FORMAT_ = 11u;
+static constexpr DWORD ERROR_WRITE_FAULT_ = 29u;
+
 static WINAPI BOOL tt_MsiSIPPutSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
                                              DWORD dwEncodingType, DWORD *pdwIndex,
                                              DWORD cbSignedDataMsg, BYTE *pbSignedDataMsg)
@@ -326,8 +447,45 @@ static WINAPI BOOL tt_MsiSIPPutSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    MSISIP_SUBJECTINFO subj{};
+    memcpy(&subj, pSubjectInfo, sizeof subj);
+    SubjectFd sf;
+    if (!open_subject_fd(subj, sf, true)) {
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    tt::TryBuf sig_copy;
+    BYTE chunk[2048];
+    DWORD copied = 0;
+    while (copied < cbSignedDataMsg) {
+        size_t take = std::min<size_t>(sizeof(chunk), cbSignedDataMsg - copied);
+        if (!tt_peek_copy(chunk, pbSignedDataMsg + copied, take) || !sig_copy.append(chunk, take)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        copied += (DWORD)take;
+    }
+
+    FdBacking fb(sf.fd, sf.size, true);
+    cfb::File cf;
+    if (cf.open(&fb, true) < 0) {
+        tt_set_last_error(ERROR_BAD_FORMAT_);
+        return FALSE;
+    }
+    uint32_t sig_node = cfb::NOSTREAM;
+    if (cf.find(cf.root, cfb::ustr(u"\5DigitalSignature"), &sig_node) >= 0 && sig_node != cfb::NOSTREAM) {
+        if (cf.destroy(sig_node) < 0) { tt_set_last_error(ERROR_WRITE_FAULT_); return FALSE; }
+        sig_node = cfb::NOSTREAM;
+    }
+    if (cf.create(cf.root, cfb::ustr(u"\5DigitalSignature"), cfb::T_STREAM, &sig_node) < 0 ||
+        cf.write(sig_node, 0, sig_copy.data(), sig_copy.size()) < 0 ||
+        cf.flush() < 0) {
+        tt_set_last_error(ERROR_WRITE_FAULT_);
+        return FALSE;
+    }
+    *pdwIndex = 0;
+    tt_set_last_error(0);
+    return TRUE;
 }
 
 static WINAPI BOOL tt_MsiSIPRemoveSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo, DWORD dwIndex)
@@ -336,8 +494,34 @@ static WINAPI BOOL tt_MsiSIPRemoveSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt_set_last_error(dwIndex != 0 ? CRYPT_E_NO_MATCH_ : TRUST_E_NOSIGNATURE_);
-    return FALSE;
+    if (dwIndex != 0) {
+        tt_set_last_error(CRYPT_E_NO_MATCH_);
+        return FALSE;
+    }
+    MSISIP_SUBJECTINFO subj{};
+    memcpy(&subj, pSubjectInfo, sizeof subj);
+    SubjectFd sf;
+    if (!open_subject_fd(subj, sf, true)) {
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    FdBacking fb(sf.fd, sf.size, true);
+    cfb::File cf;
+    if (cf.open(&fb, true) < 0) {
+        tt_set_last_error(TRUST_E_NOSIGNATURE_);
+        return FALSE;
+    }
+    uint32_t sig_node = cfb::NOSTREAM;
+    if (cf.find(cf.root, cfb::ustr(u"\5DigitalSignature"), &sig_node) < 0 || sig_node == cfb::NOSTREAM) {
+        tt_set_last_error(TRUST_E_NOSIGNATURE_);
+        return FALSE;
+    }
+    if (cf.destroy(sig_node) < 0 || cf.flush() < 0) {
+        tt_set_last_error(ERROR_WRITE_FAULT_);
+        return FALSE;
+    }
+    tt_set_last_error(0);
+    return TRUE;
 }
 
 static WINAPI BOOL tt_MsiSIPCreateIndirectData(MSISIP_SUBJECTINFO *pSubjectInfo,
@@ -348,32 +532,150 @@ static WINAPI BOOL tt_MsiSIPCreateIndirectData(MSISIP_SUBJECTINFO *pSubjectInfo,
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (pIndirectData && *pcbIndirectData && !tt_mem_writable(pIndirectData, *pcbIndirectData)) {
+    MSISIP_SUBJECTINFO subj{};
+    memcpy(&subj, pSubjectInfo, sizeof subj);
+
+    std::string alg_oid = "1.3.14.3.2.26"; /* SHA-1 default */
+    if (subj.DigestAlgorithm.pszObjId) {
+        size_t olen = 0;
+        if (!tt_peek_len(subj.DigestAlgorithm.pszObjId, &olen) || olen > 256) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (olen > 0) {
+            alg_oid.resize(olen);
+            if (!tt_peek_copy(alg_oid.data(), subj.DigestAlgorithm.pszObjId, olen)) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+        }
+    }
+    const EVP_MD *md = md_for_oid(alg_oid.c_str());
+    if (!md) {
+        tt_set_last_error(NTE_BAD_ALGID_);
+        return FALSE;
+    }
+
+    SubjectFd sf;
+    if (!open_subject_fd(subj, sf, false)) {
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    FdBacking fb(sf.fd, sf.size, false);
+    cfb::File cf;
+    if (cf.open(&fb, false) < 0) {
+        tt_set_last_error(ERROR_BAD_FORMAT_);
+        return FALSE;
+    }
+    std::vector<BYTE> digest;
+    if (!msi_compute_digest(cf, md, digest)) {
+        tt_set_last_error(ERROR_BAD_FORMAT_);
+        return FALSE;
+    }
+
+    static const char kDataOid[] = "1.3.6.1.4.1.311.2.1.19"; /* SPC_STRUCTURED_STORAGE_DATA_OBJID */
+    static const BYTE kDerNull[2] = { 0x05, 0x00 };
+    size_t off_doid = sizeof(MSISIP_INDIRECT_DATA);
+    size_t off_aoid = off_doid + sizeof(kDataOid);
+    size_t off_apar = off_aoid + alg_oid.size() + 1;
+    size_t off_dig  = off_apar + sizeof(kDerNull);
+    size_t need     = off_dig + digest.size();
+    if (need > 0xFFFFFFFFu) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    DWORD need32 = (DWORD)need;
+    if (!pIndirectData) {
+        *pcbIndirectData = need32;
+        tt_set_last_error(0);
+        return TRUE;
+    }
+    if (*pcbIndirectData < need32) {
+        *pcbIndirectData = need32;
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
+        return FALSE;
+    }
+    if (!tt_mem_writable(pIndirectData, need32)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *pcbIndirectData = 0;
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    BYTE *base = (BYTE *)pIndirectData;
+    memset(base, 0, need32);
+    memcpy(base + off_doid, kDataOid, sizeof(kDataOid));
+    memcpy(base + off_aoid, alg_oid.c_str(), alg_oid.size() + 1);
+    memcpy(base + off_apar, kDerNull, sizeof(kDerNull));
+    if (!digest.empty()) memcpy(base + off_dig, digest.data(), digest.size());
+
+    MSISIP_INDIRECT_DATA ind{};
+    ind.Data.pszObjId = (char *)(base + off_doid);
+    ind.DigestAlgorithm.pszObjId = (char *)(base + off_aoid);
+    ind.DigestAlgorithm.Parameters.cbData = sizeof(kDerNull);
+    ind.DigestAlgorithm.Parameters.pbData = base + off_apar;
+    ind.Digest.cbData = (DWORD)digest.size();
+    ind.Digest.pbData = base + off_dig;
+    memcpy(base, &ind, sizeof(ind));
+    *pcbIndirectData = need32;
+    tt_set_last_error(0);
+    return TRUE;
 }
 
 static WINAPI BOOL tt_MsiSIPVerifyIndirectData(MSISIP_SUBJECTINFO *pSubjectInfo, void *pIndirectData)
 {
     if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
-        !pIndirectData || !tt_mem_readable(pIndirectData, sizeof(DWORD) * 4)) {
+        !pIndirectData || !tt_mem_readable(pIndirectData, sizeof(MSISIP_INDIRECT_DATA))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     MSISIP_SUBJECTINFO subj{};
+    MSISIP_INDIRECT_DATA ind{};
     memcpy(&subj, pSubjectInfo, sizeof subj);
+    memcpy(&ind, pIndirectData, sizeof ind);
+
+    size_t olen = 0;
+    if (!ind.DigestAlgorithm.pszObjId || !tt_peek_len(ind.DigestAlgorithm.pszObjId, &olen) ||
+        olen == 0 || olen > 256 || !ind.Digest.pbData || !ind.Digest.cbData || ind.Digest.cbData > EVP_MAX_MD_SIZE ||
+        !tt_mem_readable(ind.Digest.pbData, ind.Digest.cbData)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::string alg_oid(olen, '\0');
+    if (!tt_peek_copy(alg_oid.data(), ind.DigestAlgorithm.pszObjId, olen)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    const EVP_MD *md = md_for_oid(alg_oid.c_str());
+    if (!md) {
+        tt_set_last_error(NTE_BAD_ALGID_);
+        return FALSE;
+    }
+    BYTE expected[EVP_MAX_MD_SIZE];
+    if (!tt_peek_copy(expected, ind.Digest.pbData, ind.Digest.cbData)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
     SubjectFd sf;
-    bool loaded = false;
-    if (subj.hFile && subj.hFile != (HANDLE)(intptr_t)-1)
-        loaded = sf.open_handle(subj.hFile);
-    if (!loaded && subj.pwsFileName)
-        loaded = sf.open_wname(subj.pwsFileName);
-    tt_set_last_error(loaded ? TRUST_E_NOSIGNATURE_ : ERROR_FILE_NOT_FOUND);
-    return FALSE;
+    if (!open_subject_fd(subj, sf, false)) {
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    FdBacking fb(sf.fd, sf.size, false);
+    cfb::File cf;
+    if (cf.open(&fb, false) < 0) {
+        tt_set_last_error(ERROR_BAD_FORMAT_);
+        return FALSE;
+    }
+    std::vector<BYTE> digest;
+    if (!msi_compute_digest(cf, md, digest)) {
+        tt_set_last_error(ERROR_BAD_FORMAT_);
+        return FALSE;
+    }
+    if (digest.size() != ind.Digest.cbData || memcmp(digest.data(), expected, digest.size()) != 0) {
+        tt_set_last_error(TRUST_E_BAD_DIGEST_);
+        return FALSE;
+    }
+    tt_set_last_error(0);
+    return TRUE;
 }
 
 static WINAPI HRESULT tt_msisip_DllRegisterServer(void)

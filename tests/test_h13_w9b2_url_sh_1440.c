@@ -1147,7 +1147,10 @@ typedef struct H12EnumProps {
     const IEnumSTATPROPSTGVtbl *lpVtbl;
     LONG refs;
     int av_on_next;
+    int av_after;
     PROPID propid_val;
+    DWORD rem;
+    IPropertyStore *reent_release;
 } H12EnumProps;
 
 static HRESULT STDMETHODCALLTYPE h12ep_qi(IEnumSTATPROPSTG *s, REFIID r, void **o) { (void)s;(void)r;*o=NULL; return E_NOINTERFACE; }
@@ -1157,12 +1160,25 @@ static HRESULT STDMETHODCALLTYPE h12ep_next(IEnumSTATPROPSTG *s, ULONG celt, STA
 {
     H12EnumProps *e = (H12EnumProps *)s;
     (void)celt;
-    if (e->av_on_next) trigger_guest_av();
+    if (e->reent_release) {
+        IPropertyStore *drop = e->reent_release;
+        e->reent_release = NULL;
+        IPropertyStore_Release(drop);
+    }
+    if (e->av_on_next) {
+        if (e->av_after > 0) e->av_after--;
+        else trigger_guest_av();
+    }
+    if (!e->rem) {
+        if (fetched) *fetched = 0;
+        return S_FALSE;
+    }
+    e->rem--;
     memset(rg, 0, sizeof(*rg));
     rg->propid = e->propid_val;
     rg->vt = VT_UI4;
     if (fetched) *fetched = 1;
-    return S_OK; /* Intentionally infinite unless capped! */
+    return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE h12ep_skip(IEnumSTATPROPSTG *s, ULONG c) { (void)s;(void)c; return E_NOTIMPL; }
 static HRESULT STDMETHODCALLTYPE h12ep_reset(IEnumSTATPROPSTG *s) { (void)s; return S_OK; }
@@ -1204,6 +1220,7 @@ static const IPropertyStorageVtbl g_h12ps_vtbl = {
 typedef struct H12EnumSets {
     const IEnumSTATPROPSETSTGVtbl *lpVtbl;
     LONG refs;
+    DWORD rem;
 } H12EnumSets;
 
 static HRESULT STDMETHODCALLTYPE h12es_qi(IEnumSTATPROPSETSTG *s, REFIID r, void **o) { (void)s;(void)r;*o=NULL; return E_NOINTERFACE; }
@@ -1211,11 +1228,17 @@ static ULONG STDMETHODCALLTYPE h12es_ar(IEnumSTATPROPSETSTG *s) { return (ULONG)
 static ULONG STDMETHODCALLTYPE h12es_rel(IEnumSTATPROPSETSTG *s) { return (ULONG)InterlockedDecrement(&((H12EnumSets *)s)->refs); }
 static HRESULT STDMETHODCALLTYPE h12es_next(IEnumSTATPROPSETSTG *s, ULONG celt, STATPROPSETSTG *rg, ULONG *fetched)
 {
-    (void)s; (void)celt;
+    H12EnumSets *e = (H12EnumSets *)s;
+    (void)celt;
+    if (!e->rem) {
+        if (fetched) *fetched = 0;
+        return S_FALSE;
+    }
+    e->rem--;
     memset(rg, 0, sizeof(*rg));
     rg->fmtid = MY_FMTID_Test;
     if (fetched) *fetched = 1;
-    return S_OK; /* Intentionally infinite unless capped! */
+    return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE h12es_skip(IEnumSTATPROPSETSTG *s, ULONG c) { (void)s;(void)c; return E_NOTIMPL; }
 static HRESULT STDMETHODCALLTYPE h12es_reset(IEnumSTATPROPSETSTG *s) { (void)s; return S_OK; }
@@ -1287,25 +1310,27 @@ static void test_h13w12_propsys_factory_and_adapter(void)
     }
     if (hProp) FreeLibrary(hProp);
 
-    /* Case B: PropSetStoreAdapter infinite enumerator cap + SEH unwind leak */
-    H12EnumProps ep = { &g_h12ep_vtbl, 1, 0, 2 };
+    /* Case B: PropSetStoreAdapter uncapped >65536 enumeration, SEH unwind after >=1 key, and SelfPin */
+    H12EnumProps ep = { &g_h12ep_vtbl, 1, 0, 0, 2, 70000, NULL };
     H12PropStg ps = { &g_h12ps_vtbl, 1, &ep };
-    H12EnumSets es = { &g_h12es_vtbl, 1 };
+    H12EnumSets es = { &g_h12es_vtbl, 1, 1 };
     H12Pss pss = { &g_h12pss_vtbl, 1, &es, &ps };
 
     IPropertyStore *store = NULL;
     CHECKHR(PSCreatePropertyStoreFromPropertySetStorage((IPropertySetStorage *)&pss, STGM_READ, &IID_IPropertyStore, (void **)&store), S_OK);
     CHECK(store != NULL);
     if (store) {
-        /* 1. Unbounded enumerators must terminate cleanly at the cap (<= 65536) with zero ref leaks */
+        /* 1. Uncapped (>65536) enumerators must collect all 70000 keys with zero ref leaks */
         DWORD cnt = 0;
         CHECKHR(IPropertyStore_GetCount(store, &cnt), S_OK);
-        CHECK(cnt == 65536);
+        CHECK(cnt == 70000);
         CHECK(es.refs == 1);
         CHECK(ps.refs == 1);
         CHECK(ep.refs == 1);
 
-        /* 1b (R1-2): Infinite sets + infinite props with propid=0 must hit global total_props cap (not 65536*65536) */
+        /* 1b: >65536 props with propid=0 (skipped) must finish cleanly with cnt == 0 and zero ref leaks */
+        es.rem = 1;
+        ep.rem = 70000;
         ep.propid_val = 0;
         cnt = 99;
         CHECKHR(IPropertyStore_GetCount(store, &cnt), S_OK);
@@ -1315,8 +1340,11 @@ static void test_h13w12_propsys_factory_and_adapter(void)
         CHECK(ep.refs == 1);
         ep.propid_val = 2;
 
-        /* 2. SEH unwind inside enum_props->Next must release enum_props, pstg, and enum_sets */
+        /* 2. SEH unwind inside enum_props->Next AFTER >=1 key is collected must not leak keys buffer or COM refs */
+        es.rem = 1;
+        ep.rem = 10;
         ep.av_on_next = 1;
+        ep.av_after = 3;
         VehFrame vf;
         memset(&vf, 0, sizeof(vf));
         TlsSetValue(g_veh_tls, &vf);
@@ -1327,11 +1355,23 @@ static void test_h13w12_propsys_factory_and_adapter(void)
             CHECK(0 && "H13W-12 expected unwind in enum_props->Next");
         }
         TlsSetValue(g_veh_tls, NULL);
+        ep.av_on_next = 0;
+        ep.av_after = 0;
         CHECK(es.refs == 1);
         CHECK(ps.refs == 1);
         CHECK(ep.refs == 1);
 
-        IPropertyStore_Release(store);
+        /* 3. Re-entrant Release during GetCount must not UAF (SelfPin keeps adapter alive until return) */
+        es.rem = 1;
+        ep.rem = 2;
+        ep.reent_release = store;
+        cnt = 0;
+        CHECKHR(IPropertyStore_GetCount(store, &cnt), S_OK);
+        CHECK(cnt == 2);
+        CHECK(ep.reent_release == NULL);
+        CHECK(es.refs == 1);
+        CHECK(ps.refs == 1);
+        CHECK(ep.refs == 1);
     }
     CHECK(pss.refs == 1);
 }
