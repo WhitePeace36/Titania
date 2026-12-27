@@ -2755,27 +2755,27 @@ static void lu42_run_stream(IStream *s, char out[128])
     IStream *dst = NULL;
     STATSTG st;
     if (!s) { snprintf(out, 128, "NULL"); return; }
-    hw = IStream_Write(s, "hello", 5, NULL);
+    hw = s->lpVtbl->Write(s, "hello", 5, NULL);
     z.QuadPart = 0;
-    hs = IStream_Seek(s, z, STREAM_SEEK_SET, NULL);
+    hs = s->lpVtbl->Seek(s, z, STREAM_SEEK_SET, NULL);
     memset(b, 0, sizeof b);
-    hr = IStream_Read(s, b, 5, NULL);
+    hr = s->lpVtbl->Read(s, b, 5, NULL);
     eq = (memcmp(b, "hello", 5) == 0);
-    IStream_Seek(s, z, STREAM_SEEK_SET, NULL);
+    s->lpVtbl->Seek(s, z, STREAM_SEEK_SET, NULL);
     CreateStreamOnHGlobal(NULL, TRUE, &dst);
     rd.QuadPart = 5;
-    hc = dst ? IStream_CopyTo(s, dst, rd, NULL, NULL) : E_FAIL;
+    hc = dst ? s->lpVtbl->CopyTo(s, dst, rd, NULL, NULL) : E_FAIL;
     memset(&st, 0, sizeof st);
-    if (dst) { IStream_Stat(dst, &st, STATFLAG_NONAME); IStream_Release(dst); }
-    IStream_Seek(s, z, STREAM_SEEK_SET, NULL);
+    if (dst) { dst->lpVtbl->Stat(dst, &st, STATFLAG_NONAME); dst->lpVtbl->Release(dst); }
+    s->lpVtbl->Seek(s, z, STREAM_SEEK_SET, NULL);
     rd.QuadPart = 3; wr.QuadPart = 0; pos.QuadPart = 0;
     {
         ULARGE_INTEGER cb, cr, cw;
         cb.QuadPart = 3; cr.QuadPart = 0; cw.QuadPart = 0;
-        hself = IStream_CopyTo(s, s, cb, &cr, &cw);
+        hself = s->lpVtbl->CopyTo(s, s, cb, &cr, &cw);
         rd = cr; wr = cw;
     }
-    IStream_Seek(s, z, STREAM_SEEK_CUR, &pos);
+    s->lpVtbl->Seek(s, z, STREAM_SEEK_CUR, &pos);
     snprintf(out, 128, "%08lX/%08lX/%08lX/%d/%08lX/%llu self=%08lX/%llu/%llu/%llu",
              (unsigned long)hw, (unsigned long)hs, (unsigned long)hr, eq,
              (unsigned long)hc, (unsigned long long)st.cbSize.QuadPart,
@@ -2792,18 +2792,18 @@ static void lu43_run_stream(IStream *s, char out[128])
     STATSTG st;
     char buf[8];
     if (!s) { snprintf(out, 128, "NULL"); return; }
-    IStream_Write(s, "abc", 3, NULL);
+    s->lpVtbl->Write(s, "abc", 3, NULL);
     li.QuadPart = 0; p.QuadPart = 0;
-    IStream_Seek(s, li, STREAM_SEEK_END, &p);
-    hr_eof = IStream_Read(s, buf, 4, &rd);
+    s->lpVtbl->Seek(s, li, STREAM_SEEK_END, &p);
+    hr_eof = s->lpVtbl->Read(s, buf, 4, &rd);
     li.QuadPart = 100; p.QuadPart = 0;
-    hr_past = IStream_Seek(s, li, STREAM_SEEK_END, &p);
+    hr_past = s->lpVtbl->Seek(s, li, STREAM_SEEK_END, &p);
     memset(&st, 0, sizeof st);
-    IStream_Stat(s, &st, STATFLAG_NONAME);
-    hr_rpast = IStream_Read(s, buf, 4, &rd2);
-    li.QuadPart = 2; IStream_Seek(s, li, STREAM_SEEK_SET, &p2);
-    li.QuadPart = -10; hr_bof = IStream_Seek(s, li, STREAM_SEEK_CUR, &p2);
-    li.QuadPart = 0; cur.QuadPart = 999; IStream_Seek(s, li, STREAM_SEEK_CUR, &cur);
+    s->lpVtbl->Stat(s, &st, STATFLAG_NONAME);
+    hr_rpast = s->lpVtbl->Read(s, buf, 4, &rd2);
+    li.QuadPart = 2; s->lpVtbl->Seek(s, li, STREAM_SEEK_SET, &p2);
+    li.QuadPart = -10; hr_bof = s->lpVtbl->Seek(s, li, STREAM_SEEK_CUR, &p2);
+    li.QuadPart = 0; cur.QuadPart = 999; s->lpVtbl->Seek(s, li, STREAM_SEEK_CUR, &cur);
     snprintf(out, 128, "eof=%08lX/%lu past=%08lX/%llu/%llu/%08lX/%lu bof=%08lX/%llu",
              (unsigned long)hr_eof, (unsigned long)rd,
              (unsigned long)hr_past, (unsigned long long)p.QuadPart,
@@ -3068,10 +3068,10 @@ static void grp_lu_com(int arg)
         char b_hg[128], b_ms[128];
         CreateStreamOnHGlobal(NULL, TRUE, &shg);
         lu42_run_stream(shg, b_hg);
-        if (shg) IStream_Release(shg);
+        if (shg) shg->lpVtbl->Release(shg);
         sms = s121_create_mem_stream();
         lu42_run_stream(sms, b_ms);
-        if (sms) IStream_Release(sms);
+        if (sms) sms->lpVtbl->Release(sms);
         g_ret = 1; g_err = 0;
         ROW("hg=%s ms=%s", b_hg, b_ms);
     }
@@ -3081,10 +3081,10 @@ static void grp_lu_com(int arg)
         char b_hg[128], b_ms[128];
         CreateStreamOnHGlobal(NULL, TRUE, &shg);
         lu43_run_stream(shg, b_hg);
-        if (shg) IStream_Release(shg);
+        if (shg) shg->lpVtbl->Release(shg);
         sms = s121_create_mem_stream();
         lu43_run_stream(sms, b_ms);
-        if (sms) IStream_Release(sms);
+        if (sms) sms->lpVtbl->Release(sms);
         g_ret = 1; g_err = 0;
         ROW("hg={%s} ms={%s}", b_hg, b_ms);
     }
