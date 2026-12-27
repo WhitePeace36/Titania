@@ -258,12 +258,6 @@ void xor_stream(uint8_t *buf, size_t len, uint32_t salt)
     }
 }
 
-/* Base64 decode for CredUnprotect */
-bool b64_decode(const std::string &in, std::vector<uint8_t> &out)
-{
-    return tt_base64_decode(in.data(), in.size(), out, TT_B64_STRICT | TT_B64_REQUIRE_PAD);
-}
-
 /* ================================================================== 1. sfc_os.dll state */
 struct sfc_file_map_enum {
     DWORD flags;
@@ -2359,22 +2353,46 @@ static WINAPI BOOL tt_CredUnprotectW(BOOL f_as_self, WCHAR *psz_prot, DWORD cch_
     }
     size_t len = cch_prot;
     while (len > 0 && psz_prot[len - 1] == 0) len--;
-    std::u16string ws((const char16_t *)psz_prot, len);
-    std::string as = u16_to_ascii(ws);
     size_t plen = strlen(kCredProtPrefixA);
-    bool is_v2 = as.size() > plen && as.compare(0, plen, kCredProtPrefixA) == 0;
-    bool is_v1 = !is_v2 && as.size() > plen && as.compare(0, plen, kCredProtLegacyA) == 0;
+    if (len <= plen) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    std::string as;
+    if (!tt::try_str_reset_resize(as, len)) {
+        tt_set_last_error(ERR_OUTOFMEMORY_);
+        return FALSE;
+    }
+    for (size_t i = 0; i < len; i++) as[i] = psz_prot[i] < 0x80 ? (char)psz_prot[i] : '?';
+    bool is_v2 = as.compare(0, plen, kCredProtPrefixA) == 0;
+    bool is_v1 = !is_v2 && as.compare(0, plen, kCredProtLegacyA) == 0;
     if (!is_v2 && !is_v1) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
+    size_t b64_len = as.size() - plen;
+    if ((b64_len & 3u) != 0) {
+        tt_set_last_error(ERR_INVALID_DATA_);
+        return FALSE;
+    }
     std::vector<uint8_t> raw;
-    if (!b64_decode(as.substr(plen), raw)) {
+    size_t est_raw = (b64_len / 4u) * 3u;
+    if (est_raw > raw.max_size() || (est_raw && !tt::try_alloc_probe(est_raw))) {
+        tt_set_last_error(ERR_OUTOFMEMORY_);
+        return FALSE;
+    }
+    bool ok_b64 = tt_base64_decode(as.data() + plen, b64_len, raw, TT_B64_STRICT | TT_B64_REQUIRE_PAD);
+    std::string().swap(as);
+    if (!ok_b64) {
         tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
     std::vector<BYTE> plain;
     if (is_v2) {
+        if (raw.size() && !tt::try_alloc_probe(raw.size())) {
+            tt_set_last_error(ERR_OUTOFMEMORY_);
+            return FALSE;
+        }
         static const BYTE kAadW[] = "CredProtectW";
         if (!tt_dpapi_open(raw.data(), raw.size(), plain, kAadW, sizeof(kAadW) - 1) || (plain.size() & 1u) != 0) {
             if (!plain.empty()) explicit_bzero(plain.data(), plain.size());
@@ -2419,21 +2437,46 @@ static WINAPI BOOL tt_CredUnprotectA(BOOL f_as_self, char *psz_prot, DWORD cch_p
     }
     size_t len = cch_prot;
     while (len > 0 && psz_prot[len - 1] == 0) len--;
-    std::string as(psz_prot, len);
     size_t plen = strlen(kCredProtPrefixA);
-    bool is_v2 = as.size() > plen && as.compare(0, plen, kCredProtPrefixA) == 0;
-    bool is_v1 = !is_v2 && as.size() > plen && as.compare(0, plen, kCredProtLegacyA) == 0;
+    if (len <= plen) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    std::string as;
+    if (!tt::try_str_reset_resize(as, len)) {
+        tt_set_last_error(ERR_OUTOFMEMORY_);
+        return FALSE;
+    }
+    memcpy(as.data(), psz_prot, len);
+    bool is_v2 = as.compare(0, plen, kCredProtPrefixA) == 0;
+    bool is_v1 = !is_v2 && as.compare(0, plen, kCredProtLegacyA) == 0;
     if (!is_v2 && !is_v1) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
+    size_t b64_len = as.size() - plen;
+    if ((b64_len & 3u) != 0) {
+        tt_set_last_error(ERR_INVALID_DATA_);
+        return FALSE;
+    }
     std::vector<uint8_t> raw;
-    if (!b64_decode(as.substr(plen), raw)) {
+    size_t est_raw = (b64_len / 4u) * 3u;
+    if (est_raw > raw.max_size() || (est_raw && !tt::try_alloc_probe(est_raw))) {
+        tt_set_last_error(ERR_OUTOFMEMORY_);
+        return FALSE;
+    }
+    bool ok_b64 = tt_base64_decode(as.data() + plen, b64_len, raw, TT_B64_STRICT | TT_B64_REQUIRE_PAD);
+    std::string().swap(as);
+    if (!ok_b64) {
         tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
     std::vector<BYTE> plain;
     if (is_v2) {
+        if (raw.size() && !tt::try_alloc_probe(raw.size())) {
+            tt_set_last_error(ERR_OUTOFMEMORY_);
+            return FALSE;
+        }
         static const BYTE kAadA[] = "CredProtectA";
         if (!tt_dpapi_open(raw.data(), raw.size(), plain, kAadA, sizeof(kAadA) - 1)) {
             if (!plain.empty()) explicit_bzero(plain.data(), plain.size());

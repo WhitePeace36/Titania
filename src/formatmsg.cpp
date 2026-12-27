@@ -19,6 +19,7 @@
 #include "module_lookup.h"
 #include "nls.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include <limits.h>
 #include <string>
 #include <unordered_map>
@@ -308,6 +309,7 @@ struct args_t {
     bool is_array;
     bool safe_probe = false;        /* RtlFormatMessageEx: return STATUS_ACCESS_VIOLATION on bad guest memory */
     bool faulted = false;
+    bool oom = false;
     bool read_slot(size_t idx, ULONG_PTR *out)
     {
         if (!safe_probe) { *out = slots[idx]; return true; }
@@ -532,16 +534,22 @@ bool format_insert(const char16_t *&p, unsigned n, args_t &a, unsigned *last, bo
             if (wide) {
                 size_t slen = 0;
                 if (!tt_safe_cwcsnlen((const WCHAR *)v, 0x3FFFFFFF, &slen)) { a.faulted = true; return false; }
-                s.resize(slen);
+                if (!tt::try_str_reset_resize(s, slen)) { a.oom = true; return false; }
                 if (slen && !tt_peek_copy(s.data(), (const void *)v, slen * sizeof(WCHAR))) { a.faulted = true; return false; }
             } else {
                 size_t slen = 0;
                 if (!tt_safe_cstrnlen((const char *)v, 0x3FFFFFFF, &slen)) { a.faulted = true; return false; }
-                std::string nb(slen, '\0');
+                std::string nb;
+                if (!tt::try_str_reset_resize(nb, slen)) { a.oom = true; return false; }
                 if (slen && !tt_peek_copy(nb.data(), (const void *)v, slen)) { a.faulted = true; return false; }
-                WCHAR *w = tt_acp2w(nb.c_str(), (int)slen);
-                for (WCHAR *t = w; t && *t; t++) s.push_back(*t);
-                free(w);
+                if (slen) {
+                    WCHAR *w = tt_acp2w(nb.c_str(), (int)slen);
+                    if (!w) { a.oom = true; return false; }
+                    size_t wlen = tt_wcslen(w);
+                    if (!tt::try_str_reset_resize(s, wlen)) { free(w); a.oom = true; return false; }
+                    if (wlen) memcpy(s.data(), w, wlen * sizeof(WCHAR));
+                    free(w);
+                }
             }
         }
         else if (wide) for (const char16_t *w = (const char16_t *)v; *w; w++) s.push_back(*w);
@@ -711,7 +719,7 @@ bool format(const std::u16string &msg, DWORD flags, args_t *a, bool narrow, std:
             std::u16string ins;
             if (!format_insert(p, n, *a, &last, narrow, &ins)) {
                 *res = em.done();
-                *err = a->faulted ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
+                *err = a->oom ? ERROR_NOT_ENOUGH_MEMORY : (a->faulted ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER);
                 return false;
             }
             em.insert(ins);
@@ -943,9 +951,11 @@ static WINAPI NTSTATUS tt_RtlFormatMessageEx(LPCWSTR src, ULONG max_width, BOOLE
     if (!src) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
     size_t slen = 0;
     if (!tt_safe_cwcsnlen(src, 0x3FFFFFFF, &slen)) return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
-    std::u16string msg((const char16_t *)src, slen);
+    std::u16string msg;
+    if (!tt::try_str_reset_resize(msg, slen)) return (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
+    if (slen && !tt_peek_copy(msg.data(), src, slen * sizeof(WCHAR))) return (NTSTATUS)0xC0000005;
     DWORD fm_flags = (ignore_inserts ? 0x200u : 0u) | (is_array ? 0x2000u : 0u);
-    args_t a = { nullptr, nullptr, {}, is_array != 0, true, false };
+    args_t a = { nullptr, nullptr, {}, is_array != 0, true, false, false };
     args_t *ap = nullptr;
     if (args) {
         if (is_array) {
@@ -965,6 +975,7 @@ static WINAPI NTSTATUS tt_RtlFormatMessageEx(LPCWSTR src, ULONG max_width, BOOLE
     bool overflow = false, from_insert = false;
     if (!format(msg, fm_flags, ap, ansi != 0, &res, &err, true, max_width, stop_limit, &from_insert)) {
         if (err == ERROR_NOACCESS) return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
+        if (err == ERROR_NOT_ENOUGH_MEMORY) return (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
         if (err == ERROR_INSUFFICIENT_BUFFER) {
             overflow = true;
         } else {

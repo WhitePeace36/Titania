@@ -91,9 +91,9 @@ static std::string w2a(LPCWSTR ws)
     std::string out;
     if (!ws) return out;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(ws, 32768, &len)) return out;
-    out.reserve(len);
-    for (size_t i = 0; i < len; i++) out.push_back(ws[i] < 128 ? (char)ws[i] : '?');
+    if (!tt_safe_cwcsnlen(ws, (size_t)INT_MAX, &len)) return out;
+    if (!tt::try_str_reset_resize(out, len)) return {};
+    for (size_t i = 0; i < len; i++) out[i] = ws[i] < 128 ? (char)ws[i] : '?';
     return out;
 }
 
@@ -102,9 +102,9 @@ static std::u16string a2w(LPCSTR s)
     std::u16string out;
     if (!s) return out;
     size_t len = 0;
-    if (!tt_safe_strnlen(s, 1, 32768, &len)) return out;
-    out.reserve(len);
-    for (size_t i = 0; i < len; i++) out.push_back((char16_t)(unsigned char)s[i]);
+    if (!tt_safe_cstrnlen(s, (size_t)INT_MAX, &len)) return out;
+    if (!tt::try_str_reset_resize(out, len)) return {};
+    for (size_t i = 0; i < len; i++) out[i] = (char16_t)(unsigned char)s[i];
     return out;
 }
 
@@ -770,6 +770,15 @@ static bool mime_convert_bytes(UINT cpiSrc, UINT cpiDst, const BYTE *src, size_t
 {
     dst.clear();
     if (srcLen == 0) return true;
+    auto try_resize_vec = [](auto &v, size_t n) -> bool {
+        using Elem = typename std::decay_t<decltype(v)>::value_type;
+        if (n <= v.capacity()) { v.resize(n); return true; }
+        size_t bytes = 0;
+        if (n > v.max_size() || !tt::checked_mul(n, sizeof(Elem), &bytes) || !tt::try_alloc_probe(bytes))
+            return false;
+        v.resize(n);
+        return true;
+    };
     using fn_mbtwc = int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int);
     using fn_wctmb = int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
     auto mbtwc = (fn_mbtwc)tt_builtin_lookup("kernel32", "MultiByteToWideChar");
@@ -777,22 +786,24 @@ static bool mime_convert_bytes(UINT cpiSrc, UINT cpiDst, const BYTE *src, size_t
     std::vector<WCHAR> wide;
     if (cpiSrc == 1200 /* CP_UNICODE */) {
         size_t wlen = srcLen / 2;
-        wide.resize(wlen);
+        if (!try_resize_vec(wide, wlen)) return false;
         if (wlen) memcpy(wide.data(), src, wlen * 2);
     } else if (mbtwc && srcLen <= (size_t)INT_MAX) {
         int wn = mbtwc(cpiSrc, 0, (const char *)src, (int)srcLen, nullptr, 0);
         if (wn < 0) return false;
         if (wn > 0) {
-            wide.resize((size_t)wn);
+            if (!try_resize_vec(wide, (size_t)wn)) return false;
             if (mbtwc(cpiSrc, 0, (const char *)src, (int)srcLen, wide.data(), wn) <= 0) return false;
         }
     } else {
-        wide.resize(srcLen);
+        if (!try_resize_vec(wide, srcLen)) return false;
         for (size_t i = 0; i < srcLen; i++) wide[i] = src[i];
     }
     if (cpiDst == 1200 /* CP_UNICODE */) {
-        dst.resize(wide.size() * 2);
-        if (!wide.empty()) memcpy(dst.data(), wide.data(), wide.size() * 2);
+        size_t out_bytes = 0;
+        if (!tt::checked_mul(wide.size(), (size_t)2u, &out_bytes) || !try_resize_vec(dst, out_bytes))
+            return false;
+        if (out_bytes) memcpy(dst.data(), wide.data(), out_bytes);
         return true;
     }
     if (wide.empty()) return true;
@@ -800,12 +811,12 @@ static bool mime_convert_bytes(UINT cpiSrc, UINT cpiDst, const BYTE *src, size_t
         int an = wctmb(cpiDst, 0, wide.data(), (int)wide.size(), nullptr, 0, nullptr, nullptr);
         if (an < 0) return false;
         if (an > 0) {
-            dst.resize((size_t)an);
+            if (!try_resize_vec(dst, (size_t)an)) return false;
             if (wctmb(cpiDst, 0, wide.data(), (int)wide.size(), (char *)dst.data(), an, nullptr, nullptr) <= 0) return false;
         }
         return true;
     }
-    dst.resize(wide.size());
+    if (!try_resize_vec(dst, wide.size())) return false;
     for (size_t i = 0; i < wide.size(); i++) dst[i] = wide[i] < 0x100 ? (BYTE)wide[i] : '?';
     return true;
 }

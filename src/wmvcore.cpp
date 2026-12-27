@@ -712,15 +712,31 @@ const VideoFormat *video_format(const GUID &sub)
     for (auto &f : video_formats) if (*f.sub == sub) return &f;
     return nullptr;
 }
-/* frame sizes; scan() limits streams to MAX_DIM (no overflow in 32 bits) */
-constexpr int MAX_DIM = 16384;
-DWORD rgb_stride(int w, int bits) { return (DWORD)((((uint64_t)w * (unsigned)bits / 8) + 3) & ~(uint64_t)3); }
+/* overflow-safe frame sizes bounded only by DWORD biSizeImage ABI */
+DWORD rgb_stride(int w, int bits)
+{
+    if (w <= 0 || bits <= 0) return 0;
+    uint64_t st = (((uint64_t)(unsigned)w * (unsigned)bits / 8u) + 3u) & ~(uint64_t)3u;
+    return st > UINT32_MAX ? 0 : (DWORD)st;
+}
 DWORD video_size(const VideoFormat &f, int w, int h)
 {
-    uint64_t W = (unsigned)w, H = (unsigned)h, n;
-    if (f.rgb) n = (uint64_t)rgb_stride(w, f.bits) * H;
-    else if (f.bits == 16) n = ((W + 1) & ~(uint64_t)1) * 2 * H;
-    else n = W * H + 2 * ((W + 1) / 2) * ((H + 1) / 2);
+    if (w <= 0 || h <= 0) return 0;
+    uint64_t W = (unsigned)w, H = (unsigned)h, n = 0;
+    if (f.rgb) {
+        DWORD st = rgb_stride(w, f.bits);
+        if (!st || !tt::checked_mul<uint64_t>(st, H, &n)) return UINT32_MAX;
+    } else if (f.bits == 16) {
+        uint64_t row = ((W + 1u) & ~(uint64_t)1u) * 2u;
+        if (!tt::checked_mul<uint64_t>(row, H, &n)) return UINT32_MAX;
+    } else {
+        uint64_t y = 0, uv = 0, uv2 = 0;
+        if (!tt::checked_mul<uint64_t>(W, H, &y) ||
+            !tt::checked_mul<uint64_t>((W + 1u) / 2u, (H + 1u) / 2u, &uv) ||
+            !tt::checked_mul<uint64_t>(uv, 2u, &uv2) ||
+            !tt::checked_add<uint64_t>(y, uv2, &n))
+            return UINT32_MAX;
+    }
     return n > UINT32_MAX ? UINT32_MAX : (DWORD)n;
 }
 
@@ -1448,12 +1464,20 @@ public:
         }
         if (hr >= 0) {
             if (f.rgb) {
-                DWORD sstride = (DWORD)((uint64_t)f.width * (unsigned)f.bits / 8), dstride = rgb_stride(f.width, f.bits);
-                if ((uint64_t)sstride * (DWORD)f.height > cur || (uint64_t)dstride * (DWORD)f.height > size) { memset(dst, 0, size); }
-                else for (int y = 0; y < f.height; y++) {
-                    BYTE *d = dst + (size_t)(f.topdown ? y : f.height - 1 - y) * dstride;
-                    memcpy(d, src + (size_t)y * sstride, sstride);
-                    if (dstride > sstride) memset(d + sstride, 0, dstride - sstride);
+                uint64_t sstride64 = (uint64_t)(unsigned)f.width * (unsigned)f.bits / 8u;
+                DWORD dstride = rgb_stride(f.width, f.bits);
+                uint64_t sbytes = 0, dbytes = 0;
+                if (sstride64 > UINT32_MAX || !dstride ||
+                    !tt::checked_mul<uint64_t>(sstride64, (DWORD)f.height, &sbytes) || sbytes > cur ||
+                    !tt::checked_mul<uint64_t>(dstride, (DWORD)f.height, &dbytes) || dbytes > size) {
+                    memset(dst, 0, size);
+                } else {
+                    DWORD sstride = (DWORD)sstride64;
+                    for (int y = 0; y < f.height; y++) {
+                        BYTE *d = dst + (size_t)(f.topdown ? y : f.height - 1 - y) * dstride;
+                        memcpy(d, src + (size_t)y * sstride, sstride);
+                        if (dstride > sstride) memset(d + sstride, 0, dstride - sstride);
+                    }
                 }
             } else memcpy(dst, src, size);
             if (a) { tt::AppCall app; b->SetLength(size); }
@@ -1579,7 +1603,7 @@ private:
             size_t nextra = (cp->extradata && cp->extradata_size > 0) ? (size_t)cp->extradata_size : 0;
             if (s.video) {
                 s.width = cp->width; s.height = cp->height;
-                if (s.width <= 0 || s.height <= 0 || s.width > MAX_DIM || s.height > MAX_DIM) { mf->SetStreamSelection(i, FALSE); continue; }
+                if (s.width <= 0 || s.height <= 0) { mf->SetStreamSelection(i, FALSE); continue; }
                 if (nextra > 0xFFFFFFFFu - sizeof(VIDEOINFOHEADER_)) nextra = 0xFFFFFFFFu - sizeof(VIDEOINFOHEADER_);
                 AVRational fr = st->avg_frame_rate.num ? st->avg_frame_rate : st->r_frame_rate;
                 s.frame_dur = fr.num && fr.den ? (LONGLONG)(1e7 * fr.den / fr.num) : 0;
@@ -1594,7 +1618,11 @@ private:
                 v.bmiHeader.biCompression = fcc ? fcc : sub.d1;
                 f.assign((BYTE *)&v, (BYTE *)(&v + 1));
                 m.majortype = MFMediaType_Video; m.subtype = sub; m.bTemporalCompression = 1; m.formattype = FORMAT_VideoInfo;
-                s.max_stream_size = (DWORD)std::max<uint64_t>((uint64_t)s.width * (uint64_t)s.height * 4, 65536);
+                uint64_t frame4 = 0;
+                if (!tt::checked_mul<uint64_t>((uint64_t)s.width, (uint64_t)s.height, &frame4) ||
+                    !tt::checked_mul<uint64_t>(frame4, 4ull, &frame4) || frame4 > UINT32_MAX)
+                    frame4 = UINT32_MAX;
+                s.max_stream_size = (DWORD)std::max<uint64_t>(frame4, 65536ull);
             } else {
                 s.channels = cp->ch_layout.nb_channels; s.rate = cp->sample_rate;
                 if (nextra > 0xFFFFu) nextra = 0xFFFFu;
@@ -3442,19 +3470,36 @@ public:
             if (!tt::checked_mul<size_t>(cap, sizeof(WM_PORT_NUMBER_RANGE_), &bytes) || !tt_mem_writable(arr, bytes))
                 return E_POINTER;
         }
+        size_t cnt = 0;
         std::vector<WM_PORT_NUMBER_RANGE_> snap;
-        { tt::ScopedLock l(lock_); snap = udp_ranges_; }
-        if (arr && cap < snap.size()) { *n = (DWORD)snap.size(); return ASF_E_BUFFERTOOSMALL; }
-        *n = (DWORD)snap.size();
+        {
+            tt::ScopedLock l(lock_);
+            cnt = udp_ranges_.size();
+            if (arr && cnt && cap >= cnt) {
+                size_t sbytes = 0;
+                if (!tt::checked_mul<size_t>(cnt, sizeof(WM_PORT_NUMBER_RANGE_), &sbytes) ||
+                    !tt::try_alloc_probe(sbytes))
+                    return E_OUTOFMEMORY;
+                snap = udp_ranges_;
+            }
+        }
+        if (arr && cap < cnt) { *n = (DWORD)cnt; return ASF_E_BUFFERTOOSMALL; }
+        *n = (DWORD)cnt;
         if (arr && !snap.empty()) memcpy(arr, snap.data(), snap.size() * sizeof(WM_PORT_NUMBER_RANGE_));
         return S_OK;
     }
     HRESULT WINAPI SetUDPPortRanges(void *arr, DWORD n) override
     {
-        if (n > 4096u) return E_INVALIDARG;
-        if (n && (!arr || !tt_mem_readable(arr, (size_t)n * sizeof(WM_PORT_NUMBER_RANGE_)))) return E_INVALIDARG;
+        size_t bytes = 0;
+        if (n && (!arr || !tt::checked_mul<size_t>(n, sizeof(WM_PORT_NUMBER_RANGE_), &bytes) ||
+                  !tt_mem_readable(arr, bytes)))
+            return E_INVALIDARG;
         std::vector<WM_PORT_NUMBER_RANGE_> v;
-        if (n) v.assign((const WM_PORT_NUMBER_RANGE_ *)arr, (const WM_PORT_NUMBER_RANGE_ *)arr + n);
+        if (n) {
+            if ((size_t)n > v.max_size() || !tt::try_alloc_probe(bytes)) return E_OUTOFMEMORY;
+            v.resize(n);
+            if (!tt_peek_copy(v.data(), arr, bytes)) return E_INVALIDARG;
+        }
         for (const auto &r : v) if (r.wPortBegin > r.wPortEnd) return E_INVALIDARG;
         tt::ScopedLock l(lock_);
         udp_ranges_.swap(v);
@@ -4939,20 +4984,43 @@ class ProfileManager final : public tt::Com<ProfileManager, IWMProfileManager2_>
     template <class F> static std::string read_wstr_prop(F &&fn)
     {
         DWORD n = 0;
-        if (fn(nullptr, &n) < 0 || !n || n > 65536) return "";
-        std::vector<WCHAR> buf(n);
-        if (fn(buf.data(), &n) < 0) return "";
-        buf.back() = 0;
-        return tt::U8(buf.data()).c_str();
+        if (fn(nullptr, &n) < 0 || !n) return "";
+        size_t orig_n = (size_t)n, bytes = 0;
+        if (!tt::checked_mul<size_t>(orig_n, sizeof(WCHAR), &bytes)) return "";
+        WCHAR *buf = (WCHAR *)calloc(orig_n, sizeof(WCHAR));
+        if (!buf) return "";
+        tt::CallRefs refs;
+        refs.hold(buf, free);
+        if (fn(buf, &n) < 0) return "";
+        buf[orig_n - 1] = 0;
+        tt::U8 u8(buf);
+        const char *cs = u8.c_str();
+        if (!cs) return "";
+        size_t slen = strlen(cs);
+        std::string out;
+        if (!tt::try_str_reset_resize(out, slen)) return "";
+        if (slen) memcpy(out.data(), cs, slen);
+        return out;
     }
     template <class F> static std::string read_wstr_prop_w(F &&fn)
     {
         WORD n = 0;
         if (fn(nullptr, &n) < 0 || !n) return "";
-        std::vector<WCHAR> buf(n);
-        if (fn(buf.data(), &n) < 0) return "";
-        buf.back() = 0;
-        return tt::U8(buf.data()).c_str();
+        size_t orig_n = (size_t)n;
+        WCHAR *buf = (WCHAR *)calloc(orig_n, sizeof(WCHAR));
+        if (!buf) return "";
+        tt::CallRefs refs;
+        refs.hold(buf, free);
+        if (fn(buf, &n) < 0) return "";
+        buf[orig_n - 1] = 0;
+        tt::U8 u8(buf);
+        const char *cs = u8.c_str();
+        if (!cs) return "";
+        size_t slen = strlen(cs);
+        std::string out;
+        if (!tt::try_str_reset_resize(out, slen)) return "";
+        if (slen) memcpy(out.data(), cs, slen);
+        return out;
     }
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWMProfileManager, &IID_IWMProfileManager2 }); }

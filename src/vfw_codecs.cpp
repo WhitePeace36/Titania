@@ -118,9 +118,6 @@ constexpr UINT ICM_DECOMPRESS_            = ICM_USER_ + 13;
 constexpr UINT ICM_DECOMPRESS_END_        = ICM_USER_ + 14;
 constexpr UINT ICM_DECOMPRESS_GET_PALETTE_= ICM_USER_ + 30;
 
-constexpr uint32_t MAX_DIM_ = 16384u;
-constexpr uint64_t MAX_DIB_BYTES_ = 256ull * 1024ull * 1024ull;
-
 struct BITMAPINFOHEADER_ {
     DWORD biSize;
     LONG  biWidth;
@@ -195,7 +192,6 @@ static bool dib_dims(const BITMAPINFOHEADER_ &bi, uint32_t *w, uint32_t *h)
     if (bi.biWidth <= 0 || bi.biHeight == 0 || bi.biHeight == INT32_MIN) return false;
     uint32_t iw = (uint32_t)bi.biWidth;
     uint32_t ih = (uint32_t)(bi.biHeight < 0 ? -bi.biHeight : bi.biHeight);
-    if (iw > MAX_DIM_ || ih > MAX_DIM_) return false;
     if (w) *w = iw;
     if (h) *h = ih;
     return true;
@@ -208,11 +204,22 @@ static bool dib_image_bytes(const BITMAPINFOHEADER_ &bi, size_t *bytes_out, size
     if (!dib_dims(bi, &w, &h)) return false;
     if (bi.biBitCount == 0 || bi.biBitCount > 32) return false;
     uint64_t st = 0, total = 0;
-    if (!tt_dib_size(w, h, bi.biBitCount, &st, &total, MAX_DIB_BYTES_) || st == 0 || total == 0) return false;
+    if (!tt_dib_size(w, h, bi.biBitCount, &st, &total, UINT32_MAX) || st == 0 || total == 0) return false;
     if (bytes_out) *bytes_out = (size_t)total;
     if (stride_out) *stride_out = (size_t)st;
     if (w_out) *w_out = w;
     if (h_out) *h_out = h;
+    return true;
+}
+
+static bool iyuv_frame_bytes(uint32_t w, uint32_t h, uint64_t *out)
+{
+    uint64_t pixels = 0, bytes3 = 0;
+    if (!tt::checked_mul<uint64_t>(w, h, &pixels) || !tt::checked_mul<uint64_t>(pixels, 3ull, &bytes3))
+        return false;
+    uint64_t sz = bytes3 / 2ull;
+    if (sz > UINT32_MAX || sz > (uint64_t)SIZE_MAX) return false;
+    *out = sz;
     return true;
 }
 
@@ -442,7 +449,7 @@ static LRESULT WINAPI tt_msrle32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPAR
         uint32_t w = 0, h = 0;
         if (!dib_image_bytes(out, &dst_bytes, &dst_stride, &w, &h)) return ICERR_BADFORMAT_;
         size_t src_bytes = in.biSizeImage ? (size_t)in.biSizeImage : dst_bytes;
-        if (src_bytes == 0 || src_bytes > MAX_DIB_BYTES_) return ICERR_BADPARAM_;
+        if (src_bytes == 0) return ICERR_BADPARAM_;
         if (!tt_mem_readable(icd.lpInput, src_bytes) || !tt_mem_writable(icd.lpOutput, dst_bytes))
             return ICERR_BADPARAM_;
         bool ok = false;
@@ -485,7 +492,7 @@ static LRESULT WINAPI tt_msrle32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPAR
         size_t img_bytes = 0;
         if (!dib_image_bytes(in, &img_bytes)) return ICERR_BADFORMAT_;
         uint64_t sz = (uint64_t)img_bytes * 2ull + (uint64_t)ih * 2ull + 4ull;
-        if (sz > MAX_DIB_BYTES_) return ICERR_BADFORMAT_;
+        if (sz > UINT32_MAX || sz > (uint64_t)SIZE_MAX) return ICERR_BADFORMAT_;
         out.biSizeImage = (DWORD)sz;
         memcpy((void *)lp2, &out, sizeof(out));
         return ICERR_OK_;
@@ -497,7 +504,7 @@ static LRESULT WINAPI tt_msrle32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPAR
         if (!read_bih((const BITMAPINFOHEADER_ *)lp1, &in) || !dib_image_bytes(in, &img_bytes, nullptr, &w, &h))
             return 0;
         uint64_t sz = (uint64_t)img_bytes * 2ull + (uint64_t)h * 2ull + 4ull;
-        return (sz > MAX_DIB_BYTES_) ? 0 : (LRESULT)sz;
+        return (sz > UINT32_MAX || sz > (uint64_t)SIZE_MAX) ? 0 : (LRESULT)sz;
     }
     case ICM_COMPRESS_BEGIN_:
         return tt_msrle32_DriverProc(id, nullptr, ICM_COMPRESS_QUERY_, lp1, lp2);
@@ -523,7 +530,7 @@ static LRESULT WINAPI tt_msrle32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPAR
         } else {
             uint64_t def_cap = (uint64_t)src_bytes * 2ull + (uint64_t)h * 2ull + 4ull;
             uint64_t dst_cap64 = out.biSizeImage ? (uint64_t)out.biSizeImage : def_cap;
-            if (dst_cap64 > MAX_DIB_BYTES_) return ICERR_BADPARAM_;
+            if (dst_cap64 > UINT32_MAX || dst_cap64 > (uint64_t)SIZE_MAX) return ICERR_BADPARAM_;
             size_t dst_cap = (size_t)dst_cap64;
             if (!tt_mem_readable(icc.lpInput, src_bytes) || !tt_mem_writable(icc.lpOutput, dst_cap))
                 return ICERR_BADPARAM_;
@@ -653,8 +660,8 @@ static LRESULT WINAPI tt_iyuv32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPARA
         size_t dst_bytes = 0, dst_stride = 0;
         uint32_t w = 0, h = 0;
         if (!dib_image_bytes(out, &dst_bytes, &dst_stride, &w, &h)) return ICERR_BADFORMAT_;
-        uint64_t need = ((uint64_t)w * (uint64_t)h * 3ull) / 2ull;
-        if (need > MAX_DIB_BYTES_ || (in.biSizeImage != 0 && in.biSizeImage < need)) return ICERR_BADPARAM_;
+        uint64_t need = 0;
+        if (!iyuv_frame_bytes(w, h, &need) || (in.biSizeImage != 0 && in.biSizeImage < need)) return ICERR_BADPARAM_;
         if (!tt_mem_readable(icd.lpInput, (size_t)need) || !tt_mem_writable(icd.lpOutput, dst_bytes))
             return ICERR_BADPARAM_;
 
@@ -704,8 +711,8 @@ static LRESULT WINAPI tt_iyuv32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPARA
         if (iyuv_compress_ok(in, nullptr) != ICERR_OK_) return ICERR_BADFORMAT_;
         if (!lp2) return (LRESULT)sizeof(BITMAPINFOHEADER_);
         if (!tt_mem_writable((void *)lp2, sizeof(BITMAPINFOHEADER_))) return ICERR_BADPARAM_;
-        uint64_t sz = ((uint64_t)iw * (uint64_t)ih * 3ull) / 2ull;
-        if (sz > MAX_DIB_BYTES_) return ICERR_BADFORMAT_;
+        uint64_t sz = 0;
+        if (!iyuv_frame_bytes(iw, ih, &sz)) return ICERR_BADFORMAT_;
         BITMAPINFOHEADER_ out = {};
         out.biSize = sizeof(BITMAPINFOHEADER_);
         out.biWidth = (LONG)iw;
@@ -721,8 +728,8 @@ static LRESULT WINAPI tt_iyuv32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPARA
         BITMAPINFOHEADER_ in = {};
         uint32_t iw = 0, ih = 0;
         if (!read_bih((const BITMAPINFOHEADER_ *)lp1, &in) || !dib_dims(in, &iw, &ih)) return 0;
-        uint64_t sz = ((uint64_t)iw * (uint64_t)ih * 3ull) / 2ull;
-        return sz > MAX_DIB_BYTES_ ? 0 : (LRESULT)sz;
+        uint64_t sz = 0;
+        return iyuv_frame_bytes(iw, ih, &sz) ? (LRESULT)sz : 0;
     }
     case ICM_COMPRESS_BEGIN_:
         return tt_iyuv32_DriverProc(id, nullptr, ICM_COMPRESS_QUERY_, lp1, lp2);
@@ -739,8 +746,8 @@ static LRESULT WINAPI tt_iyuv32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPARA
         size_t src_bytes = 0, src_stride = 0;
         uint32_t w = 0, h = 0;
         if (!dib_image_bytes(in, &src_bytes, &src_stride, &w, &h)) return ICERR_BADFORMAT_;
-        uint64_t dst_bytes = ((uint64_t)w * (uint64_t)h * 3ull) / 2ull;
-        if (dst_bytes > MAX_DIB_BYTES_) return ICERR_BADFORMAT_;
+        uint64_t dst_bytes = 0;
+        if (!iyuv_frame_bytes(w, h, &dst_bytes)) return ICERR_BADFORMAT_;
         if (!tt_mem_readable(icc.lpInput, src_bytes) || !tt_mem_writable(icc.lpOutput, (size_t)dst_bytes))
             return ICERR_BADPARAM_;
 
@@ -991,13 +998,14 @@ static LRESULT av_vfw_driver_proc(AvVfwKind kind, DWORD_PTR id, HANDLE, UINT msg
         if (!read_bih(icd.lpbiInput, &in) || !read_bih(icd.lpbiOutput, &out)) return ICERR_BADFORMAT_;
         if (av_vfw_decompress_ok(kind, in, &out) != ICERR_OK_) return ICERR_BADFORMAT_;
         if (!av_vfw_lookup(id)) return ICERR_BADHANDLE_;
-        if (in.biSizeImage == 0 || in.biSizeImage > MAX_DIB_BYTES_) return ICERR_BADPARAM_;
+        if (in.biSizeImage == 0) return ICERR_BADPARAM_;
         size_t dst_bytes = 0, dst_stride = 0;
         uint32_t dw = 0, dh = 0;
         if (!dib_image_bytes(out, &dst_bytes, &dst_stride, &dw, &dh)) return ICERR_BADFORMAT_;
         if (!tt_mem_readable(icd.lpInput, in.biSizeImage) || !tt_mem_writable(icd.lpOutput, dst_bytes))
             return ICERR_BADPARAM_;
         if (!tt_av_load()) return ICERR_UNSUPPORTED_;
+        if (in.biSizeImage > (DWORD)INT_MAX) return ICERR_MEMORY_;
 
         /* The program's memory is read before inst->mtx is taken and written after it is given back (bug: an access violation under
          * the lock ended the process). refs: freed also when one ends the call */
@@ -1016,7 +1024,9 @@ static LRESULT av_vfw_driver_proc(AvVfwKind kind, DWORD_PTR id, HANDLE, UINT msg
                 if (!tt_av_packet_palette(av, pkt, colors, n)) return ICERR_MEMORY_;
             }
         }
-        uint8_t *pic = (uint8_t *)calloc(1, dst_bytes + TT_OVERREAD);   /* (the scaler can write whole vectors) */
+        size_t pic_sz = 0;
+        if (!tt::checked_add(dst_bytes, (size_t)TT_OVERREAD, &pic_sz)) return ICERR_MEMORY_;
+        uint8_t *pic = (uint8_t *)calloc(1, pic_sz);   /* (the scaler can write whole vectors) */
         if (!pic) return ICERR_MEMORY_;
         refs.hold(pic, free);
         {

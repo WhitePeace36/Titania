@@ -75,6 +75,7 @@ extern const char tt_amd_software_version[];   /* src/amd_gpu.cpp */
 #include <vector>
 #include <map>
 #include <unordered_set>
+#include "util/try_alloc.h"
 #include <memory>
 #include <algorithm>
 #include <limits>
@@ -1045,25 +1046,47 @@ void copy_trunc_a(const std::string &s, char *out, size_t cap)
     if (n) memcpy(out, tmp.data(), n);
     out[n] = 0;
 }
-constexpr DWORD MAX_PROP_BYTES = 1u << 20;
-std::vector<uint8_t> u16_to_acp_bytes(const std::vector<uint8_t> &w)
+std::vector<uint8_t> u16_to_acp_bytes(const std::vector<uint8_t> &w, bool *oom = nullptr)
 {
-    int wl = (int)(w.size() / 2);
-    if (wl <= 0) return {};
-    std::vector<WCHAR> tmp((size_t)wl);
-    memcpy(tmp.data(), w.data(), (size_t)wl * 2);
-    int n = tt_utf16_to_mb(tt_acp, tmp.data(), wl, nullptr, 0);
+    if (oom) *oom = false;
+    size_t wl = w.size() / 2u;
+    if (wl == 0) return {};
+    size_t wbytes = 0;
+    if (wl > (size_t)INT_MAX || !tt::checked_mul(wl, sizeof(WCHAR), &wbytes)) {
+        if (oom) *oom = true;
+        return {};
+    }
+    std::unique_ptr<WCHAR, decltype(&free)> tmp((WCHAR *)malloc(wbytes), free);
+    if (!tmp) {
+        if (oom) *oom = true;
+        return {};
+    }
+    memcpy(tmp.get(), w.data(), wbytes);
+    int n = tt_utf16_to_mb(tt_acp, tmp.get(), (int)wl, nullptr, 0);
     if (n <= 0) return {};
-    std::vector<uint8_t> out((size_t)n);
-    tt_utf16_to_mb(tt_acp, tmp.data(), wl, (char *)out.data(), n);
+    std::vector<uint8_t> out;
+    if ((size_t)n > out.max_size() || !tt::try_alloc_probe((size_t)n)) {
+        if (oom) *oom = true;
+        return {};
+    }
+    out.resize((size_t)n);
+    tt_utf16_to_mb(tt_acp, tmp.get(), (int)wl, (char *)out.data(), n);
     return out;
 }
-std::vector<uint8_t> acp_to_u16_bytes(const BYTE *buf, DWORD size)
+std::vector<uint8_t> acp_to_u16_bytes(const BYTE *buf, DWORD size, bool *oom = nullptr)
 {
-    if (!buf || !size || size > MAX_PROP_BYTES) return {};
+    if (oom) *oom = false;
+    if (!buf || !size || size > (DWORD)INT_MAX) return {};
     int n = tt_mb_to_utf16(tt_acp, (const char *)buf, (int)size, nullptr, 0);
     if (n <= 0) return {};
-    std::vector<uint8_t> out((size_t)n * 2);
+    size_t bytes = 0;
+    std::vector<uint8_t> out;
+    if (!tt::checked_mul((size_t)n, (size_t)2u, &bytes) ||
+        bytes > out.max_size() || !tt::try_alloc_probe(bytes)) {
+        if (oom) *oom = true;
+        return {};
+    }
+    out.resize(bytes);
     tt_mb_to_utf16(tt_acp, (const char *)buf, (int)size, (WCHAR *)out.data(), n);
     return out;
 }
@@ -1522,7 +1545,7 @@ std::map<ULONG_PTR, std::map<DEVPROPKEY, Prop, DevPropKeyLess>> iface_custom_pro
 
 bool valid_devprop_type_size(DEVPROPTYPE t, const BYTE *buf, DWORD size)
 {
-    if (t == DEVPROP_TYPE_EMPTY || t == 1 /* DEVPROP_TYPE_NULL */ || size > MAX_PROP_BYTES) return false;
+    if (t == DEVPROP_TYPE_EMPTY || t == 1 /* DEVPROP_TYPE_NULL */) return false;
     switch (t) {
     case DEVPROP_TYPE_SBYTE: case DEVPROP_TYPE_BYTE: case DEVPROP_TYPE_BOOLEAN: return size == 1;
     case DEVPROP_TYPE_INT16: case DEVPROP_TYPE_UINT16: return size == 2;
@@ -1926,20 +1949,38 @@ std::vector<DEVPROPKEY> collect_class_prop_keys(const GUID &cls, bool iface)
 /* Validate and normalize caller bytes for a registry property write (wide UTF-16LE storage) */
 DWORD prep_reg_prop_bytes(DWORD reg_type, const BYTE *buf, DWORD size, bool wide, std::vector<uint8_t> &d)
 {
-    if (size > MAX_PROP_BYTES) return ERROR_INVALID_DATA;
-    if (size && (!buf || !tt_mem_readable(buf, size))) return ERROR_INVALID_USER_BUFFER;
+    if (size && !buf) return ERROR_INVALID_USER_BUFFER;
+    if (reg_type == 4 && size != 4) return ERROR_INVALID_DATA;
+    if (reg_is_string(reg_type)) {
+        if (wide && (size & 1)) return ERROR_INVALID_DATA;
+        if (!wide && size > (DWORD)INT_MAX) return ERROR_INVALID_DATA;
+    }
+    if (size && !tt_mem_readable(buf, size)) return ERROR_INVALID_USER_BUFFER;
     if (reg_type == 4) {
-        if (size != 4) return ERROR_INVALID_DATA;
         d.assign(buf, buf + 4);
         return 0;
     }
     if (reg_is_string(reg_type)) {
         if (wide) {
-            if (size & 1) return ERROR_INVALID_DATA;
-            d.assign(buf, buf + size);
+            size_t need = 0;
+            if (!tt::checked_add((size_t)size, (size_t)4u, &need) ||
+                need > d.max_size() || !tt::try_alloc_probe(need))
+                return ERROR_NOT_ENOUGH_MEMORY;
+            d.clear();
+            if (d.capacity() < need) std::vector<uint8_t>().swap(d);
+            d.reserve(need);
+            if (size) d.assign(buf, buf + size);
         } else if (size > 0) {
-            d = acp_to_u16_bytes(buf, size);
-            if (d.empty()) return ERROR_INVALID_DATA;
+            bool oom = false;
+            d = acp_to_u16_bytes(buf, size, &oom);
+            if (d.empty()) return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_DATA;
+            size_t need = 0;
+            if (!tt::checked_add(d.size(), (size_t)4u, &need) ||
+                need > d.max_size() || (need > d.capacity() && !tt::try_alloc_probe(need)))
+                return ERROR_NOT_ENOUGH_MEMORY;
+            d.reserve(need);
+        } else {
+            d.clear();
         }
         if (reg_type == 7 /* REG_MULTI_SZ */) {
             if (d.size() < 2) {
@@ -1959,7 +2000,14 @@ DWORD prep_reg_prop_bytes(DWORD reg_type, const BYTE *buf, DWORD size, bool wide
         }
         return 0;
     }
-    d.assign(buf, buf + size);
+    if (size) {
+        if ((size_t)size > d.max_size() || !tt::try_alloc_probe(size)) return ERROR_NOT_ENOUGH_MEMORY;
+        d.clear();
+        if (d.capacity() < (size_t)size) std::vector<uint8_t>().swap(d);
+        d.assign(buf, buf + size);
+    } else {
+        d.clear();
+    }
     return 0;
 }
 /* Unified device registry property get/set (spdrp is 0-based SPDRP_*; CM_DRP_* = SPDRP_* + 1).
@@ -1997,7 +2045,11 @@ DWORD dev_reg_prop_get(int ni, DWORD spdrp, DWORD *type, BYTE *buf, DWORD cap, D
             data = std::move(p.d);
         }
     }
-    if (!wide && reg_is_string(rtype)) data = u16_to_acp_bytes(data);
+    if (!wide && reg_is_string(rtype)) {
+        bool oom = false;
+        data = u16_to_acp_bytes(data, &oom);
+        if (oom) return ERROR_NOT_ENOUGH_MEMORY;
+    }
     if (type) *type = rtype;
     if (req) *req = (DWORD)data.size();
     if (!buf || cap < data.size()) return ERROR_INSUFFICIENT_BUFFER;
@@ -2103,7 +2155,11 @@ DWORD dev_custom_prop_get(int ni, const std::string &prop_name, DWORD flags, DWO
         }
     }
     if (!have) return ERROR_INVALID_DATA;
-    if (!wide && reg_is_string(rtype)) data = u16_to_acp_bytes(data);
+    if (!wide && reg_is_string(rtype)) {
+        bool oom = false;
+        data = u16_to_acp_bytes(data, &oom);
+        if (oom) return ERROR_NOT_ENOUGH_MEMORY;
+    }
     if (type) *type = rtype;
     if (req) *req = (DWORD)data.size();
     if (!buf || cap < data.size()) return ERROR_INSUFFICIENT_BUFFER;
@@ -2210,7 +2266,11 @@ DWORD class_reg_prop_get(const GUID &cls, DWORD spcrp, DWORD *type, BYTE *buf, D
             return ERROR_INVALID_DATA;
         }
     }
-    if (!wide && reg_is_string(rtype)) data = u16_to_acp_bytes(data);
+    if (!wide && reg_is_string(rtype)) {
+        bool oom = false;
+        data = u16_to_acp_bytes(data, &oom);
+        if (oom) return ERROR_NOT_ENOUGH_MEMORY;
+    }
     if (type) *type = rtype;
     if (req) *req = (DWORD)data.size();
     if (!buf || cap < data.size()) return ERROR_INSUFFICIENT_BUFFER;
@@ -3052,13 +3112,16 @@ void install_inf_reg_section(HANDLE inf, const WCHAR *sect, HANDLE key)
 {
     if (!inf || inf == INVALID_HANDLE_VALUE || !sect || !key || key == INVALID_HANDLE_VALUE) return;
     size_t slen = 0;
-    if (!tt_safe_wcsnlen(sect, 32768, &slen) || slen == 0 || slen >= 32768) return;
-    std::vector<WCHAR> wsec(slen + 1);
-    memcpy(wsec.data(), sect, slen * sizeof(WCHAR));
-    wsec[slen] = 0;
+    if (!tt_safe_cwcsnlen(sect, (size_t)INT_MAX, &slen) || slen == 0) return;
+    size_t wchars = 0, wbytes = 0;
+    if (!tt::checked_add(slen, (size_t)1u, &wchars) || !tt::checked_mul(wchars, sizeof(WCHAR), &wbytes)) return;
+    std::unique_ptr<WCHAR, decltype(&free)> wsec((WCHAR *)malloc(wbytes), free);
+    if (!wsec) return;
+    memcpy(wsec.get(), sect, slen * sizeof(WCHAR));
+    wsec.get()[slen] = 0;
     typedef BOOL (WINAPI *ifis_t)(HWND, HANDLE, const WCHAR *, UINT, HANDLE, const WCHAR *, UINT, void *, void *, HANDLE, void *);
     if (auto fn = (ifis_t)tt_builtin_lookup("setupapi", "SetupInstallFromInfSectionW"))
-        fn(NULL, inf, wsec.data(), 4 /* SPINST_REGISTRY */, key, NULL, 0, NULL, NULL, NULL, NULL);
+        fn(NULL, inf, wsec.get(), 4 /* SPINST_REGISTRY */, key, NULL, 0, NULL, NULL, NULL, NULL);
 }
 HANDLE get_class_devs(const GUID *g, const std::string &enumerator, bool has_enum, HANDLE existing, DWORD flags, const std::string &machine)
 {
@@ -3926,7 +3989,6 @@ static WINAPI BOOL tt_SetupDiSetDevicePropertyW(HANDLE h, SP_DEVINFO_DATA *dev, 
     if (!key) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     if (!tt_mem_readable(key, sizeof(DEVPROPKEY))) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     if (!buf && size) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
-    if (size > MAX_PROP_BYTES) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     if (size && !tt_mem_readable(buf, size)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     if (!tt_elevated) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     DEVPROPKEY k = load_propkey(key);
@@ -4016,7 +4078,13 @@ static WINAPI BOOL tt_SetupDiSetDevicePropertyW(HANDLE h, SP_DEVINFO_DATA *dev, 
     }
     Prop p;
     p.type = type;
-    if (size) p.d.assign(buf, buf + size);
+    if (size) {
+        if ((size_t)size > p.d.max_size() || !tt::try_alloc_probe(size)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        p.d.assign(buf, buf + size);
+    }
     {
         tt::ScopedLock l(nodes_lock);
         dev_custom_props[ni][k] = std::move(p);
@@ -4061,7 +4129,6 @@ static WINAPI BOOL tt_SetupDiSetDeviceInterfacePropertyW(HANDLE h, SP_DEVICE_INT
     if (!key) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     if (!tt_mem_readable(key, sizeof(DEVPROPKEY))) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     if (!buf && size) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
-    if (size > MAX_PROP_BYTES) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     if (size && !tt_mem_readable(buf, size)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     if (!tt_elevated) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     DEVPROPKEY k = load_propkey(key);
@@ -4092,7 +4159,13 @@ static WINAPI BOOL tt_SetupDiSetDeviceInterfacePropertyW(HANDLE h, SP_DEVICE_INT
     if (!buf || !size || !valid_devprop_type_size(type, buf, size)) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     Prop p;
     p.type = type;
-    if (size) p.d.assign(buf, buf + size);
+    if (size) {
+        if ((size_t)size > p.d.max_size() || !tt::try_alloc_probe(size)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        p.d.assign(buf, buf + size);
+    }
     {
         tt::ScopedLock l(nodes_lock);
         iface_custom_props[ir.token][k] = std::move(p);
@@ -4401,8 +4474,9 @@ static WINAPI HANDLE tt_SetupDiCreateDevRegKeyW(HANDLE h, SP_DEVINFO_DATA *dev, 
 static WINAPI HANDLE tt_SetupDiCreateDevRegKeyA(HANDLE h, SP_DEVINFO_DATA *dev, DWORD scope, DWORD profile, DWORD keytype, HANDLE inf, const char *sect)
 {
     size_t slen = 0;
-    if (sect && (!tt_safe_strnlen(sect, 1, 32768, &slen) || slen >= 32768)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    WCHAR *ws = sect ? tt_acp2w(sect, -1) : NULL;
+    if (sect && !tt_safe_cstrnlen(sect, (size_t)INT_MAX, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    WCHAR *ws = sect ? tt_acp2w(sect, (int)slen) : NULL;
+    if (sect && !ws) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     HANDLE k = tt_SetupDiCreateDevRegKeyW(h, dev, scope, profile, keytype, inf, ws);
     free(ws);
     return k;
@@ -4455,8 +4529,9 @@ static WINAPI HANDLE tt_SetupDiCreateDeviceInterfaceRegKeyA(HANDLE h, SP_DEVICE_
 {
     if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     size_t slen = 0;
-    if (sect && (!tt_safe_strnlen(sect, 1, 32768, &slen) || slen >= 32768)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    WCHAR *ws = sect ? tt_acp2w(sect, -1) : NULL;
+    if (sect && !tt_safe_cstrnlen(sect, (size_t)INT_MAX, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    WCHAR *ws = sect ? tt_acp2w(sect, (int)slen) : NULL;
+    if (sect && !ws) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     HANDLE k = tt_SetupDiCreateDeviceInterfaceRegKeyW(h, ifd, res, access, inf, ws);
     free(ws);
     return k;
@@ -4709,7 +4784,7 @@ static bool read_inf_class_info(const WCHAR *inf_path, HANDLE *out_hinf, GUID &o
 static BOOL get_inf_class_common(const WCHAR *inf_name, GUID *cls_guid, void *cls_name, DWORD cls_size, DWORD *req, bool wide)
 {
     size_t ilen = 0;
-    if (!inf_name || !tt_safe_wcsnlen(inf_name, 32768, &ilen) || ilen >= 32768 ||
+    if (!inf_name || !tt_safe_cwcsnlen(inf_name, (size_t)INT_MAX, &ilen) ||
         (cls_guid && !tt_mem_writable(cls_guid, sizeof(GUID))) ||
         (req && !tt_mem_writable(req, sizeof(DWORD))) ||
         (cls_name && cls_size && !tt_mem_writable(cls_name, std::min<size_t>(cls_size, 65536) * (wide ? sizeof(WCHAR) : 1)))) {
@@ -4735,7 +4810,7 @@ static WINAPI BOOL tt_SetupDiGetINFClassW(const WCHAR *inf, GUID *g, WCHAR *n, D
 static WINAPI BOOL tt_SetupDiGetINFClassA(const char *inf, GUID *g, char *n, DWORD s, DWORD *r)
 {
     size_t ilen = 0;
-    if (!inf || !tt_safe_strnlen(inf, 1, 32768, &ilen) || ilen >= 32768 || (g && !tt_mem_writable(g, sizeof(GUID)))) {
+    if (!inf || !tt_safe_cstrnlen(inf, (size_t)INT_MAX, &ilen) || (g && !tt_mem_writable(g, sizeof(GUID)))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -4756,7 +4831,7 @@ static WINAPI BOOL tt_SetupDiInstallClassW(HWND hwnd, const WCHAR *inf, DWORD fl
     }
     if (!inf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     size_t ilen = 0;
-    if (!tt_safe_wcsnlen(inf, 32768, &ilen) || ilen >= 32768) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    if (!tt_safe_cwcsnlen(inf, (size_t)INT_MAX, &ilen)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     if (ilen == 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     bool novcp = (flags & 0x00000008u /* DI_NOVCP */) != 0;
     if (novcp ? (!queue || queue == INVALID_HANDLE_VALUE) : (queue != NULL)) {
@@ -4820,7 +4895,7 @@ static WINAPI BOOL tt_SetupDiInstallClassA(HWND hwnd, const char *inf, DWORD fla
     if (flags & ~DI_INSTALLCLASS_FLAGS) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     if (!inf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     size_t ilen = 0;
-    if (!tt_safe_strnlen(inf, 1, 32768, &ilen) || ilen >= 32768) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    if (!tt_safe_cstrnlen(inf, (size_t)INT_MAX, &ilen)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     if (ilen == 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     WCHAR *wi = tt_acp2w(inf, (int)ilen);
     if (!wi) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -4910,7 +4985,7 @@ static WINAPI INT tt_SetupDiDrawMiniIcon(HDC hdc, RECT rc, INT idx, DWORD flags)
     if (!hdc || (flags & ~7u /* DMI_MASK | DMI_BKCOLOR | DMI_USERECT */)) return 0;
     int64_t dw = (flags & 4u /* DMI_USERECT */) ? ((int64_t)rc.right - (int64_t)rc.left) : 16;
     int64_t dh = (flags & 4u /* DMI_USERECT */) ? ((int64_t)rc.bottom - (int64_t)rc.top) : 16;
-    if (dw <= 0 || dh <= 0 || dw > 4096 || dh > 4096) return 0;
+    if (dw <= 0 || dh <= 0 || dw > INT32_MAX || dh > INT32_MAX) return 0;
     int w = (int)dw, h = (int)dh;
     HANDLE icon = create_class_icon(idx, 16);
     if (!icon) return 0;
@@ -6245,11 +6320,13 @@ static bool safe_probe_wstr(const WCHAR *p, std::string &out)
     out.clear();
     if (!p) return true;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(p, 32768, &len) || len >= 32768) return false;
+    if (!tt_safe_cwcsnlen(p, (size_t)INT_MAX, &len)) return false;
     if (len == 0) return true;
     char *u = tt_w2u(p, (int)len);
     if (!u) return false;
-    out.assign(u);
+    size_t ulen = strlen(u);
+    if (!tt::try_str_reset_resize(out, ulen)) { free(u); return false; }
+    if (ulen) memcpy(out.data(), u, ulen);
     free(u);
     return true;
 }
@@ -6259,11 +6336,13 @@ static bool safe_probe_astr(const char *p, std::string &out)
     out.clear();
     if (!p) return true;
     size_t len = 0;
-    if (!tt_safe_strnlen(p, 1, 32768, &len) || len >= 32768) return false;
+    if (!tt_safe_cstrnlen(p, (size_t)INT_MAX, &len)) return false;
     if (len == 0) return true;
     char *u = tt_a2u(p, (int)len, tt_acp);
     if (!u) return false;
-    out.assign(u);
+    size_t ulen = strlen(u);
+    if (!tt::try_str_reset_resize(out, ulen)) { free(u); return false; }
+    if (ulen) memcpy(out.data(), u, ulen);
     free(u);
     return true;
 }
@@ -6299,7 +6378,7 @@ static WINAPI BOOL tt_SetupDiInstallClassExW(HWND hwnd, const WCHAR *inf, DWORD 
     if (!inf && !iface_cls) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (inf) {
         size_t len = 0;
-        if (!tt_safe_wcsnlen(inf, 32768, &len) || len >= 32768) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+        if (!tt_safe_cwcsnlen(inf, (size_t)INT_MAX, &len)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
         if (len == 0 && !iface_cls) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     if (iface_cls) {
@@ -6330,9 +6409,8 @@ static WINAPI BOOL tt_SetupDiInstallClassExA(HWND hwnd, const char *inf, DWORD f
     }
     if (!inf) return tt_SetupDiInstallClassExW(hwnd, NULL, flags, queue, iface_cls, NULL, NULL);
     size_t len = 0;
-    if (!tt_safe_strnlen(inf, 1, 32768, &len) || len >= 32768) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
-    std::string inf_copy(inf, len);
-    WCHAR *wi = tt_acp2w(inf_copy.c_str(), (int)inf_copy.size());
+    if (!tt_safe_cstrnlen(inf, (size_t)INT_MAX, &len)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    WCHAR *wi = tt_acp2w(inf, (int)len);
     if (!wi) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     BOOL ok = tt_SetupDiInstallClassExW(hwnd, wi, flags, queue, iface_cls, NULL, NULL);
     free(wi);
@@ -7698,8 +7776,9 @@ static WINAPI CONFIGRET tt_CM_Open_Class_Key_ExW(const GUID *cls, const WCHAR *n
 static WINAPI CONFIGRET tt_CM_Open_Class_Key_ExA(const GUID *cls, const char *name, DWORD access, DWORD disp, HANDLE *key, ULONG flags, HANDLE machine)
 {
     size_t nlen = 0;
-    if (name && (!tt_safe_strnlen(name, 1, 32768, &nlen) || nlen >= 32768)) return CR_INVALID_POINTER;
+    if (name && !tt_safe_cstrnlen(name, (size_t)INT_MAX, &nlen)) return CR_INVALID_POINTER;
     WCHAR *w = name ? tt_acp2w(name, (int)nlen) : NULL;
+    if (name && !w) return CR_OUT_OF_MEMORY;
     CONFIGRET r = tt_CM_Open_Class_Key_ExW(cls, w, access, disp, key, flags, machine);
     free(w);
     return r;
@@ -7777,8 +7856,9 @@ static WINAPI CONFIGRET tt_CM_Open_Device_Interface_Key_ExA(const char *path, DW
 {
     if (!path) { if (key && tt_mem_writable(key, sizeof *key)) *key = NULL; return CR_INVALID_POINTER; }
     size_t plen = 0;
-    if (!tt_safe_strnlen(path, 1, 32768, &plen) || plen >= 32768) return CR_INVALID_POINTER;
+    if (!tt_safe_cstrnlen(path, (size_t)INT_MAX, &plen)) return CR_INVALID_POINTER;
     WCHAR *w = tt_acp2w(path, (int)plen);
+    if (!w) return CR_OUT_OF_MEMORY;
     CONFIGRET r = tt_CM_Open_Device_Interface_Key_ExW(w, access, disp, key, flags, machine);
     free(w);
     return r;

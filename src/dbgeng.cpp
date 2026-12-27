@@ -880,10 +880,11 @@ static bool query_target_mbi(HANDLE h, const void *addr, DbgMbiLocal *mbi)
 static WINAPI HRESULT ds_SearchVirtual(void *s, uint64_t offset, uint64_t length, void *pattern, ULONG pat_sz, ULONG gran, uint64_t *match_out)
 {
     if (!match_out || !tt_mem_writable(match_out, sizeof *match_out)) return E_INVALIDARG;
-    if (!pattern || !pat_sz || pat_sz > 65536 || !tt_mem_readable(pattern, pat_sz)) return E_INVALIDARG;
+    if (!pattern || !pat_sz || !tt_mem_readable(pattern, pat_sz)) return E_INVALIDARG;
     if (!gran) return E_INVALIDARG;
-    std::vector<BYTE> pat(pat_sz);
-    if (!tt_peek_copy(pat.data(), pattern, pat_sz)) return E_INVALIDARG;
+    std::unique_ptr<BYTE, decltype(&free)> pat((BYTE *)malloc(pat_sz), free);
+    if (!pat) return E_OUTOFMEMORY;
+    if (!tt_peek_copy(pat.get(), pattern, pat_sz)) return E_INVALIDARG;
     TargetHandle th;
     HRESULT hr = snap_target(from_dataspaces(s), th);
     if (hr_failed(hr)) return hr;
@@ -899,7 +900,10 @@ static WINAPI HRESULT ds_SearchVirtual(void *s, uint64_t offset, uint64_t length
         return step;
     };
     constexpr size_t CHUNK = 65536;
-    std::vector<BYTE> buf(CHUNK + pat_sz);
+    size_t buf_sz = 0;
+    if (!tt::checked_add(CHUNK, (size_t)pat_sz, &buf_sz)) return E_OUTOFMEMORY;
+    std::unique_ptr<BYTE, decltype(&free)> buf((BYTE *)malloc(buf_sz), free);
+    if (!buf) return E_OUTOFMEMORY;
     uint64_t pos = 0;
     while (pos <= length - pat_sz) {
         uint64_t addr = 0;
@@ -926,15 +930,15 @@ static WINAPI HRESULT ds_SearchVirtual(void *s, uint64_t offset, uint64_t length
                 }
             }
         }
-        size_t to_read = (size_t)std::min<uint64_t>(CHUNK + pat_sz - 1, avail_len);
+        size_t to_read = (size_t)std::min<uint64_t>((uint64_t)buf_sz - 1, avail_len);
         size_t got = 0;
-        bool ok = read_target_mem_h(h, addr, buf.data(), to_read, &got);
+        bool ok = read_target_mem_h(h, addr, buf.get(), to_read, &got);
         if (!ok || got < pat_sz) {
             /* If a multi-page read crossed into an unmapped/guard page, retry capped to the current page */
             size_t page_rem = (size_t)(4096 - (addr & 4095));
             if (to_read > page_rem && page_rem >= pat_sz) {
                 got = 0;
-                ok = read_target_mem_h(h, addr, buf.data(), page_rem, &got);
+                ok = read_target_mem_h(h, addr, buf.get(), page_rem, &got);
             }
         }
         if (!ok || got < pat_sz) {
@@ -944,7 +948,7 @@ static WINAPI HRESULT ds_SearchVirtual(void *s, uint64_t offset, uint64_t length
         }
         size_t limit = got - pat_sz;
         for (size_t i = 0; i <= limit; i += gran) {
-            if (memcmp(buf.data() + i, pat.data(), pat_sz) == 0) {
+            if (memcmp(buf.get() + i, pat.get(), pat_sz) == 0) {
                 uint64_t found = addr + i;
                 return tt_poke_copy(match_out, &found, sizeof found) ? S_OK : E_INVALIDARG;
             }

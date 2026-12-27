@@ -21,6 +21,7 @@
 #include "util/k32_alloc.h"
 #include "util/sid.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "security_internal.h"
 #include <pthread.h>
 #include <stdarg.h>
@@ -1297,17 +1298,23 @@ static WINAPI HRESULT tt_LdapTypeBinaryToString(const BYTE *pbData, DWORD dwLen,
 {
     if (!ppszOut || !tt_mem_writable(ppszOut, sizeof(*ppszOut))) return E_POINTER_;
     *ppszOut = nullptr;
-    if (dwLen > 16u * 1024u * 1024u) return E_OUTOFMEMORY_;
     if (dwLen && (!pbData || !tt_mem_readable(pbData, dwLen))) return E_INVALIDARG_;
+    size_t nchars = 0, total_chars = 0, alloc_bytes = 0;
+    if (!tt::checked_mul((size_t)dwLen, (size_t)2u, &nchars) ||
+        !tt::checked_add(nchars, (size_t)1u, &total_chars) ||
+        !tt::checked_mul(total_chars, sizeof(WCHAR), &alloc_bytes) ||
+        alloc_bytes > UINT32_MAX)
+        return E_OUTOFMEMORY_;
+    WCHAR *out = (WCHAR *)tt_AllocADsMem((DWORD)alloc_bytes);
+    if (!out) return E_OUTOFMEMORY_;
     static const char hex[] = "0123456789ABCDEF";
-    std::u16string out;
-    out.reserve((size_t)dwLen * 2u);
     for (DWORD i = 0; i < dwLen; i++) {
-        out.push_back((char16_t)hex[pbData[i] >> 4]);
-        out.push_back((char16_t)hex[pbData[i] & 0xF]);
+        out[(size_t)i * 2u]      = (WCHAR)(unsigned char)hex[pbData[i] >> 4];
+        out[(size_t)i * 2u + 1u] = (WCHAR)(unsigned char)hex[pbData[i] & 0xF];
     }
-    *ppszOut = alloc_ads_u16(out);
-    return *ppszOut ? S_OK_ : E_OUTOFMEMORY_;
+    out[nchars] = 0;
+    *ppszOut = out;
+    return S_OK_;
 }
 
 static WINAPI HRESULT tt_AdsTypeToLdapTypeCopyTime(const ADSVALUE_ *pAdsSrc, LDAPOBJECT_ *pLdapDest, BOOL fGeneralized)
@@ -1340,13 +1347,15 @@ static WINAPI HRESULT tt_AdsTypeToLdapTypeCopyGeneralizedTime(const ADSVALUE_ *p
 
 static std::u16string bytes_to_hex_u16(const BYTE *data, DWORD len)
 {
-    static const char hex[] = "0123456789ABCDEF";
-    DWORD n = std::min<DWORD>(len, 32768u);
     std::u16string out;
-    out.reserve((size_t)n * 2u);
-    for (DWORD i = 0; i < n; i++) {
-        out.push_back((char16_t)hex[data[i] >> 4]);
-        out.push_back((char16_t)hex[data[i] & 0xF]);
+    size_t nchars = 0;
+    if (!len || !data || !tt::checked_mul((size_t)len, (size_t)2u, &nchars) ||
+        !tt::try_str_reset_resize(out, nchars))
+        return {};
+    static const char hex[] = "0123456789ABCDEF";
+    for (DWORD i = 0; i < len; i++) {
+        out[(size_t)i * 2u]      = (char16_t)hex[data[i] >> 4];
+        out[(size_t)i * 2u + 1u] = (char16_t)hex[data[i] & 0xF];
     }
     return out;
 }
@@ -1361,18 +1370,47 @@ static WINAPI HRESULT tt_AdsTypeToLdapTypeCopyDNWithBinary(const ADSVALUE_ *pAds
     if (!dwb_p || !tt_mem_readable(dwb_p, sizeof(ADS_DN_WITH_BINARY_))) return E_INVALIDARG_;
     ADS_DN_WITH_BINARY_ dwb{};
     memcpy(&dwb, dwb_p, sizeof(dwb));
-    if (dwb.dwLength > 32768u) return E_OUTOFMEMORY_;
     if (dwb.dwLength && (!dwb.lpBinaryValue || !tt_mem_readable(dwb.lpBinaryValue, dwb.dwLength)))
         return E_INVALIDARG_;
-    std::u16string dn;
-    if (dwb.pszDNString && !read_wstr(dwb.pszDNString, dn, 16384)) return E_INVALIDARG_;
-    std::u16string hex_u = dwb.dwLength ? bytes_to_hex_u16(dwb.lpBinaryValue, dwb.dwLength) : std::u16string{};
+    size_t dn_len = 0;
+    if (dwb.pszDNString && !tt_safe_cwcsnlen(dwb.pszDNString, (size_t)INT_MAX, &dn_len))
+        return E_INVALIDARG_;
+    uint64_t hex_len64 = (uint64_t)dwb.dwLength * 2ull;
     char hdr[32];
-    snprintf(hdr, sizeof(hdr), "B:%u:", (unsigned)hex_u.size());
-    std::u16string full = tt_ascii_to_u16(hdr) + hex_u + u":" + dn;
-    pLdapDest->strVal = alloc_ads_u16(full);
-    if (pdwStatus && tt_mem_writable(pdwStatus, sizeof(DWORD))) *pdwStatus = pLdapDest->strVal ? 1u : 0u;
-    return pLdapDest->strVal ? S_OK_ : E_OUTOFMEMORY_;
+    int hlen = snprintf(hdr, sizeof(hdr), "B:%llu:", (unsigned long long)hex_len64);
+    if (hlen < 0) return E_FAIL_;
+    size_t hex_len = 0, total_chars = 0, alloc_bytes = 0;
+    if (!tt::checked_mul((size_t)dwb.dwLength, (size_t)2u, &hex_len) ||
+        !tt::checked_add((size_t)hlen, hex_len, &total_chars) ||
+        !tt::checked_add(total_chars, (size_t)1u, &total_chars) ||
+        !tt::checked_add(total_chars, dn_len, &total_chars) ||
+        !tt::checked_add(total_chars, (size_t)1u, &total_chars) ||
+        !tt::checked_mul(total_chars, sizeof(WCHAR), &alloc_bytes) ||
+        alloc_bytes > UINT32_MAX) {
+        if (pdwStatus && tt_mem_writable(pdwStatus, sizeof(DWORD))) *pdwStatus = 0u;
+        return E_OUTOFMEMORY_;
+    }
+    WCHAR *out = (WCHAR *)tt_AllocADsMem((DWORD)alloc_bytes);
+    if (!out) {
+        if (pdwStatus && tt_mem_writable(pdwStatus, sizeof(DWORD))) *pdwStatus = 0u;
+        return E_OUTOFMEMORY_;
+    }
+    size_t pos = 0;
+    for (int i = 0; i < hlen; i++) out[pos++] = (WCHAR)(unsigned char)hdr[i];
+    static const char hex[] = "0123456789ABCDEF";
+    for (DWORD i = 0; i < dwb.dwLength; i++) {
+        out[pos++] = (WCHAR)(unsigned char)hex[dwb.lpBinaryValue[i] >> 4];
+        out[pos++] = (WCHAR)(unsigned char)hex[dwb.lpBinaryValue[i] & 0xF];
+    }
+    out[pos++] = (WCHAR)':';
+    if (dn_len) {
+        memcpy(out + pos, dwb.pszDNString, dn_len * sizeof(WCHAR));
+        pos += dn_len;
+    }
+    out[pos] = 0;
+    pLdapDest->strVal = out;
+    if (pdwStatus && tt_mem_writable(pdwStatus, sizeof(DWORD))) *pdwStatus = 1u;
+    return S_OK_;
 }
 
 static WINAPI HRESULT tt_AdsTypeToLdapTypeCopyDNWithString(const ADSVALUE_ *pAdsSrc, LDAPOBJECT_ *pLdapDest, DWORD *pdwStatus)
@@ -1483,7 +1521,6 @@ static WINAPI HRESULT tt_AdsTypeToLdapTypeCopyConstruct(const ADSVALUE_ *pAdsSrc
         HRESULT hr = S_OK_;
         if (is_bin) {
             DWORD len = v.OctetString.dwLength;
-            if (len > 16u * 1024u * 1024u) { tt_LdapTypeFreeLdapObjects(pLdapDest); return E_OUTOFMEMORY_; }
             dst.bvVal.bv_len = len;
             dst.bvVal.bv_val = (char *)tt_AllocADsMem(len ? len : 1);
             if (!dst.bvVal.bv_val) { tt_LdapTypeFreeLdapObjects(pLdapDest); return E_OUTOFMEMORY_; }
@@ -1711,7 +1748,6 @@ static WINAPI HRESULT tt_LdapTypeCopyConstruct(const LDAPOBJECTARRAY_ *pSrc, DWO
             if (!pDest->pLdapObjects[i].strVal) { tt_LdapTypeFreeLdapObjects(pDest); return E_OUTOFMEMORY_; }
         } else {
             ULONG l = src_objs[i].bvVal.bv_len;
-            if (l > 16u * 1024u * 1024u) { tt_LdapTypeFreeLdapObjects(pDest); return E_OUTOFMEMORY_; }
             pDest->pLdapObjects[i].bvVal.bv_len = l;
             pDest->pLdapObjects[i].bvVal.bv_val = (char *)tt_AllocADsMem(l ? l : 1);
             if (!pDest->pLdapObjects[i].bvVal.bv_val) { tt_LdapTypeFreeLdapObjects(pDest); return E_OUTOFMEMORY_; }
@@ -1763,7 +1799,6 @@ static WINAPI HRESULT tt_LdapTypeToAdsTypeCopyConstruct(const LDAPOBJECTARRAY_ *
         dst.dwType = out_type;
         if (!is_str) {
             DWORD len = src.bvVal.bv_len;
-            if (len > 16u * 1024u * 1024u) { tt_AdsTypeFreeAdsObjects(arr, i); return E_OUTOFMEMORY_; }
             dst.OctetString.dwLength = len;
             dst.OctetString.lpValue = (BYTE *)tt_AllocADsMem(len ? len : 1);
             if (!dst.OctetString.lpValue) { tt_AdsTypeFreeAdsObjects(arr, i); return E_OUTOFMEMORY_; }
@@ -2474,7 +2509,7 @@ static std::vector<LdapModSnap> snapshot_ldap_mods(LDAPMODW_ **mods)
                 if (!tt_mem_readable(bvp, sizeof(BERVAL_))) continue;
                 BERVAL_ bv{};
                 memcpy(&bv, bvp, sizeof(bv));
-                if (bv.bv_val && bv.bv_len && bv.bv_len <= 16u * 1024u * 1024u && tt_mem_readable(bv.bv_val, bv.bv_len))
+                if (bv.bv_val && bv.bv_len && tt_mem_readable(bv.bv_val, bv.bv_len))
                     snap.vals.push_back(bytes_to_hex_u16((const BYTE *)bv.bv_val, bv.bv_len));
             }
         }
@@ -3869,7 +3904,7 @@ static std::u16string adsvalue_to_u16(const ADSVALUE_ &v)
     }
     case ADSTYPE_OCTET_STRING_:
     case ADSTYPE_NT_SECURITY_DESCRIPTOR_: {
-        if (v.OctetString.dwLength && v.OctetString.dwLength <= 16u * 1024u * 1024u &&
+        if (v.OctetString.dwLength &&
             v.OctetString.lpValue && tt_mem_readable(v.OctetString.lpValue, v.OctetString.dwLength))
             return bytes_to_hex_u16(v.OctetString.lpValue, v.OctetString.dwLength);
         return {};

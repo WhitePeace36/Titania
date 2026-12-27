@@ -360,10 +360,12 @@ HRESULT snapshot_format(const WAVEFORMATEX *w, std::vector<BYTE> &out, bool allo
         out.assign((const BYTE *)&hdr, (const BYTE *)&hdr + sizeof(hdr));
         return DS_OK_;
     }
-    if (hdr.cbSize > 4096) return DSERR_INVALIDPARAM;
     const BYTE *extra = (const BYTE *)w + sizeof(WAVEFORMATEX);
     if (!tt_mem_readable(extra, hdr.cbSize)) return DSERR_INVALIDPARAM;
-    out.resize(sizeof(WAVEFORMATEX) + hdr.cbSize);
+    size_t total = sizeof(WAVEFORMATEX) + (size_t)hdr.cbSize;
+    out.clear();
+    if (total > out.capacity() && !tt::try_alloc_probe(total)) return DSERR_OUTOFMEMORY;
+    out.resize(total);
     memcpy(out.data(), &hdr, sizeof(hdr));
     memcpy(out.data() + sizeof(WAVEFORMATEX), extra, hdr.cbSize);
     return DS_OK_;

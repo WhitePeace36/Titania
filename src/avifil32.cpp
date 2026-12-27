@@ -1341,27 +1341,28 @@ HRESULT AviFileImpl::parse_strl_locked(uint64_t start, uint64_t end)
         if ((uint64_t)sz > end - payload) return AVIERR_BADFORMAT_;
 
         if (fcc == FCC_STRH) {
-            if (sz < 48 || sz > 4096) return AVIERR_BADFORMAT_;
-            std::vector<uint8_t> buf(sz);
-            if (!pread_exact(fd_, payload, buf.data(), sz)) return AVIERR_FILEREAD_;
-            sd.info.fccType               = rd_le32(buf.data() + 0);
-            sd.info.fccHandler            = rd_le32(buf.data() + 4);
-            sd.info.dwFlags               = rd_le32(buf.data() + 8);
-            sd.info.wPriority             = rd_le16(buf.data() + 12);
-            sd.info.wLanguage             = rd_le16(buf.data() + 14);
-            sd.info.dwInitialFrames       = rd_le32(buf.data() + 16);
-            sd.info.dwScale               = rd_le32(buf.data() + 20);
-            sd.info.dwRate                = rd_le32(buf.data() + 24);
-            sd.info.dwStart               = rd_le32(buf.data() + 28);
-            sd.info.dwLength              = rd_le32(buf.data() + 32);
-            sd.info.dwSuggestedBufferSize = rd_le32(buf.data() + 36);
-            sd.info.dwQuality             = rd_le32(buf.data() + 40);
-            sd.info.dwSampleSize          = rd_le32(buf.data() + 44);
+            if (sz < 48) return AVIERR_BADFORMAT_;
+            uint8_t buf[56] = {};
+            size_t to_read = sz >= 56 ? 56u : (size_t)sz;
+            if (!pread_exact(fd_, payload, buf, to_read)) return AVIERR_FILEREAD_;
+            sd.info.fccType               = rd_le32(buf + 0);
+            sd.info.fccHandler            = rd_le32(buf + 4);
+            sd.info.dwFlags               = rd_le32(buf + 8);
+            sd.info.wPriority             = rd_le16(buf + 12);
+            sd.info.wLanguage             = rd_le16(buf + 14);
+            sd.info.dwInitialFrames       = rd_le32(buf + 16);
+            sd.info.dwScale               = rd_le32(buf + 20);
+            sd.info.dwRate                = rd_le32(buf + 24);
+            sd.info.dwStart               = rd_le32(buf + 28);
+            sd.info.dwLength              = rd_le32(buf + 32);
+            sd.info.dwSuggestedBufferSize = rd_le32(buf + 36);
+            sd.info.dwQuality             = rd_le32(buf + 40);
+            sd.info.dwSampleSize          = rd_le32(buf + 44);
             if (sz >= 56) {
-                sd.info.rcFrame.left   = rd_le16s(buf.data() + 48);
-                sd.info.rcFrame.top    = rd_le16s(buf.data() + 50);
-                sd.info.rcFrame.right  = rd_le16s(buf.data() + 52);
-                sd.info.rcFrame.bottom = rd_le16s(buf.data() + 54);
+                sd.info.rcFrame.left   = rd_le16s(buf + 48);
+                sd.info.rcFrame.top    = rd_le16s(buf + 50);
+                sd.info.rcFrame.right  = rd_le16s(buf + 52);
+                sd.info.rcFrame.bottom = rd_le16s(buf + 54);
             }
             have_strh = true;
         } else if (fcc == FCC_STRF) {
@@ -1375,12 +1376,12 @@ HRESULT AviFileImpl::parse_strl_locked(uint64_t start, uint64_t end)
             if (!sd.strd.alloc(sz)) return AVIERR_MEMORY_;
             if (sz > 0 && !pread_exact(fd_, payload, sd.strd.data(), sz)) return AVIERR_FILEREAD_;
         } else if (fcc == FCC_STRN) {
-            if (sz > 4096) return AVIERR_BADFORMAT_;
             if (sz > 0) {
-                std::vector<char> nm(sz);
-                if (!pread_exact(fd_, payload, nm.data(), sz)) return AVIERR_FILEREAD_;
-                size_t slen = strnlen(nm.data(), sz);
-                copy_ascii_to_wide_fixed(sd.info.szName, 64, nm.data(), slen);
+                char nm[64];
+                size_t to_read = sz > sizeof(nm) ? sizeof(nm) : (size_t)sz;
+                if (!pread_exact(fd_, payload, nm, to_read)) return AVIERR_FILEREAD_;
+                size_t slen = strnlen(nm, to_read);
+                copy_ascii_to_wide_fixed(sd.info.szName, 64, nm, slen);
             }
         } else if (fcc != FCC_JUNK) {
             if (sz > (DWORD)INT32_MAX) return AVIERR_BADFORMAT_;
@@ -1431,7 +1432,7 @@ HRESULT AviFileImpl::parse_hdrl_locked(uint64_t start, uint64_t end)
         if ((uint64_t)sz > end - payload) return AVIERR_BADFORMAT_;
 
         if (fcc == FCC_AVIH) {
-            if (sz < 56 || sz > 4096) return AVIERR_BADFORMAT_;
+            if (sz < 56) return AVIERR_BADFORMAT_;
             uint8_t avih[56];
             if (!pread_exact(fd_, payload, avih, sizeof avih)) return AVIERR_FILEREAD_;
             DWORD us_per_frame             = rd_le32(avih + 0);

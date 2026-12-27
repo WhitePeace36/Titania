@@ -7728,6 +7728,7 @@ run "test_s131_h21_misc_w1_1440 (Sweep 131 W1 + Final Hunt 21 P0 + Core P1 + MSI
 run "test_s132_w1w2_1440 (Sweep 132 Win11 26100 Parity W1+W2 + H21-S1-31: CreateWellKnownSid, SetMailslotInfo, ReplaceFile flags, EnhMetaFile empty/copy, LoadImageW, MapDialogRect #32770, SHGetFileInfoW attrs, PathSkipRoot, FDIIsCabinet)" "TEST_S132_W1W2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s132_w1w2_1440.exe
 run "test_h21_s3_p1_ui_1440 (Hunt 21 S3 P1 UI: richedit/uia/comctl/dde/comdlg/shlwapi_ui SEH unwinds, O(N^2) prunes, cbSize TOCTOU, shell32_fs/shlwapi caps & OOM)" "TEST_H21_S3_P1_UI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h21_s3_p1_ui_1440.exe
 run "test_h21_s5_p1_net_1440 (Hunt 21 Slice 5 P1 Net/Sec/HTTP/Advapi/CfgMgr/WinTrust/EventLog/Crypto siblings)" "TEST_H21_S5_P1_NET_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h21_s5_p1_net_1440.exe
+run "test_h21_s6_p1_caps_1440 (H21-S6-26..29/31..37 + SIB-CREDUNPROTECT-OOM: P1 try_str/OOM & media P2 cap removal)" "TEST_H21_S6_P1_CAPS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h21_s6_p1_caps_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

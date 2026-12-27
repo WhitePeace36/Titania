@@ -7,8 +7,10 @@
 #include "util/guest_array.h"
 #include "util/k32_alloc.h"
 #include "util/sized_read.h"
+#include "util/try_alloc.h"
 #include <atomic>
 #include <ctype.h>
+#include <memory>
 #include <set>
 #include <string.h>
 #include <string>
@@ -45,7 +47,6 @@ constexpr DWORD ERROR_MORE_DATA_ = 234u;
 constexpr DWORD ERROR_ARITHMETIC_OVERFLOW_ = 534u;
 constexpr DWORD ERROR_CLUSTER_NODE_NOT_FOUND_ = 5042u;
 constexpr DWORD ERROR_RESOURCE_PROPERTIES_STORED_ = 5024u;
-constexpr DWORD MAX_RESUTIL_REG_BYTES_ = 64u * 1024u * 1024u;
 
 static inline bool param_ptr_ok(const BYTE *base, DWORD off, size_t len)
 {
@@ -307,48 +308,67 @@ static DWORD reg_type_to_clusprop_format(DWORD regType)
     }
 }
 
-static void append_u32(std::vector<BYTE> &v, DWORD x)
+static bool append_u32(tt::TryBuf &v, DWORD x)
 {
-    size_t pos = v.size();
-    v.resize(pos + 4);
-    memcpy(v.data() + pos, &x, 4);
+    return v.append(&x, sizeof(x));
 }
 
-static void append_padded(std::vector<BYTE> &v, const void *data, DWORD cb)
+static bool append_padded(tt::TryBuf &v, const void *data, DWORD cb)
 {
+    if ((cb && !data) || cb > UINT32_MAX - 3u) return false;
     DWORD aligned = align_clusprop(cb);
-    size_t pos = v.size();
-    v.resize(pos + aligned, 0);
-    if (cb && data) memcpy(v.data() + pos, data, cb);
+    if (cb && !v.append(data, cb)) return false;
+    DWORD pad = aligned - cb;
+    static const BYTE zeros[4] = {};
+    if (pad && !v.append(zeros, pad)) return false;
+    return true;
 }
 
-static void append_clusprop_entry(std::vector<BYTE> &v, const WCHAR *name, size_t nlen,
+static bool append_clusprop_entry(tt::TryBuf &v, const WCHAR *name, size_t nlen,
                                   DWORD format, const void *valData, DWORD valCb)
 {
-    DWORD nbytes = (DWORD)((nlen + 1) * sizeof(WCHAR));
+    if (nlen && !name) return false;
+    size_t nchars = 0, nbytes_sz = 0;
+    if (!tt::checked_add(nlen, (size_t)1u, &nchars) ||
+        !tt::checked_mul(nchars, sizeof(WCHAR), &nbytes_sz) ||
+        nbytes_sz > UINT32_MAX - 3u)
+        return false;
+    DWORD nbytes = (DWORD)nbytes_sz;
     DWORD naligned = align_clusprop(nbytes);
-    append_u32(v, CLUSPROP_SYNTAX_NAME_);
-    append_u32(v, nbytes);
-    size_t pos = v.size();
-    v.resize(pos + naligned, 0);
-    if (nlen && name) memcpy(v.data() + pos, name, nlen * sizeof(WCHAR));
-    append_u32(v, (CLUSPROP_TYPE_LIST_VALUE_ << 16) | (format & 0xFFFFu));
-    append_u32(v, valCb);
-    append_padded(v, valData, valCb);
-    append_u32(v, CLUSPROP_SYNTAX_ENDMARK_);
+    if (!append_u32(v, CLUSPROP_SYNTAX_NAME_) || !append_u32(v, nbytes)) return false;
+    if (nlen && !v.append(name, nlen * sizeof(WCHAR))) return false;
+    static const BYTE zeros[6] = {};
+    DWORD npad = naligned - (DWORD)(nlen * sizeof(WCHAR));
+    if (npad && !v.append(zeros, npad)) return false;
+    if (!append_u32(v, (CLUSPROP_TYPE_LIST_VALUE_ << 16) | (format & 0xFFFFu)) ||
+        !append_u32(v, valCb) ||
+        !append_padded(v, valData, valCb) ||
+        !append_u32(v, CLUSPROP_SYNTAX_ENDMARK_))
+        return false;
+    return true;
 }
 
-static DWORD finish_out_buffer(const std::vector<BYTE> &buf, void *pOut, DWORD cbOut,
-                               DWORD *pcbReturned, DWORD *pcbRequired)
+static DWORD finish_out_buffer(const tt::TryBuf &buf, void *pOut, DWORD cbOut,
+                               DWORD *pcbReturned, DWORD *pcbRequired,
+                               const DWORD *prefix_count = nullptr)
 {
-    DWORD need = (DWORD)buf.size();
+    size_t total = buf.size();
+    if (prefix_count && !tt::checked_add(total, sizeof(DWORD), &total))
+        return ERROR_ARITHMETIC_OVERFLOW_;
+    if (total > UINT32_MAX) return ERROR_ARITHMETIC_OVERFLOW_;
+    DWORD need = (DWORD)total;
     if (pcbRequired) *pcbRequired = need;
     if (!pOut || cbOut < need) {
         if (pcbReturned) *pcbReturned = 0;
         return ERROR_MORE_DATA_;
     }
     if (!tt_mem_writable(pOut, need)) return ERROR_INVALID_PARAMETER;
-    if (need) memcpy(pOut, buf.data(), need);
+    BYTE *dst = (BYTE *)pOut;
+    if (prefix_count) {
+        memcpy(dst, prefix_count, sizeof(DWORD));
+        dst += sizeof(DWORD);
+    }
+    if (buf.size()) memcpy(dst, buf.data(), buf.size());
     if (pcbReturned) *pcbReturned = need;
     return ERROR_SUCCESS;
 }
@@ -810,16 +830,19 @@ static WINAPI DWORD tt_ResUtilEnumProperties(const RESUTIL_PROPERTY_ITEM_ *pProp
     size_t n = 0;
     DWORD err = count_prop_table(pPropertyTable, &n);
     if (err != ERROR_SUCCESS) return err;
-    std::vector<BYTE> out;
+    tt::TryBuf out;
+    WCHAR nul = 0;
     for (size_t i = 0; i < n; i++) {
         size_t len = 0;
         if (!tt_safe_wcsnlen(pPropertyTable[i].Name, 4096, &len)) return ERROR_INVALID_PARAMETER;
-        size_t pos = out.size();
-        out.resize(pos + (len + 1) * sizeof(WCHAR), 0);
-        memcpy(out.data() + pos, pPropertyTable[i].Name, len * sizeof(WCHAR));
+        size_t bytes = 0;
+        if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) ||
+            (bytes && !out.append(pPropertyTable[i].Name, bytes)) ||
+            !out.append(&nul, sizeof(WCHAR)))
+            return ERROR_NOT_ENOUGH_MEMORY;
     }
     /* Double-NUL terminator */
-    out.resize(out.size() + sizeof(WCHAR), 0);
+    if (!out.append(&nul, sizeof(WCHAR))) return ERROR_NOT_ENOUGH_MEMORY;
     return finish_out_buffer(out, pszOutProperties, cbOutPropertiesSize, pcbBytesReturned, pcbRequired);
 }
 
@@ -832,15 +855,16 @@ static WINAPI DWORD tt_ResUtilGetPropertyFormats(const RESUTIL_PROPERTY_ITEM_ *p
     size_t n = 0;
     DWORD err = count_prop_table(pPropertyTable, &n);
     if (err != ERROR_SUCCESS) return err;
-    std::vector<BYTE> out;
-    append_u32(out, (DWORD)n);
+    tt::TryBuf out;
+    DWORD cnt = (DWORD)n;
     for (size_t i = 0; i < n; i++) {
         size_t nlen = 0;
         if (!tt_safe_wcsnlen(pPropertyTable[i].Name, 4096, &nlen)) return ERROR_INVALID_PARAMETER;
         DWORD fmt = pPropertyTable[i].Format;
-        append_clusprop_entry(out, pPropertyTable[i].Name, nlen, CLUSPROP_FORMAT_DWORD_, &fmt, sizeof(DWORD));
+        if (!append_clusprop_entry(out, pPropertyTable[i].Name, nlen, CLUSPROP_FORMAT_DWORD_, &fmt, sizeof(DWORD)))
+            return ERROR_NOT_ENOUGH_MEMORY;
     }
-    return finish_out_buffer(out, pOutPropertyFormatList, cbPropertyFormatListSize, pcbBytesReturned, pcbRequired);
+    return finish_out_buffer(out, pOutPropertyFormatList, cbPropertyFormatListSize, pcbBytesReturned, pcbRequired, &cnt);
 }
 
 static DWORD verify_property_table_impl(const RESUTIL_PROPERTY_ITEM_ *pPropertyTable, void *Reserved,
@@ -942,8 +966,8 @@ static WINAPI DWORD tt_ResUtilPropertyListFromParameterBlock(const RESUTIL_PROPE
     size_t n = 0;
     DWORD err = count_prop_table(pPropertyTable, &n);
     if (err != ERROR_SUCCESS) return err;
-    std::vector<BYTE> out;
-    append_u32(out, (DWORD)n);
+    tt::TryBuf out;
+    DWORD cnt = (DWORD)n;
     for (size_t i = 0; i < n; i++) {
         const auto &it = pPropertyTable[i];
         size_t nlen = tt_wcslen(it.Name);
@@ -952,7 +976,8 @@ static WINAPI DWORD tt_ResUtilPropertyListFromParameterBlock(const RESUTIL_PROPE
                 !tt_mem_readable(pInParams + it.Offset, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
             DWORD v = 0;
             memcpy(&v, pInParams + it.Offset, sizeof(DWORD));
-            append_clusprop_entry(out, it.Name, nlen, it.Format, &v, sizeof(DWORD));
+            if (!append_clusprop_entry(out, it.Name, nlen, it.Format, &v, sizeof(DWORD)))
+                return ERROR_NOT_ENOUGH_MEMORY;
         } else if (it.Format == CLUSPROP_FORMAT_SZ_ || it.Format == CLUSPROP_FORMAT_EXPAND_SZ_ ||
                    it.Format == CLUSPROP_FORMAT_EXPANDED_SZ_) {
             if (!param_ptr_ok(pInParams, it.Offset, sizeof(WCHAR *)) ||
@@ -962,21 +987,30 @@ static WINAPI DWORD tt_ResUtilPropertyListFromParameterBlock(const RESUTIL_PROPE
             size_t slen = 0;
             if (s && !tt_safe_cwcsnlen(s, 0x3FFFFFFF, &slen)) return ERROR_INVALID_PARAMETER;
             std::u16string tmp;
-            if (s && slen) tmp.assign((const char16_t *)s, slen);
-            tmp.push_back(0);
-            append_clusprop_entry(out, it.Name, nlen, it.Format, tmp.data(), (DWORD)(tmp.size() * sizeof(WCHAR)));
+            size_t tchars = 0, tbytes = 0;
+            if (!tt::checked_add(slen, (size_t)1u, &tchars) ||
+                !tt::checked_mul(tchars, sizeof(WCHAR), &tbytes) ||
+                tbytes > UINT32_MAX ||
+                !tt::try_str_reset_resize(tmp, tchars))
+                return ERROR_NOT_ENOUGH_MEMORY;
+            if (s && slen) memcpy(tmp.data(), s, slen * sizeof(WCHAR));
+            tmp[slen] = 0;
+            if (!append_clusprop_entry(out, it.Name, nlen, it.Format, tmp.data(), (DWORD)tbytes))
+                return ERROR_NOT_ENOUGH_MEMORY;
         } else if (it.Format == CLUSPROP_FORMAT_ULARGE_INTEGER_ || it.Format == CLUSPROP_FORMAT_LARGE_INTEGER_) {
             if (!param_ptr_ok(pInParams, it.Offset, sizeof(ULONGLONG)) ||
                 !tt_mem_readable(pInParams + it.Offset, sizeof(ULONGLONG))) return ERROR_INVALID_PARAMETER;
             ULONGLONG qv = 0;
             memcpy(&qv, pInParams + it.Offset, sizeof(ULONGLONG));
-            append_clusprop_entry(out, it.Name, nlen, it.Format, &qv, sizeof(ULONGLONG));
+            if (!append_clusprop_entry(out, it.Name, nlen, it.Format, &qv, sizeof(ULONGLONG)))
+                return ERROR_NOT_ENOUGH_MEMORY;
         } else {
-            append_clusprop_entry(out, it.Name, nlen, it.Format, nullptr, 0);
+            if (!append_clusprop_entry(out, it.Name, nlen, it.Format, nullptr, 0))
+                return ERROR_NOT_ENOUGH_MEMORY;
         }
     }
-    DWORD res = finish_out_buffer(out, pOutPropertyList, *pcbOutPropertyListSize, pcbBytesReturned, pcbRequired);
-    if (res == ERROR_SUCCESS) *pcbOutPropertyListSize = (DWORD)out.size();
+    DWORD res = finish_out_buffer(out, pOutPropertyList, *pcbOutPropertyListSize, pcbBytesReturned, pcbRequired, &cnt);
+    if (res == ERROR_SUCCESS) *pcbOutPropertyListSize = (DWORD)(sizeof(DWORD) + out.size());
     return res;
 }
 
@@ -1218,18 +1252,22 @@ static WINAPI DWORD tt_ResUtilEnumPrivateProperties(HKEY hkeyClusterKey, WCHAR *
 {
     if (!hkeyClusterKey || !probe_opt_dword(pcbBytesReturned) || !probe_opt_dword(pcbRequired))
         return ERROR_INVALID_PARAMETER;
-    std::vector<BYTE> out;
-    for (DWORD idx = 0; idx < 4096; idx++) {
+    tt::TryBuf out;
+    WCHAR nul = 0;
+    for (DWORD idx = 0; ; idx++) {
         WCHAR name[256] = {};
         DWORD cch = 255;
         DWORD err = resutil_reg_enum(hkeyClusterKey, idx, name, &cch, nullptr, nullptr, nullptr);
         if (err == 259u /* ERROR_NO_MORE_ITEMS */) break;
         if (err != ERROR_SUCCESS) return err;
-        size_t pos = out.size();
-        out.resize(pos + (cch + 1) * sizeof(WCHAR), 0);
-        memcpy(out.data() + pos, name, cch * sizeof(WCHAR));
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) ||
+            (bytes && !out.append(name, bytes)) ||
+            !out.append(&nul, sizeof(WCHAR)))
+            return ERROR_NOT_ENOUGH_MEMORY;
+        if (idx == UINT32_MAX) break;
     }
-    out.resize(out.size() + sizeof(WCHAR), 0);
+    if (!out.append(&nul, sizeof(WCHAR))) return ERROR_NOT_ENOUGH_MEMORY;
     return finish_out_buffer(out, pszOutProperties, cbOutPropertiesSize, pcbBytesReturned, pcbRequired);
 }
 
@@ -1239,25 +1277,25 @@ static WINAPI DWORD tt_ResUtilGetPrivateProperties(HKEY hkeyClusterKey, void *pO
 {
     if (!hkeyClusterKey || !probe_opt_dword(pcbBytesReturned) || !probe_opt_dword(pcbRequired))
         return ERROR_INVALID_PARAMETER;
-    std::vector<BYTE> out;
-    append_u32(out, 0);
+    tt::TryBuf out;
     DWORD count = 0;
-    for (DWORD idx = 0; idx < 4096; idx++) {
+    for (DWORD idx = 0; ; idx++) {
         WCHAR name[256] = {};
         DWORD cch = 255, type = 0, cb = 0;
         DWORD err = resutil_reg_enum(hkeyClusterKey, idx, name, &cch, &type, nullptr, &cb);
         if (err == 259u /* ERROR_NO_MORE_ITEMS */) break;
         if (err != ERROR_SUCCESS && err != ERROR_MORE_DATA_) return err;
-        if (cb > MAX_RESUTIL_REG_BYTES_) return ERROR_NOT_ENOUGH_MEMORY;
-        std::vector<BYTE> data(cb ? cb : 1, 0);
+        std::unique_ptr<BYTE, decltype(&free)> data((BYTE *)calloc(1, cb ? (size_t)cb : 1u), free);
+        if (!data) return ERROR_NOT_ENOUGH_MEMORY;
         cch = 255;
-        err = resutil_reg_enum(hkeyClusterKey, idx, name, &cch, &type, data.data(), &cb);
+        err = resutil_reg_enum(hkeyClusterKey, idx, name, &cch, &type, data.get(), &cb);
         if (err != ERROR_SUCCESS) return err;
-        append_clusprop_entry(out, name, cch, reg_type_to_clusprop_format(type), data.data(), cb);
+        if (!append_clusprop_entry(out, name, cch, reg_type_to_clusprop_format(type), data.get(), cb))
+            return ERROR_NOT_ENOUGH_MEMORY;
         count++;
+        if (idx == UINT32_MAX) break;
     }
-    memcpy(out.data(), &count, sizeof(DWORD));
-    return finish_out_buffer(out, pOutPropertyList, cbOutPropertyListSize, pcbBytesReturned, pcbRequired);
+    return finish_out_buffer(out, pOutPropertyList, cbOutPropertyListSize, pcbBytesReturned, pcbRequired, &count);
 }
 
 static WINAPI DWORD tt_ResUtilGetPropertySize(HKEY hkeyClusterKey, const RESUTIL_PROPERTY_ITEM_ *pPropertyTableItem,
@@ -1304,29 +1342,34 @@ static WINAPI DWORD tt_ResUtilGetProperty(HKEY hkeyClusterKey, const RESUTIL_PRO
         return ERROR_INVALID_PARAMETER;
     DWORD type = 0, cb = 0;
     DWORD err = resutil_reg_query(hkeyClusterKey, pPropertyTableItem->Name, &type, nullptr, &cb);
-    std::vector<BYTE> data;
+    std::unique_ptr<BYTE, decltype(&free)> data(nullptr, free);
     if (err == ERROR_SUCCESS) {
         err = tt_sized_read(cb, ERROR_MORE_DATA_, [&](DWORD &size) {
-            if (size > MAX_RESUTIL_REG_BYTES_) return (DWORD)ERROR_NOT_ENOUGH_MEMORY;
-            data.assign(size ? size : 1, 0);
-            return (DWORD)resutil_reg_query(hkeyClusterKey, pPropertyTableItem->Name, &type, data.data(), &size);
+            BYTE *p = (BYTE *)calloc(1, size ? (size_t)size : 1u);
+            if (!p) return (DWORD)ERROR_NOT_ENOUGH_MEMORY;
+            data.reset(p);
+            return (DWORD)resutil_reg_query(hkeyClusterKey, pPropertyTableItem->Name, &type, data.get(), &size);
         });
         if (err != ERROR_SUCCESS) return err;
     } else if (err == ERROR_FILE_NOT_FOUND) {
         if (pPropertyTableItem->Format == CLUSPROP_FORMAT_DWORD_ || pPropertyTableItem->Format == CLUSPROP_FORMAT_LONG_) {
             DWORD dv = (DWORD)pPropertyTableItem->DefaultPtr;
-            data.resize(sizeof(DWORD));
-            memcpy(data.data(), &dv, sizeof(DWORD));
+            data.reset((BYTE *)malloc(sizeof(DWORD)));
+            if (!data) return ERROR_NOT_ENOUGH_MEMORY;
+            memcpy(data.get(), &dv, sizeof(DWORD));
             cb = sizeof(DWORD);
         } else {
-            data.resize(sizeof(WCHAR), 0);
+            data.reset((BYTE *)calloc(1, sizeof(WCHAR)));
+            if (!data) return ERROR_NOT_ENOUGH_MEMORY;
             cb = sizeof(WCHAR);
         }
     } else {
         return err;
     }
-    std::vector<BYTE> entry;
-    append_clusprop_entry(entry, pPropertyTableItem->Name, nlen, pPropertyTableItem->Format, data.data(), cb);
+    tt::TryBuf entry;
+    if (!append_clusprop_entry(entry, pPropertyTableItem->Name, nlen, pPropertyTableItem->Format, data.get(), cb))
+        return ERROR_NOT_ENOUGH_MEMORY;
+    if (entry.size() > UINT32_MAX) return ERROR_ARITHMETIC_OVERFLOW_;
     if (*pcbOutPropertyItemSize < entry.size()) return ERROR_MORE_DATA_;
     if (!*pOutPropertyItem || !tt_mem_writable(*pOutPropertyItem, entry.size())) return ERROR_INVALID_PARAMETER;
     memcpy(*pOutPropertyItem, entry.data(), entry.size());
@@ -1336,10 +1379,10 @@ static WINAPI DWORD tt_ResUtilGetProperty(HKEY hkeyClusterKey, const RESUTIL_PRO
 }
 
 static DWORD append_unknown_reg_props(HKEY hkeyClusterKey, const RESUTIL_PROPERTY_ITEM_ *pPropertyTable,
-                                      size_t n, std::vector<BYTE> &out, DWORD *outCount)
+                                      size_t n, tt::TryBuf &out, DWORD *outCount)
 {
     DWORD added = 0;
-    for (DWORD idx = 0; idx < 4096; idx++) {
+    for (DWORD idx = 0; ; idx++) {
         WCHAR name[256] = {};
         DWORD cch = 255, type = 0, cb = 0;
         DWORD err = resutil_reg_enum(hkeyClusterKey, idx, name, &cch, &type, nullptr, &cb);
@@ -1352,14 +1395,19 @@ static DWORD append_unknown_reg_props(HKEY hkeyClusterKey, const RESUTIL_PROPERT
                 break;
             }
         }
-        if (known) continue;
-        if (cb > MAX_RESUTIL_REG_BYTES_) return ERROR_NOT_ENOUGH_MEMORY;
-        std::vector<BYTE> data(cb ? cb : 1, 0);
+        if (known) {
+            if (idx == UINT32_MAX) break;
+            continue;
+        }
+        std::unique_ptr<BYTE, decltype(&free)> data((BYTE *)calloc(1, cb ? (size_t)cb : 1u), free);
+        if (!data) return ERROR_NOT_ENOUGH_MEMORY;
         cch = 255;
-        err = resutil_reg_enum(hkeyClusterKey, idx, name, &cch, &type, data.data(), &cb);
+        err = resutil_reg_enum(hkeyClusterKey, idx, name, &cch, &type, data.get(), &cb);
         if (err != ERROR_SUCCESS) return err;
-        append_clusprop_entry(out, name, cch, reg_type_to_clusprop_format(type), data.data(), cb);
+        if (!append_clusprop_entry(out, name, cch, reg_type_to_clusprop_format(type), data.get(), cb))
+            return ERROR_NOT_ENOUGH_MEMORY;
         added++;
+        if (idx == UINT32_MAX) break;
     }
     *outCount = added;
     return ERROR_SUCCESS;
@@ -1374,8 +1422,7 @@ static DWORD get_properties_common(HKEY hkeyClusterKey, const RESUTIL_PROPERTY_I
     size_t n = 0;
     DWORD err = count_prop_table(pPropertyTable, &n);
     if (err != ERROR_SUCCESS) return err;
-    std::vector<BYTE> out;
-    append_u32(out, 0);
+    tt::TryBuf out;
     DWORD count = 0;
     for (size_t i = 0; i < n; i++) {
         const auto &it = pPropertyTable[i];
@@ -1383,22 +1430,26 @@ static DWORD get_properties_common(HKEY hkeyClusterKey, const RESUTIL_PROPERTY_I
         DWORD type = 0, cb = 0;
         err = resutil_reg_query(hkeyClusterKey, it.Name, &type, nullptr, &cb);
         if (err == ERROR_SUCCESS) {
-            std::vector<BYTE> data;
+            std::unique_ptr<BYTE, decltype(&free)> data(nullptr, free);
             err = tt_sized_read(cb, ERROR_MORE_DATA_, [&](DWORD &size) {
-                if (size > MAX_RESUTIL_REG_BYTES_) return (DWORD)ERROR_NOT_ENOUGH_MEMORY;
-                data.assign(size ? size : 1, 0);
-                return (DWORD)resutil_reg_query(hkeyClusterKey, it.Name, &type, data.data(), &size);
+                BYTE *p = (BYTE *)calloc(1, size ? (size_t)size : 1u);
+                if (!p) return (DWORD)ERROR_NOT_ENOUGH_MEMORY;
+                data.reset(p);
+                return (DWORD)resutil_reg_query(hkeyClusterKey, it.Name, &type, data.get(), &size);
             });
             if (err != ERROR_SUCCESS) return err;
-            append_clusprop_entry(out, it.Name, nlen, it.Format, data.data(), cb);
+            if (!append_clusprop_entry(out, it.Name, nlen, it.Format, data.get(), cb))
+                return ERROR_NOT_ENOUGH_MEMORY;
             count++;
         } else if (err == ERROR_FILE_NOT_FOUND) {
             if (it.Format == CLUSPROP_FORMAT_DWORD_ || it.Format == CLUSPROP_FORMAT_LONG_) {
                 DWORD dv = (DWORD)it.DefaultPtr;
-                append_clusprop_entry(out, it.Name, nlen, it.Format, &dv, sizeof(DWORD));
+                if (!append_clusprop_entry(out, it.Name, nlen, it.Format, &dv, sizeof(DWORD)))
+                    return ERROR_NOT_ENOUGH_MEMORY;
             } else {
                 WCHAR empty = 0;
-                append_clusprop_entry(out, it.Name, nlen, it.Format, &empty, sizeof(WCHAR));
+                if (!append_clusprop_entry(out, it.Name, nlen, it.Format, &empty, sizeof(WCHAR)))
+                    return ERROR_NOT_ENOUGH_MEMORY;
             }
             count++;
         } else {
@@ -1411,8 +1462,7 @@ static DWORD get_properties_common(HKEY hkeyClusterKey, const RESUTIL_PROPERTY_I
         if (err != ERROR_SUCCESS) return err;
         count += unk_cnt;
     }
-    memcpy(out.data(), &count, sizeof(DWORD));
-    return finish_out_buffer(out, pOutPropertyList, cbOutPropertyListSize, pcbBytesReturned, pcbRequired);
+    return finish_out_buffer(out, pOutPropertyList, cbOutPropertyListSize, pcbBytesReturned, pcbRequired, &count);
 }
 
 static WINAPI DWORD tt_ResUtilGetProperties(HKEY hkeyClusterKey, const RESUTIL_PROPERTY_ITEM_ *pPropertyTable,
@@ -1441,7 +1491,7 @@ static WINAPI DWORD tt_ResUtilAddUnknownProperties(HKEY hkeyClusterKey, const RE
     DWORD err = count_prop_table(pPropertyTable, &n);
     if (err != ERROR_SUCCESS) return err;
 
-    std::vector<BYTE> extra;
+    tt::TryBuf extra;
     DWORD extra_count = 0;
     err = append_unknown_reg_props(hkeyClusterKey, pPropertyTable, n, extra, &extra_count);
     if (err != ERROR_SUCCESS) return err;
@@ -1469,10 +1519,7 @@ static WINAPI DWORD tt_ResUtilAddUnknownProperties(HKEY hkeyClusterKey, const RE
         return ERROR_SUCCESS;
     }
 
-    std::vector<BYTE> out;
-    append_u32(out, extra_count);
-    out.insert(out.end(), extra.begin(), extra.end());
-    return finish_out_buffer(out, pOutPropertyList, cbOutPropertyListSize, pcbBytesReturned, pcbRequired);
+    return finish_out_buffer(extra, pOutPropertyList, cbOutPropertyListSize, pcbBytesReturned, pcbRequired, &extra_count);
 }
 
 static WINAPI DWORD tt_ResUtilGetPropertiesToParameterBlock(HKEY hkeyClusterKey,

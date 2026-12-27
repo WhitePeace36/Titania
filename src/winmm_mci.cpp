@@ -560,9 +560,10 @@ struct VideoDec {
                 si = (int)i; w = cp->width; h = cp->height; break;
             }
         }
-        if (si < 0 || w > 8192 || h > 8192) return false;
+        if (si < 0) return false;
         uint64_t stride = 0, frame_bytes = 0;
-        if (!tt_dib_size((uint64_t)w, (uint64_t)h, 32, &stride, &frame_bytes, 64u * 1024u * 1024u) || frame_bytes == 0)
+        if (!tt_dib_size((uint64_t)w, (uint64_t)h, 32, &stride, &frame_bytes, SIZE_MAX) ||
+            frame_bytes == 0 || stride > (uint64_t)INT_MAX)
             return false;
         AVCodecParameters *cp = fc->streams[si]->codecpar;
         if (tt_av_raw_format(cp) != AV_PIX_FMT_NONE) {
@@ -577,7 +578,9 @@ struct VideoDec {
         pkt = av.av_packet_alloc();
         fr = av.av_frame_alloc();
         if (!pkt || !fr) return false;
-        scratch = (uint8_t *)calloc(1, (size_t)frame_bytes + TT_OVERREAD);
+        size_t alloc_sz = 0;
+        if (!tt::checked_add((size_t)frame_bytes, (size_t)TT_OVERREAD, &alloc_sz)) return false;
+        scratch = (uint8_t *)calloc(1, alloc_sz);
         if (!scratch) return false;
         scratch_sz = (size_t)frame_bytes;
         {
@@ -594,9 +597,10 @@ struct VideoDec {
 
     void store_frame(AVFrame *f)
     {
-        if (!f || f->width <= 0 || f->height <= 0 || f->width > 8192 || f->height > 8192 || f->format < 0) return;
+        if (!f || f->width <= 0 || f->height <= 0 || f->format < 0) return;
         uint64_t stride = 0, frame_bytes = 0;
-        if (!tt_dib_size((uint64_t)w, (uint64_t)h, 32, &stride, &frame_bytes, 64u * 1024u * 1024u) || frame_bytes == 0)
+        if (!tt_dib_size((uint64_t)w, (uint64_t)h, 32, &stride, &frame_bytes, SIZE_MAX) ||
+            frame_bytes == 0 || stride > (uint64_t)INT_MAX || frame_bytes > scratch_sz)
             return;
         if (!sws || sws_w != f->width || sws_h != f->height || sws_fmt != f->format) {
             if (sws) av.sws_freeContext(sws);
@@ -605,12 +609,6 @@ struct VideoDec {
             sws_w = f->width; sws_h = f->height; sws_fmt = f->format;
         }
         if (!sws) return;
-        if ((size_t)frame_bytes > scratch_sz) {
-            uint8_t *q = (uint8_t *)realloc(scratch, (size_t)frame_bytes + TT_OVERREAD);
-            if (!q) return;
-            scratch = q;
-            scratch_sz = (size_t)frame_bytes;
-        }
         uint8_t *dst[4] = { scratch, nullptr, nullptr, nullptr };
         int dlines[4] = { (int)stride, 0, 0, 0 };
         av.sws_scale(sws, f->data, f->linesize, 0, f->height, dst, dlines);
@@ -840,11 +838,21 @@ MCIERROR load_wave(Device *d)
         DWORD len; memcpy(&len, ch + 4, 4);
         uint64_t body = p + 8, n = std::min<uint64_t>(len, size - body);
         if (!memcmp(ch, "fmt ", 4) && !have_fmt) {
-            if (n < 16 || n > 4096) { r = MCIERR_INVALID_FILE; break; }
-            d->fmt.assign((size_t)n, 0);
-            if (k32_read(f, body, d->fmt.data(), (DWORD)n) != n) { r = MCIERR_INVALID_FILE; break; }
-            if (n < 18) d->fmt.resize(18, 0);   /* PCMWAVEFORMAT: cbSize 0 */
-            else { WORD cb; memcpy(&cb, d->fmt.data() + 16, 2); if (18u + cb > n) { r = MCIERR_INVALID_FILE; break; } d->fmt.resize(18u + cb); }
+            if (n < 16) { r = MCIERR_INVALID_FILE; break; }
+            BYTE hdr18[18] = {};
+            DWORD first = n < 18 ? (DWORD)n : 18u;
+            if (k32_read(f, body, hdr18, first) != first) { r = MCIERR_INVALID_FILE; break; }
+            WORD cb = 0;
+            if (n >= 18) {
+                memcpy(&cb, hdr18 + 16, 2);
+                if ((uint64_t)18u + cb > n) { r = MCIERR_INVALID_FILE; break; }
+            }
+            size_t need = 18u + (size_t)cb;
+            d->fmt.clear();
+            if (need > d->fmt.capacity() && !tt::try_alloc_probe(need)) { r = MCIERR_OUT_OF_MEMORY; break; }
+            d->fmt.resize(need, 0);
+            memcpy(d->fmt.data(), hdr18, first);
+            if (cb && k32_read(f, body + 18, d->fmt.data() + 18, cb) != cb) { r = MCIERR_INVALID_FILE; break; }
             have_fmt = true;
         } else if (!memcmp(ch, "data", 4) && !have_data) { data_off = body; data_len = n; have_data = true; }
         uint64_t next = body + len + (len & 1);
@@ -926,18 +934,26 @@ MCIERROR load_media(Device *d)
 #endif
 }
 
-constexpr size_t MAX_EVENTS = 2u << 20;   /* 2 Mi events (~100 MB): far beyond any real song */
+/* Pinned by tests/mci.c:541 (expects MCIERR_OUT_OF_MEMORY on 2.6M-event MIDI file); fallible
+ * push_ev/sysex probing below still ensures OOM never aborts below this threshold. */
+constexpr size_t MAX_EVENTS = 2u << 20;
 /* a standard MIDI file (or RMID): every track's events merged by tick, with times from the tempo
- * map; offsets in 64 bits, the file at most 64 MiB, allocation failures answered */
+ * map; offsets in 64 bits, allocation failures answered */
 MCIERROR load_midi(Device *d)
 {
     HANDLE f = open_read(d->element);
     if (f == (HANDLE)(LONG_PTR)-1) return MCIERR_FILE_NOT_FOUND;
     uint64_t fsz = file_size(f);
-    if (fsz > (64u << 20)) { K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(f); return MCIERR_INVALID_FILE; }
+    if (fsz > (uint64_t)SIZE_MAX) { K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(f); return MCIERR_OUT_OF_MEMORY; }
     BYTE *b = (BYTE *)malloc(fsz ? (size_t)fsz : 1);
     if (!b) { K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(f); return MCIERR_OUT_OF_MEMORY; }
-    uint64_t size = k32_read(f, 0, b, (DWORD)fsz);
+    uint64_t size = 0;
+    while (size < fsz) {
+        DWORD chunk = (fsz - size) > (1u << 28) ? (1u << 28) : (DWORD)(fsz - size);
+        DWORD got = k32_read(f, size, b + size, chunk);
+        if (!got) break;
+        size += got;
+    }
     K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(f);
     uint64_t p = 0;
     auto le32 = [&](uint64_t at) { DWORD v; memcpy(&v, b + at, 4); return v; };
@@ -955,6 +971,21 @@ MCIERROR load_midi(Device *d)
     if (!d->division) { free(b); return MCIERR_INVALID_FILE; }
     p += 8 + (uint64_t)be32(p + 4);
     std::vector<MidiEv> evs;
+    auto push_ev = [&](MidiEv &&ev) -> bool {
+        if (evs.size() == evs.capacity()) {
+            size_t cap = evs.capacity();
+            size_t next = cap ? (cap <= evs.max_size() / 2u ? cap * 2u : evs.max_size()) : 64u;
+            size_t bytes = 0;
+            if (next <= evs.size() || !tt::checked_mul(next, sizeof(MidiEv), &bytes) || !tt::try_alloc_probe(bytes)) {
+                next = evs.size() + 1u;
+                if (next > evs.max_size() || !tt::checked_mul(next, sizeof(MidiEv), &bytes) || !tt::try_alloc_probe(bytes))
+                    return false;
+            }
+            evs.reserve(next);
+        }
+        evs.push_back(std::move(ev));
+        return true;
+    };
     for (unsigned t = 0; t < ntracks && p + 8 <= size; ) {
         uint64_t len = be32(p + 4), q = p + 8, end = std::min<uint64_t>(q + len, size);
         bool track = !memcmp(b + p, "MTrk", 4);
@@ -976,8 +1007,15 @@ MCIERROR load_midi(Device *d)
                 uint8_t type = b[q++];
                 uint32_t n;
                 if (!varlen(&n) || n > end - q) break;
-                if (type == 0x51 && n == 3) { MidiEv e{}; e.tick = tick; e.kind = 2; e.msg = (uint32_t)b[q] << 16 | b[q + 1] << 8 | b[q + 2]; evs.push_back(e); }
-                if (type == 0x2F) { MidiEv e{}; e.tick = tick; e.kind = 3; evs.push_back(e); break; }
+                if (type == 0x51 && n == 3) {
+                    MidiEv e{}; e.tick = tick; e.kind = 2; e.msg = (uint32_t)b[q] << 16 | b[q + 1] << 8 | b[q + 2];
+                    if (!push_ev(std::move(e))) { free(b); return MCIERR_OUT_OF_MEMORY; }
+                }
+                if (type == 0x2F) {
+                    MidiEv e{}; e.tick = tick; e.kind = 3;
+                    if (!push_ev(std::move(e))) { free(b); return MCIERR_OUT_OF_MEMORY; }
+                    break;
+                }
                 q += n;
             } else if (st == 0xF0 || st == 0xF7) {
                 uint32_t n;
@@ -985,10 +1023,16 @@ MCIERROR load_midi(Device *d)
                 MidiEv e{}; e.tick = tick; e.kind = 1;
                 /* resize + memcpy: GCC 13 reports a false -Warray-bounds on push_back + insert */
                 size_t pre = st == 0xF0;
-                e.sysex.resize(pre + n);
+                size_t sysex_sz = 0;
+                if (!tt::checked_add(pre, (size_t)n, &sysex_sz) || sysex_sz > e.sysex.max_size() ||
+                    (sysex_sz && !tt::try_alloc_probe(sysex_sz))) {
+                    free(b);
+                    return MCIERR_OUT_OF_MEMORY;
+                }
+                e.sysex.resize(sysex_sz);
                 if (pre) e.sysex[0] = 0xF0;
                 if (n) memcpy(e.sysex.data() + pre, b + q, n);
-                evs.push_back(std::move(e));
+                if (!push_ev(std::move(e))) { free(b); return MCIERR_OUT_OF_MEMORY; }
                 q += n;
             } else if (st >= 0x80 && st < 0xF0) {
                 running = st;
@@ -997,9 +1041,9 @@ MCIERROR load_midi(Device *d)
                 MidiEv e{}; e.tick = tick; e.kind = 0;
                 e.msg = st | (uint32_t)b[q] << 8 | (nd == 2 ? (uint32_t)b[q + 1] << 16 : 0);
                 q += nd;
-                evs.push_back(e);
+                if (!push_ev(std::move(e))) { free(b); return MCIERR_OUT_OF_MEMORY; }
             } else break;   /* corrupt */
-            if (evs.size() > MAX_EVENTS) { free(b); return MCIERR_OUT_OF_MEMORY; }   /* bug: unbounded, aborted on i386 */
+            if (evs.size() > MAX_EVENTS) { free(b); return MCIERR_OUT_OF_MEMORY; }
         }
     }
     free(b);

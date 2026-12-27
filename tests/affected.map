@@ -17517,3 +17517,17 @@ src/crypt_msg.cpp                    ^test_h21_s5_p1_net_1440\b
 src/crypt_asn1.cpp                   ^test_h21_s5_p1_net_1440\b
 src/cryptnet.cpp                     ^test_h21_s5_p1_net_1440\b
 tests/test_h21_s5_p1_net_1440.c      ^test_h21_s5_p1_net_1440\b
+# H21-S6-26..29/31..37 + SIB-CREDUNPROTECT-OOM (P1 SIB-STR-RESERVE-2X & Media P2 Caps)
+src/p3_adsldpc.cpp                   ^test_h21_s6_p1_caps_1440\b
+src/formatmsg.cpp                    ^test_h21_s6_p1_caps_1440\b
+src/resutils.cpp                     ^test_h21_s6_p1_caps_1440\b
+src/p4_satellites.cpp                ^test_h21_s6_p1_caps_1440\b
+src/eat_grouped_sat.cpp              ^test_h21_s6_p1_caps_1440\b
+src/dsound.cpp                       ^test_h21_s6_p1_caps_1440\b
+src/dbgeng.cpp                       ^test_h21_s6_p1_caps_1440\b
+src/avifil32.cpp                     ^test_h21_s6_p1_caps_1440\b
+src/devenum.cpp                      ^test_h21_s6_p1_caps_1440\b
+src/vfw_codecs.cpp                   ^test_h21_s6_p1_caps_1440\b
+src/winmm_mci.cpp                    ^test_h21_s6_p1_caps_1440\b
+src/wmvcore.cpp                      ^test_h21_s6_p1_caps_1440\b
+tests/test_h21_s6_p1_caps_1440.c     ^test_h21_s6_p1_caps_1440\b
