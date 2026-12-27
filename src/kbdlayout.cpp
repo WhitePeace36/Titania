@@ -331,10 +331,46 @@ struct KbdLockRaw {
     ~KbdLockRaw() { pthread_mutex_unlock(&kbd_lock); }
 };
 
-void tt_kbd_set_keymap(struct xkb_keymap *km)
+void tt_user_on_keymap_changed(HANDLE old_active, HANDLE new_active, const HANDLE *removed, int n_removed);
+
+bool tt_kbd_exists_raw(HANDLE hkl)
 {
     KbdLockRaw g;
-    install_keymap_locked(km);
+    return find(hkl) != nullptr;
+}
+
+void tt_kbd_set_keymap(struct xkb_keymap *km)
+{
+    if (!km) return;
+    HANDLE old_active = nullptr, new_active = nullptr;
+    std::vector<HANDLE> removed;
+    {
+        KbdLockRaw g;
+        old_active = active_hkl;
+        std::vector<HANDLE> old_comp;
+        for (int i = 0; i < nlayouts; i++)
+            if (layouts[i]->compositor) old_comp.push_back(layouts[i]->hkl);
+        install_keymap_locked(km);
+        new_active = active_hkl;
+        for (HANDLE h : old_comp)
+            if (!find(h)) removed.push_back(h);
+    }
+    if (new_active != old_active || !removed.empty())
+        tt_user_on_keymap_changed(old_active, new_active, removed.data(), (int)removed.size());
+}
+
+bool tt_kbd_test_set_keymap(const char *layout)
+{
+    if (!layout || !*layout) return false;
+    struct xkb_context *c = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (!c) return false;
+    struct xkb_rule_names rn = { nullptr, "pc105", layout, nullptr, nullptr };
+    struct xkb_keymap *km = xkb_keymap_new_from_names(c, &rn, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    xkb_context_unref(c);
+    if (!km) return false;
+    tt_kbd_set_keymap(km);
+    xkb_keymap_unref(km);
+    return true;
 }
 HANDLE tt_kbd_set_group(uint32_t group)
 {

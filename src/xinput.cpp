@@ -763,23 +763,52 @@ bool probe_evdev(Pad &p)
     return true;
 }
 
-/* current state of an evdev node, so pads held at startup report correctly */
-void sync_evdev(Pad &p, std::vector<tt_joy_event> *staged = nullptr)
+bool is_stick_axis(const Pad &p, int code)
 {
+    switch (code) {
+    case ABS_X: case ABS_Y: return true;
+    case ABS_RX: case ABS_RY: return !p.trig_rx_ry;
+    case ABS_Z: case ABS_RZ: return p.right_z;
+    default: return false;
+    }
+}
+
+/* current state of an evdev node, so pads held at startup report correctly */
+void sync_evdev(Pad &p, std::vector<tt_joy_event> *staged = nullptr, bool initial = false)
+{
+    bool abs_has[ABS_CNT] = {};
+    int abs_v[ABS_CNT] = {};
     if (p.synthetic) {   /* tests: lines "type code value" in <path>.state */
         FILE *f = fopen((p.path + ".state").c_str(), "re");
-        for (int t, c, v; f && fscanf(f, "%d %d %d", &t, &c, &v) == 3;) apply(p, t, c, v, staged);
-        if (f) fclose(f);
-        return;
+        if (!f) return;
+        for (int t, c, v; fscanf(f, "%d %d %d", &t, &c, &v) == 3;) {
+            if (t == EV_KEY) apply(p, EV_KEY, c, v, staged);
+            else if (t == EV_ABS && c >= 0 && c < ABS_CNT) { abs_has[c] = true; abs_v[c] = v; }
+        }
+        fclose(f);
+    } else {
+        uint8_t keys[KEY_CNT / 8 + 1] = {};
+        if (evdev_ioctl(p.fd, EVIOCGKEY(sizeof keys), keys) >= 0) {
+            for (int k : { KEY_BACK, KEY_HOMEPAGE }) if (p.keys.test(k)) apply(p, EV_KEY, k, TEST_BIT(keys, k) ? 1 : 0, staged);
+            for (int k = BTN_MISC; k < KEY_CNT; k++) if (p.keys.test(k)) apply(p, EV_KEY, k, TEST_BIT(keys, k) ? 1 : 0, staged);
+        }
+        for (int a = 0; a < ABS_CNT; a++) {
+            struct input_absinfo ai;
+            if (p.abs[a].present && evdev_ioctl(p.fd, EVIOCGABS(a), &ai) >= 0) { abs_has[a] = true; abs_v[a] = ai.value; }
+        }
     }
-    uint8_t keys[KEY_CNT / 8 + 1] = {};
-    if (evdev_ioctl(p.fd, EVIOCGKEY(sizeof keys), keys) >= 0) {
-        for (int k : { KEY_BACK, KEY_HOMEPAGE }) if (p.keys.test(k)) apply(p, EV_KEY, k, TEST_BIT(keys, k) ? 1 : 0, staged);
-        for (int k = BTN_MISC; k < KEY_CNT; k++) if (p.keys.test(k)) apply(p, EV_KEY, k, TEST_BIT(keys, k) ? 1 : 0, staged);
-    }
+    /* Linux initializes input_absinfo.value to 0 until the hardware's first report; on unsigned
+     * stick axes (min >= 0) that maps to full deflection (-32768/+32767). Seed them to center
+     * when initial startup state has every axis and button at 0. */
+    bool any_abs_nz = false;
+    for (int a = 0; a < ABS_CNT; a++) if (abs_has[a] && abs_v[a] != 0) { any_abs_nz = true; break; }
+    bool seed_center = initial && p.keys.test(BTN_GAMEPAD) && !p.down.any() && !any_abs_nz;
     for (int a = 0; a < ABS_CNT; a++) {
-        struct input_absinfo ai;
-        if (p.abs[a].present && evdev_ioctl(p.fd, EVIOCGABS(a), &ai) >= 0) apply(p, EV_ABS, a, ai.value, staged);
+        if (!abs_has[a]) continue;
+        int v = abs_v[a];
+        if (seed_center && is_stick_axis(p, a) && p.abs[a].present && p.abs[a].min >= 0 && p.abs[a].max > p.abs[a].min)
+            v = (int)(((long long)p.abs[a].min + p.abs[a].max + 1) / 2);
+        apply(p, EV_ABS, a, v, staged);
     }
 }
 
@@ -1052,7 +1081,7 @@ void open_device(const std::string &path)
     /* Sony and Nintendo drivers follow the kernel gamepad spec (0x133 = top button) */
     p->spec_layout = p->vendor == 0x054C || p->vendor == 0x057E;
     find_axes(*p);
-    if (!p->synthetic) sync_evdev(*p);
+    sync_evdev(*p, nullptr, true);
     if (!p->synthetic || getenv("TITANIA_SYSFS")) p->bat_resolve_at = 1;   /* the input thread looks for its battery */
     RumbleJobs rjobs;
     pthread_mutex_lock(&xi.lock);

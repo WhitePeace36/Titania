@@ -477,6 +477,9 @@ static uint64_t find_live_thread_serial_kbd(DWORD tid)
     }
     return ser;
 }
+bool tt_kbd_exists_raw(HANDLE hkl);
+bool tt_kbd_test_set_keymap(const char *layout);
+
 static HANDLE thread_hkl_get(uint64_t ser)
 {
     HANDLE found = nullptr;
@@ -484,6 +487,7 @@ static HANDLE thread_hkl_get(uint64_t ser)
         tt::ScopedLock g(thread_hkl_lock);
         for (const auto &e : thread_hkls) if (e.first == ser) { found = e.second; break; }
     }
+    if (found && !tt_kbd_exists_raw(found) && !tt_imm_is_installed_hkl(found)) found = nullptr;
     return found ? found : tt_kbd_active();
 }
 HANDLE tt_user32::thread_hkl_of(tt_thread *t)
@@ -529,6 +533,63 @@ static WINAPI HANDLE tt_GetKeyboardLayout(DWORD t)
     return r;
 }
 static std::vector<std::pair<HANDLE, HANDLE>> kbd_replaced;   /* LoadKeyboardLayoutEx in-place slot replacements (under thread_hkl_lock) */
+
+/* Called outside kbd_lock when a compositor wl_keyboard::keymap replaces layouts:
+ * drop stale compositor HKLs from thread_hkls/kbd_replaced and notify the focus/active window. */
+void tt_user_on_keymap_changed(HANDLE old_active, HANDLE new_active, const HANDLE *removed, int n_removed)
+{
+    auto is_removed = [&](HANDLE h) -> bool {
+        if (!h || n_removed <= 0) return false;
+        for (int i = 0; i < n_removed; i++)
+            if (removed[i] == h) return !tt_kbd_exists_raw(h);
+        return false;
+    };
+    HWND fh = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+    tt_window *f = fh ? tt_window_get(fh) : nullptr;
+    if (!f) {
+        HWND ah = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+        f = ah ? tt_window_get(ah) : nullptr;
+    }
+    HWND target_hwnd = f ? f->hwnd : nullptr;
+    uint64_t fser = (f && f->thread) ? f->thread->serial : 0;
+    HANDLE focus_prev = old_active, focus_now = new_active;
+    {
+        tt::ScopedLock g(thread_hkl_lock);
+        if (fser) {
+            for (const auto &e : thread_hkls)
+                if (e.first == fser) { focus_prev = e.second; break; }
+        }
+        if (n_removed > 0) {
+            kbd_replaced.erase(std::remove_if(kbd_replaced.begin(), kbd_replaced.end(), [&](const auto &e) {
+                return is_removed(e.first) || is_removed(e.second);
+            }), kbd_replaced.end());
+            thread_hkls.erase(std::remove_if(thread_hkls.begin(), thread_hkls.end(), [&](const auto &e) {
+                return is_removed(e.second);
+            }), thread_hkls.end());
+            __atomic_store_n(&thread_hkls_n, thread_hkls.size(), __ATOMIC_RELEASE);
+        }
+        if (fser) {
+            for (const auto &e : thread_hkls)
+                if (e.first == fser) { focus_now = e.second; break; }
+        }
+    }
+    if (target_hwnd && focus_now && focus_now != focus_prev) {
+        tt_window *post_w = tt_window_get(target_hwnd);
+        if (post_w && post_w->thread)
+            queue_post(post_w->thread, post_w->hwnd, 0x0051 /* WM_INPUTLANGCHANGE */, 0, (LPARAM)focus_now);
+    }
+}
+
+static WINAPI BOOL tt_TitaniaTestSetKeymap(LPCSTR layout)
+{
+    if (!test_hooks_on() || !layout) return FALSE;
+    size_t len = 0;
+    if (!tt_safe_strnlen(layout, 1, 64, &len) || len == 0 || len >= 64) return FALSE;
+    char buf[64];
+    memcpy(buf, layout, len);
+    buf[len] = 0;
+    return tt_kbd_test_set_keymap(buf) ? TRUE : FALSE;
+}
 static int kbd_list_effective(int n, HANDLE *out, bool probe_guest = true)
 {
     HANDLE raw[32];
@@ -2492,4 +2553,5 @@ TT_EXPORTS("user32", user32_input, TT_X(GetCIMSSM), TT_X(ScheduleDispatchNotific
     TT_X(LoadKeyboardLayoutW), TT_X(LoadKeyboardLayoutA), TT_X(UnloadKeyboardLayout), TT_X(VkKeyScanA), TT_X(VkKeyScanExA), TT_X(VkKeyScanExW),
     TT_X(ToUnicode), TT_X(ToUnicodeEx), TT_X(GetCursorPos), TT_X(GetPhysicalCursorPos), TT_X(SetCursorPos),
     TT_X(SetPhysicalCursorPos), TT_X(ClipCursor), TT_X(GetClipCursor), TT_X(SetCursor), TT_X(GetCursor), TT_X(ShowCursor),
-    TT_X(GetCursorInfo), TT_X(LoadImageW), TT_X(LoadImageA), TT_X(GetMouseMovePointsEx), TT_X(GetCurrentInputMessageSource))
+    TT_X(GetCursorInfo), TT_X(LoadImageW), TT_X(LoadImageA), TT_X(GetMouseMovePointsEx), TT_X(GetCurrentInputMessageSource),
+    TT_X(TitaniaTestSetKeymap))
