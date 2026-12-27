@@ -122,9 +122,13 @@ static void test_time(void)
     struct tm *(__cdecl *p_localtime)(const void *) = (struct tm *(__cdecl *)(const void *))crt("localtime");
     CHECK(p_localtime(&t32) != NULL);
     if (sizeof(void *) == 4) {
-        __time32_t big = 0x7fffd280;      /* past _MAX__TIME32_T */
+        __time32_t big = 0x7fffffff;      /* Win11 26100 accepts up to INT32_MAX (2038-01-19 03:14:07 UTC) */
+        struct tm *gmax = p_gmtime(&big);
+        CHECK(gmax && gmax->tm_year == 138 && gmax->tm_mon == 0 && gmax->tm_mday == 19 &&
+              gmax->tm_hour == 3 && gmax->tm_min == 14 && gmax->tm_sec == 7);
+        __time32_t under = -43201;
         errno = 0;
-        CHECK(!p_gmtime(&big) && errno == EINVAL);
+        CHECK(!p_gmtime(&under) && errno == EINVAL);
         char *(__cdecl *p_ctime)(const __time32_t *) = (char *(__cdecl *)(const __time32_t *))crt("ctime");
         __time32_t day = 86400 * 3 + 12 * 3600;
         CHECK(p_ctime(&day) && !strncmp(p_ctime(&day), "Sun Jan 04 ", 11));
@@ -229,11 +233,11 @@ static void test_stat(void)
     CHECK(_stat64("c:/", &st) == 0 && st.st_dev == 2 && (st.st_mode & _S_IFDIR));
     errno = 0;
     CHECK(_stat64("c:\\no\\such\\file", &st) == -1 && errno == ENOENT);
-    /* a trailing slash: msvcrt.dll refuses it, the UCRT (these mingw imports) does not */
+    /* a trailing slash on a directory: both the UCRT and Win11 26100 msvcrt.dll accept it */
     CHECK(_stat64(slash, &st) == 0 && (st.st_mode & _S_IFDIR));
     int (__cdecl *ms_stat64)(const char *, struct _stat64 *) = (int (__cdecl *)(const char *, struct _stat64 *))crt("_stat64");
     errno = 0;
-    CHECK(ms_stat64(slash, &st) == -1 && errno == ENOENT);
+    CHECK(ms_stat64(slash, &st) == 0 && (st.st_mode & _S_IFDIR) && errno == 0);
     CHECK(ms_stat64(dir, &st) == 0);
     /* _fstat: pipes are FIFOs with the descriptor as device */
     CHECK(_pipe(fds, 256, _O_BINARY) == 0);

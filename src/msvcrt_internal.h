@@ -33,7 +33,7 @@ typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st
 struct ms_tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; };
 #define CRT_EINVAL 22
 static const int64_t MAX_TIME64 = 32535215999LL;       /* _MAX__TIME64_T: 3000-12-31 23:59:59 UTC */
-static const int64_t MAX_TIME32 = 0x7fffd27fLL;         /* _MAX__TIME32_T: 2038-01-18 23:59:59 UTC */
+static const int64_t MAX_TIME32 = 0x7fffffffLL;         /* Win11 26100 INT32_MAX: 2038-01-19 03:14:07 UTC */
 extern "C" void tt_crt_invalid_parameter(void);
 extern unsigned crt_abort_flags;   /* _set_abort_behavior (msvcrt_file.cpp) */
 

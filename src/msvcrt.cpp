@@ -1722,7 +1722,7 @@ static CDECL double tt__yn(int n, double x) { X87LibmPrecision p; return bessel2
 typedef int (CDECL *cmp_ctx_fn)(void *, const void *, const void *);
 TT_SEH_PASS_API(void *, tt_bsearch_s, (const void *k, const void *b, size_t n, size_t sz, cmp_ctx_fn f, void *ctx))
 {
-    if (!k || !f || (n && (!b || !sz))) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
+    if (!f || !sz || (n && (!k || !b))) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
     /* the UCRT's halves: which of several equal elements is found, and the comparisons made, are what programs see */
     for (const char *lo = (const char *)b; n; ) {
         size_t half = n / 2;

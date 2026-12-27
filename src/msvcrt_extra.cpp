@@ -215,13 +215,10 @@ template <bool fills, class C> static int make_path_s(C *buf, size_t n, const C 
     if (!buf || !n) return EINVAL_;
     C *p = buf;
     size_t left = n;
-    auto part = [&](const C *s, size_t len) {   /* false: it did not fit (as much as fits was copied) */
+    auto part = [&](const C *s) {   /* false: it did not fit (char-by-char so in-place overlap hits ERANGE) */
         if (left < 2) { if (fills && left) p[0] = s[0]; return false; }
-        size_t c = len < left - 1 ? len : left - 1;
-        memmove(p, s, c * sizeof(C));
-        if (left <= len) return false;
-        p += len; left -= len;
-        return true;
+        while (*s && left > 1) { *p++ = *s++; left--; }
+        return !*s;
     };
     bool ok = true;
     if (drive && drive[0]) {
@@ -229,17 +226,15 @@ template <bool fills, class C> static int make_path_s(C *buf, size_t n, const C 
         else { p[0] = drive[0]; p[1] = ':'; p += 2; left -= 2; }
     }
     if (ok && dir && dir[0]) {
-        size_t len = slen(dir);
-        bool sep = dir[len - 1] != '/' && dir[len - 1] != '\\';
-        ok = part(dir, len);
-        if (ok && sep) { if (left < 2) ok = false; else { *p++ = '\\'; left--; } }
+        ok = part(dir);
+        if (ok && p[-1] != '/' && p[-1] != '\\') { if (left < 2) ok = false; else { *p++ = '\\'; left--; } }
     }
-    if (ok && fname && fname[0]) ok = part(fname, slen(fname));
+    if (ok && fname && fname[0]) ok = part(fname);
     if (ok && ext && ext[0]) {
         if (left < 2) ok = false;
         else {
             if (ext[0] != '.') { *p++ = '.'; left--; }
-            ok = part(ext, slen(ext));
+            ok = part(ext);
         }
     }
     if (!ok) { buf[0] = 0; return ERANGE_; }

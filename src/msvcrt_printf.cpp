@@ -825,7 +825,7 @@ template <class C> bool emit_spec(out_buf<C> &o, spec &s, uint64_t opt, void *lo
     case 'c': case 'C': fmt_char(o, s, (uint32_t)s.val.u, opt, loc); break;
     case 's': case 'S': case 'Z': if (!fmt_string(o, s, (const void *)(uintptr_t)s.val.u, opt, loc)) return false; break;
     case 'p': {
-        spec t = s; t.conv = 'X'; t.isize = (int)sizeof(void *); t.prec = 2 * (int)sizeof(void *); t.zero = false; t.plus = t.space = false;
+        spec t = s; t.conv = 'X'; t.isize = (int)sizeof(void *); t.prec = 2 * (int)sizeof(void *); t.zero = t.hash = t.plus = t.space = false;
         fmt_int(o, t, s.val.u, opt);
         break;
     }
@@ -1093,7 +1093,7 @@ template <class C> static int m_counted(C *buf, size_t n, const C *fmt, void *lo
     s.store_limit = buf ? n : 0;
     if (!run(s, fmt, args, M(), loc)) { if (buf && n) buf[0] = 0; return -1; }
     int r = bounded(buf, n, s, mode);
-    if ((mode & O_LEGACY_VSPRINTF_NULL) && buf && (sizeof(C) == 2 ? s.size() >= n : s.size() > n)) set_errno(ERANGE_);
+    if ((mode & O_LEGACY_VSPRINTF_NULL) && buf && s.size() >= n) set_errno(ERANGE_);
     return r;
 }
 template <class C> static int m_secure(C *buf, size_t n, const C *fmt, void *loc, void *args, uint64_t extra)
@@ -1105,16 +1105,16 @@ template <class C> static int m_secure_count(C *buf, size_t n, size_t count, con
     bool ok = run(s, fmt, args, M() | O_MSVCRT_S, loc);
     return fmt ? secure_count(buf, n, count, ok ? &s : nullptr, M()) : -1;
 }
-/* _snprintf_c / _vsnwprintf_c: cut to fit, always terminated, the length written */
+/* _snprintf_c / _vsnwprintf_c: writes up to n chars (no terminator when s.size() >= n, returning -1) */
 template <class C> static int m_c(C *buf, size_t n, const C *fmt, void *loc, void *args)
 {
     out_buf<C> s;
     s.store_limit = buf ? n : 0;
     if (!run(s, fmt, args, M(), loc)) return -1;
     if (!buf || !n) { if (!buf && n) { tt_crt_invalid_parameter(); set_errno(EINVAL_); return -1; } return (int)s.size(); }
-    size_t k = s.size() < n ? s.size() : n - 1;
-    memcpy(buf, s.data(), k * sizeof(C)); buf[k] = 0;
-    return s.size() < n ? (int)k : -1;
+    if (s.size() < n) { memcpy(buf, s.data(), s.size() * sizeof(C)); buf[s.size()] = 0; return (int)s.size(); }
+    memcpy(buf, s.data(), n * sizeof(C));
+    return -1;
 }
 typedef WCHAR W;
 /* stdout */

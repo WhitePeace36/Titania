@@ -16859,3 +16859,11 @@ src/formatmsg.cpp                    ^test_s123_w3_pipe_k32_1440\b
 src/version.cpp                      ^test_s123_w3_pipe_k32_1440\b
 src/loader_api.cpp                   ^test_s123_w3_pipe_k32_1440\b
 tests/test_s123_w3_pipe_k32_1440.c   ^test_s123_w3_pipe_k32_1440\b
+# Sweep-124 Wave 1 (S124-OPEN-1..7 CRT/UCRT Win11 26100 parity)
+src/msvcrt_printf.cpp                ^test_s124_w1_crt_1440\b
+src/msvcrt_extra.cpp                 ^test_s124_w1_crt_1440\b
+src/msvcrt_file.cpp                  ^test_s124_w1_crt_1440\b
+src/msvcrt.cpp                       ^test_s124_w1_crt_1440\b
+src/msvcrt_time.cpp                  ^test_s124_w1_crt_1440\b
+src/msvcrt_internal.h                ^test_s124_w1_crt_1440\b
+tests/test_s124_w1_crt_1440.c        ^test_s124_w1_crt_1440\b

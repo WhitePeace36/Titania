@@ -269,23 +269,25 @@ static void check_crt_stat_dll(const char *dll_name)
     CHK(pErr && pW64 && pA64 && pW32 && pA32 && pW32i64 && pW64i32, "%s stat exports", dll_name);
     if (!pErr || !pW64 || !pA64 || !pW32 || !pA32 || !pW32i64 || !pW64i32) { FreeLibrary(m); return; }
 
+    const unsigned short want_mode = !strcmp(dll_name, "ucrtbase.dll") ? 0x2000 : 0x81B6;
+
     W957_STAT64 s64;
     memset(&s64, 0xCC, sizeof s64);
     *pErr() = 0;
     int r = pW64(L"NUL", &s64);
-    CHK(r == 0 && *pErr() == 0 && s64.mode == 0x2000 && s64.size == 0 && s64.nlink == 1,
+    CHK(r == 0 && *pErr() == 0 && s64.mode == want_mode && s64.size == 0 && s64.nlink == 1,
         "%s _wstat64(NUL) r=%d errno=%d mode=0%o size=%lld", dll_name, r, *pErr(), s64.mode, (long long)s64.size);
 
     memset(&s64, 0xCC, sizeof s64);
     *pErr() = 0;
     r = pA64("NUL", &s64);
-    CHK(r == 0 && *pErr() == 0 && s64.mode == 0x2000 && s64.size == 0,
+    CHK(r == 0 && *pErr() == 0 && s64.mode == want_mode && s64.size == 0,
         "%s _stat64(NUL) r=%d errno=%d mode=0%o", dll_name, r, *pErr(), s64.mode);
 
     memset(&s64, 0xCC, sizeof s64);
     *pErr() = 0;
     r = pW64(L"C:\\NUL", &s64);
-    CHK(r == 0 && *pErr() == 0 && s64.mode == 0x2000 && s64.dev == 2 && s64.rdev == 2,
+    CHK(r == 0 && *pErr() == 0 && s64.mode == want_mode && s64.dev == 2 && s64.rdev == 2,
         "%s _wstat64(C:\\NUL) r=%d errno=%d mode=0%o dev=%u", dll_name, r, *pErr(), s64.mode, s64.dev);
 
     memset(&s64, 0, sizeof s64);
@@ -301,21 +303,21 @@ static void check_crt_stat_dll(const char *dll_name)
     W957_STAT32 s32;
     memset(&s32, 0xCC, sizeof s32); *pErr() = 0;
     r = pW32(L"NUL", &s32);
-    CHK(r == 0 && *pErr() == 0 && s32.mode == 0x2000 && s32.size == 0, "%s _wstat32(NUL) r=%d mode=0%o", dll_name, r, s32.mode);
+    CHK(r == 0 && *pErr() == 0 && s32.mode == want_mode && s32.size == 0, "%s _wstat32(NUL) r=%d mode=0%o", dll_name, r, s32.mode);
 
     memset(&s32, 0xCC, sizeof s32); *pErr() = 0;
     r = pA32("NUL", &s32);
-    CHK(r == 0 && *pErr() == 0 && s32.mode == 0x2000 && s32.size == 0, "%s _stat32(NUL) r=%d mode=0%o", dll_name, r, s32.mode);
+    CHK(r == 0 && *pErr() == 0 && s32.mode == want_mode && s32.size == 0, "%s _stat32(NUL) r=%d mode=0%o", dll_name, r, s32.mode);
 
     W957_STAT32I64 s32i64;
     memset(&s32i64, 0xCC, sizeof s32i64); *pErr() = 0;
     r = pW32i64(L"NUL", &s32i64);
-    CHK(r == 0 && *pErr() == 0 && s32i64.mode == 0x2000 && s32i64.size == 0, "%s _wstat32i64(NUL) r=%d mode=0%o", dll_name, r, s32i64.mode);
+    CHK(r == 0 && *pErr() == 0 && s32i64.mode == want_mode && s32i64.size == 0, "%s _wstat32i64(NUL) r=%d mode=0%o", dll_name, r, s32i64.mode);
 
     W957_STAT64I32 s64i32;
     memset(&s64i32, 0xCC, sizeof s64i32); *pErr() = 0;
     r = pW64i32(L"NUL", &s64i32);
-    CHK(r == 0 && *pErr() == 0 && s64i32.mode == 0x2000 && s64i32.size == 0, "%s _wstat64i32(NUL) r=%d mode=0%o", dll_name, r, s64i32.mode);
+    CHK(r == 0 && *pErr() == 0 && s64i32.mode == want_mode && s64i32.size == 0, "%s _wstat64i32(NUL) r=%d mode=0%o", dll_name, r, s64i32.mode);
 
     FreeLibrary(m);
 }

@@ -487,13 +487,14 @@ static void test_crt(void)
             CHECK(pGm64s(&out, &t_over) == EINVAL, "ucrt _gmtime64_s(over)");
         }
         if (pGm32 && pGm32s) {
-            int32_t t_min = -43200, t_under = -43201, t_max = 0x7FFFD27F, t_over = 0x7FFFD280;
+            int32_t t_min = -43200, t_under = -43201, t_max = 0x7FFFFFFF, t_wrap = (int32_t)0x80000000u;
             ms_tm_ out;
             CHECK(pGm32(&t_min) != NULL, "ucrt _gmtime32(-43200)");
             CHECK(pGm32(&t_under) == NULL, "ucrt _gmtime32(-43201)");
-            CHECK(pGm32s(&out, &t_max) == 0, "ucrt _gmtime32_s(_MAX__TIME32_T)");
-            CHECK(pGm32s(&out, &t_over) == EINVAL, "ucrt _gmtime32_s(_MAX__TIME32_T+1)");
-            CHECK(pGm32s(&out, &t_under) == EINVAL, "ucrt _gmtime32_s(-43201)");
+            CHECK(pGm32s(&out, &t_max) == 0 && out.tm_year == 138 && out.tm_mon == 0 && out.tm_mday == 19 &&
+                  out.tm_hour == 3 && out.tm_min == 14 && out.tm_sec == 7, "ucrt _gmtime32_s(INT32_MAX)");
+            CHECK(pGm32s(&out, &t_wrap) == EINVAL && out.tm_year == -1, "ucrt _gmtime32_s(INT32_MIN)");
+            CHECK(pGm32s(&out, &t_under) == EINVAL && out.tm_year == -1, "ucrt _gmtime32_s(-43201)");
         }
     }
 

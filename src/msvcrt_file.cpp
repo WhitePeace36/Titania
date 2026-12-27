@@ -61,12 +61,19 @@ static int u8_access(const char *p, int m, bool ucrt)
     int saved = errno;
     char dev[8];
     if (int k = tt_path_device(p, dev)) return ucrt || k == TT_PATH_DEVICE_NODIR ? crt_dosmaperr(tt_device_error(p, TT_DEV_QUERY)) : 0;
+    size_t plen = strlen(p);
+    while (plen && p[plen - 1] == ' ') plen--;
+    bool has_trail = plen >= 2 && p[plen - 2] != ':' && (p[plen - 1] == '\\' || p[plen - 1] == '/');
     char *u = tt_win_to_unix(p);
     struct stat st;
     if (!u || stat(u, &st)) {
         int e = u ? errno : ENOENT;
         free(u);
         return crt_dosmaperr(e == ENOENT ? ERROR_FILE_NOT_FOUND : e == ENOTDIR ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(e));
+    }
+    if (has_trail && !S_ISDIR(st.st_mode)) {
+        free(u);
+        return crt_dosmaperr(ERROR_PATH_NOT_FOUND);
     }
     bool ro = false;
     if ((m & 2) && !S_ISDIR(st.st_mode)) {
@@ -587,8 +594,8 @@ static bool exec_ext(const WCHAR *p, size_t n)
 }
 int64_t tt_crt::ft_to_time(const DWORD *ft) { uint64_t v = ((uint64_t)ft[1] << 32) | ft[0]; return v ? tt_ft100_to_unix_sec(v) : -1; }
 /* _stat on a path, as Windows: GetFileAttributesEx's view of the file (read-only flag, Windows path
- * rules: trailing spaces do not count), "X:" alone is not a file, and msvcrt.dll (not the UCRT) refuses
- * a trailing slash except on a root ("C:\"). st_dev and st_rdev are the drive number (C: = 2). */
+ * rules: trailing spaces do not count), "X:" alone is not a file, and both msvcrt.dll and the UCRT
+ * accept a trailing slash on directories (rejecting it on regular files). st_dev/st_rdev = drive (C: = 2). */
 /* before 1970 and after 3000 there is no time_t: -1, and EINVAL beside the 0 (Win11 26100, sweep327 stat.*; bug: the number) */
 static int64_t stat_time(int64_t t)
 {
@@ -605,7 +612,6 @@ extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt)
     while (n && path[n - 1] == ' ') n--;
     if (n == 2 && path[1] == ':') { errno = ENOENT; return -1; }
     bool has_trail = n >= 2 && path[n - 2] != ':' && (path[n - 1] == '\\' || path[n - 1] == '/');
-    if (!ucrt && has_trail) { errno = ENOENT; return -1; }
     WCHAR *p = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
     if (!p) { errno = ENOMEM; return -1; }
     memcpy(p, path, n * sizeof(WCHAR)); p[n] = 0;
@@ -613,7 +619,7 @@ extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt)
     uint32_t drive = (n >= 2 && p[1] == ':' && d >= 'A' && d <= 'Z') ? (uint32_t)(d - 'A') : (uint32_t)(tt__getdrive() - 1);
     int saved = errno;   /* the host calls under GetFileAttributesEx / tt_path_device may set errno: a success leaves it alone */
     if (!has_trail) {
-        /* NUL, CON, COM1...: a character device, no permission bits (Windows 26100: "NUL" is 020000).
+        /* NUL, CON, COM1...: UCRT reports _S_IFCHR (0x2000); msvcrt.dll FindFirstFileW reports _S_IFREG|0666 (0x81B6).
          * Check before GetFileAttributesExW because Win32 GetFileAttributesExW rejects DOS devices. */
         char *u8 = tt_w2u(p, -1);
         char dev[8];
@@ -622,7 +628,7 @@ extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt)
         if (dk == TT_PATH_DEVICE) {
             errno = saved;
             m->st_dev = m->st_rdev = drive;
-            m->st_mode = 0x2000; m->st_nlink = 1;
+            m->st_mode = ucrt ? 0x2000 : 0x81B6; m->st_nlink = 1;
             free(p);
             return 0;
         }

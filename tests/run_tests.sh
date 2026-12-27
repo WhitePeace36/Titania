@@ -7655,6 +7655,7 @@ run "test_s123_w1_reg_1440 (Sweep-123 Wave 1 Registry: NFP-30/21/22/27/24/25 Win
 run "test_s123_w4_sh_gdi_1440 (Sweep 123 Wave 4: CMS-02/09/16/57/59/60 shell/url/memstream/gdi_text/clipboard/atom Win11 26100 parity)" "TEST_S123_W4_SH_GDI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s123_w4_sh_gdi_1440.exe
 run "test_s123_w6_mf_path_1440 (Sweep-123 Wave 6: S123-CMS-07/39/40/52/53 PathMatchSpecEx empty, IMFMediaType::IsEqual no-major, IMFSample::GetSampleFlags NULL, PlayEnhMetaFile NULL hdc, GetEnhMetaFileBits/Header short buffer)" "TEST_S123_W6_MF_PATH_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s123_w6_mf_path_1440.exe
 run "test_s123_w3_pipe_k32_1440 (Sweep-123 Wave 3: S123-NFP-16/34/44/45/46/49 pipe/SearchPath/NeedCurDir/FormatMessage/version/QFPIN Win11 26100 parity)" "TEST_S123_W3_PIPE_K32_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s123_w3_pipe_k32_1440.exe
+run "test_s124_w1_crt_1440 (Sweep-124 Wave 1: S124-OPEN-1..7 CRT/UCRT Win11 26100 parity)" "TEST_S124_W1_CRT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s124_w1_crt_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
