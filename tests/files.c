@@ -361,9 +361,9 @@ static int test_lock_ranges(void)
     RCHECK(!LockFile(b, 0, 0x20000000, 20, 0) && GetLastError() == ERROR_LOCK_VIOLATION);
     RCHECK(UnlockFile(a, 0, 0x10000000, 0, 0xf0000000));
     SetLastError(0);
-    RCHECK(!LockFile(a, 0, 0x10000000, 1, 0xf0000000) && GetLastError() == ERROR_INVALID_PARAMETER);
+    RCHECK(!LockFile(a, 0, 0x10000000, 1, 0xf0000000) && GetLastError() == 307 /* ERROR_INVALID_LOCK_RANGE */);
     SetLastError(0);
-    RCHECK(!LockFile(a, ~0u, ~0u, 2, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    RCHECK(!LockFile(a, ~0u, ~0u, 2, 0) && GetLastError() == 307 /* ERROR_INVALID_LOCK_RANGE */);
     RCHECK(LockFile(a, 0, 0, ~0u, ~0u) && UnlockFile(a, 0, 0, ~0u, ~0u));                   /* the whole space but the last byte */
     /* a handle may stack a shared lock on its own exclusive one (bug: ERROR_LOCK_VIOLATION); the
      * exclusive one is unlocked first */
@@ -734,7 +734,7 @@ static int test_nt_lock_file(void)
     off.QuadPart = 0x7FFFFFFFFFFFFFFFll; len.QuadPart = 0x7FFFFFFFFFFFFFFFll;
     RCHECK(lock(a, NULL, NULL, NULL, &io, &off, &len, 0, TRUE, TRUE) == 0 && unlock(a, &io, &off, &len, 0) == 0);   /* ends below 2^64 */
     off.QuadPart = -1; len.QuadPart = 2;
-    RCHECK(lock(a, NULL, NULL, NULL, &io, &off, &len, 0, TRUE, TRUE) == (LONG)0xC000000D);   /* wraps around */
+    RCHECK(lock(a, NULL, NULL, NULL, &io, &off, &len, 0, TRUE, TRUE) == (LONG)0xC00001A1);   /* wraps around (STATUS_INVALID_LOCK_RANGE) */
     HANDLE attr = CreateFileA("ntlock.bin", FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, 0, NULL);
     off.QuadPart = 50; len.QuadPart = 1;
     RCHECK(attr != INVALID_HANDLE_VALUE && lock(attr, NULL, NULL, NULL, &io, &off, &len, 0, TRUE, TRUE) == (LONG)0xC0000022);

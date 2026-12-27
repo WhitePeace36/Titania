@@ -1344,10 +1344,10 @@ template <typename C> static inline __attribute__((always_inline)) intptr_t lstr
 static WINAPI __attribute__((noinline)) void rtl_memmove_large_ms(void *d, const void *s, SIZE_T n);
 #define K32_BLOCK_FN __attribute__((no_stack_protector, no_icf, optimize("no-tree-loop-distribute-patterns")))
 /* n characters of s and a NUL to d; NULL when s (n < 0) or d cannot be used */
-template <typename C> static inline __attribute__((always_inline)) C *lstr_put(C *d, C *at, const C *s, intptr_t n)
+template <typename C, bool set_err = true> static inline __attribute__((always_inline)) C *lstr_put(C *d, C *at, const C *s, intptr_t n)
 {
     NTSTATUS st;
-    if (__builtin_expect(n < 0 || !tt_probe_write_range(at, ((size_t)n + 1) * sizeof(C), &st), 0)) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return NULL; }
+    if (__builtin_expect(n < 0 || !tt_probe_write_range(at, ((size_t)n + 1) * sizeof(C), &st), 0)) { if constexpr (set_err) tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return NULL; }
     size_t bytes = (size_t)n * sizeof(C);
     if (bytes) {
         if (__builtin_expect(bytes <= TT_BLOCK_MAX, 1)) tt_block_move(at, s, bytes);
@@ -1366,8 +1366,8 @@ static WINAPI TT_K32_NOSP int tt_lstrlenA(LPCSTR s) { intptr_t n = s ? lstr_len(
 static WINAPI TT_K32_NOSP int tt_lstrlenW(LPCWSTR s) { TT_LEAF(); intptr_t n = s ? lstr_len(s) : 0; return n < 0 ? 0 : (int)n; }
 static WINAPI TT_K32_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) LPSTR tt_lstrcpyA(LPSTR d, LPCSTR s) { return lstr_put(d, d, s, lstr_len(s)); }
 static WINAPI TT_K32_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) LPWSTR tt_lstrcpyW(LPWSTR d, LPCWSTR s) { return lstr_put(d, d, s, lstr_len(s)); }
-static WINAPI TT_K32_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) LPSTR tt_lstrcpynA(LPSTR d, LPCSTR s, int n) { return n <= 0 ? d : lstr_put(d, d, s, lstr_len(s, (size_t)n - 1)); }
-static WINAPI TT_K32_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) LPWSTR tt_lstrcpynW(LPWSTR d, LPCWSTR s, int n) { return n <= 0 ? d : lstr_put(d, d, s, lstr_len(s, (size_t)n - 1)); }
+static WINAPI TT_K32_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) LPSTR tt_lstrcpynA(LPSTR d, LPCSTR s, int n) { return n == 0 ? d : (n < 0 || !s) ? NULL : lstr_put<char, false>(d, d, s, lstr_len(s, (size_t)n - 1)); }
+static WINAPI TT_K32_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) LPWSTR tt_lstrcpynW(LPWSTR d, LPCWSTR s, int n) { return n == 0 ? d : (n < 0 || !s) ? NULL : lstr_put<WCHAR, false>(d, d, s, lstr_len(s, (size_t)n - 1)); }
 static WINAPI __attribute__((noinline)) TT_K32_NOSP intptr_t lstr_len_a_ms(const char *s) { return lstr_len(s); }
 static WINAPI TT_K32_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) LPSTR tt_lstrcatA(LPSTR d, LPCSTR s)
 {

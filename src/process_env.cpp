@@ -2575,7 +2575,8 @@ int tt_process::env_find(const char *name, size_t nl)
     for (size_t k = 0; k < nl; k++) {
         if ((signed char)name[k] >= 0) continue;
         for (int i = 0; i < tt_env_n; i++)
-            if (const char *eq = strchr(tt_env[i], '='); eq && eq != tt_env[i] && tt_name_eq(tt_env[i], (size_t)(eq - tt_env[i]), name, nl)) return i;
+            if (tt_env[i][0])
+                if (const char *eq = strchr(tt_env[i] + 1, '='); eq && tt_name_eq(tt_env[i], (size_t)(eq - tt_env[i]), name, nl)) return i;
         break;
     }
     return -1;
@@ -3195,14 +3196,14 @@ static WINAPI DWORD tt_GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD s
 static WINAPI BOOL tt_SetEnvironmentVariableA(LPCSTR n, LPCSTR v)
 {
     if (!n) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return FALSE; }
-    if (!*n || (n[0] == '=' && !n[1]) || strchr(n + 1, '=')) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!*n || strchr(n + 1, '=')) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!env_set(tt::AU(n), tt::AU(v))) tt_raise_av(true);
     return TRUE;
 }
 static WINAPI BOOL tt_SetEnvironmentVariableW(LPCWSTR n, LPCWSTR v)
 {
     if (!n) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return FALSE; }
-    if (!*n || (n[0] == '=' && !n[1])) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!*n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     for (const WCHAR *p = n + 1; *p; p++) if (*p == '=') { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     char *a = tt_w2u(n, -1), *b = tt_w2u(v, -1);
     const bool ok = env_set(a, b);

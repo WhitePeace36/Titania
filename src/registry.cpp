@@ -6741,6 +6741,10 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
     };
     if (is_string_type(t)) {
         size_t unit = ansi ? 1 : 2;
+        if (unit == 2 && (vlen & 1)) {
+            vlen &= ~(size_t)1;
+            if (using_heap) hbuf.resize(vlen);
+        }
         if (vlen < unit || vptr[vlen - 1] || (unit == 2 && vptr[vlen - 2])) push_zeroes(unit);
         /* a REG_MULTI_SZ ends in two terminators: "one\0two\0" comes back with one more (Win11 26100) */
         if (t == REG_MULTI_SZ && vlen >= 2 * unit && (vptr[vlen - unit - 1] || (unit == 2 && vptr[vlen - unit - 2]))) push_zeroes(unit);
@@ -6785,7 +6789,8 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
      * unless REG_EXPAND_SZ was already expanded. */
     if (pad_small && !expanded && is_string_type(t) && ((!ansi && !data) || (data && *len < raw_stored))) {
         DWORD unit = ansi ? 1u : 2u;
-        DWORD pad_need = raw_stored + (t == REG_MULTI_SZ ? 2u * unit : unit);
+        DWORD aligned_stored = unit == 2u ? (raw_stored & ~1u) : raw_stored;
+        DWORD pad_need = aligned_stored + (t == REG_MULTI_SZ ? 2u * unit : unit);
         if (ret_need < pad_need) ret_need = pad_need;
     }
     /* need (what is copied) can exceed ret_need when a refused type reports the raw size */

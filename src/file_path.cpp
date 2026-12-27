@@ -130,6 +130,9 @@ DWORD tt_ads_resolve_unix_ex(const char *wpath, char *sbo_buf, size_t sbo_cap, c
         p += 2;
     }
 
+    if (verbatim_q && !is_unix_ns && had_drive && p[0] == '/')
+        return ERROR_FILE_NOT_FOUND;
+
     const char *last_sep = nullptr;
     const char *comp_start = p;
     const char *colon = nullptr;   /* the first one behind the drive: hardly a path has one, and without it nothing below looks for streams */
@@ -644,7 +647,7 @@ static bool is_raw_disk_device_path(const char *p)
     if (!strncasecmp(n, "Volume{", 7) && strlen(n) == 44 && n[43] == '}') return true;
     return false;
 }
-/* Trailing slash on a non-directory (regular file or non-dir/dangling symlink): fails with ERROR_INVALID_NAME / ERROR_PATH_NOT_FOUND (Win11). */
+/* Trailing slash on a non-directory (regular file or non-dir/dangling symlink): fails with ERROR_DIRECTORY / ERROR_PATH_NOT_FOUND (Win11 26100). */
 static DWORD check_trailing_dir(const char *p, const char *u, bool allow_dir_link)
 {
     if (!has_trailing_sep(p)) return 0;
@@ -656,9 +659,9 @@ static DWORD check_trailing_dir(const char *p, const char *u, bool allow_dir_lin
         if (allow_dir_link && tt_link_mark_get(u, &ls, &dir_mark) && dir_mark) return 0;
         struct stat ts;
         if (stat(u, &ts)) return errno == ELOOP ? 1921 /* ERROR_CANT_RESOLVE_FILENAME */ : ERROR_PATH_NOT_FOUND;
-        return S_ISDIR(ts.st_mode) ? 0 : 123 /* ERROR_INVALID_NAME */;
+        return S_ISDIR(ts.st_mode) ? 0 : 267 /* ERROR_DIRECTORY */;
     }
-    return 123 /* ERROR_INVALID_NAME */;
+    return 267 /* ERROR_DIRECTORY */;
 }
 static BOOL u8_DeleteFile(LPCSTR p)
 {

@@ -16714,3 +16714,12 @@ src/ws2_32_sock.cpp             ^test_s121_wsa_sync_1440\b
 src/ws2_32_dns.cpp              ^test_s121_wsa_sync_1440\b
 src/sync.cpp                    ^test_s121_wsa_sync_1440\b
 tests/test_s121_wsa_sync_1440.c ^test_s121_wsa_sync_1440\b
+# Sweep-121 Wave 1 FS/Reg/Kernel32/Env (S121-OPEN-15/16/18/19/20/39/44/45)
+src/file_path.cpp                  ^test_s121_fs_reg_env_1440\b
+src/file_lock.cpp                  ^test_s121_fs_reg_env_1440\b
+src/registry.cpp                   ^test_s121_fs_reg_env_1440\b
+src/kernel32.cpp                   ^test_s121_fs_reg_env_1440\b
+src/kernel32_more.cpp              ^test_s121_fs_reg_env_1440\b
+src/process_env.cpp                ^test_s121_fs_reg_env_1440\b
+src/builtin_programs.cpp           ^test_s121_fs_reg_env_1440\b
+tests/test_s121_fs_reg_env_1440.c  ^test_s121_fs_reg_env_1440\b

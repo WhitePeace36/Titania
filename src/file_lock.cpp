@@ -1013,7 +1013,7 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
 {
     tt::Ref o = lock_target(h);
     if (!o) return FALSE;
-    if (off && len > 0 - off) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* wraps around */
+    if (off && len > 0 - off) { tt_set_last_nt_error((NTSTATUS)0xC00001A1 /* STATUS_INVALID_LOCK_RANGE */); return FALSE; }   /* wraps around */
     if (ov && !tt_mem_writable(ov, sizeof(*ov))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     struct stat st;
     if (fstat(o->u.file.fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
@@ -1371,6 +1371,7 @@ static NTSTATUS lock_status(DWORD e, NTSTATUS conflict)
     switch (e) {
     case ERROR_LOCK_VIOLATION: return conflict;
     case 158: return (NTSTATUS)0xC000007E;               /* ERROR_NOT_LOCKED -> STATUS_RANGE_NOT_LOCKED */
+    case 307: return (NTSTATUS)0xC00001A1;               /* ERROR_INVALID_LOCK_RANGE -> STATUS_INVALID_LOCK_RANGE */
     case ERROR_IO_PENDING: return (NTSTATUS)0x103;        /* STATUS_PENDING */
     case ERROR_INVALID_HANDLE: return (NTSTATUS)0xC0000008;
     case ERROR_ACCESS_DENIED: return (NTSTATUS)0xC0000022;

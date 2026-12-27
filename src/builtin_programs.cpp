@@ -1633,9 +1633,44 @@ int (*tt_builtin_program_entry(const void *base, const char *unix_exe))(void)
     base_name = base_name ? base_name + 1 : unix_exe;
     if (!base_name) return nullptr;
     size_t l = strlen(base_name);
-    if (l < 5 || strcasecmp(base_name + l - 4, ".exe")) return nullptr;
-    for (const Program &pr : programs)
-        if (strlen(pr.name) == l - 4 && !strncasecmp(base_name, pr.name, l - 4))
-            return file_is_stub(unix_exe, stub_file(pr.name, false).c_str(), false) ? pr.entry : nullptr;
+    if (l >= 5 && !strcasecmp(base_name + l - 4, ".exe")) {
+        for (const Program &pr : programs)
+            if (strlen(pr.name) == l - 4 && !strncasecmp(base_name, pr.name, l - 4))
+                return file_is_stub(unix_exe, stub_file(pr.name, false).c_str(), false) ? pr.entry : nullptr;
+    }
+    /* Copied/renamed builtin stub (e.g. copy of cmd.exe): identify by RT_VERSION OriginalFilename and verify stub_of. */
+    if (nsec != 1 && nsec != 2) return nullptr;
+    int fd = tt_open_regular_ro(unix_exe);
+    if (fd < 0) return nullptr;
+    std::vector<uint8_t> buf(0x10000);
+    ssize_t r = tt_pread_some(fd, buf.data(), buf.size(), 0);
+    close(fd);
+    const size_t rsrc_off = HDR + (nsec == 2 ? STUB_TEXT_RAW : 0u);
+    if (r <= (ssize_t)rsrc_off) return nullptr;
+    static const char16_t key[] = u"OriginalFilename";
+    const size_t kbytes = sizeof key;
+    for (size_t i = rsrc_off + 6; i + kbytes <= (size_t)r; i += 2) {
+        if (memcmp(buf.data() + i, key, kbytes)) continue;
+        uint16_t vlen = 0, vtype = 0;
+        memcpy(&vlen, buf.data() + i - 4, 2);
+        memcpy(&vtype, buf.data() + i - 2, 2);
+        const size_t voff = i + kbytes;
+        if (vtype != 1 || vlen < 5 || vlen > 64 || voff + (size_t)vlen * 2 > (size_t)r) continue;
+        char orig[65];
+        size_t on = 0;
+        bool ascii = true;
+        for (size_t j = 0; j < vlen; j++) {
+            uint16_t ch = 0;
+            memcpy(&ch, buf.data() + voff + j * 2, 2);
+            if (!ch) break;
+            if (ch >= 0x80) { ascii = false; break; }
+            orig[on++] = (char)ch;
+        }
+        if (!ascii || on < 5 || strcasecmp(orig + on - 4, ".exe")) continue;
+        orig[on] = 0;
+        for (const Program &pr : programs)
+            if (strlen(pr.name) == on - 4 && !strncasecmp(orig, pr.name, on - 4))
+                return stub_of(buf.data(), (size_t)r, stub_file(pr.name, false).c_str(), false) ? pr.entry : nullptr;
+    }
     return nullptr;
 }

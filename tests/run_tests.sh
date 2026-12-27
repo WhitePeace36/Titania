@@ -7635,6 +7635,7 @@ run "test_gdi_text_clobber_1440 (GDI text page-straddling partial-write clobber 
 run "test_sib_disp_byref_b1_1440 (SIB-DISP-BYREF Batch 1: oleaut32 dispatch probing, OlePic Render VT_BYREF, by-value VT_VARIANT NULL + SIB-ELIDED-MALLOC-19 profile)" "TEST_SIB_DISP_BYREF_B1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_disp_byref_b1_1440.exe
 run "test_sib_disp_byref_b2_1440 (SIB-DISP-BYREF-3/6/7 MSHTML/XHR/MSXML VT_BYREF + viewport-bounded DOM Draw)" "TEST_SIB_DISP_BYREF_B2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_disp_byref_b2_1440.exe
 run "test_s121_wsa_sync_1440 (Sweep-121 Wave 4 Winsock/Sync: S121-OPEN-3/4/13/21/38/43)" "TEST_S121_WSA_SYNC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s121_wsa_sync_1440.exe
+run "test_s121_fs_reg_env_1440 (Sweep-121 Wave 1 FS/Reg/Kernel32/Env: S121-OPEN-15/16/18/19/20/39/44/45)" "TEST_S121_FS_REG_ENV_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s121_fs_reg_env_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
