@@ -126,30 +126,30 @@ static void vk32_deferred_forget_device(VkDevice dev)
     pthread_mutex_unlock(&vk32_deferred_lock);
     while (gone) { vk32_deferred *n = gone->next; vk32_deferred_free(gone); gone = n; }
 }
-/* sType -> struct index: sorted on first use */
+/* sType -> struct index: sorted on first use (n embedded in table so publication is a single atomic pointer) */
 typedef struct { int stype, s; } vk32_stype_ent;
-static vk32_stype_ent *vk32_stypes;
-static int vk32_nstypes;
+typedef struct { int n; vk32_stype_ent ents[VK32_NSTRUCTS]; } vk32_stype_tab;
+static vk32_stype_tab *vk32_stypes;
 static int vk32_cmp(const void *x, const void *y) { int a = ((const vk32_stype_ent *)x)->stype, b = ((const vk32_stype_ent *)y)->stype; return a < b ? -1 : a > b; }
 static int vk32_lookup(VkStructureType t, vk32_arena *a)   /* a: optional, flagged on out of memory */
 {
-    vk32_stype_ent *tab = __atomic_load_n(&vk32_stypes, __ATOMIC_ACQUIRE);
+    vk32_stype_tab *tab = __atomic_load_n(&vk32_stypes, __ATOMIC_ACQUIRE);
     if (!tab) {
-        vk32_stype_ent *nt = (vk32_stype_ent *)malloc(sizeof *nt * VK32_NSTRUCTS);
+        vk32_stype_tab *nt = (vk32_stype_tab *)malloc(sizeof *nt);
         if (!nt) { if (a) a->oom = true; return -1; }
         int n = 0;
-        for (int i = 0; i < VK32_NSTRUCTS; i++) if (vk32_structs[i].stype != -1) nt[n++] = { vk32_structs[i].stype, i };
-        qsort(nt, (size_t)n, sizeof *nt, vk32_cmp);
-        vk32_nstypes = n;
-        vk32_stype_ent *expected = NULL;
+        for (int i = 0; i < VK32_NSTRUCTS; i++) if (vk32_structs[i].stype != -1) nt->ents[n++] = { vk32_structs[i].stype, i };
+        qsort(nt->ents, (size_t)n, sizeof nt->ents[0], vk32_cmp);
+        nt->n = n;
+        vk32_stype_tab *expected = NULL;
         if (!__atomic_compare_exchange_n(&vk32_stypes, &expected, nt, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(nt);
         tab = __atomic_load_n(&vk32_stypes, __ATOMIC_ACQUIRE);
     }
-    int lo = 0, hi = vk32_nstypes - 1;
+    int lo = 0, hi = tab->n - 1;
     while (lo <= hi) {
         int mid = (lo + hi) / 2;
-        if (tab[mid].stype == (int)t) return tab[mid].s;
-        if (tab[mid].stype < (int)t) lo = mid + 1; else hi = mid - 1;
+        if (tab->ents[mid].stype == (int)t) return tab->ents[mid].s;
+        if (tab->ents[mid].stype < (int)t) lo = mid + 1; else hi = mid - 1;
     }
     return -1;
 }
@@ -637,9 +637,12 @@ template <typename T>
 static void vk32_own_array(vk32_arena *a, const T **array, uint32_t n)
 {
     if (!*array || !n) return;
+    size_t bytes = 0;
     NTSTATUS pst = 0;
-    T *own = n <= 4096u && tt_probe_read_range(*array, n * sizeof(T), &pst) ? (T *)vk32_alloc(a, n * sizeof(T)) : NULL;
-    if (!own || !vk32_peek_copy((char *)own, (const char *)*array, (int)(n * sizeof(T)))) { a->oom = true; return; }
+    if (__builtin_mul_overflow((size_t)n, sizeof(T), &bytes) || bytes > (size_t)INT32_MAX ||
+        !tt_probe_read_range(*array, bytes, &pst)) { a->oom = true; return; }
+    T *own = (T *)vk32_alloc(a, bytes);
+    if (!own || !vk32_peek_copy((char *)own, (const char *)*array, (int)bytes)) { a->oom = true; return; }
     *array = own;
 }
 /* Which state pointers of a graphics pipeline count depends on its flags, its chain, its stages and other states; the others may

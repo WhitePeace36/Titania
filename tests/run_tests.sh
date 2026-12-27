@@ -7664,6 +7664,7 @@ run "test_s124_w6_ui_sys_1440 (Sweep-124 Wave 6: S124-OPEN-34/35/36/38/39 imm/ux
 run "test_s123_w5_nt_file_1440 (Sweep-123 Wave 5: NFP-03/05/07/09/10/14/19/36/39/51/57/58 Win11 26100 NT/file/pipe/lock/sync parity)" "TEST_S123_W5_NT_FILE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s123_w5_nt_file_1440.exe
 run "test_s124_w3_psapi_1440 (Sweep-124 Wave 3: S124-OPEN-14/15/16/17/37 tlhelp32/psapi/userenv Win11 26100 parity)" "TEST_S124_W3_PSAPI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s124_w3_psapi_1440.exe
 run "test_h20_s1_core_p1_1440 (Bug Hunt 20 Slice 1 Batch A: H20-S1-01..06/09/17/18/21/22/23 core/NT P1+P2 fixes)" "TEST_H20_S1_CORE_P1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h20_s1_core_p1_1440.exe
+run "test_h20_s2_gfx_p1_1440 (Bug Hunt 20 Slice 2 P1/P2: t2embed/metafile TOCTOU, ddraw/dcomp/gdiplus/wayland/vulkan32 caps & races)" "TEST_H20_S2_GFX_P1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h20_s2_gfx_p1_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

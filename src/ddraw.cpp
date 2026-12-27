@@ -716,11 +716,14 @@ bool fmt_from_pf(const DDPIXELFORMAT &p, Fmt *f)
 int fmt_bytes(const Fmt &f) { return f.bpp / 8; }
 LONG fmt_pitch(const Fmt &f, DWORD w)
 {
-    if (f.kind == K_BLOCK) return (LONG)(((w + 3) / 4) * (f.bpp == 4 ? 8 : 16));
+    if (f.kind == K_BLOCK) {
+        uint64_t p = (((uint64_t)w + 3u) / 4u) * (f.bpp == 4 ? 8u : 16u);
+        return p <= (uint64_t)INT32_MAX ? (LONG)p : 0;
+    }
     uint64_t stride = 0;
-    return tt_dib_stride(w, (uint32_t)f.bpp, &stride) ? (LONG)stride : 0;
+    return (tt_dib_stride(w, (uint32_t)f.bpp, &stride) && stride <= (uint64_t)INT32_MAX) ? (LONG)stride : 0;
 }
-DWORD fmt_rows(const Fmt &f, DWORD h) { return f.kind == K_BLOCK ? (h + 3) / 4 : h; }
+DWORD fmt_rows(const Fmt &f, DWORD h) { return f.kind == K_BLOCK ? (DWORD)(((uint64_t)h + 3u) / 4u) : h; }
 
 inline uint32_t rd_pal4(const uint8_t *row, LONG x) { return (row[(size_t)x >> 1] >> ((x & 1) ? 0 : 4)) & 0xFu; }
 inline void wr_pal4(uint8_t *row, LONG x, uint32_t v)
@@ -826,11 +829,15 @@ HGDIOBJ make_dib(const Fmt &f, DWORD w, DWORD h, void **out_bits)
 }
 Storage *storage_new(const Fmt &f, DWORD w, DWORD h, bool align8 = false)
 {
+    LONG base_pitch = fmt_pitch(f, w);
+    if (base_pitch <= 0) return nullptr;
+    uint64_t pitch64 = (f.kind != K_BLOCK && align8) ? (((uint64_t)base_pitch + 7u) & ~7ull) : (uint64_t)base_pitch;
+    uint64_t rows = fmt_rows(f, h);
+    if (pitch64 > (uint64_t)INT32_MAX || (rows && pitch64 > 0x7FFFFFFFull / rows)) return nullptr;
     Storage *s = new (std::nothrow) Storage();
     if (!s) return nullptr;
-    LONG base_pitch = fmt_pitch(f, w);
-    s->pitch = (f.kind != K_BLOCK && align8) ? ((base_pitch + 7) & ~7L) : base_pitch;
-    s->size = (size_t)s->pitch * fmt_rows(f, h);
+    s->pitch = (LONG)pitch64;
+    s->size = (size_t)(pitch64 * rows);
     if (f.dib && !kmt_format_for(f) && s->pitch == base_pitch) {
         void *bits = nullptr;
         s->bmp = make_dib(f, w, h, &bits);
@@ -927,7 +934,12 @@ public:
 const int VERS[5] = { 1, 2, 3, 4, 7 };
 int ver_index(int v) { return v == 7 ? 4 : v - 1; }
 
-struct PrivData { GUID tag; std::vector<uint8_t> data; tt::IUnknown *unk; };
+struct PrivData {
+    GUID tag = {};
+    std::unique_ptr<uint8_t[], decltype(&free)> data{ nullptr, free };
+    size_t size = 0;
+    tt::IUnknown *unk = nullptr;
+};
 
 /* Direct3D shells for d7vk ("Direct3D shells" below). */
 bool from_wrapper(void *ret);
@@ -2769,7 +2781,7 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
     } else {
         if (!(req.dwFlags & DDSD_WIDTH) || !(req.dwFlags & DDSD_HEIGHT) || !req.dwWidth || !req.dwHeight) return DDERR_INVALIDPARAMS;
         w = req.dwWidth; h = req.dwHeight;
-        if (w > 16384 || h > 16384) return DDERR_INVALIDPARAMS;
+        if (w > (DWORD)INT32_MAX || h > (DWORD)INT32_MAX) return DDERR_INVALIDPARAMS;
         if (req.dwFlags & DDSD_PIXELFORMAT) {
             pf = req.pf;
             /* a z-buffer has a depth format, and a depth format is only for a z-buffer */
@@ -2788,6 +2800,7 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
         }
     }
     if (!fmt_from_pf(pf, &f)) return DDERR_INVALIDPIXELFORMAT;
+    if (!fmt_pitch(f, w)) return DDERR_INVALIDPARAMS;
     pf.dwSize = sizeof(DDPIXELFORMAT);
     if (f.kind == K_BLOCK && (caps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_3DDEVICE))) return DDERR_INVALIDPIXELFORMAT;
     if (!(caps & (DDSCAPS_SYSTEMMEMORY | DDSCAPS_VIDEOMEMORY))) caps |= d->emulation_only ? DDSCAPS_SYSTEMMEMORY : DDSCAPS_VIDEOMEMORY;
@@ -4116,7 +4129,7 @@ HRESULT SurfIface::SetSurfaceDesc(DDSD2 *d, DWORD flags)
     if (busy(s)) return DDERR_SURFACEBUSY;
     if (((req.dwFlags & DDSD_WIDTH) != 0) != ((req.dwFlags & DDSD_PITCH) != 0)) return DDERR_INVALIDPARAMS;
     DWORD w = req.dwFlags & DDSD_WIDTH ? req.dwWidth : s->desc.dwWidth, h = req.dwFlags & DDSD_HEIGHT ? req.dwHeight : s->desc.dwHeight;
-    if (!w || !h || w > 16384 || h > 16384) return DDERR_INVALIDPARAMS;
+    if (!w || !h || w > (DWORD)INT32_MAX || h > (DWORD)INT32_MAX) return DDERR_INVALIDPARAMS;
     Fmt f = s->fmt;
     DDPIXELFORMAT pf = s->desc.pf;
     if (req.dwFlags & DDSD_PIXELFORMAT) { if (!fmt_from_pf(req.pf, &f)) return DDERR_INVALIDPIXELFORMAT; pf = req.pf; }
@@ -4136,7 +4149,6 @@ HRESULT SurfIface::SetPrivateData(const GUID &tag, void *data, DWORD size, DWORD
     if (!ptag || !tt_mem_readable(ptag, sizeof(GUID))) return DDERR_INVALIDPARAMS;
     GUID g_tag = *ptag;
     if (!data || (flags & ~DDSPD_IUNKNOWNPOINTER)) return DDERR_INVALIDPARAMS;
-    constexpr DWORD MAX_PRIV_SIZE = 64u * 1024u * 1024u;
     tt::UnwindUndo pin_undo(nullptr, [](void *x) { if (x) static_cast<SurfIface *>(x)->Release(); });
     this->AddRef();
     pin_undo.held(this);
@@ -4144,28 +4156,33 @@ HRESULT SurfIface::SetPrivateData(const GUID &tag, void *data, DWORD size, DWORD
         SurfIface *f; tt::UnwindUndo *u;
         ~PinDrop() { u->end(); f->Release(); }
     } pin_drop{ this, &pin_undo };
-    PrivData p = { g_tag, {}, nullptr };
+    PrivData p;
+    p.tag = g_tag;
     if (flags & DDSPD_IUNKNOWNPOINTER) {
         if (size != sizeof(void *)) return DDERR_INVALIDPARAMS;
         if (!tt_probe_com_slots(data, { 1, 2 }, false)) return DDERR_INVALIDPARAMS;
         p.unk = (tt::IUnknown *)data;
         { tt::AppCall app; p.unk->AddRef(); }
-    } else {
-        if (size > MAX_PRIV_SIZE) return E_OUTOFMEMORY;
-        if (size && !tt_mem_readable(data, size)) return DDERR_INVALIDPARAMS;
-        p.data.resize(size);
-        if (size && !tt_peek_copy(p.data.data(), data, size)) return DDERR_INVALIDPARAMS;
+    } else if (size) {
+        if (!tt_mem_readable(data, size)) return DDERR_INVALIDPARAMS;
+        uint8_t *copy = (uint8_t *)malloc(size);
+        if (!copy) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(copy, data, size)) { free(copy); return DDERR_INVALIDPARAMS; }
+        p.data.reset(copy);
+        p.size = size;
     }
     tt::IUnknown *old_unk = nullptr;
     {
         Guard g;
+        bool replaced = false;
         for (size_t i = 0; i < s->priv.size(); i++)
             if (s->priv[i].tag == g_tag) {
                 old_unk = s->priv[i].unk;
-                s->priv.erase(s->priv.begin() + (long)i);
+                s->priv[i] = std::move(p);
+                replaced = true;
                 break;
             }
-        s->priv.push_back(std::move(p));
+        if (!replaced) s->priv.push_back(std::move(p));
     }
     if (old_unk && tt_probe_com_slots(old_unk, { 2 }, false)) {
         tt::AppCall app;
@@ -4187,18 +4204,23 @@ HRESULT SurfIface::GetPrivateData(const GUID &tag, void *buf, DWORD *size)
     DWORD need = 0;
     bool is_unk = false;
     void *unk_out = nullptr;
-    std::vector<uint8_t> tmp;
+    std::unique_ptr<uint8_t[], decltype(&free)> tmp(nullptr, free);
     {
         Guard g;
         for (PrivData &p : s->priv) {
             if (!(p.tag == g_tag)) continue;
             if (!size) { hr = DDERR_INVALIDPARAMS; break; }
-            need = p.unk ? (DWORD)sizeof(void *) : (DWORD)p.data.size();
+            need = p.unk ? (DWORD)sizeof(void *) : (DWORD)p.size;
             if (cap < need) { hr = DDERR_MOREDATA; break; }
             if (!buf) { hr = DDERR_INVALIDPARAMS; break; }
             is_unk = p.unk != nullptr;
             if (is_unk) unk_out = p.unk;
-            else tmp = p.data;
+            else if (need) {
+                uint8_t *copy = (uint8_t *)malloc(need);
+                if (!copy) { hr = E_OUTOFMEMORY; break; }
+                memcpy(copy, p.data.get(), need);
+                tmp.reset(copy);
+            }
             hr = DD_OK;
             break;
         }
@@ -4209,7 +4231,7 @@ HRESULT SurfIface::GetPrivateData(const GUID &tag, void *buf, DWORD *size)
     /* Win11 26100 parity: IDirectDrawSurface7::GetPrivateData does not AddRef IUnknown. */
     if (!tt_poke(size, need)) return DDERR_INVALIDPARAMS;
     if (is_unk) { if (!tt_poke(static_cast<void **>(buf), unk_out)) return DDERR_INVALIDPARAMS; }
-    else if (need && !tt_poke_copy(buf, tmp.data(), need)) return DDERR_INVALIDPARAMS;
+    else if (need && !tt_poke_copy(buf, tmp.get(), need)) return DDERR_INVALIDPARAMS;
     return DD_OK;
 }
 HRESULT SurfIface::FreePrivateData(const GUID &tag)

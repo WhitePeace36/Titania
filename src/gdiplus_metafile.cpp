@@ -227,11 +227,21 @@ struct Rd {
 
 struct HeapBytes {
     BYTE *p = nullptr;
-    explicit HeapBytes(size_t n) : p(n && n <= (256u << 20) ? (BYTE *)malloc(n) : nullptr) {}
+    explicit HeapBytes(size_t n) : p(n ? (BYTE *)malloc(n) : nullptr) {}
     ~HeapBytes() { free(p); }
     HeapBytes(const HeapBytes &) = delete;
     HeapBytes &operator=(const HeapBytes &) = delete;
 };
+
+template <typename T>
+static bool try_resize_vec(std::vector<T> &v, size_t n)
+{
+    size_t bytes = 0;
+    if (!tt::checked_mul(n, sizeof(T), &bytes)) return false;
+    if (n > v.capacity() && !tt::try_alloc_probe(bytes)) return false;
+    v.resize(n);
+    return true;
+}
 
 struct PlayObj {
     int type = ObjInvalid;
@@ -388,10 +398,11 @@ void ser_path(Buf &b, const GpPath &p)
 bool deser_path(Rd &r, GpPath &p)
 {
     uint32_t ver, cnt, fl;
-    if (!r.u32(ver) || !r.u32(cnt) || !r.u32(fl) || cnt > (1u << 20)) return false;
+    if (!r.u32(ver) || !r.u32(cnt) || !r.u32(fl)) return false;
     bool comp = (fl & 0x4000u) != 0;
-    if (!r.ok((size_t)cnt * (comp ? 5u : 9u))) return false;
-    p.pts.resize(cnt); p.types.resize(cnt);
+    size_t need = 0;
+    if (!tt::checked_mul((size_t)cnt, (size_t)(comp ? 5u : 9u), &need) || !r.ok(need)) return false;
+    if (!try_resize_vec(p.pts, cnt) || !try_resize_vec(p.types, cnt)) return false;
     p.fill = (fl & 1) ? FillModeWinding : FillModeAlternate;
     for (uint32_t i = 0; i < cnt; i++) {
         if (comp) { int16_t x, y; if (!r.i16(x) || !r.i16(y)) return false; p.pts[i] = { (REAL)x, (REAL)y }; }
@@ -464,14 +475,16 @@ bool deser_brush_data(Rd &r, GpBrush &br)
         if (!r.u32(br.color) || !r.u32(br.color2) || !r.u32(r1) || !r.u32(r2)) return false;
         if (fl & 0x02u) for (int i = 0; i < 6; i++) if (!r.f32(br.xform.m[i])) return false;
         if (fl & 0x04u) {
-            uint32_t n; if (!r.u32(n) || n > 65536) return false;
-            br.preset_p.resize(n); br.preset_c.resize(n);
+            uint32_t n; size_t need = 0;
+            if (!r.u32(n) || !tt::checked_mul((size_t)n, (size_t)8u, &need) || !r.ok(need)) return false;
+            if (!try_resize_vec(br.preset_p, n) || !try_resize_vec(br.preset_c, n)) return false;
             for (uint32_t i = 0; i < n; i++) if (!r.f32(br.preset_p[i])) return false;
             for (uint32_t i = 0; i < n; i++) if (!r.u32(br.preset_c[i])) return false;
         }
         if (fl & 0x08u) {
-            uint32_t n; if (!r.u32(n) || n > 65536) return false;
-            br.blend_p.resize(n); br.blend_f.resize(n);
+            uint32_t n; size_t need = 0;
+            if (!r.u32(n) || !tt::checked_mul((size_t)n, (size_t)8u, &need) || !r.ok(need)) return false;
+            if (!try_resize_vec(br.blend_p, n) || !try_resize_vec(br.blend_f, n)) return false;
             for (uint32_t i = 0; i < n; i++) if (!r.f32(br.blend_p[i])) return false;
             for (uint32_t i = 0; i < n; i++) if (!r.f32(br.blend_f[i])) return false;
         }
@@ -594,9 +607,9 @@ bool deser_pen(Rd &r, GpPen &pen)
     if (fl & 0x0020u) { uint32_t v; if (!r.u32(v)) return false; pen.dash_style = (INT)v; }
     if (fl & 0x0040u) { uint32_t v; if (!r.u32(v)) return false; pen.dash_cap = (INT)v; }
     if (fl & 0x0080u) { if (!r.f32(pen.dash_offset)) return false; }
-    if (fl & 0x0100u) { uint32_t n; if (!r.u32(n) || n > 65536 || !r.ok((size_t)n * 4u)) return false; pen.custom_dash.resize(n); for (uint32_t i = 0; i < n; i++) if (!r.f32(pen.custom_dash[i])) return false; }
+    if (fl & 0x0100u) { uint32_t n; size_t need = 0; if (!r.u32(n) || !tt::checked_mul((size_t)n, (size_t)4u, &need) || !r.ok(need) || !try_resize_vec(pen.custom_dash, n)) return false; for (uint32_t i = 0; i < n; i++) if (!r.f32(pen.custom_dash[i])) return false; }
     if (fl & 0x0200u) { uint32_t v; if (!r.u32(v)) return false; pen.align = (INT)v; }
-    if (fl & 0x0400u) { uint32_t n; if (!r.u32(n) || n > 65536 || !r.ok((size_t)n * 4u)) return false; pen.compound.resize(n); for (uint32_t i = 0; i < n; i++) if (!r.f32(pen.compound[i])) return false; }
+    if (fl & 0x0400u) { uint32_t n; size_t need = 0; if (!r.u32(n) || !tt::checked_mul((size_t)n, (size_t)4u, &need) || !r.ok(need) || !try_resize_vec(pen.compound, n)) return false; for (uint32_t i = 0; i < n; i++) if (!r.f32(pen.compound[i])) return false; }
     if (fl & 0x0800u) { pen.custom_start = deser_custom_cap(r); if (!pen.custom_start) return false; }
     if (fl & 0x1000u) { pen.custom_end = deser_custom_cap(r); if (!pen.custom_end) return false; }
     return deser_brush_data(r, pen.brush);
@@ -1159,11 +1172,17 @@ GpStatus play_emfplus_record(GpMeta *m, INT type, UINT flags, UINT size, const B
         }
         case ObjFont: {
             uint32_t ver, unit, style, res, len; REAL em;
-            if (!r.u32(ver) || !r.f32(em) || !r.u32(unit) || !r.u32(style) || !r.u32(res) || !r.u32(len) || len > 1024) return GenericError;
-            std::vector<WCHAR> name(len + 1, 0);
+            size_t need = 0, name_cnt = 0, name_bytes = 0;
+            if (!r.u32(ver) || !r.f32(em) || !r.u32(unit) || !r.u32(style) || !r.u32(res) || !r.u32(len) ||
+                !tt::checked_mul((size_t)len, (size_t)2u, &need) || !r.ok(need))
+                return GenericError;
+            if (!tt::checked_add((size_t)len, (size_t)1u, &name_cnt) || !tt::checked_mul(name_cnt, sizeof(WCHAR), &name_bytes))
+                return OutOfMemory;
+            std::unique_ptr<WCHAR[], decltype(&free)> name((WCHAR *)calloc(1, name_bytes), free);
+            if (!name) return OutOfMemory;
             for (uint32_t i = 0; i < len; i++) { uint16_t ch; if (!r.u16(ch)) return GenericError; name[i] = (WCHAR)ch; }
             GpFontFamily *fam = nullptr;
-            if (A.CreateFontFamilyFromName(name.data(), nullptr, &fam) != Ok || !fam)
+            if (A.CreateFontFamilyFromName(name.get(), nullptr, &fam) != Ok || !fam)
                 A.GetGenericFontFamilySansSerif(&fam);
             if (fam) {
                 A.CreateFont(fam, em, (INT)style, (INT)unit, &slot.font);
@@ -1191,7 +1210,7 @@ GpStatus play_emfplus_record(GpMeta *m, INT type, UINT flags, UINT size, const B
                     uint32_t bpp = (bfmt >> 8) & 0xFFu;
                     uint64_t min_row = bpp ? (((uint64_t)bw * bpp + 7u) / 8u) : 0;
                     size_t need = 0;
-                    if (bw == 0 || bh == 0 || bw > 32768 || bh > 32768 || bpp == 0 || bstride == 0 ||
+                    if (bw == 0 || bh == 0 || bpp == 0 || bstride == 0 ||
                         (uint64_t)bstride < min_row || !tt::checked_mul((size_t)bstride, (size_t)bh, &need) || !r.ok(need))
                         return GenericError;
                     GpBitmap *bm = nullptr;
@@ -1224,32 +1243,38 @@ GpStatus play_emfplus_record(GpMeta *m, INT type, UINT flags, UINT size, const B
     }
     case EmfPlusFillRects: {
         uint32_t bid, cnt;
-        if (!r.u32(bid) || !r.u32(cnt) || cnt > (1u << 20)) return InvalidParameter;
+        if (!r.u32(bid) || !r.u32(cnt) || cnt > (uint32_t)INT32_MAX) return InvalidParameter;
         bool comp = (flags & 0x4000u) != 0;
-        if (!r.ok((size_t)cnt * (comp ? 8u : 16u))) return InvalidParameter;
+        size_t need = 0, rbytes = 0;
+        if (!tt::checked_mul((size_t)cnt, (size_t)(comp ? 8u : 16u), &need) || !r.ok(need)) return InvalidParameter;
         GpBrush tmp; bool solid = (flags & 0x8000u) != 0;
         GpBrush *br = resolve_brush(solid, bid, tmp);
         if (!br) return Ok;
-        std::vector<GpRectF> rects(cnt);
+        if (!tt::checked_mul((size_t)cnt, sizeof(GpRectF), &rbytes)) { if (solid) gp_obj_unreg(&tmp, GP_KIND_BRUSH); return OutOfMemory; }
+        std::unique_ptr<GpRectF[], decltype(&free)> rects(cnt ? (GpRectF *)malloc(rbytes) : nullptr, free);
+        if (cnt && !rects) { if (solid) gp_obj_unreg(&tmp, GP_KIND_BRUSH); return OutOfMemory; }
         for (uint32_t i = 0; i < cnt; i++) {
             if (comp) { int16_t x, y, w, h; if (!r.i16(x) || !r.i16(y) || !r.i16(w) || !r.i16(h)) { if (solid) gp_obj_unreg(&tmp, GP_KIND_BRUSH); return InvalidParameter; } rects[i] = { (REAL)x, (REAL)y, (REAL)w, (REAL)h }; }
             else { if (!r.f32(rects[i].X) || !r.f32(rects[i].Y) || !r.f32(rects[i].Width) || !r.f32(rects[i].Height)) { if (solid) gp_obj_unreg(&tmp, GP_KIND_BRUSH); return InvalidParameter; } }
         }
-        GpStatus st = A.FillRectangles(g, br, rects.data(), (INT)cnt);
+        GpStatus st = A.FillRectangles(g, br, rects.get(), (INT)cnt);
         if (solid) gp_obj_unreg(&tmp, GP_KIND_BRUSH);
         return st;
     }
     case EmfPlusDrawRects: {
         UINT pid = flags & 0x3fu; uint32_t cnt;
-        if (!r.u32(cnt) || cnt > (1u << 20) || pc.objs[pid].type != ObjPen) return Ok;
+        if (!r.u32(cnt) || cnt > (uint32_t)INT32_MAX || pc.objs[pid].type != ObjPen) return Ok;
         bool comp = (flags & 0x4000u) != 0;
-        if (!r.ok((size_t)cnt * (comp ? 8u : 16u))) return InvalidParameter;
-        std::vector<GpRectF> rects(cnt);
+        size_t need = 0, rbytes = 0;
+        if (!tt::checked_mul((size_t)cnt, (size_t)(comp ? 8u : 16u), &need) || !r.ok(need)) return InvalidParameter;
+        if (!tt::checked_mul((size_t)cnt, sizeof(GpRectF), &rbytes)) return OutOfMemory;
+        std::unique_ptr<GpRectF[], decltype(&free)> rects(cnt ? (GpRectF *)malloc(rbytes) : nullptr, free);
+        if (cnt && !rects) return OutOfMemory;
         for (uint32_t i = 0; i < cnt; i++) {
             if (comp) { int16_t x, y, w, h; if (!r.i16(x) || !r.i16(y) || !r.i16(w) || !r.i16(h)) return InvalidParameter; rects[i] = { (REAL)x, (REAL)y, (REAL)w, (REAL)h }; }
             else { if (!r.f32(rects[i].X) || !r.f32(rects[i].Y) || !r.f32(rects[i].Width) || !r.f32(rects[i].Height)) return InvalidParameter; }
         }
-        return A.DrawRectangles(g, &pc.objs[pid].pen, rects.data(), (INT)cnt);
+        return A.DrawRectangles(g, &pc.objs[pid].pen, rects.get(), (INT)cnt);
     }
     case EmfPlusFillEllipse: {
         uint32_t bid;
@@ -1274,15 +1299,18 @@ GpStatus play_emfplus_record(GpMeta *m, INT type, UINT flags, UINT size, const B
     }
     case EmfPlusDrawLines: {
         UINT pid = flags & 0x3fu; uint32_t cnt;
-        if (!r.u32(cnt) || cnt < 2 || cnt > (1u << 20) || pc.objs[pid].type != ObjPen) return Ok;
+        if (!r.u32(cnt) || cnt < 2 || cnt > (uint32_t)INT32_MAX || pc.objs[pid].type != ObjPen) return Ok;
         bool comp = (flags & 0x4000u) != 0;
-        if (!r.ok((size_t)cnt * (comp ? 4u : 8u))) return InvalidParameter;
-        std::vector<GpPointF> pts(cnt);
+        size_t need = 0, pbytes = 0;
+        if (!tt::checked_mul((size_t)cnt, (size_t)(comp ? 4u : 8u), &need) || !r.ok(need)) return InvalidParameter;
+        if (!tt::checked_mul((size_t)cnt, sizeof(GpPointF), &pbytes)) return OutOfMemory;
+        std::unique_ptr<GpPointF[], decltype(&free)> pts((GpPointF *)malloc(pbytes), free);
+        if (!pts) return OutOfMemory;
         for (uint32_t i = 0; i < cnt; i++) {
             if (comp) { int16_t x, y; if (!r.i16(x) || !r.i16(y)) return InvalidParameter; pts[i] = { (REAL)x, (REAL)y }; }
             else { if (!r.f32(pts[i].X) || !r.f32(pts[i].Y)) return InvalidParameter; }
         }
-        return A.DrawLines(g, &pc.objs[pid].pen, pts.data(), (INT)cnt);
+        return A.DrawLines(g, &pc.objs[pid].pen, pts.get(), (INT)cnt);
     }
     case EmfPlusFillPath: {
         UINT path_id = flags & 0x3fu; uint32_t bid;
@@ -1333,19 +1361,28 @@ GpStatus play_emfplus_record(GpMeta *m, INT type, UINT flags, UINT size, const B
     }
     case EmfPlusDrawDriverString: {
         UINT fid = flags & 0x3fu; uint32_t bid, opt, mat_pres, cnt;
-        if (!r.u32(bid) || !r.u32(opt) || !r.u32(mat_pres) || !r.u32(cnt) || cnt > 65536) return InvalidParameter;
+        size_t gbytes = 0, pbytes = 0, need = 0;
+        if (!r.u32(bid) || !r.u32(opt) || !r.u32(mat_pres) || !r.u32(cnt) || cnt > (uint32_t)INT32_MAX ||
+            !tt::checked_mul((size_t)cnt, sizeof(WORD), &gbytes) ||
+            !tt::checked_mul((size_t)cnt, sizeof(GpPointF), &pbytes) ||
+            !tt::checked_add(gbytes, (size_t)((cnt & 1u) ? 2u : 0u), &need) ||
+            !tt::checked_add(need, pbytes, &need) ||
+            !tt::checked_add(need, (size_t)(mat_pres ? 24u : 0u), &need) ||
+            !r.ok(need))
+            return InvalidParameter;
         if (pc.objs[fid].type != ObjFont || !pc.objs[fid].font) return Ok;
-        std::vector<WORD> glyphs(cnt);
+        std::unique_ptr<WORD[], decltype(&free)> glyphs(cnt ? (WORD *)malloc(gbytes) : nullptr, free);
+        std::unique_ptr<GpPointF[], decltype(&free)> pos(cnt ? (GpPointF *)malloc(pbytes) : nullptr, free);
+        if (cnt && (!glyphs || !pos)) return OutOfMemory;
         for (uint32_t i = 0; i < cnt; i++) { uint16_t ch; if (!r.u16(ch)) return InvalidParameter; glyphs[i] = ch; }
         if (cnt & 1) r.skip(2);
-        std::vector<GpPointF> pos(cnt);
         for (uint32_t i = 0; i < cnt; i++) if (!r.f32(pos[i].X) || !r.f32(pos[i].Y)) return InvalidParameter;
         GpMatrix mat; const GpMatrix *pm = nullptr;
         if (mat_pres) { for (int i = 0; i < 6; i++) if (!r.f32(mat.m[i])) return InvalidParameter; gp_obj_reg(&mat, GP_KIND_MATRIX); pm = &mat; }
         GpBrush tmp; bool solid = (flags & 0x8000u) != 0;
         GpBrush *br = resolve_brush(solid, bid, tmp);
         if (!br) { if (pm) gp_obj_unreg(&mat, GP_KIND_MATRIX); return Ok; }
-        GpStatus st = A.DrawDriverString(g, glyphs.data(), (INT)cnt, pc.objs[fid].font, br, pos.data(), (INT)(opt & ~4u /* positions already expanded */), pm);
+        GpStatus st = A.DrawDriverString(g, glyphs.get(), (INT)cnt, pc.objs[fid].font, br, pos.get(), (INT)(opt & ~4u /* positions already expanded */), pm);
         if (pm) gp_obj_unreg(&mat, GP_KIND_MATRIX);
         if (solid) gp_obj_unreg(&tmp, GP_KIND_BRUSH);
         return st;
@@ -1570,9 +1607,14 @@ void meta_rec_draw_lines(GpGraphics *g, const GpPen *pen, const GpPointF *pts, I
         HANDLE hp = gd.ExtCreatePen(0x10000 /* PS_GEOMETRIC */ | 0 /* PS_SOLID */, pw, &lb, 0, nullptr);
         HANDLE op = gd.SelectObject(dc, hp);
         HANDLE ob = gd.SelectObject(dc, gd.GetStockObject(5 /* NULL_BRUSH */));
-        std::vector<POINT_> ip((size_t)n);
-        for (INT i = 0; i < n; i++) ip[(size_t)i] = { clamp_round_long(pts[i].X), clamp_round_long(pts[i].Y) };
-        gd.Polyline(dc, ip.data(), n);
+        size_t ip_bytes = 0;
+        if (n > 0 && tt::checked_mul((size_t)n, sizeof(POINT_), &ip_bytes)) {
+            std::unique_ptr<POINT_[], decltype(&free)> ip((POINT_ *)malloc(ip_bytes), free);
+            if (ip) {
+                for (INT i = 0; i < n; i++) ip[(size_t)i] = { clamp_round_long(pts[i].X), clamp_round_long(pts[i].Y) };
+                gd.Polyline(dc, ip.get(), n);
+            }
+        }
         gd.SelectObject(dc, op);
         gd.SelectObject(dc, ob);
         gd.ModifyWorldTransform(dc, &id, 2);
@@ -2192,17 +2234,20 @@ typedef BOOL (WINAPI *EnumProc)(INT type, UINT flags, UINT size, const BYTE *dat
 static WINAPI GpStatus tt_GdipPlayMetafileRecord(GpImage *img, INT type, UINT flags, UINT size, const BYTE *data)
 {
     GpMeta *m = meta_of(img);
-    if (!m || !__atomic_load_n(&m->enumerating, __ATOMIC_ACQUIRE) || size > (256u << 20) || (size && (!data || !tt_mem_readable(data, size)))) return InvalidParameter;
+    if (!m || !__atomic_load_n(&m->enumerating, __ATOMIC_ACQUIRE) || (size && (!data || !tt_mem_readable(data, size)))) return InvalidParameter;
     if (__atomic_load_n(&m->enum_owner, __ATOMIC_ACQUIRE) != (uintptr_t)&gp::lock_tag) return ObjectBusy;
     if (type >= 0x4000) return play_emfplus_record(m, type, flags, size, data);
     if (type < 1 || type > 0x7a) return Ok;
     if (type == 1 /* EMR_HEADER */ || type == 14 /* EMR_EOF */) return Ok;
-    if (size > 0x40000000u - 8 || m->played_size + 8 + size > 0x40000000u) return InvalidParameter;
+    if (size > UINT32_MAX - 11u) return InvalidParameter;
     UINT n = (8 + size + 3) & ~3u;
-    size_t o = m->played_size;
-    if (o + n > m->played_cap) {
-        size_t cap = std::max(o + n, m->played_cap * 2);
+    size_t o = m->played_size, need = 0;
+    if (!tt::checked_add(o, (size_t)n, &need)) return OutOfMemory;
+    if (need > m->played_cap) {
+        size_t dbl = m->played_cap <= SIZE_MAX / 2 ? m->played_cap * 2 : need;
+        size_t cap = std::max(need, dbl);
         BYTE *p = (BYTE *)realloc(m->played, cap);
+        if (!p && cap > need) p = (BYTE *)realloc(m->played, cap = need);
         if (!p) return OutOfMemory;
         m->played = p; m->played_cap = cap;
     }

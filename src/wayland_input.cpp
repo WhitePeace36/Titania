@@ -269,8 +269,10 @@ void tt_wl_invalidate_cursor_cache(uintptr_t handle, uint64_t gen)
 
 void tt_wl_set_cursor_image_keyed(uintptr_t handle, uint64_t gen, const uint32_t *premul, int w, int h, int hx, int hy)
 {
-    if (!tt_wl_available() || !premul || w <= 0 || h <= 0 || w > 4096 || h > 4096) return;
-    size_t stride = (size_t)w * 4, size = stride * (size_t)h;
+    if (!tt_wl_available() || !premul || w <= 0 || h <= 0) return;
+    size_t stride = 0, size = 0;
+    if (!tt::checked_mul((size_t)w, (size_t)4u, &stride) || stride > (size_t)INT32_MAX ||
+        !tt::checked_mul(stride, (size_t)h, &size) || size > (size_t)INT32_MAX) return;
     int fd = memfd_create("titania-cursor", MFD_CLOEXEC);
     void *map = fd >= 0 && tt_fd_fill(fd, size) ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     if (map == MAP_FAILED) {
@@ -530,8 +532,8 @@ bool tt_wl_warp_pointer(struct tt_wl_window *ww, double ax, double ay)
 static bool warp_swallow(struct tt_wl_window *ww, wl_fixed_t x, wl_fixed_t y)
 {
     if (!__atomic_load_n(&pw.pending, __ATOMIC_ACQUIRE) || __atomic_load_n(&pw.seen, __ATOMIC_ACQUIRE)) return false;
-    double ax, ay; map_pointer(ww, x, y, &ax, &ay);
     tt_wl_lock();
+    double ax, ay; map_pointer(ww, x, y, &ax, &ay);
     for (size_t i = pw.echoed; i < pw.fifo.size(); i++)   /* the motion of warp i (the ones before it gave none) */
         if (pw.fifo[i].ww == ww && fabs(ax - pw.fifo[i].x) < 1.0 && fabs(ay - pw.fifo[i].y) < 1.0) {
             pw.echoed = i + 1;

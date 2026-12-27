@@ -1453,7 +1453,8 @@ static void shown(int from)
     if (v) {
         CHECK_HR(v->BeginDraw(NULL, __uuidof(ID3D11Texture2D), (void **)&tex, &off), E_INVALIDARG);   /* no pixels yet */
         CHECK_HR(v->Resize(64, 64), S_OK);
-        CHECK_HR(v->Resize(20000, 64), E_INVALIDARG);
+        CHECK_HR(v->Resize(20000, 64), S_OK); /* Win11 26100 own-tests/classified.tsv:2513 */
+        CHECK_HR(v->Resize(16777217, 64), E_INVALIDARG);
         CHECK_HR(v->Trim(NULL, 0), S_OK);
         CHECK_HR(v->Trim(NULL, 1), E_INVALIDARG);
         v->Release();

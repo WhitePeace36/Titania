@@ -453,7 +453,8 @@ namespace {
 using namespace tt_dcomp_com;
 using namespace tt_dcomp;
 
-constexpr UINT MAX_XFORM_GROUP = 4096u;
+constexpr UINT MAX_D3D11_TEX = 16384u;
+constexpr UINT MAX_VIRT_SURFACE = 16777216u; /* Win11 IDCompositionVirtualSurface max dimension */
 template <class T> inline const T *dcomp_ref_ptr(const T &r)
 {
     const T *p = &r;
@@ -2103,12 +2104,26 @@ struct RectClip final : Obj<IDCompRectClip, DCompKind::RectClip> {
 #undef TT_CLIPPROP
 };
 
+struct SurfaceTile { RECT rc; void *tex; };
+
 struct Surface final : Obj<IDCompVirtualSurface, DCompKind::Surface> {
-    void *d3d = NULL, *tex = NULL;   /* referenced: the ID3D11Device that draws it (the device's or its factory's), an ID3D11Texture2D there */
+    void *d3d = NULL, *tex = NULL;   /* referenced: the ID3D11Device that draws it, and its single D3D11Texture2D (non-sparse) */
+    void *draw_tex = NULL;           /* in-flight BeginDraw sub-region texture (sparse virtual surface) */
+    RECT draw_rc = {};               /* in-flight BeginDraw sub-region rect (sparse virtual surface) */
+    std::vector<SurfaceTile> tiles;  /* committed sparse tiles in painter's order (when virt && (w > 16384 || h > 16384)) */
     UINT w = 0, h = 0, fmt = 0, alpha = 0;
     bool virt = false, drawing = false, busy = false;
+    bool sparse() const { return virt && (w > MAX_D3D11_TEX || h > MAX_D3D11_TEX); }
     using Obj::Obj;
-    void destroy() override { rel(tex); rel(d3d); delete this; }
+    void destroy() override
+    {
+        rel(draw_tex);
+        for (SurfaceTile &tl : tiles) rel(tl.tex);
+        tiles.clear();
+        rel(tex);
+        rel(d3d);
+        delete this;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -2117,61 +2132,38 @@ struct Surface final : Obj<IDCompVirtualSurface, DCompKind::Surface> {
         if (!virt && gid == IID_IDCompositionVirtualSurface) { *out = NULL; return E_NOINTERFACE; }
         return answer_gid(gid, out, { &IID_IDCompositionSurface, &IID_IDCompositionVirtualSurface });
     }
-    HRESULT WINAPI BeginDraw(const RECT *r, const GUID &iid, void **out, POINT *offset) override
+    HRESULT WINAPI BeginDraw(const RECT *r, const GUID &iid, void **out, POINT *offset) override;
+    HRESULT WINAPI EndDraw() override
     {
-        if (!out || !offset || !tt_mem_writable(out, sizeof *out) || !tt_mem_writable(offset, sizeof *offset)) return E_INVALIDARG;
-        *out = NULL;
-        GUID gid;
-        if (!dcomp_read_ref(iid, &gid)) return E_INVALIDARG;
-        RECT ur{};
-        if (r && !dcomp_read(r, &ur)) return E_INVALIDARG;
-        SelfPin<Surface> pin(this);
-        void *t = NULL;
-        RECT u{};
-        tt::UnwindUndo clear_drawing(nullptr, [](void *p) {
-            if (!p) return;
-            Lock l;
-            static_cast<Surface *>(p)->drawing = false;
-        });
+        std::vector<void *> drop;
         {
-            Lock l; touch();
-            if (drawing || busy) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
-            u = r ? ur : RECT{ 0, 0, (LONG)w, (LONG)h };
-            if (u.left < 0 || u.top < 0 || u.right > (LONG)w || u.bottom > (LONG)h || u.left >= u.right || u.top >= u.bottom) return E_INVALIDARG;
-            t = tex;
-            ref(t);
-            drawing = true;
-            clear_drawing.held(this);
-        }
-        void *res = NULL;
-        tt::UnwindUndo drop_t(t, [](void *p) { tt::AppCall app; rel(p); });
-        HRESULT hr = qi_guest(t, gid, &res);   /* ID3D11Texture2D, IDXGISurface, ID3D11Resource ...: DXVK answers */
-        drop_t.end();
-        { tt::AppCall app; rel(t); }
-        if (hr < 0) {
             Lock l;
+            touch();
+            if (!drawing) return DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED;
             drawing = false;
-            clear_drawing.end();
-            return hr;
+            if (draw_tex) {
+                for (size_t i = 0; i < tiles.size(); ) {
+                    const RECT &rc = tiles[i].rc;
+                    if (rc.left >= draw_rc.left && rc.top >= draw_rc.top &&
+                        rc.right <= draw_rc.right && rc.bottom <= draw_rc.bottom) {
+                        drop.push_back(tiles[i].tex);
+                        tiles.erase(tiles.begin() + (ptrdiff_t)i);
+                    } else {
+                        i++;
+                    }
+                }
+                tiles.push_back({ draw_rc, draw_tex });
+                draw_tex = NULL;
+            }
         }
-        POINT pt = { u.left, u.top };   /* the whole texture is the surface: drawing goes at the rectangle's place */
-        if (!tt_poke(out, res) || !tt_poke_copy(offset, &pt, sizeof pt)) {
-            (void)tt_poke(out, (void *)NULL);
-            if (res && dcomp_vtable_ok(res)) { tt::AppCall app; rel(res); }
-            Lock l;
-            drawing = false;
-            clear_drawing.end();
-            return E_INVALIDARG;
-        }
-        clear_drawing.end();
+        for (void *p : drop) rel(p);
         return S_OK;
     }
-    HRESULT WINAPI EndDraw() override { Lock l; touch(); if (!drawing) return DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED; drawing = false; return S_OK; }
     HRESULT WINAPI SuspendDraw() override { Lock l; touch(); return drawing ? S_OK : DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED; }
     HRESULT WINAPI ResumeDraw() override { Lock l; touch(); return drawing ? S_OK : DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED; }
     HRESULT WINAPI Scroll(const RECT *scroll, const RECT *clip, int dx, int dy) override;
     HRESULT WINAPI Resize(UINT nw, UINT nh) override;
-    HRESULT WINAPI Trim(const RECT *rects, UINT n) override { return !rects && n ? E_INVALIDARG : S_OK; }   /* the memory stays (it is one texture) */
+    HRESULT WINAPI Trim(const RECT *rects, UINT n) override;
 };
 /* a D3D11 texture for a surface (copied from `from` where both have pixels) */
 void *make_texture(void *d3d, void *ctx, UINT w, UINT h, UINT fmt, void *from)
@@ -2190,6 +2182,143 @@ void *make_texture(void *d3d, void *ctx, UINT w, UINT h, UINT fmt, void *from)
     }
     return t;
 }
+HRESULT WINAPI Surface::BeginDraw(const RECT *r, const GUID &iid, void **out, POINT *offset)
+{
+    if (!out || !offset || !tt_mem_writable(out, sizeof *out) || !tt_mem_writable(offset, sizeof *offset)) return E_INVALIDARG;
+    *out = NULL;
+    GUID gid;
+    if (!dcomp_read_ref(iid, &gid)) return E_INVALIDARG;
+    RECT ur{};
+    if (r && !dcomp_read(r, &ur)) return E_INVALIDARG;
+    SelfPin<Surface> pin(this);
+    void *t = NULL;
+    RECT u{};
+    UINT cur_fmt = 0;
+    bool use_sparse = false;
+    tt::UnwindUndo clear_state(nullptr, [](void *p) {
+        if (!p) return;
+        Lock l;
+        Surface *sf = static_cast<Surface *>(p);
+        sf->drawing = false;
+        sf->busy = false;
+    });
+    {
+        Lock l; touch();
+        if (drawing || busy) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
+        u = r ? ur : RECT{ 0, 0, (LONG)w, (LONG)h };
+        if (u.left < 0 || u.top < 0 || u.right > (LONG)w || u.bottom > (LONG)h || u.left >= u.right || u.top >= u.bottom) return E_INVALIDARG;
+        use_sparse = sparse();
+        if (use_sparse) {
+            if ((UINT)(u.right - u.left) > MAX_D3D11_TEX || (UINT)(u.bottom - u.top) > MAX_D3D11_TEX) return E_INVALIDARG;
+            cur_fmt = fmt;
+            busy = true;
+            clear_state.held(this);
+        } else {
+            t = tex;
+            ref(t);
+            drawing = true;
+            clear_state.held(this);
+        }
+    }
+    if (use_sparse) {
+        Ctx c(d3d);
+        void *dt = make_texture(d3d, c.ctx, (UINT)(u.right - u.left), (UINT)(u.bottom - u.top), cur_fmt, NULL);
+        if (!dt) {
+            Lock l;
+            busy = false;
+            clear_state.end();
+            return E_OUTOFMEMORY;
+        }
+        void *res = NULL;
+        tt::UnwindUndo drop_dt(dt, [](void *p) { tt::AppCall app; rel(p); });
+        HRESULT hr = qi_guest(dt, gid, &res);
+        if (hr < 0) {
+            drop_dt.end();
+            { tt::AppCall app; rel(dt); }
+            Lock l;
+            busy = false;
+            clear_state.end();
+            return hr;
+        }
+        POINT pt = { 0, 0 };   /* sparse tile texture covers u directly */
+        if (!tt_poke(out, res) || !tt_poke_copy(offset, &pt, sizeof pt)) {
+            (void)tt_poke(out, (void *)NULL);
+            if (res && dcomp_vtable_ok(res)) { tt::AppCall app; rel(res); }
+            drop_dt.end();
+            { tt::AppCall app; rel(dt); }
+            Lock l;
+            busy = false;
+            clear_state.end();
+            return E_INVALIDARG;
+        }
+        {
+            Lock l;
+            draw_tex = dt;
+            draw_rc = u;
+            drawing = true;
+            busy = false;
+            clear_state.end();
+            touch();
+        }
+        drop_dt.end();
+        return S_OK;
+    }
+    void *res = NULL;
+    tt::UnwindUndo drop_t(t, [](void *p) { tt::AppCall app; rel(p); });
+    HRESULT hr = qi_guest(t, gid, &res);   /* ID3D11Texture2D, IDXGISurface, ID3D11Resource ...: DXVK answers */
+    drop_t.end();
+    { tt::AppCall app; rel(t); }
+    if (hr < 0) {
+        Lock l;
+        drawing = false;
+        clear_state.end();
+        return hr;
+    }
+    POINT pt = { u.left, u.top };   /* the whole texture is the surface: drawing goes at the rectangle's place */
+    if (!tt_poke(out, res) || !tt_poke_copy(offset, &pt, sizeof pt)) {
+        (void)tt_poke(out, (void *)NULL);
+        if (res && dcomp_vtable_ok(res)) { tt::AppCall app; rel(res); }
+        Lock l;
+        drawing = false;
+        clear_state.end();
+        return E_INVALIDARG;
+    }
+    clear_state.end();
+    return S_OK;
+}
+HRESULT WINAPI Surface::Trim(const RECT *rects, UINT n)
+{
+    if (!rects && n) return E_INVALIDARG;
+    size_t rbytes = 0;
+    if (n && (!tt::checked_mul((size_t)n, sizeof(RECT), &rbytes) || !tt_mem_readable(rects, rbytes))) return E_INVALIDARG;
+    std::unique_ptr<RECT[], decltype(&free)> keep(n ? (RECT *)malloc(rbytes) : NULL, free);
+    if (n && !keep) return E_OUTOFMEMORY;
+    if (n && !dcomp_copy_in(keep.get(), rects, rbytes)) return E_INVALIDARG;
+    std::vector<void *> drop;
+    {
+        Lock l;
+        if (!tiles.empty()) {
+            if (drawing || busy) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
+            if (n == 0) {
+                for (SurfaceTile &tl : tiles) drop.push_back(tl.tex);
+                tiles.clear();
+                touch();
+            } else {
+                for (size_t i = 0; i < tiles.size(); ) {
+                    bool hit = false;
+                    for (UINT k = 0; k < n && !hit; k++)
+                        if (tiles[i].rc.left < keep[k].right && tiles[i].rc.right > keep[k].left &&
+                            tiles[i].rc.top < keep[k].bottom && tiles[i].rc.bottom > keep[k].top)
+                            hit = true;
+                    if (!hit) { drop.push_back(tiles[i].tex); tiles.erase(tiles.begin() + (ptrdiff_t)i); touch(); }
+                    else i++;
+                }
+            }
+        }
+    }
+    for (void *p : drop) rel(p);
+    return S_OK;
+}
 /* the pixels of scroll (NULL: all) moved by dx, dy, as far as they land in clip (NULL: the surface); the others stay */
 HRESULT WINAPI Surface::Scroll(const RECT *scroll, const RECT *clip, int dx, int dy)
 {
@@ -2200,8 +2329,9 @@ HRESULT WINAPI Surface::Scroll(const RECT *scroll, const RECT *clip, int dx, int
     Ctx c(d3d);
     void *ctx = c.ctx;
     void *t = NULL;
-    UINT cw = 0, ch = 0, cur_fmt = 0;
+    UINT cw = 0, ch = 0, cur_fmt = 0, cur_w = 0, cur_h = 0;
     int64_t l0 = 0, t0 = 0, r0 = 0, b0 = 0;
+    bool use_sparse = false;
     tt::UnwindUndo clear_busy(nullptr, [](void *p) {
         if (!p) return;
         Lock l;
@@ -2215,13 +2345,61 @@ HRESULT WINAPI Surface::Scroll(const RECT *scroll, const RECT *clip, int dx, int
         if (scroll) { l0 = std::max<int64_t>(l0, sr.left); t0 = std::max<int64_t>(t0, sr.top); r0 = std::min<int64_t>(r0, sr.right); b0 = std::min<int64_t>(b0, sr.bottom); }
         l0 = std::max<int64_t>(l0 + dx, 0); t0 = std::max<int64_t>(t0 + dy, 0); r0 = std::min(r0 + dx, W); b0 = std::min(b0 + dy, H);
         if (clip) { l0 = std::max<int64_t>(l0, cr.left); t0 = std::max<int64_t>(t0, cr.top); r0 = std::min<int64_t>(r0, cr.right); b0 = std::min<int64_t>(b0, cr.bottom); }
-        if (l0 >= r0 || t0 >= b0 || (!dx && !dy) || !tex) return S_OK;
-        if (!ctx) return DXGI_ERROR_INVALID_CALL_;
-        cw = (UINT)(r0 - l0); ch = (UINT)(b0 - t0);
-        cur_fmt = fmt;
-        t = tex;
-        busy = true;
-        clear_busy.held(this);
+        if (l0 >= r0 || t0 >= b0 || (!dx && !dy)) return S_OK;
+        if (sparse()) {
+            if (tiles.empty()) return S_OK;
+            use_sparse = true;
+            cur_fmt = fmt; cur_w = w; cur_h = h;
+            busy = true;
+            clear_busy.held(this);
+        } else {
+            if (!tex) return S_OK;
+            if (!ctx) return DXGI_ERROR_INVALID_CALL_;
+            cw = (UINT)(r0 - l0); ch = (UINT)(b0 - t0);
+            cur_fmt = fmt;
+            t = tex;
+            busy = true;
+            clear_busy.held(this);
+        }
+    }
+    if (use_sparse) {
+        std::vector<SurfaceTile> next_tiles;
+        HRESULT hr = S_OK;
+        bool full_surface = !scroll && !clip;
+        for (const SurfaceTile &tl : tiles) {
+            if (!full_surface) { ref(tl.tex); next_tiles.push_back(tl); }
+            int64_t dl = std::max<int64_t>(l0, (int64_t)tl.rc.left + dx);
+            int64_t dt = std::max<int64_t>(t0, (int64_t)tl.rc.top + dy);
+            int64_t dr = std::min<int64_t>(r0, (int64_t)tl.rc.right + dx);
+            int64_t db = std::min<int64_t>(b0, (int64_t)tl.rc.bottom + dy);
+            if (dl >= dr || dt >= db) continue;
+            RECT nrc = { (LONG)dl, (LONG)dt, (LONG)dr, (LONG)db };
+            if ((int64_t)tl.rc.left + dx == dl && (int64_t)tl.rc.top + dy == dt &&
+                (int64_t)tl.rc.right + dx == dr && (int64_t)tl.rc.bottom + dy == db) {
+                ref(tl.tex);
+                next_tiles.push_back({ nrc, tl.tex });
+            } else {
+                if (!ctx) { hr = DXGI_ERROR_INVALID_CALL_; break; }
+                UINT tw = (UINT)(dr - dl), th = (UINT)(db - dt);
+                void *nt = sc_texture(d3d, tw, th, cur_fmt, 0);
+                if (!nt) { hr = E_OUTOFMEMORY; break; }
+                Box fb = { (UINT)(dl - dx - tl.rc.left), (UINT)(dt - dy - tl.rc.top), 0,
+                           (UINT)(dr - dx - tl.rc.left), (UINT)(db - dy - tl.rc.top), 1 };
+                vf<void (WINAPI *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const Box *)>(ctx, CTX_CopySubresourceRegion)(ctx, nt, 0, 0, 0, 0, tl.tex, 0, &fb);
+                next_tiles.push_back({ nrc, nt });
+            }
+        }
+        (void)cur_w; (void)cur_h;
+        std::vector<SurfaceTile> drop;
+        {
+            Lock l;
+            if (hr == S_OK) { drop.swap(tiles); tiles.swap(next_tiles); touch(); }
+            else drop.swap(next_tiles);
+            busy = false;
+            clear_busy.end();
+        }
+        for (SurfaceTile &tl : drop) rel(tl.tex);
+        return hr;
     }
     /* D3D11 has no copy within one texture whose parts overlap: over another one, off dcomp::lock */
     HRESULT hr = S_OK;
@@ -2272,8 +2450,44 @@ HRESULT core_surface_factory(Core *c, tt::IUnknown *dev, void **out)
 HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
 {
     if (!virt) return E_NOTIMPL;
-    if (nw > 16384 || nh > 16384) return E_INVALIDARG;
+    if (nw > MAX_VIRT_SURFACE || nh > MAX_VIRT_SURFACE) return E_INVALIDARG;
     SelfPin<Surface> pin(this);
+    bool want_sparse = nw > MAX_D3D11_TEX || nh > MAX_D3D11_TEX;
+    if (want_sparse || !nw || !nh) {
+        std::vector<void *> drop;
+        {
+            Lock l;
+            if (drawing || busy) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
+            if (nw == w && nh == h) { touch(); return S_OK; }
+            if (!nw || !nh) {
+                if (tex) { drop.push_back(tex); tex = NULL; }
+                for (SurfaceTile &tl : tiles) drop.push_back(tl.tex);
+                tiles.clear();
+            } else {
+                if (tex) {
+                    RECT rc = { 0, 0, (LONG)std::min(w, nw), (LONG)std::min(h, nh) };
+                    if (rc.right > 0 && rc.bottom > 0) tiles.push_back({ rc, tex });
+                    else drop.push_back(tex);
+                    tex = NULL;
+                } else {
+                    for (size_t i = 0; i < tiles.size(); ) {
+                        tiles[i].rc.right = std::min(tiles[i].rc.right, (LONG)nw);
+                        tiles[i].rc.bottom = std::min(tiles[i].rc.bottom, (LONG)nh);
+                        if (tiles[i].rc.left >= tiles[i].rc.right || tiles[i].rc.top >= tiles[i].rc.bottom) {
+                            drop.push_back(tiles[i].tex);
+                            tiles.erase(tiles.begin() + (ptrdiff_t)i);
+                        } else {
+                            i++;
+                        }
+                    }
+                }
+            }
+            w = nw; h = nh;
+            touch();
+        }
+        for (void *p : drop) rel(p);
+        return S_OK;
+    }
     Ctx c(d3d);
     void *old_tex = NULL;
     UINT cur_fmt = 0;
@@ -2291,23 +2505,35 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
         busy = true;
         clear_busy.held(this);
     }
-    void *t = nw && nh ? make_texture(d3d, c.ctx, nw, nh, cur_fmt, old_tex) : NULL;
-    if (nw && nh && !t) {
+    void *t = make_texture(d3d, c.ctx, nw, nh, cur_fmt, old_tex);
+    if (!t) {
         Lock l;
         busy = false;
         clear_busy.end();
         return E_OUTOFMEMORY;
     }
-    void *drop_tex = NULL;
+    if (!old_tex && !tiles.empty() && c.ctx) {
+        auto copy = vf<void (WINAPI *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const Box *)>(c.ctx, CTX_CopySubresourceRegion);
+        for (const SurfaceTile &tl : tiles) {
+            LONG rl = std::max<LONG>(tl.rc.left, 0), rt = std::max<LONG>(tl.rc.top, 0);
+            LONG rr = std::min<LONG>(tl.rc.right, (LONG)nw), rb = std::min<LONG>(tl.rc.bottom, (LONG)nh);
+            if (rl >= rr || rt >= rb) continue;
+            Box b = { (UINT)(rl - tl.rc.left), (UINT)(rt - tl.rc.top), 0, (UINT)(rr - tl.rc.left), (UINT)(rb - tl.rc.top), 1 };
+            copy(c.ctx, t, 0, (UINT)rl, (UINT)rt, 0, tl.tex, 0, &b);
+        }
+    }
+    std::vector<void *> drop;
     {
         Lock l;
-        drop_tex = tex;
+        if (tex) drop.push_back(tex);
+        for (SurfaceTile &tl : tiles) drop.push_back(tl.tex);
+        tiles.clear();
         tex = t; w = nw; h = nh;
         busy = false;
         clear_busy.end();
         touch();
     }
-    rel(drop_tex);
+    for (void *p : drop) rel(p);
     return S_OK;
 }
 
@@ -2907,6 +3133,22 @@ void collect(const Scene &s, std::vector<Item> &out, void **dev, bool *busy)
             Surface *f = static_cast<Surface *>(static_cast<IDCompVirtualSurface *>(n.content));
             if (f && (f->drawing || f->busy)) *busy = true;
             else if (f && f->tex) { tex = f->tex; d = f->d3d; opaque = f->alpha != 1 /* PREMULTIPLIED; UNSPECIFIED means IGNORE */; w = f->w; h = f->h; }
+            else if (f && !f->tiles.empty()) {
+                d = f->d3d; opaque = f->alpha != 1;
+                if (d && (!*dev || *dev == d)) {
+                    if (!*dev) { *dev = d; ref(d); }
+                    for (const SurfaceTile &tl : f->tiles) {
+                        if (!tl.tex || tl.rc.right <= tl.rc.left || tl.rc.bottom <= tl.rc.top) continue;
+                        ref(tl.tex);
+                        Hom tm = then(affine(1, 0, 0, 1, (float)tl.rc.left, (float)tl.rc.top), m);
+                        Item it = { tl.tex, tm, n.cut, {}, n.ncuts, n.layer, n.alpha, opaque,
+                                    (UINT)(tl.rc.right - tl.rc.left), (UINT)(tl.rc.bottom - tl.rc.top) };
+                        for (int k = 0; k < n.ncuts && k < max_cuts; k++) it.cuts[k] = n.cuts[k];
+                        out.push_back(it);
+                    }
+                }
+                continue;
+            }
         }
         if (tex && d && (!*dev || *dev == d)) {
             if (!*dev) { *dev = d; ref(d); }
@@ -3919,11 +4161,17 @@ HRESULT core_surface(Core *c, void *d3d, UINT w, UINT h, UINT fmt, UINT alpha, b
     /* B8G8R8A8, R8G8B8A8, R16G16B16A16_FLOAT, R10G10B10A2 as on Windows; alpha: unspecified, premultiplied, ignore */
     if (fmt != 87 && fmt != 28 && fmt != 10 && fmt != 24) return E_INVALIDARG;
     if (alpha > 3 || alpha == 2 /* STRAIGHT */) return E_INVALIDARG;
-    if ((!virt && (!w || !h)) || w > 16384 || h > 16384) return E_INVALIDARG;
+    if (!virt && (!w || !h)) return E_INVALIDARG;
+    UINT max_dim = virt ? MAX_VIRT_SURFACE : MAX_D3D11_TEX;
+    if (w > max_dim || h > max_dim) return E_INVALIDARG;
     if (!d3d) return E_INVALIDARG;   /* no rendering device was given to the device */
-    Ctx x(d3d);
-    void *t = w && h ? make_texture(d3d, x.ctx, w, h, fmt, NULL) : NULL;
-    if (w && h && !t) return E_OUTOFMEMORY;
+    bool is_sparse = virt && (w > MAX_D3D11_TEX || h > MAX_D3D11_TEX);
+    void *t = NULL;
+    if (w && h && !is_sparse) {
+        Ctx x(d3d);
+        t = make_texture(d3d, x.ctx, w, h, fmt, NULL);
+        if (!t) return E_OUTOFMEMORY;
+    }
     Surface *s = new (std::nothrow) Surface(c);
     if (!s) { rel(t); return E_OUTOFMEMORY; }
     s->d3d = d3d; ref(d3d);

@@ -16922,3 +16922,12 @@ src/seh32.cpp                        ^test_h20_s1_core_p1_1440\b
 src/fiber.cpp                        ^test_h20_s1_core_p1_1440\b
 src/writewatch.cpp                   ^test_h20_s1_core_p1_1440\b
 tests/test_h20_s1_core_p1_1440.c     ^test_h20_s1_core_p1_1440\b
+# Bug Hunt 20 Slice 2 P1/P2 (H20-S2-01..11 t2embed/metafile/ddraw/dcomp/gdiplus_metafile/wayland_input/vulkan32)
+src/t2embed.cpp                      ^test_h20_s2_gfx_p1_1440\b
+src/metafile.cpp                     ^test_h20_s2_gfx_p1_1440\b
+src/ddraw.cpp                        ^test_h20_s2_gfx_p1_1440\b
+src/dcomp.cpp                        ^test_h20_s2_gfx_p1_1440\b
+src/gdiplus_metafile.cpp             ^test_h20_s2_gfx_p1_1440\b
+src/wayland_input.cpp                ^test_h20_s2_gfx_p1_1440\b
+src/vulkan32.h                       ^test_h20_s2_gfx_p1_1440\b
+tests/test_h20_s2_gfx_p1_1440.c      ^test_h20_s2_gfx_p1_1440\b
