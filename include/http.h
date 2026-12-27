@@ -81,6 +81,7 @@ struct tt_http_req {
     bool revocation_offline_ok = false;                       /* ... but a list that cannot be fetched is no reason */
     bool hold_send = false;                                   /* connected: wait for tt_http_send_go before sending */
     std::string client_cert_der, client_key_der;              /* optional mTLS client cert + private key (DER; key wiped on clear/dtor) */
+    std::vector<std::string> client_cert_chain_der;           /* optional mTLS intermediate CA certs (DER) */
 
     /* transfer state, under mu */
     pthread_mutex_t start_mu;                                 /* serializes concurrent start() mutations on a handle */
@@ -129,9 +130,10 @@ inline void tt_http_set_upload_size(tt_http_req *r, uint64_t total, bool chunked
     r->chunked_upload = chunked;
 }
 inline void tt_http_end_upload(tt_http_req *r) { pthread_mutex_lock(&r->mu); r->upload_eof = true; pthread_cond_broadcast(&r->cv); pthread_mutex_unlock(&r->mu); }
-/* Attach (or clear when cert_len == 0 && key_len == 0) DER-encoded client cert + private key for mTLS (OpenSSL libcurl). */
+/* Attach (or clear when cert_len == 0 && key_len == 0) DER-encoded client cert + private key + optional intermediates for mTLS. */
 bool tt_http_set_client_cert(tt_http_req *r, const uint8_t *cert_der, size_t cert_len,
-                             const uint8_t *key_der, size_t key_len);
+                             const uint8_t *key_der, size_t key_len,
+                             const std::vector<std::string> *chain_ders = nullptr);
 
 bool tt_http_available(void);                          /* libcurl could be loaded */
 bool tt_http_start(tt_http_req *r);                    /* false: TT_HTTP_NOLIB (r->err set) */

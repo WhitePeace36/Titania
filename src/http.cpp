@@ -130,6 +130,7 @@ struct {
     void *(*d2i_auto_pkey)(void *, const unsigned char **, long); void (*pkey_free)(void *);   /* d2i_AutoPrivateKey, EVP_PKEY_free */
     int (*ctx_use_cert)(void *, void *); int (*ctx_use_pkey)(void *, void *);                  /* SSL_CTX_use_certificate, SSL_CTX_use_PrivateKey */
     int (*ctx_check_pkey)(const void *);                                                       /* SSL_CTX_check_private_key */
+    long (*ctx_ctrl)(void *, int, long, void *);                                               /* SSL_CTX_ctrl (SSL_CTX_add1_chain_cert) */
     bool ok;
     bool client_cert;
     /* the peer of a connection (tt_http_tls): SSL_get1_peer_certificate, SSL_get_peer_cert_chain, OPENSSL_sk_num/_value,
@@ -203,6 +204,7 @@ void ossl_load(void)
     *(void **)&ossl.ctx_use_cert = dlsym(cu.lib, "SSL_CTX_use_certificate");
     *(void **)&ossl.ctx_use_pkey = dlsym(cu.lib, "SSL_CTX_use_PrivateKey");
     *(void **)&ossl.ctx_check_pkey = dlsym(cu.lib, "SSL_CTX_check_private_key");
+    *(void **)&ossl.ctx_ctrl = dlsym(cu.lib, "SSL_CTX_ctrl");
     ossl.ok = ossl.ctx_set_verify && ossl.get_error && ossl.set_error && ossl.get_current_cert && ossl.i2d_x509 &&
               ossl.get_cert_store && ossl.d2i_x509 && ossl.store_add_cert && ossl.x509_free;
     ossl.client_cert = ossl.d2i_x509 && ossl.x509_free && ossl.d2i_auto_pkey && ossl.pkey_free &&
@@ -302,6 +304,7 @@ CURLcode ossl_ctx_fn(CURL *, void *ctx, void *parm)
     }
     if (r) {
         void *cert = nullptr, *pkey = nullptr;
+        std::vector<void *> chain_x509;
         bool want = false, parse_ok = false;
         pthread_mutex_lock(&r->mu);
         if (!r->client_cert_der.empty()) {
@@ -313,7 +316,15 @@ CURLcode ossl_ctx_fn(CURL *, void *ctx, void *parm)
                 if (cert) {
                     const unsigned char *kp = (const unsigned char *)r->client_key_der.data();
                     pkey = ossl.d2i_auto_pkey(nullptr, &kp, (long)r->client_key_der.size());
-                    if (pkey) parse_ok = true;
+                    if (pkey) {
+                        parse_ok = true;
+                        for (const auto &ic : r->client_cert_chain_der) {
+                            if (ic.empty() || ic.size() > (size_t)LONG_MAX) continue;
+                            const unsigned char *ip = (const unsigned char *)ic.data();
+                            if (void *ix = ossl.d2i_x509(nullptr, &ip, (long)ic.size()))
+                                chain_x509.push_back(ix);
+                        }
+                    }
                 }
             }
         }
@@ -322,14 +333,20 @@ CURLcode ossl_ctx_fn(CURL *, void *ctx, void *parm)
             if (!parse_ok) {
                 if (cert) ossl.x509_free(cert);
                 if (pkey) ossl.pkey_free(pkey);
+                for (void *ix : chain_x509) ossl.x509_free(ix);
                 if (ossl.err_clear_error) ossl.err_clear_error();
                 return CURLE_SSL_CERTPROBLEM;
             }
             bool ok = ossl.ctx_use_cert(ctx, cert) == 1 &&
                       ossl.ctx_use_pkey(ctx, pkey) == 1 &&
                       ossl.ctx_check_pkey(ctx) == 1;
+            if (ok && ossl.ctx_ctrl) {
+                for (void *ix : chain_x509)
+                    ossl.ctx_ctrl(ctx, 89 /* SSL_CTRL_CHAIN_CERT */, 1, ix);
+            }
             ossl.x509_free(cert);
             ossl.pkey_free(pkey);
+            for (void *ix : chain_x509) ossl.x509_free(ix);
             if (!ok) {
                 if (ossl.err_clear_error) ossl.err_clear_error();
                 return CURLE_SSL_CERTPROBLEM;
@@ -531,7 +548,8 @@ static void share_unref(tt_http_share *s)
 void tt_http_share_free(tt_http_share *s) { share_unref(s); }
 
 bool tt_http_set_client_cert(tt_http_req *r, const uint8_t *cert_der, size_t cert_len,
-                             const uint8_t *key_der, size_t key_len)
+                             const uint8_t *key_der, size_t key_len,
+                             const std::vector<std::string> *chain_ders)
 {
     if (!r) return false;
     if ((!cert_der && cert_len) || (!key_der && key_len)) return false;
@@ -541,20 +559,24 @@ bool tt_http_set_client_cert(tt_http_req *r, const uint8_t *cert_der, size_t cer
         std::string().swap(r->client_cert_der);
         tt_wipe(r->client_key_der);
         std::string().swap(r->client_key_der);
+        std::vector<std::string>().swap(r->client_cert_chain_der);
         pthread_mutex_unlock(&r->mu);
         return true;
     }
     std::string cert_copy, key_copy;
+    std::vector<std::string> chain_copy;
     if (!tt::try_str_reset_resize(cert_copy, cert_len) || !tt::try_str_reset_resize(key_copy, key_len)) {
         tt_wipe(key_copy);
         return false;
     }
     memcpy(cert_copy.data(), cert_der, cert_len);
     memcpy(key_copy.data(), key_der, key_len);
+    if (chain_ders) chain_copy = *chain_ders;
     pthread_mutex_lock(&r->mu);
     r->client_cert_der.swap(cert_copy);
     tt_wipe(r->client_key_der);
     r->client_key_der.swap(key_copy);
+    r->client_cert_chain_der.swap(chain_copy);
     pthread_mutex_unlock(&r->mu);
     tt_wipe(key_copy);
     return true;

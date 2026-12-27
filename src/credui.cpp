@@ -36,18 +36,37 @@ constexpr DWORD ERR_INVALID_FLAGS_              = 1004u;
 constexpr ULONG KERB_INTERACTIVE_LOGON_TYPE_    = 2u;
 constexpr ULONG GENERIC_PACKED_CRED_TYPE_       = 0x54544743u; /* 'TTGC' for generic packed creds */
 
-struct UNICODE_STRING_CRED_ {
+struct UNICODE_STRING_CRED32_ {
     USHORT Length;
     USHORT MaximumLength;
-    ULONG_PTR BufferOffset; /* offset from start of packed auth buffer */
+    uint32_t BufferOffset; /* offset from start of packed auth buffer */
 };
+static_assert(sizeof(UNICODE_STRING_CRED32_) == 8);
 
-struct KERB_INTERACTIVE_LOGON_PACKED_ {
+struct KERB_INTERACTIVE_LOGON_PACKED32_ {
     ULONG MessageType;
-    UNICODE_STRING_CRED_ LogonDomainName;
-    UNICODE_STRING_CRED_ UserName;
-    UNICODE_STRING_CRED_ Password;
+    UNICODE_STRING_CRED32_ LogonDomainName;
+    UNICODE_STRING_CRED32_ UserName;
+    UNICODE_STRING_CRED32_ Password;
 };
+static_assert(sizeof(KERB_INTERACTIVE_LOGON_PACKED32_) == 28);
+
+struct alignas(8) UNICODE_STRING_CRED64_ {
+    USHORT Length;
+    USHORT MaximumLength;
+    ULONG Pad;
+    uint64_t BufferOffset; /* offset from start of packed auth buffer */
+};
+static_assert(sizeof(UNICODE_STRING_CRED64_) == 16);
+
+struct alignas(8) KERB_INTERACTIVE_LOGON_PACKED64_ {
+    ULONG MessageType;
+    ULONG Pad;
+    UNICODE_STRING_CRED64_ LogonDomainName;
+    UNICODE_STRING_CRED64_ UserName;
+    UNICODE_STRING_CRED64_ Password;
+};
+static_assert(sizeof(KERB_INTERACTIVE_LOGON_PACKED64_) == 56);
 
 struct CREDENTIAL_W_MINI_ {
     DWORD      Flags;
@@ -354,7 +373,8 @@ static WINAPI BOOL tt_CredPackAuthenticationBufferW(DWORD dwFlags, WCHAR *pszUse
         return FALSE;
     }
 
-    size_t off_dom = sizeof(KERB_INTERACTIVE_LOGON_PACKED_);
+    const bool use_wow32 = !TT_64 || (dwFlags & CRED_PACK_WOW_BUFFER_) != 0;
+    size_t off_dom = use_wow32 ? sizeof(KERB_INTERACTIVE_LOGON_PACKED32_) : sizeof(KERB_INTERACTIVE_LOGON_PACKED64_);
     size_t off_usr = 0, off_pwd = 0, total = 0;
     if (!tt::checked_add(off_dom, dom_b + sizeof(WCHAR), &off_usr) ||
         !tt::checked_add(off_usr, usr_b + sizeof(WCHAR), &off_pwd) ||
@@ -383,19 +403,22 @@ static WINAPI BOOL tt_CredPackAuthenticationBufferW(DWORD dwFlags, WCHAR *pszUse
     }
 
     memset(pPackedCredentials, 0, total);
-    KERB_INTERACTIVE_LOGON_PACKED_ hdr{};
-    hdr.MessageType = (dwFlags & CRED_PACK_GENERIC_CREDENTIALS_) ? GENERIC_PACKED_CRED_TYPE_ : KERB_INTERACTIVE_LOGON_TYPE_;
-    hdr.LogonDomainName.Length = (USHORT)dom_b;
-    hdr.LogonDomainName.MaximumLength = (USHORT)(dom_b + sizeof(WCHAR));
-    hdr.LogonDomainName.BufferOffset = (ULONG_PTR)off_dom;
-    hdr.UserName.Length = (USHORT)usr_b;
-    hdr.UserName.MaximumLength = (USHORT)(usr_b + sizeof(WCHAR));
-    hdr.UserName.BufferOffset = (ULONG_PTR)off_usr;
-    hdr.Password.Length = (USHORT)pwd_b;
-    hdr.Password.MaximumLength = (USHORT)(pwd_b + sizeof(WCHAR));
-    hdr.Password.BufferOffset = (ULONG_PTR)off_pwd;
-
-    memcpy(pPackedCredentials, &hdr, sizeof(hdr));
+    ULONG msg_type = (dwFlags & CRED_PACK_GENERIC_CREDENTIALS_) ? GENERIC_PACKED_CRED_TYPE_ : KERB_INTERACTIVE_LOGON_TYPE_;
+    if (use_wow32) {
+        KERB_INTERACTIVE_LOGON_PACKED32_ hdr{};
+        hdr.MessageType = msg_type;
+        hdr.LogonDomainName = { (USHORT)dom_b, (USHORT)(dom_b + sizeof(WCHAR)), (uint32_t)off_dom };
+        hdr.UserName        = { (USHORT)usr_b, (USHORT)(usr_b + sizeof(WCHAR)), (uint32_t)off_usr };
+        hdr.Password        = { (USHORT)pwd_b, (USHORT)(pwd_b + sizeof(WCHAR)), (uint32_t)off_pwd };
+        memcpy(pPackedCredentials, &hdr, sizeof(hdr));
+    } else {
+        KERB_INTERACTIVE_LOGON_PACKED64_ hdr{};
+        hdr.MessageType = msg_type;
+        hdr.LogonDomainName = { (USHORT)dom_b, (USHORT)(dom_b + sizeof(WCHAR)), 0, (uint64_t)off_dom };
+        hdr.UserName        = { (USHORT)usr_b, (USHORT)(usr_b + sizeof(WCHAR)), 0, (uint64_t)off_usr };
+        hdr.Password        = { (USHORT)pwd_b, (USHORT)(pwd_b + sizeof(WCHAR)), 0, (uint64_t)off_pwd };
+        memcpy(pPackedCredentials, &hdr, sizeof(hdr));
+    }
     if (dom_b) memcpy(pPackedCredentials + off_dom, dom.data(), dom_b);
     if (usr_b) memcpy(pPackedCredentials + off_usr, user.data(), usr_b);
     if (pwd_b) memcpy(pPackedCredentials + off_pwd, pass.data(), pwd_b);
@@ -406,21 +429,21 @@ static WINAPI BOOL tt_CredPackAuthenticationBufferW(DWORD dwFlags, WCHAR *pszUse
     return TRUE;
 }
 
-static bool extract_packed_u16(const BYTE *buf, size_t cb, const UNICODE_STRING_CRED_ &us, std::u16string &out)
+static bool extract_packed_u16(const BYTE *buf, size_t cb, size_t hdr_sz, USHORT len, uint64_t off, std::u16string &out)
 {
     out.clear();
-    if (us.Length == 0) return true;
-    if ((us.Length & 1u) != 0) return false;
+    if (len == 0) return true;
+    if ((len & 1u) != 0) return false;
     size_t end = 0;
     uintptr_t ptr = 0;
-    if (us.BufferOffset < sizeof(KERB_INTERACTIVE_LOGON_PACKED_) ||
-        !tt::checked_add((size_t)us.BufferOffset, (size_t)us.Length, &end) ||
+    if (off < hdr_sz || off > cb ||
+        !tt::checked_add((size_t)off, (size_t)len, &end) ||
         end > cb ||
-        !tt::checked_add((uintptr_t)buf, (size_t)us.BufferOffset, &ptr) ||
-        !tt_mem_readable((const void *)ptr, us.Length))
+        !tt::checked_add((uintptr_t)buf, (size_t)off, &ptr) ||
+        !tt_mem_readable((const void *)ptr, len))
         return false;
-    out.resize(us.Length / sizeof(WCHAR));
-    memcpy(&out[0], (const void *)ptr, us.Length);
+    out.resize(len / sizeof(WCHAR));
+    memcpy(&out[0], (const void *)ptr, len);
     return true;
 }
 
@@ -429,9 +452,10 @@ static WINAPI BOOL tt_CredUnPackAuthenticationBufferW(DWORD dwFlags, void *pAuth
                                                       WCHAR *pszDomainName, DWORD *pcchMaxDomainName,
                                                       WCHAR *pszPassword, DWORD *pcchMaxPassword)
 {
-    (void)dwFlags;
-    if (!pAuthBuffer || cbAuthBuffer < sizeof(KERB_INTERACTIVE_LOGON_PACKED_) ||
-        !tt_mem_readable(pAuthBuffer, sizeof(KERB_INTERACTIVE_LOGON_PACKED_))) {
+    const bool use_wow32 = !TT_64 || (dwFlags & CRED_PACK_WOW_BUFFER_) != 0;
+    const size_t hdr_sz = use_wow32 ? sizeof(KERB_INTERACTIVE_LOGON_PACKED32_) : sizeof(KERB_INTERACTIVE_LOGON_PACKED64_);
+    if (!pAuthBuffer || cbAuthBuffer < hdr_sz ||
+        !tt_mem_readable(pAuthBuffer, hdr_sz)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -448,20 +472,36 @@ static WINAPI BOOL tt_CredUnPackAuthenticationBufferW(DWORD dwFlags, void *pAuth
         return FALSE;
     }
 
-    KERB_INTERACTIVE_LOGON_PACKED_ hdr{};
-    memcpy(&hdr, pAuthBuffer, sizeof(hdr));
-    if (hdr.MessageType != 0 &&
-        hdr.MessageType != KERB_INTERACTIVE_LOGON_TYPE_ &&
-        hdr.MessageType != GENERIC_PACKED_CRED_TYPE_) {
+    ULONG msg_type = 0;
+    USHORT dom_len = 0, usr_len = 0, pwd_len = 0;
+    uint64_t dom_off = 0, usr_off = 0, pwd_off = 0;
+    if (use_wow32) {
+        KERB_INTERACTIVE_LOGON_PACKED32_ hdr{};
+        memcpy(&hdr, pAuthBuffer, sizeof(hdr));
+        msg_type = hdr.MessageType;
+        dom_len = hdr.LogonDomainName.Length; dom_off = hdr.LogonDomainName.BufferOffset;
+        usr_len = hdr.UserName.Length;        usr_off = hdr.UserName.BufferOffset;
+        pwd_len = hdr.Password.Length;        pwd_off = hdr.Password.BufferOffset;
+    } else {
+        KERB_INTERACTIVE_LOGON_PACKED64_ hdr{};
+        memcpy(&hdr, pAuthBuffer, sizeof(hdr));
+        msg_type = hdr.MessageType;
+        dom_len = hdr.LogonDomainName.Length; dom_off = hdr.LogonDomainName.BufferOffset;
+        usr_len = hdr.UserName.Length;        usr_off = hdr.UserName.BufferOffset;
+        pwd_len = hdr.Password.Length;        pwd_off = hdr.Password.BufferOffset;
+    }
+    if (msg_type != 0 &&
+        msg_type != KERB_INTERACTIVE_LOGON_TYPE_ &&
+        msg_type != GENERIC_PACKED_CRED_TYPE_) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
 
     const BYTE *bytes = (const BYTE *)pAuthBuffer;
     std::u16string dom, usr, pwd;
-    if (!extract_packed_u16(bytes, cbAuthBuffer, hdr.LogonDomainName, dom) ||
-        !extract_packed_u16(bytes, cbAuthBuffer, hdr.UserName, usr) ||
-        !extract_packed_u16(bytes, cbAuthBuffer, hdr.Password, pwd)) {
+    if (!extract_packed_u16(bytes, cbAuthBuffer, hdr_sz, dom_len, dom_off, dom) ||
+        !extract_packed_u16(bytes, cbAuthBuffer, hdr_sz, usr_len, usr_off, usr) ||
+        !extract_packed_u16(bytes, cbAuthBuffer, hdr_sz, pwd_len, pwd_off, pwd)) {
         if (!pwd.empty()) explicit_bzero(&pwd[0], pwd.size() * sizeof(char16_t));
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;

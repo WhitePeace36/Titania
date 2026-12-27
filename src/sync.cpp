@@ -1223,7 +1223,8 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         }
         if (o->u.custom.kind == TT_CSB_KIND || o->u.custom.kind == TT_CIB_KIND ||
             o->u.custom.kind == TT_CONDRV_IN_KIND || o->u.custom.kind == TT_CONDRV_OUT_KIND ||
-            o->u.custom.kind == TT_CONDRV_SRV_KIND) {
+            o->u.custom.kind == TT_CONDRV_SRV_KIND ||
+            o->u.custom.kind == 0x48545450 /* TT_HTTP_QUEUE_KIND */) {
             return dup_checked(tt_file_access, 0x001F01FFu);
         }
         if (opts & 2) *want = granted;

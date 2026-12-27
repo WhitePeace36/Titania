@@ -35,6 +35,7 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/ssl.h>
+#include "util/tls_certs.h"
 #include <openssl/x509v3.h>
 #include <poll.h>
 #include <sys/eventfd.h>
@@ -2347,6 +2348,7 @@ struct WS_CHANNEL {
     std::u16string targetSpn;
     X509 *clientCert = nullptr;
     EVP_PKEY *clientKey = nullptr;
+    std::vector<X509 *> clientCertChain;
     struct sockaddr_storage udpPeer{};
     socklen_t udpPeerLen = 0;
 
@@ -2377,6 +2379,7 @@ struct WS_CHANNEL {
         if (sslCtx) SSL_CTX_free(sslCtx);
         if (clientCert) X509_free(clientCert);
         if (clientKey) EVP_PKEY_free(clientKey);
+        for (X509 *ix : clientCertChain) X509_free(ix);
         if (sockFd >= 0) close(sockFd);
         if (wakeFd >= 0) close(wakeFd);
         const auto &k = ws_k32();
@@ -3121,6 +3124,8 @@ HRESULT WINAPI WsResetChannel(WS_CHANNEL *channel, WS_ERROR *error) {
     channel->httpBasicAuthorized = false;
     if (channel->clientCert) { X509_free(channel->clientCert); channel->clientCert = nullptr; }
     if (channel->clientKey) { EVP_PKEY_free(channel->clientKey); channel->clientKey = nullptr; }
+    for (X509 *ix : channel->clientCertChain) X509_free(ix);
+    channel->clientCertChain.clear();
     channel->sessionDictStorage.clear();
     channel->sessionDictEntries.clear();
     channel->sessionDict = {};
@@ -3654,17 +3659,35 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error,
         SSL_CTX_set_verify(res->ctx, SSL_VERIFY_PEER, ws_tls_verify_cb);
         X509 *cliCert = nullptr;
         EVP_PKEY *cliKey = nullptr;
+        std::vector<X509 *> cliChain;
         {
             tt::ScopedLock l(ch->lock);
             cliCert = ch->clientCert;
             cliKey = ch->clientKey;
+            if (cliCert) X509_up_ref(cliCert);
+            if (cliKey) EVP_PKEY_up_ref(cliKey);
+            cliChain.reserve(ch->clientCertChain.size());
+            for (X509 *ix : ch->clientCertChain) {
+                if (ix && X509_up_ref(ix) == 1) cliChain.push_back(ix);
+            }
         }
         if (cliCert && cliKey) {
-            if (SSL_CTX_use_certificate(res->ctx, cliCert) != 1 ||
-                SSL_CTX_use_PrivateKey(res->ctx, cliKey) != 1) {
+            bool cok = (SSL_CTX_use_certificate(res->ctx, cliCert) == 1 &&
+                        SSL_CTX_use_PrivateKey(res->ctx, cliKey) == 1);
+            if (cok) {
+                for (X509 *ix : cliChain) SSL_CTX_add1_chain_cert(res->ctx, ix);
+            }
+            X509_free(cliCert);
+            EVP_PKEY_free(cliKey);
+            for (X509 *ix : cliChain) X509_free(ix);
+            if (!cok) {
                 ERR_clear_error();
                 return WS_E_SECURITY_SYSTEM_FAILURE;
             }
+        } else {
+            if (cliCert) X509_free(cliCert);
+            if (cliKey) EVP_PKEY_free(cliKey);
+            for (X509 *ix : cliChain) X509_free(ix);
         }
         static constexpr uint64_t kOff[] = { SSL_OP_NO_SSLv2, SSL_OP_NO_SSLv3, SSL_OP_NO_TLSv1, SSL_OP_NO_TLSv1_1, SSL_OP_NO_TLSv1_2 };
         for (unsigned i = 0; i < std::size(kOff); ++i)
@@ -3699,16 +3722,8 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error,
             if (!tt_code_callable((const void *)ch->security.certValCb)) return E_INVALIDARG;
             X509 *peer = SSL_get1_peer_certificate(ssl);
             if (!peer) return WS_E_SECURITY_VERIFICATION_FAILURE;
-            unsigned char *der = nullptr;
-            int derLen = i2d_X509(peer, &der);
+            const void *certCtx = tt_tls_cert_context_with_chain(peer, SSL_get_peer_cert_chain(ssl));
             X509_free(peer);
-            if (derLen <= 0 || !der) {
-                OPENSSL_free(der);
-                return WS_E_SECURITY_SYSTEM_FAILURE;
-            }
-            auto createCert = (const void *(WINAPI *)(DWORD, const BYTE *, DWORD))tt_builtin_lookup("crypt32", "CertCreateCertificateContext");
-            const void *certCtx = createCert ? createCert(1 /* X509_ASN_ENCODING */, der, (DWORD)derLen) : nullptr;
-            OPENSSL_free(der);
             if (!certCtx) return WS_E_SECURITY_SYSTEM_FAILURE;
             /* Leave ch->io before guest callback so WsCloseChannel(ch) inside certValCb never deadlocks */
             {
@@ -3760,7 +3775,8 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error,
     return S_OK;
 }
 
-static HRESULT ws_extract_cert_and_key(const void *certCtx, X509 **outCert, EVP_PKEY **outKey) {
+static HRESULT ws_extract_cert_and_key(const void *certCtx, X509 **outCert, EVP_PKEY **outKey,
+                                       std::vector<X509 *> *outChain = nullptr) {
     struct CertCtxPrefix { DWORD enc; const BYTE *der; DWORD der_len; };
     CertCtxPrefix cp{};
     if (!certCtx || !ws_take((const CertCtxPrefix *)certCtx, &cp) ||
@@ -3790,6 +3806,7 @@ static HRESULT ws_extract_cert_and_key(const void *certCtx, X509 **outCert, EVP_
         else { if (crc) crc(hkey, 0); }
     }
     if (!pk) { X509_free(x); return WS_E_SECURITY_SYSTEM_FAILURE; }
+    if (outChain) *outChain = tt_cert_store_intermediates_x509(certCtx, x);
     *outCert = x;
     *outKey = pk;
     return S_OK;
@@ -3842,7 +3859,8 @@ static HRESULT ws_resolve_client_cert(WS_CHANNEL *ch, const WS_ENDPOINT_ADDRESS 
     }
     X509 *x = nullptr;
     EVP_PKEY *pk = nullptr;
-    HRESULT hr = ws_extract_cert_and_key(certCtx, &x, &pk);
+    std::vector<X509 *> chain;
+    HRESULT hr = ws_extract_cert_and_key(certCtx, &x, &pk, &chain);
     if (freeCert) freeCert(certCtx);
     if (FAILED(hr)) return hr;
     {
@@ -3850,12 +3868,15 @@ static HRESULT ws_resolve_client_cert(WS_CHANNEL *ch, const WS_ENDPOINT_ADDRESS 
         if (ch->aborted) {
             X509_free(x);
             EVP_PKEY_free(pk);
+            for (X509 *ix : chain) X509_free(ix);
             return WS_E_OPERATION_ABORTED;
         }
         if (ch->clientCert) X509_free(ch->clientCert);
         if (ch->clientKey) EVP_PKEY_free(ch->clientKey);
+        for (X509 *ix : ch->clientCertChain) X509_free(ix);
         ch->clientCert = x;
         ch->clientKey = pk;
+        ch->clientCertChain = std::move(chain);
     }
     return S_OK;
 }

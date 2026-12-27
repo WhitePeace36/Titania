@@ -1070,6 +1070,7 @@ const GENERIC_MAPPING_ *tt_sec::object_mapping(const tt_object *o)
         if (o->u.custom.kind == 0x4E544B45) return &keyed;
         if (o->u.custom.kind == 0x4E544449 /* DIR_KIND */ || o->u.custom.kind == 0x504E53 /* PNS_KIND */) return &dir;
         if (o->u.custom.kind == 0x4E54534C /* SYMLINK_KIND */) return &symlink;
+        if (o->u.custom.kind == 0x48545450 /* TT_HTTP_QUEUE_KIND */) return &file_mapping;
         return &generic;
     default: return &generic;
     }

@@ -26,6 +26,7 @@
 #include "util/io_threads.h"
 #include "util/poll_eintr.h"
 #include "util/str_conv.h"
+#include "util/tls_certs.h"
 #include "util/tls_out.h"
 #include "util/wipe.h"
 
@@ -46,6 +47,11 @@
 bool tt_tls_has_disallowed(void);                                    /* src/crypt32.cpp */
 bool tt_tls_is_disallowed_der(const unsigned char *der, size_t len); /* src/crypt32.cpp */
 void *tt_tls_get_x509_store(unsigned *out_gen);                      /* src/crypt32.cpp */
+
+namespace cr {
+EVP_PKEY *capi_prov_key(ULONG_PTR hprov, DWORD keyspec, bool *exportable = nullptr);
+EVP_PKEY *ncrypt_key_pkey(ULONG_PTR h);
+}
 
 #include <algorithm>
 #include <atomic>
@@ -944,6 +950,10 @@ struct LdapWaiter {
     ~LdapWaiter() { for (MsgData *md : got) delete md; }
 };
 
+struct LdapSecHandle { ULONG_PTR dwLower, dwUpper; };
+struct LdapSecBuffer { ULONG cbBuffer; ULONG BufferType; void *pvBuffer; };
+struct LdapSecBufferDesc { ULONG ulVersion; ULONG cBuffers; LdapSecBuffer *pBuffers; };
+
 struct LdapSession {
     LDAP_ pub;
     std::atomic<int> refs{1};
@@ -1017,6 +1027,16 @@ struct LdapSession {
     std::string server_error;
     std::string sasl_method;
     std::string dns_domain;
+    /* Negotiated SSPI security context retained after SASL bind for RFC 4422 sign/seal framing */
+    LdapSecHandle sspi_cred = { (ULONG_PTR)-1, (ULONG_PTR)-1 };
+    LdapSecHandle sspi_ctx  = { (ULONG_PTR)-1, (ULONG_PTR)-1 };
+    bool has_sspi_cred = false;
+    bool has_sspi_ctx  = false;
+    bool sasl_wrap_sign = false;
+    bool sasl_wrap_encrypt = false;
+    ULONG sasl_max_sig = 16;
+    ULONG sasl_sec_trailer = 16;
+    std::vector<uint8_t> sasl_raw_in;
 };
 
 StoredBind::StoredBind(const std::vector<uint8_t> &message, const LdapSession *s) : wire(message), hosts(s->conn_hosts), tls_server(s->ssl ? s->conn_server : std::string()) {}
@@ -1036,6 +1056,103 @@ static void session_free_tls_locked(LdapSession *s)
     s->ssl_ctx = nullptr;
 }
 
+static void session_free_sasl_locked(LdapSession *s)
+{
+    typedef LONG (WINAPI *del_ctx_t)(LdapSecHandle *);
+    typedef LONG (WINAPI *free_cred_t)(LdapSecHandle *);
+    if (s->has_sspi_ctx) {
+        if (auto pDC = (del_ctx_t)tt_builtin_lookup("secur32", "DeleteSecurityContext"))
+            pDC(&s->sspi_ctx);
+        s->sspi_ctx = { (ULONG_PTR)-1, (ULONG_PTR)-1 };
+        s->has_sspi_ctx = false;
+    }
+    if (s->has_sspi_cred) {
+        if (auto pFC = (free_cred_t)tt_builtin_lookup("secur32", "FreeCredentialsHandle"))
+            pFC(&s->sspi_cred);
+        s->sspi_cred = { (ULONG_PTR)-1, (ULONG_PTR)-1 };
+        s->has_sspi_cred = false;
+    }
+    s->sasl_wrap_sign = false;
+    s->sasl_wrap_encrypt = false;
+    s->sasl_raw_in.clear();
+}
+
+static bool sasl_wrap_pdu_locked(LdapSession *s, const uint8_t *buf, size_t len, std::vector<uint8_t> &out)
+{
+    out.clear();
+    if (!s->has_sspi_ctx || (!s->sasl_wrap_sign && !s->sasl_wrap_encrypt)) return false;
+    ULONG tok_cap = s->sasl_wrap_encrypt ? (s->sasl_sec_trailer ? s->sasl_sec_trailer : 16u)
+                                         : (s->sasl_max_sig ? s->sasl_max_sig : 16u);
+    if (len > UINT32_MAX - tok_cap) return false;
+    std::vector<uint8_t> tok(tok_cap);
+    std::vector<uint8_t> payload(buf, buf + len);
+    LdapSecBuffer bufs[2] = {
+        { tok_cap, 2u /* SECBUFFER_TOKEN */, tok.data() },
+        { (ULONG)payload.size(), 1u /* SECBUFFER_DATA */, payload.empty() ? nullptr : payload.data() },
+    };
+    LdapSecBufferDesc desc = { 0u /* SECBUFFER_VERSION */, 2u, bufs };
+    LONG st = -1;
+    if (s->sasl_wrap_encrypt) {
+        typedef LONG (WINAPI *enc_t)(LdapSecHandle *, ULONG, LdapSecBufferDesc *, ULONG);
+        auto pEnc = (enc_t)tt_builtin_lookup("secur32", "EncryptMessage");
+        if (!pEnc) return false;
+        st = pEnc(&s->sspi_ctx, 0u, &desc, 0u);
+    } else {
+        typedef LONG (WINAPI *sig_t)(LdapSecHandle *, ULONG, LdapSecBufferDesc *, ULONG);
+        auto pSig = (sig_t)tt_builtin_lookup("secur32", "MakeSignature");
+        if (!pSig) return false;
+        st = pSig(&s->sspi_ctx, 0u, &desc, 0u);
+    }
+    if (st != 0) return false;
+    size_t body_len = (size_t)bufs[0].cbBuffer + (size_t)bufs[1].cbBuffer;
+    if (body_len > UINT32_MAX || !tt::try_vec_grow(out, 4u + body_len)) return false;
+    out.resize(4u + body_len);
+    uint32_t be_len = htonl((uint32_t)body_len);
+    memcpy(out.data(), &be_len, 4);
+    if (bufs[0].cbBuffer) memcpy(out.data() + 4u, tok.data(), bufs[0].cbBuffer);
+    if (bufs[1].cbBuffer) memcpy(out.data() + 4u + bufs[0].cbBuffer, payload.data(), bufs[1].cbBuffer);
+    return true;
+}
+
+static bool sasl_unwrap_in_locked(LdapSession *s)
+{
+    ULONG tok_len = s->sasl_wrap_encrypt ? (s->sasl_sec_trailer ? s->sasl_sec_trailer : 16u)
+                                         : (s->sasl_max_sig ? s->sasl_max_sig : 16u);
+    while (s->sasl_raw_in.size() >= 4u) {
+        uint32_t be_len = 0;
+        memcpy(&be_len, s->sasl_raw_in.data(), 4);
+        uint32_t frame_len = ntohl(be_len);
+        if (frame_len < tok_len || !tt::can_alloc_hw((size_t)frame_len)) return false;
+        if (s->sasl_raw_in.size() < 4u + (size_t)frame_len) break;
+        std::vector<uint8_t> tok(s->sasl_raw_in.begin() + 4, s->sasl_raw_in.begin() + 4 + (ptrdiff_t)tok_len);
+        std::vector<uint8_t> payload(s->sasl_raw_in.begin() + 4 + (ptrdiff_t)tok_len,
+                                     s->sasl_raw_in.begin() + 4 + (ptrdiff_t)frame_len);
+        LdapSecBuffer bufs[2] = {
+            { tok_len, 2u /* SECBUFFER_TOKEN */, tok.data() },
+            { (ULONG)payload.size(), 1u /* SECBUFFER_DATA */, payload.empty() ? nullptr : payload.data() },
+        };
+        LdapSecBufferDesc desc = { 0u, 2u, bufs };
+        ULONG qop = 0;
+        LONG st = -1;
+        if (s->sasl_wrap_encrypt) {
+            typedef LONG (WINAPI *dec_t)(LdapSecHandle *, LdapSecBufferDesc *, ULONG, ULONG *);
+            auto pDec = (dec_t)tt_builtin_lookup("secur32", "DecryptMessage");
+            if (!pDec) return false;
+            st = pDec(&s->sspi_ctx, &desc, 0u, &qop);
+        } else {
+            typedef LONG (WINAPI *vsig_t)(LdapSecHandle *, LdapSecBufferDesc *, ULONG, ULONG *);
+            auto pVSig = (vsig_t)tt_builtin_lookup("secur32", "VerifySignature");
+            if (!pVSig) return false;
+            st = pVSig(&s->sspi_ctx, &desc, 0u, &qop);
+        }
+        if (st != 0) return false;
+        if (!ber_check_capacity(s->in, payload.size())) return false;
+        s->in.insert(s->in.end(), payload.begin(), payload.end());
+        s->sasl_raw_in.erase(s->sasl_raw_in.begin(), s->sasl_raw_in.begin() + 4 + (ptrdiff_t)frame_len);
+    }
+    return true;
+}
+
 static void session_close_transport_locked(LdapSession *s, bool flush_tls = true)
 {
     if (s->ssl) {
@@ -1045,6 +1162,7 @@ static void session_close_transport_locked(LdapSession *s, bool flush_tls = true
         }
     }
     session_free_tls_locked(s);
+    session_free_sasl_locked(s);
     if (s->sock >= 0) {
         shutdown(s->sock, SHUT_RDWR);   /* wakes the reader and the writer, which poll duplicates */
         close(s->sock);
@@ -1314,12 +1432,113 @@ static int poll_deadline(int fd, short events, int64_t deadline)
 struct LdapTlsVerifyCtx {
     LdapSession *s;
     void *server_cert_cb;
+    void *client_cert_cb;
     int cb_result; /* -1 = not called, 0 = rejected, 1 = accepted */
 };
 
 static pthread_once_t g_ldap_ssl_ex_once = PTHREAD_ONCE_INIT;
 static int g_ldap_ssl_ex_idx = -1;
 static void init_ldap_ssl_ex() { g_ldap_ssl_ex_idx = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr); }
+
+static int ldap_tls_client_cert_cb(SSL *ssl, X509 **x509, EVP_PKEY **pkey)
+{
+    auto *vctx = (ssl && g_ldap_ssl_ex_idx >= 0)
+        ? (LdapTlsVerifyCtx *)SSL_get_ex_data(ssl, g_ldap_ssl_ex_idx)
+        : nullptr;
+    if (!vctx || !vctx->s || !vctx->client_cert_cb || !tt_code_callable(vctx->client_cert_cb))
+        return 0;
+
+    struct LdapCertBlob { DWORD cbData; BYTE *pbData; };
+    struct LdapIssuerListInfoEx { LdapCertBlob *aIssuers; DWORD cIssuers; };
+    STACK_OF(X509_NAME) *ca_list = SSL_get_client_CA_list(ssl);
+    int nca = ca_list ? sk_X509_NAME_num(ca_list) : 0;
+    std::vector<std::vector<BYTE>> issuer_ders;
+    std::vector<LdapCertBlob> issuer_blobs;
+    if (nca > 0) {
+        issuer_ders.reserve((size_t)nca);
+        issuer_blobs.reserve((size_t)nca);
+        for (int i = 0; i < nca; i++) {
+            X509_NAME *nm = sk_X509_NAME_value(ca_list, i);
+            int dlen = nm ? i2d_X509_NAME(nm, nullptr) : 0;
+            if (dlen > 0) {
+                std::vector<BYTE> d((size_t)dlen);
+                unsigned char *p = d.data();
+                if (i2d_X509_NAME(nm, &p) == dlen) {
+                    issuer_ders.push_back(std::move(d));
+                    issuer_blobs.push_back({ (DWORD)issuer_ders.back().size(), issuer_ders.back().data() });
+                }
+            }
+        }
+    }
+    LdapIssuerListInfoEx issuers = { issuer_blobs.empty() ? nullptr : issuer_blobs.data(), (DWORD)issuer_blobs.size() };
+    void *cert_ctx = nullptr;
+    /* WinLDAP QUERYCLIENTCERT: BOOLEAN CDECL(PLDAP, PSecPkgContext_IssuerListInfoEx, PCCERT_CONTEXT *)
+     * Invoked WITHOUT LdapSession::lock held; ownership of *ppCertificate transfers to WinLDAP. */
+    typedef BOOLEAN (CDECL *query_client_cert_fn)(LDAP_ *, LdapIssuerListInfoEx *, void **);
+    BOOLEAN got;
+    {
+        tt::AppCall ac;
+        got = ((query_client_cert_fn)vctx->client_cert_cb)(&vctx->s->pub, &issuers, &cert_ctx);
+    }
+    if (!got || !cert_ctx) return 0;
+
+    typedef BOOL (WINAPI *free_cert_t)(const void *);
+    typedef BOOL (WINAPI *acpk_t)(const void *, DWORD, void *, ULONG_PTR *, DWORD *, BOOL *);
+    typedef BOOL (WINAPI *crc_t)(ULONG_PTR, DWORD);
+    typedef LONG (WINAPI *nfo_t)(ULONG_PTR);
+    auto pFreeCert = (free_cert_t)tt_builtin_lookup("crypt32", "CertFreeCertificateContext");
+    auto pAcpk = (acpk_t)tt_builtin_lookup("crypt32", "CryptAcquireCertificatePrivateKey");
+    auto pCrc = (crc_t)tt_builtin_lookup("advapi32", "CryptReleaseContext");
+    auto pNfo = (nfo_t)tt_builtin_lookup("ncrypt", "NCryptFreeObject");
+
+    struct CertCtxPrefix { DWORD enc; const BYTE *der; DWORD der_len; };
+    CertCtxPrefix cp{};
+    if (!tt_peek_copy(&cp, cert_ctx, sizeof cp) || !cp.der || !cp.der_len ||
+        (sizeof(long) < 8 && cp.der_len > (DWORD)LONG_MAX) ||
+        !tt_mem_readable(cp.der, cp.der_len) || !pAcpk) {
+        if (pFreeCert) pFreeCert(cert_ctx);
+        return 0;
+    }
+    const unsigned char *p = cp.der;
+    X509 *x = d2i_X509(nullptr, &p, (long)cp.der_len);
+    if (!x) {
+        if (pFreeCert) pFreeCert(cert_ctx);
+        return 0;
+    }
+    ULONG_PTR hkey = 0;
+    DWORD key_spec = 0;
+    BOOL free_key = FALSE;
+    DWORD saved_err = tt_get_last_error();
+    EVP_PKEY *pk = nullptr;
+    if (pAcpk(cert_ctx, 0x00010000u /* CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG */, nullptr, &hkey, &key_spec, &free_key)) {
+        pk = (key_spec == 0xFFFFFFFFu /* CERT_NCRYPT_KEY_SPEC */)
+            ? cr::ncrypt_key_pkey(hkey)
+            : cr::capi_prov_key(hkey, key_spec ? key_spec : 1u);
+        if (!pk && key_spec != 0xFFFFFFFFu && key_spec != 2u)
+            pk = cr::capi_prov_key(hkey, 2u);
+        if (free_key && hkey) {
+            if (key_spec == 0xFFFFFFFFu) { if (pNfo) pNfo(hkey); }
+            else { if (pCrc) pCrc(hkey, 0); }
+        }
+    }
+    std::vector<X509 *> chain = pk ? tt_cert_store_intermediates_x509(cert_ctx, x) : std::vector<X509 *>{};
+    if (pFreeCert) pFreeCert(cert_ctx);
+    tt_set_last_error(saved_err);
+    if (!pk) {
+        X509_free(x);
+        for (X509 *ix : chain) X509_free(ix);
+        return 0;
+    }
+    SSL_CTX *sctx = SSL_get_SSL_CTX(ssl);
+    for (X509 *ix : chain) {
+        /* OpenSSL calls SSL_use_certificate after client_cert_cb returns, clearing per-cert chain;
+         * SSL_CTX_add_extra_chain_cert on this per-handshake SSL_CTX survives and takes ownership on 1. */
+        if (!sctx || SSL_CTX_add_extra_chain_cert(sctx, ix) != 1) X509_free(ix);
+    }
+    *x509 = x;
+    *pkey = pk;
+    return 1;
+}
 
 static int ldap_tls_verify_cb(int ok, X509_STORE_CTX *xctx)
 {
@@ -1344,15 +1563,9 @@ static int ldap_tls_verify_cb(int ok, X509_STORE_CTX *xctx)
             if (!tt_code_callable(vctx->server_cert_cb)) {
                 vctx->cb_result = 0;
             } else {
-                typedef void *(WINAPI *create_cert_fn)(DWORD, const BYTE *, DWORD);
-                static create_cert_fn create_cert = (create_cert_fn)tt_builtin_lookup("crypt32", "CertCreateCertificateContext");
-                void *cert_ctx = nullptr;
-                if (cert && create_cert) {
-                    unsigned char *der = nullptr;
-                    int n = i2d_X509(cert, &der);
-                    if (n > 0) cert_ctx = create_cert(1 /* X509_ASN_ENCODING */, der, (DWORD)n);
-                    OPENSSL_free(der);
-                }
+                STACK_OF(X509) *chain = X509_STORE_CTX_get0_untrusted(xctx);
+                if (!chain && ssl) chain = SSL_get_peer_cert_chain(ssl);
+                void *cert_ctx = cert ? (void *)tt_tls_cert_context_with_chain(cert, chain) : nullptr;
                 /* Per WinLDAP VERIFYSERVERCERT contract, ownership of *ppServerCert transfers to the callback.
                  * Invoked WITHOUT LdapSession::lock held so guest callbacks cannot deadlock or fault under lock. */
                 typedef BOOLEAN (CDECL *verify_server_cert_fn)(LDAP_ *, void **);
@@ -1375,7 +1588,7 @@ static int ldap_tls_verify_cb(int ok, X509_STORE_CTX *xctx)
 }
 
 /* Perform TLS handshake on fd completely WITHOUT LdapSession::lock held. */
-static ULONG session_tls_handshake_fd(int fd, LdapSession *s, void *server_cert_cb,
+static ULONG session_tls_handshake_fd(int fd, LdapSession *s, void *server_cert_cb, void *client_cert_cb,
                                       const std::string &sni_host, int timeout_ms,
                                       SSL_CTX **out_ctx, SSL **out_ssl)
 {
@@ -1389,6 +1602,8 @@ static ULONG session_tls_handshake_fd(int fd, LdapSession *s, void *server_cert_
     else
         SSL_CTX_set_default_verify_paths(ctx);
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, ldap_tls_verify_cb);
+    if (client_cert_cb)
+        SSL_CTX_set_client_cert_cb(ctx, ldap_tls_client_cert_cb);
     SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY);
     SSL *ssl = SSL_new(ctx);
     if (!ssl) { SSL_CTX_free(ctx); return LDAP_LOCAL_ERROR; }
@@ -1413,7 +1628,7 @@ static ULONG session_tls_handshake_fd(int fd, LdapSession *s, void *server_cert_
             return LDAP_LOCAL_ERROR;
         }
     }
-    LdapTlsVerifyCtx vctx{ s, server_cert_cb, -1 };
+    LdapTlsVerifyCtx vctx{ s, server_cert_cb, client_cert_cb, -1 };
     if (g_ldap_ssl_ex_idx >= 0) SSL_set_ex_data(ssl, g_ldap_ssl_ex_idx, &vctx);
     int64_t deadline = now_ms() + std::max(timeout_ms, 1000);
     int rc = 0;
@@ -1492,6 +1707,7 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
     bool use_ssl = s->use_ssl || s->need_tls;
     bool use_udp = s->use_udp;
     void *server_cert_cb = s->server_cert_cb;
+    void *client_cert_cb = s->client_cert_cb;
     /* (a bind of the program itself is for all of the list) */
     const bool is_bind = op == Op::Bind || op == Op::BindSimple || op == Op::BindSasl;
     const std::string only_server = !use_ssl && s->lost_bind && !is_bind ? s->stored_bind.clear_only_at() : std::string();
@@ -1580,7 +1796,7 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
                     close(fd);
                     continue;
                 }
-                ULONG tls_rc = session_tls_handshake_fd(fd, s, server_cert_cb, h,
+                ULONG tls_rc = session_tls_handshake_fd(fd, s, server_cert_cb, client_cert_cb, h,
                                                         (int)std::max<int64_t>(rem, 1000),
                                                         &conn_ctx, &conn_ssl);
                 {
@@ -1715,22 +1931,24 @@ static ULONG ldap_message_need(const uint8_t *p, size_t have, size_t *need)
     return LDAP_SUCCESS;
 }
 
-/* Reads once into s->in. LDAP_TIMEOUT: nothing there now, *events is what to wait for */
+/* Reads once into s->in (unwrapping RFC 4422 SASL frames when active). LDAP_TIMEOUT: nothing there now */
 static ULONG session_fill_locked(LdapSession *s, short *events)
 {
     if (s->in_pos) { s->in.erase(s->in.begin(), s->in.begin() + (ptrdiff_t)s->in_pos); s->in_pos = 0; }
-    size_t old = s->in.size(), need = 0, want = s->use_udp ? 65535 : 16384;
-    if (!s->use_udp && !s->ssl && ldap_message_need(s->in.data(), old, &need) == LDAP_SUCCESS && need > old + want)
+    const bool sasl_sec = !s->use_udp && s->has_sspi_ctx && (s->sasl_wrap_sign || s->sasl_wrap_encrypt);
+    std::vector<uint8_t> &dst = sasl_sec ? s->sasl_raw_in : s->in;
+    size_t old = dst.size(), need = 0, want = s->use_udp ? 65535 : 16384;
+    if (!sasl_sec && !s->use_udp && !s->ssl && ldap_message_need(dst.data(), old, &need) == LDAP_SUCCESS && need > old + want)
         want = std::min<size_t>(need - old, 262144);
-    if (!ber_check_capacity(s->in, want)) return LDAP_NO_MEMORY;
-    s->in.resize(old + want);
+    if (!ber_check_capacity(dst, want)) return LDAP_NO_MEMORY;
+    dst.resize(old + want);
     ssize_t n;
     for (;;) {
         *events = POLLIN;
         bool again, tls_over = false;
         if (s->ssl) {
             ERR_clear_error();
-            n = SSL_read(s->ssl, s->in.data() + old, (int)want);
+            n = SSL_read(s->ssl, dst.data() + old, (int)want);
             int saved = errno, se = n > 0 ? SSL_ERROR_NONE : SSL_get_error(s->ssl, (int)n);
             if (se == SSL_ERROR_SYSCALL && saved == EINTR) continue;
             int out = tt_tls_flush(s->ssl);   /* the answer to a KeyUpdate, or what a writer has left there */
@@ -1738,25 +1956,32 @@ static ULONG session_fill_locked(LdapSession *s, short *events)
             if (!out) *events |= POLLOUT;
             tls_over = se == SSL_ERROR_ZERO_RETURN && (SSL_get_shutdown(s->ssl) & SSL_SENT_SHUTDOWN);
         } else {
-            n = recv(s->sock, s->in.data() + old, want, 0);
+            n = recv(s->sock, dst.data() + old, want, 0);
             if (n < 0 && errno == EINTR) continue;
             again = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
         }
         if (n > 0) break;
-        s->in.resize(old);
+        dst.resize(old);
         if (again) return LDAP_TIMEOUT;
         if (tls_over) {   /* ldap_stop_tls_s and the server's answer to it: from here on the connection is in clear text */
             session_free_tls_locked(s);
             s->in.clear();
+            s->sasl_raw_in.clear();
             pthread_cond_broadcast(&s->cond);
             return LDAP_SUCCESS;
         }
         session_close_transport_locked(s);
         return LDAP_SERVER_DOWN;
     }
-    s->in.resize(old + (size_t)n);
-    if (s->use_udp && (ldap_message_need(s->in.data(), (size_t)n, &need) != LDAP_SUCCESS || need > (size_t)n))
+    dst.resize(old + (size_t)n);
+    if (sasl_sec) {
+        if (!sasl_unwrap_in_locked(s)) {
+            session_close_transport_locked(s);
+            return LDAP_LOCAL_ERROR;
+        }
+    } else if (s->use_udp && (ldap_message_need(s->in.data(), (size_t)n, &need) != LDAP_SUCCESS || need > (size_t)n)) {
         s->in.clear();   /* CLDAP: a datagram is one message or nothing */
+    }
     return LDAP_SUCCESS;
 }
 
@@ -2185,6 +2410,11 @@ static void session_abandon_locked(LdapSession *s, ULONG msgid)
         return;
     }
     if (s->out.size() > 65536) return;   /* (a server that has stopped reading) */
+    if (s->has_sspi_ctx && (s->sasl_wrap_sign || s->sasl_wrap_encrypt)) {
+        std::vector<uint8_t> framed;
+        if (!sasl_wrap_pdu_locked(s, wire.data(), wire.size(), framed)) return;
+        wire.swap(framed);
+    }
     s->out.insert(s->out.end(), wire.begin(), wire.end());
     if (!s->writer && !s->exclusive && session_flush_out_locked(s) < 0) session_close_transport_locked(s);
 }
@@ -2202,11 +2432,25 @@ static ULONG session_send_all_locked(LdapSession *s, const uint8_t *buf, size_t 
     ULONG rc = LDAP_SUCCESS;
     size_t off = 0;
     bool begun = false;
+    bool out_flushed = false;
+    std::vector<uint8_t> sasl_framed;
     for (;;) {
         ssize_t n = 0;
         short events = POLLOUT;
-        int out = off ? (s->ssl ? tt_tls_flush(s->ssl) : 1) : session_flush_out_locked(s);
+        int out = out_flushed ? (s->ssl ? tt_tls_flush(s->ssl) : 1) : session_flush_out_locked(s);
         bool again = out == 0;
+        if (out > 0 && !out_flushed) {
+            out_flushed = true;
+            if (!s->use_udp && s->has_sspi_ctx && (s->sasl_wrap_sign || s->sasl_wrap_encrypt)) {
+                if (!sasl_wrap_pdu_locked(s, buf, len, sasl_framed)) {
+                    session_close_transport_locked(s);
+                    rc = LDAP_LOCAL_ERROR;
+                    break;
+                }
+                buf = sasl_framed.data();
+                len = sasl_framed.size();
+            }
+        }
         if (s->ssl) {
             if (out > 0) {
                 if (off == len) break;
@@ -2238,7 +2482,7 @@ static ULONG session_send_all_locked(LdapSession *s, const uint8_t *buf, size_t 
         }
         int64_t now = now_ms(), deadline = begun && !s->unbound ? send_deadline : start_deadline;
         if (now >= deadline) {
-            if (begun) session_close_transport_locked(s);   /* half a request sent: the stream is out of step */
+            if (begun || !sasl_framed.empty()) session_close_transport_locked(s);   /* half a request or wrapped SASL seq/RC4 state: stream is out of step */
             rc = LDAP_TIMEOUT;
             break;
         }
@@ -4227,21 +4471,68 @@ static ULONG simple_bind(LDAP_ *ld, LDAP_ *error_ld, const Char *dn, const Char 
 
 /* SASL / SSPI bind loop (LDAP_AUTH_NEGOTIATE / LDAP_AUTH_SSPI / LDAP_AUTH_NTLM / LDAP_AUTH_DIGEST)
  * driving Titania's SSPI AcquireCredentialsHandleW + InitializeSecurityContextW over LDAPv3 SASL bind. */
-struct LdapSecHandle { ULONG_PTR dwLower, dwUpper; };
-struct LdapSecBuffer { ULONG cbBuffer; ULONG BufferType; void *pvBuffer; };
-struct LdapSecBufferDesc { ULONG ulVersion; ULONG cBuffers; LdapSecBuffer *pBuffers; };
 struct LdapAuthId {
     void *User; ULONG UserLength;
     void *Domain; ULONG DomainLength;
     void *Password; ULONG PasswordLength;
     ULONG Flags;
 };
+struct LdapAuthIdEx2 {
+    ULONG  Version;
+    USHORT cbHeaderLength;
+    ULONG  cbStructureLength;
+    ULONG  UserOffset;
+    USHORT UserLength;
+    ULONG  DomainOffset;
+    USHORT DomainLength;
+    ULONG  PackedCredentialsOffset;
+    USHORT PackedCredentialsLength;
+    ULONG  Flags;
+    ULONG  PackageListOffset;
+    USHORT PackageListLength;
+};
+static_assert(sizeof(LdapAuthIdEx2) == 48, "SEC_WINNT_AUTH_IDENTITY_EX2 ABI size");
 
-static bool probe_auth_identity(const void *cred, LdapAuthId &id_out, std::u16string &u, std::u16string &d, std::u16string &p)
+static bool probe_auth_identity(const void *cred, LdapAuthId &id_out, std::u16string &u, std::u16string &d, std::u16string &p,
+                                std::vector<uint8_t> &ex2_snap)
 {
+    ex2_snap.clear();
     if (!cred) return true;
-    if (!probe_read(cred, sizeof(LdapAuthId))) return false;
-    memcpy(&id_out, cred, sizeof(LdapAuthId));
+    ULONG first_dw = 0;
+    if (!probe_read(cred, sizeof(ULONG))) return false;
+    memcpy(&first_dw, cred, sizeof first_dw);
+    if (first_dw == 0x201u /* SEC_WINNT_AUTH_IDENTITY_VERSION_2 */) {
+        if (!probe_read(cred, sizeof(LdapAuthIdEx2))) return false;
+        LdapAuthIdEx2 h{};
+        memcpy(&h, cred, sizeof h);
+        if (h.cbHeaderLength < sizeof(LdapAuthIdEx2) || h.cbStructureLength < h.cbHeaderLength ||
+            h.cbStructureLength > 1024u * 1024u || !probe_read(cred, h.cbStructureLength))
+            return false;
+        auto ok_slice = [&](ULONG off, USHORT len) -> bool {
+            if (off == 0) return len == 0;
+            size_t end = 0;
+            return off >= h.cbHeaderLength && tt::checked_add((size_t)off, (size_t)len, &end) && end <= h.cbStructureLength;
+        };
+        if (!ok_slice(h.UserOffset, h.UserLength) || !ok_slice(h.DomainOffset, h.DomainLength) ||
+            !ok_slice(h.PackedCredentialsOffset, h.PackedCredentialsLength) ||
+            !ok_slice(h.PackageListOffset, h.PackageListLength))
+            return false;
+        if (!tt::try_vec_grow(ex2_snap, h.cbStructureLength)) return false;
+        ex2_snap.resize(h.cbStructureLength);
+        memcpy(ex2_snap.data(), cred, h.cbStructureLength);
+        memcpy(ex2_snap.data(), &h, sizeof h);
+        return true;
+    }
+    const uint8_t *base = (const uint8_t *)cred;
+    if (first_dw == 0x200u /* SEC_WINNT_AUTH_IDENTITY_VERSION */) {
+        if (!probe_read(cred, sizeof(ULONG) * 2)) return false;
+        ULONG len_dw = 0;
+        memcpy(&len_dw, base + sizeof(ULONG), sizeof len_dw);
+        if (len_dw < (TT_64 ? 56u : 36u) || len_dw > 128u) return false;
+        base += sizeof(ULONG) * 2;
+    }
+    if (!probe_read(base, sizeof(LdapAuthId))) return false;
+    memcpy(&id_out, base, sizeof(LdapAuthId));
     const bool is_wide = (id_out.Flags & 2u /* SEC_WINNT_AUTH_IDENTITY_UNICODE */) != 0;
     auto read_field = [&](const void *ptr, ULONG len, std::u16string &dst) -> bool {
         if (!len) return true;
@@ -4280,11 +4571,13 @@ static ULONG sspi_bind(LDAP_ *ld, LdapSession *s, const Char *dn, const void *cr
     std::string dn_u8 = to_utf8(dn, &ok_dn);
     if (!ok_dn) { set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return sync ? LDAP_PARAM_ERROR : ~0u; }
 
-    /* C4 probe safety: validate SEC_WINNT_AUTH_IDENTITY pointer & fields before invoking SSPI */
+    /* C4 probe safety: validate SEC_WINNT_AUTH_IDENTITY (legacy/EX1/EX2) before invoking SSPI */
     LdapAuthId raw_id = {};
     std::u16string u_w, d_w, p_w;
+    std::vector<uint8_t> ex2_snap;
     tt_wipe_on_exit wipe_p{p_w};
-    if (cred && !probe_auth_identity(cred, raw_id, u_w, d_w, p_w)) {
+    tt_wipe_on_exit wipe_ex2{ex2_snap};
+    if (cred && !probe_auth_identity(cred, raw_id, u_w, d_w, p_w, ex2_snap)) {
         set_ldap_err(&s->pub, LDAP_PARAM_ERROR);
         return sync ? LDAP_PARAM_ERROR : ~0u;
     }
@@ -4301,12 +4594,14 @@ static ULONG sspi_bind(LDAP_ *ld, LdapSession *s, const Char *dn, const void *cr
 
     typedef LONG (WINAPI *acq_t)(const WCHAR *, const WCHAR *, ULONG, void *, void *, void *, void *, LdapSecHandle *, int64_t *);
     typedef LONG (WINAPI *isc_t)(LdapSecHandle *, LdapSecHandle *, const WCHAR *, ULONG, ULONG, ULONG, LdapSecBufferDesc *, ULONG, LdapSecHandle *, LdapSecBufferDesc *, ULONG *, int64_t *);
+    typedef LONG (WINAPI *qca_t)(LdapSecHandle *, ULONG, void *);
     typedef LONG (WINAPI *free_cred_t)(LdapSecHandle *);
     typedef LONG (WINAPI *del_ctx_t)(LdapSecHandle *);
     typedef LONG (WINAPI *free_buf_t)(void *);
 
     auto pAcq  = (acq_t)tt_builtin_lookup("secur32", "AcquireCredentialsHandleW");
     auto pIsc  = (isc_t)tt_builtin_lookup("secur32", "InitializeSecurityContextW");
+    auto pQca  = (qca_t)tt_builtin_lookup("secur32", "QueryContextAttributesW");
     auto pFC   = (free_cred_t)tt_builtin_lookup("secur32", "FreeCredentialsHandle");
     auto pDC   = (del_ctx_t)tt_builtin_lookup("secur32", "DeleteSecurityContext");
     auto pFB   = (free_buf_t)tt_builtin_lookup("secur32", "FreeContextBuffer");
@@ -4318,14 +4613,18 @@ static ULONG sspi_bind(LDAP_ *ld, LdapSession *s, const Char *dn, const void *cr
     LdapAuthId wide_id = {};
     void *auth_ptr = nullptr;
     if (cred) {
-        wide_id.User = u_w.empty() ? nullptr : (void *)u_w.data();
-        wide_id.UserLength = (ULONG)u_w.size();
-        wide_id.Domain = d_w.empty() ? nullptr : (void *)d_w.data();
-        wide_id.DomainLength = (ULONG)d_w.size();
-        wide_id.Password = p_w.empty() ? nullptr : (void *)p_w.data();
-        wide_id.PasswordLength = (ULONG)p_w.size();
-        wide_id.Flags = 2u; /* SEC_WINNT_AUTH_IDENTITY_UNICODE */
-        auth_ptr = &wide_id;
+        if (!ex2_snap.empty()) {
+            auth_ptr = ex2_snap.data();
+        } else {
+            wide_id.User = u_w.empty() ? nullptr : (void *)u_w.data();
+            wide_id.UserLength = (ULONG)u_w.size();
+            wide_id.Domain = d_w.empty() ? nullptr : (void *)d_w.data();
+            wide_id.DomainLength = (ULONG)d_w.size();
+            wide_id.Password = p_w.empty() ? nullptr : (void *)p_w.data();
+            wide_id.PasswordLength = (ULONG)p_w.size();
+            wide_id.Flags = 2u; /* SEC_WINNT_AUTH_IDENTITY_UNICODE */
+            auth_ptr = &wide_id;
+        }
     }
 
     LdapSecHandle hcred = { (ULONG_PTR)-1, (ULONG_PTR)-1 };
@@ -4342,10 +4641,21 @@ static ULONG sspi_bind(LDAP_ *ld, LdapSession *s, const Char *dn, const void *cr
     have_cred = true;
 
     std::string host_copy;
+    ULONG sspi_flags_snap = 0;
+    bool want_sign = false, want_encrypt = false;
     {
         tt::ScopedLock l(s->lock);
         host_copy = s->host;
+        sspi_flags_snap = s->sspi_flags;
+        want_sign = s->sign != 0;
+        want_encrypt = s->encrypt != 0;
     }
+    ULONG req_flags = sspi_flags_snap | 0x00000002u /* ISC_REQ_MUTUAL_AUTH */ | 0x00000800u /* ISC_REQ_CONNECTION */;
+    if (want_sign)
+        req_flags |= 0x00010000u /* ISC_REQ_INTEGRITY */ | 0x00000004u /* ISC_REQ_REPLAY_DETECT */ | 0x00000008u /* ISC_REQ_SEQUENCE_DETECT */;
+    if (want_encrypt)
+        req_flags |= 0x00000010u /* ISC_REQ_CONFIDENTIALITY */ | 0x00010000u /* ISC_REQ_INTEGRITY */ | 0x00000004u | 0x00000008u;
+
     std::string spn_u8 = "ldap/" + (host_copy.empty() ? std::string("localhost") : host_copy);
     WCHAR *spn_w = tt_u2w(spn_u8.c_str(), (int)spn_u8.size());
 
@@ -4358,6 +4668,7 @@ static ULONG sspi_bind(LDAP_ *ld, LdapSession *s, const Char *dn, const void *cr
     std::vector<uint8_t> in_tok;
     ULONG final_rc = LDAP_LOCAL_ERROR;
     ULONG async_msgid = ~0u;
+    ULONG last_ctx_attr = 0;
 
     for (int round = 0; round < 16; round++) {
         LdapSecBuffer in_buf = { (ULONG)in_tok.size(), 2u /* SECBUFFER_TOKEN */, in_tok.empty() ? nullptr : in_tok.data() };
@@ -4369,7 +4680,7 @@ static ULONG sspi_bind(LDAP_ *ld, LdapSession *s, const Char *dn, const void *cr
         ULONG ctx_attr = 0;
 
         LONG isc_rc = pIsc(&hcred, have_ctx ? &hctx : nullptr, spn_w ? spn_w : (const WCHAR *)u"ldap/localhost",
-                           0x00000002u /* ISC_REQ_MUTUAL_AUTH */ | 0x00000800u /* ISC_REQ_CONNECTION */,
+                           req_flags,
                            0, 0x10u /* SECURITY_NATIVE_DREP */,
                            have_ctx ? &in_desc : nullptr, 0,
                            &hctx, &out_desc, &ctx_attr, &expiry);
@@ -4380,6 +4691,7 @@ static ULONG sspi_bind(LDAP_ *ld, LdapSession *s, const Char *dn, const void *cr
             break;
         }
         have_ctx = true;
+        last_ctx_attr = ctx_attr;
 
         BERVAL_ bv = { out_buf.cbBuffer, (char *)out_buf.pvBuffer };
         const BERVAL_ *send_bv = out_buf.cbBuffer ? &bv : nullptr;
@@ -4419,6 +4731,27 @@ static ULONG sspi_bind(LDAP_ *ld, LdapSession *s, const Char *dn, const void *cr
             final_rc = LDAP_LOCAL_ERROR;
             break;
         }
+    }
+
+    if (sync && final_rc == LDAP_SUCCESS && have_ctx) {
+        struct SecPkgSizes { ULONG cbMaxToken, cbMaxSignature, cbBlockSize, cbSecurityTrailer; };
+        SecPkgSizes sz = { 0, 16, 1, 16 };
+        if (pQca) pQca(&hctx, 0u /* SECPKG_ATTR_SIZES */, &sz);
+        (void)last_ctx_attr;
+        bool enable_enc = want_encrypt || ((sspi_flags_snap & 0x10u /* ISC_REQ_CONFIDENTIALITY */) != 0);
+        bool enable_sig = !enable_enc && (want_sign || ((sspi_flags_snap & 0x10000u /* ISC_REQ_INTEGRITY */) != 0));
+        tt::ScopedLock l(s->lock);
+        session_free_sasl_locked(s);
+        s->sspi_ctx = hctx;
+        s->sspi_cred = hcred;
+        s->has_sspi_ctx = true;
+        s->has_sspi_cred = have_cred;
+        s->sasl_wrap_encrypt = enable_enc;
+        s->sasl_wrap_sign = enable_sig;
+        s->sasl_max_sig = sz.cbMaxSignature ? sz.cbMaxSignature : 16u;
+        s->sasl_sec_trailer = sz.cbSecurityTrailer ? sz.cbSecurityTrailer : 16u;
+        have_ctx = false;
+        have_cred = false;
     }
 
     cleanup();
@@ -4922,6 +5255,7 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
      * Dup fd under lock and run handshake + VERIFYSERVERCERT callback WITHOUT holding s->lock. */
     std::string sni;
     void *cert_cb = nullptr;
+    void *cli_cb = nullptr;
     int dup_fd = -1;
     uint64_t orig_gen = 0;
     {
@@ -4931,6 +5265,7 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
         if (dup_fd < 0) { set_ldap_err(&s->pub, LDAP_LOCAL_ERROR); return LDAP_LOCAL_ERROR; }
         sni = s->connected_host.empty() ? s->host : s->connected_host;
         cert_cb = s->server_cert_cb;
+        cli_cb = s->client_cert_cb;
         orig_gen = s->sock_gen;
         s->handshake = true;
     }
@@ -4942,7 +5277,7 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
             int f = (int)(intptr_t)p - 1;
             if (f >= 0) close(f);
         }, true);
-        rc = session_tls_handshake_fd(dup_fd, s.get(), cert_cb, sni, 5000, &new_ctx, &new_ssl);
+        rc = session_tls_handshake_fd(dup_fd, s.get(), cert_cb, cli_cb, sni, 5000, &new_ctx, &new_ssl);
     }
     {
         tt::ScopedLock l(s->lock);

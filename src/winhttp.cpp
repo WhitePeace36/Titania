@@ -38,6 +38,7 @@ DWORD tt_ws_query_close(tt_ws_conn *c, USHORT *status, std::string &reason);    
 int tt_http_add_headers_sv(std::vector<std::pair<std::string, std::string>> &h, const char *data, size_t len, DWORD flags, bool keep_trailing = false); /* src/http.cpp */
 #include "util/unwind_undo.h"
 #include "crypt_int.h"
+#include "util/tls_certs.h"
 #include "nt_io.h"
 #include "util/ascii.h"
 #include "util/base64.h"
@@ -2166,9 +2167,13 @@ static BOOL query_tls(whandle *h, DWORD opt, void *buf, DWORD *len)
         *len = need; return TRUE;
     }
     if (!tls) { if (opt != 32) memset(buf, 0, sizeof(void *)); tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return FALSE; }
+    if (opt == 78) {
+        const void *leaf_ctx = tt_tls_cert_context_from_ders(t.certs);
+        if (!leaf_ctx) { memset(buf, 0, sizeof(void *)); tt_set_last_error(ERROR_WINHTTP(175) /* SECURE_FAILURE */); return FALSE; }
+        memcpy(buf, &leaf_ctx, sizeof leaf_ctx); *len = need; return TRUE;   /* the caller's to CertFreeCertificateContext */
+    }
     const cr::CERT_CONTEXT *leaf = cr::cert_create((const BYTE *)t.certs[0].data(), t.certs[0].size());
     if (!leaf) { if (opt != 32) memset(buf, 0, sizeof(void *)); tt_set_last_error(ERROR_WINHTTP(175) /* SECURE_FAILURE */); return FALSE; }
-    if (opt == 78) { memcpy(buf, &leaf, sizeof leaf); *len = need; return TRUE; }   /* the caller's to CertFreeCertificateContext */
     if (opt == 32) {
         CERTIFICATE_INFO ci{};
         ci.ftExpiry = leaf->pCertInfo->NotAfter; ci.ftStart = leaf->pCertInfo->NotBefore;
@@ -3517,8 +3522,17 @@ DWORD tt_http_set_client_cert_ctx(tt_http_req *r, const void *buf, DWORD len)
     EVP_PKEY_free(pk);
     if (wrote != klen) return ERROR_INVALID_PARAMETER;
 
+    std::vector<std::string> chain_ders;
+    {
+        const unsigned char *cp = (const unsigned char *)cert_der.data();
+        if (X509 *leaf_x = d2i_X509(nullptr, &cp, (long)cert_der.size())) {
+            chain_ders = tt_cert_store_intermediates_der(buf, leaf_x);
+            X509_free(leaf_x);
+        }
+    }
+
     if (!tt_http_set_client_cert(r, (const uint8_t *)cert_der.data(), cert_der.size(),
-                                 (const uint8_t *)key_der.data(), key_der.size()))
+                                 (const uint8_t *)key_der.data(), key_der.size(), &chain_ders))
         return ERROR_NOT_ENOUGH_MEMORY;
     return 0;
 }
