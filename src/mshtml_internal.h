@@ -4,6 +4,7 @@
 #include "com.h"
 #include "oaidl.h"
 #include "oleauto.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include "util/try_alloc.h"
@@ -515,12 +516,64 @@ struct VariantBox {
         void *mem = malloc(kBlk);
         if (!mem) { if (out_hr) *out_hr = E_OUTOFMEMORY; return nullptr; }
         auto b = std::allocate_shared<VariantBox>(VariantBoxAlloc<VariantBox, kBlk>(mem));
-        HRESULT hr = tt_VariantCopy(&b->v, &src);
+        HRESULT hr = tt_VariantCopyInd(&b->v, &src);
         if (out_hr) *out_hr = hr;
         if (hr < 0) return nullptr;
         return b;
     }
 };
+
+/* Non-owning single-hop VT_BYREF unwrapper for MSHTML/XHR argument readers.
+ * Unwraps at most 1 level of VT_BYREF|VT_VARIANT (exact match so VT_BYREF|VT_ARRAY|VT_VARIANT is preserved),
+ * then scalar/pointer/SAFEARRAY VT_BYREF via tt_peek_copy. */
+static inline bool mshtml_unwrap_byref(const VARIANT &in, VARIANT *out)
+{
+    VARIANT v = in;
+    if (v.vt == (VT_BYREF | VT_VARIANT)) {
+        if (!v.pvarVal || !tt_peek_copy(&v, v.pvarVal, sizeof(VARIANT))) return false;
+        if (v.vt == (VT_BYREF | VT_VARIANT)) return false;
+    }
+    if (!(v.vt & VT_BYREF)) {
+        *out = v;
+        return true;
+    }
+    if (!v.byref) return false;
+    const VARTYPE base = (VARTYPE)(v.vt & ~VT_BYREF);
+    if (base & (VT_VECTOR | VT_RESERVED)) return false;
+    VARIANT dst{};
+    tt_VariantInit(&dst);
+    dst.vt = base;
+    if (base & VT_ARRAY) {
+        if (!tt_peek_copy(&dst.parray, v.byref, sizeof(SAFEARRAY *))) return false;
+        *out = dst;
+        return true;
+    }
+    switch (base) {
+    case VT_I1: case VT_UI1:
+        if (!tt_peek_copy(&dst.bVal, v.byref, 1)) return false;
+        break;
+    case VT_I2: case VT_UI2: case VT_BOOL:
+        if (!tt_peek_copy(&dst.iVal, v.byref, 2)) return false;
+        break;
+    case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_R4: case VT_ERROR:
+        if (!tt_peek_copy(&dst.lVal, v.byref, 4)) return false;
+        break;
+    case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE:
+        if (!tt_peek_copy(&dst.llVal, v.byref, 8)) return false;
+        break;
+    case VT_BSTR: case VT_DISPATCH: case VT_UNKNOWN:
+        if (!tt_peek_copy(&dst.byref, v.byref, sizeof(void *))) return false;
+        break;
+    case VT_DECIMAL:
+        if (!tt_peek_copy(&dst.decVal, v.byref, sizeof(dst.decVal))) return false;
+        dst.vt = VT_DECIMAL;
+        break;
+    default:
+        return false;
+    }
+    *out = dst;
+    return true;
+}
 
 /* Safe single-snapshot DISPPARAMS reader: enforces min_args <= cArgs <= 64, checked_mul, no TOCTOU. */
 static inline bool mshtml_snapshot_dispparams(const DISPPARAMS *pdp, UINT min_args,

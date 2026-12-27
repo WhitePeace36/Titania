@@ -815,10 +815,18 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         if (is_text) *is_text = false;
         VARIANT v = in;
         if (v.vt == (VT_VARIANT | VT_BYREF)) {
-            if (!v.pvarVal || !tt_mem_readable(v.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
-            VARIANT inner;
-            memcpy(&inner, v.pvarVal, sizeof(inner));
-            v = inner;
+            if (!v.pvarVal || !tt_peek_copy(&v, v.pvarVal, sizeof(v))) return E_INVALIDARG;
+            if (v.vt == (VT_VARIANT | VT_BYREF)) return E_INVALIDARG;
+        }
+        if (v.vt == (VT_BYREF | VT_ARRAY | VT_UI1) || v.vt == (VT_BYREF | VT_ARRAY | VT_I1)) {
+            if (!v.byref || !tt_peek_copy(&v.parray, v.byref, sizeof(SAFEARRAY *))) return E_INVALIDARG;
+            v.vt &= (VARTYPE)~VT_BYREF;
+        } else if (v.vt == (VT_BYREF | VT_DISPATCH) || v.vt == (VT_BYREF | VT_UNKNOWN)) {
+            if (!v.byref || !tt_peek_copy(&v.punkVal, v.byref, sizeof(void *))) return E_INVALIDARG;
+            v.vt &= (VARTYPE)~VT_BYREF;
+        } else if (v.vt == (VT_BYREF | VT_BSTR)) {
+            if (!v.byref || !tt_peek_copy(&v.bstrVal, v.byref, sizeof(BSTR))) return E_INVALIDARG;
+            v.vt = VT_BSTR;
         }
         switch (v.vt) {
         case VT_EMPTY: case VT_NULL: case VT_ERROR: return S_OK;

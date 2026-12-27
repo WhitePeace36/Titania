@@ -513,8 +513,9 @@ public:
         }
         if ((flags & 4 /* DISPATCH_PROPERTYPUT */) && dp && tt_mem_readable(dp, sizeof(DISPPARAMS)) && dp->cArgs >= 1) {
             if (!dp->rgvarg || !tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) return E_POINTER;
-            VARIANT v{};
-            memcpy(&v, &dp->rgvarg[0], sizeof(v));
+            VARIANT raw{}, v;
+            memcpy(&raw, &dp->rgvarg[0], sizeof(raw));
+            if (!mshtml_unwrap_byref(raw, &v)) return E_INVALIDARG;
             BSTR b = (v.vt == VT_BSTR) ? v.bstrVal : nullptr;
             switch (id) {
             case 0: return put_href(b);
@@ -2853,15 +2854,17 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         bool ie9 = is_ie9_mode();
         if (!ie9 && !pspCaller) return (HRESULT)0x80004004u /* E_ABORT */;
         /* DISPPARAMS args are in reverse order: rgvarg[cArgs-1] = msg, rgvarg[0] = targetOrigin */
-        VARIANT vmsg{};
-        memcpy(&vmsg, &dp.rgvarg[dp.cArgs - 1], sizeof(VARIANT));
+        VARIANT raw_msg{}, vmsg;
+        memcpy(&raw_msg, &dp.rgvarg[dp.cArgs - 1], sizeof(VARIANT));
+        if (!mshtml_unwrap_byref(raw_msg, &vmsg)) return E_INVALIDARG;
         std::u16string data, target_orig;
         if (vmsg.vt == VT_BSTR) {
             if (!read_bstr_safe(vmsg.bstrVal, data)) return E_INVALIDARG;
         }
         if (dp.cArgs >= 2) {
-            VARIANT vorig{};
-            memcpy(&vorig, &dp.rgvarg[0], sizeof(VARIANT));
+            VARIANT raw_orig{}, vorig;
+            memcpy(&raw_orig, &dp.rgvarg[0], sizeof(VARIANT));
+            if (!mshtml_unwrap_byref(raw_orig, &vorig)) return E_INVALIDARG;
             if (vorig.vt == VT_BSTR && vorig.bstrVal) {
                 if (!read_bstr_safe(vorig.bstrVal, target_orig)) return E_INVALIDARG;
             }

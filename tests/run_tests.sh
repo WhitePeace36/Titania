@@ -7633,6 +7633,7 @@ run "test_sib_disp_byref_b3_1440 (SIB-DISP-BYREF Batch 3: WSH Invoke/byref probe
 run "test_sib_disp_byref_b4_1440 (SIB-DISP-BYREF Batch 4: hnetcfg, p123, dshow, shell_ext, taskschd, p2_web_ifaces VT_BYREF)" "TEST_SIB_DISP_BYREF_B4_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_disp_byref_b4_1440.exe
 run "test_gdi_text_clobber_1440 (GDI text page-straddling partial-write clobber regression: GetTextMetricsW/A, GetCharWidth*/ABC*, TranslateCharsetInfo, GdiGetCharDimensions)" "TEST_GDI_TEXT_CLOBBER_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_gdi_text_clobber_1440.exe
 run "test_sib_disp_byref_b1_1440 (SIB-DISP-BYREF Batch 1: oleaut32 dispatch probing, OlePic Render VT_BYREF, by-value VT_VARIANT NULL + SIB-ELIDED-MALLOC-19 profile)" "TEST_SIB_DISP_BYREF_B1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_disp_byref_b1_1440.exe
+run "test_sib_disp_byref_b2_1440 (SIB-DISP-BYREF-3/6/7 MSHTML/XHR/MSXML VT_BYREF + viewport-bounded DOM Draw)" "TEST_SIB_DISP_BYREF_B2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_disp_byref_b2_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

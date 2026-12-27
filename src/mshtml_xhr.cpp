@@ -1188,11 +1188,8 @@ static HRESULT append_bstr_utf8_x(BSTR b, tt::TryBuf &out)
 static HRESULT extract_body_bytes(const VARIANT &in, tt::TryBuf &out, bool *is_text)
 {
     if (is_text) *is_text = false;
-    VARIANT v = in;
-    if (v.vt == (VT_VARIANT | VT_BYREF)) {
-        if (!v.pvarVal || !tt_mem_readable(v.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
-        memcpy(&v, v.pvarVal, sizeof(v));
-    }
+    VARIANT v;
+    if (!mshtml_unwrap_byref(in, &v)) return E_INVALIDARG;
     switch (v.vt) {
     case VT_EMPTY:
     case VT_NULL:
@@ -1280,11 +1277,8 @@ static void invoke_mshtml_event_handler(IDispatch *handler, IDispatch *self_disp
 
 static HRESULT set_handler_var(pthread_mutex_t &mu, tt::ComBox<IDispatch> &slot, const VARIANT &v)
 {
-    VARIANT src = v;
-    if (src.vt == (VT_VARIANT | VT_BYREF)) {
-        if (!src.pvarVal || !tt_mem_readable(src.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
-        memcpy(&src, src.pvarVal, sizeof(src));
-    }
+    VARIANT src;
+    if (!mshtml_unwrap_byref(v, &src)) return E_INVALIDARG;
     tt::ComBox<IDispatch> next;
     if (src.vt == VT_DISPATCH && src.pdispVal) {
         if (!tt_probe_com_slots(src.pdispVal, {6})) return E_INVALIDARG;
@@ -2069,11 +2063,8 @@ public:
         for (char &ch : method) ch = (char)tt_ascii_toupper((unsigned char)ch);
 
         bool async_flag = true;
-        VARIANT va = varAsync;
-        if (va.vt == (VT_VARIANT | VT_BYREF)) {
-            if (!va.pvarVal || !tt_mem_readable(va.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
-            memcpy(&va, va.pvarVal, sizeof(va));
-        }
+        VARIANT va;
+        if (!mshtml_unwrap_byref(varAsync, &va)) return E_INVALIDARG;
         if (va.vt != VT_EMPTY && va.vt != VT_ERROR && va.vt != VT_NULL) {
             VARIANT conv;
             tt_VariantInit(&conv);

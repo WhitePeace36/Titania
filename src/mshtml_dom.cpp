@@ -1367,11 +1367,8 @@ static inline LONG u16_to_long(const std::u16string &s, LONG def_val = 0)
 static bool variant_to_u16(const VARIANT &in, std::u16string &out, bool *is_null = nullptr)
 {
     if (is_null) *is_null = false;
-    VARIANT v = in;
-    if (v.vt == (VT_VARIANT | VT_BYREF)) {
-        if (!v.pvarVal || !tt_mem_readable(v.pvarVal, sizeof(VARIANT))) return false;
-        memcpy(&v, v.pvarVal, sizeof(v));
-    }
+    VARIANT v;
+    if (!mshtml_unwrap_byref(in, &v)) return false;
     switch (v.vt) {
     case VT_EMPTY:
     case VT_NULL:
@@ -1380,9 +1377,6 @@ static bool variant_to_u16(const VARIANT &in, std::u16string &out, bool *is_null
         return true;
     case VT_BSTR:
         return read_bstr_d(v.bstrVal, out);
-    case VT_BSTR | VT_BYREF:
-        if (!v.pbstrVal || !tt_mem_readable(v.pbstrVal, sizeof(BSTR))) return false;
-        return read_bstr_d(*v.pbstrVal, out);
     case VT_I4:  out = long_to_u16(v.lVal); return true;
     case VT_I2:  out = long_to_u16(v.iVal); return true;
     case VT_UI4: out = long_to_u16((LONG)v.ulVal); return true;
@@ -1403,11 +1397,8 @@ static bool variant_to_u16(const VARIANT &in, std::u16string &out, bool *is_null
 
 static bool variant_to_long(const VARIANT &in, LONG &out)
 {
-    VARIANT v = in;
-    if (v.vt == (VT_VARIANT | VT_BYREF)) {
-        if (!v.pvarVal || !tt_mem_readable(v.pvarVal, sizeof(VARIANT))) return false;
-        memcpy(&v, v.pvarVal, sizeof(v));
-    }
+    VARIANT v;
+    if (!mshtml_unwrap_byref(in, &v)) return false;
     switch (v.vt) {
     case VT_I4:  out = v.lVal; return true;
     case VT_I2:  out = v.iVal; return true;
@@ -4951,11 +4942,8 @@ public:
 
         /* Unwrap refChild (optional VT_EMPTY/VT_NULL/VT_ERROR or VT_DISPATCH/VT_UNKNOWN) */
         DomNode *ref = nullptr;
-        VARIANT rv = refChild;
-        if (rv.vt == (VT_VARIANT | VT_BYREF)) {
-            if (!rv.pvarVal || !tt_mem_readable(rv.pvarVal, sizeof(VARIANT))) { nc_u.end(); nc->Release(); return E_INVALIDARG; }
-            memcpy(&rv, rv.pvarVal, sizeof(rv));
-        }
+        VARIANT rv;
+        if (!mshtml_unwrap_byref(refChild, &rv)) { nc_u.end(); nc->Release(); return E_INVALIDARG; }
         if (rv.vt == VT_DISPATCH && rv.pdispVal) {
             ref = downcast_node(rv.pdispVal);
             if (!ref) { nc_u.end(); nc->Release(); return E_INVALIDARG; }
@@ -5780,7 +5768,8 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
         if (id == (DISPID)0x8001041Cu /* appendChild */) {
             DISPPARAMS sdp{}; VARIANT args[64];
             if (!mshtml_snapshot_dispparams(dp, 1, &sdp, args)) return E_INVALIDARG;
-            const VARIANT &v = args[sdp.cArgs - 1];
+            VARIANT v;
+            if (!mshtml_unwrap_byref(args[sdp.cArgs - 1], &v)) return E_INVALIDARG;
             tt::IUnknown *u = (v.vt == VT_DISPATCH) ? static_cast<tt::IUnknown *>(v.pdispVal)
                             : ((v.vt == VT_UNKNOWN) ? v.punkVal : nullptr);
             IHTMLDOMNode_d *nc = nullptr;
@@ -5813,7 +5802,8 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
         if (id == (DISPID)0x8001041Du /* removeChild */) {
             DISPPARAMS sdp{}; VARIANT args[64];
             if (!mshtml_snapshot_dispparams(dp, 1, &sdp, args)) return E_INVALIDARG;
-            const VARIANT &v = args[sdp.cArgs - 1];
+            VARIANT v;
+            if (!mshtml_unwrap_byref(args[sdp.cArgs - 1], &v)) return E_INVALIDARG;
             tt::IUnknown *u = (v.vt == VT_DISPATCH) ? static_cast<tt::IUnknown *>(v.pdispVal)
                             : ((v.vt == VT_UNKNOWN) ? v.punkVal : nullptr);
             IHTMLDOMNode_d *oc = nullptr;
@@ -5894,9 +5884,11 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             VARIANT_BOOL deep = VARIANT_FALSE;
             DISPPARAMS sdp{}; VARIANT args[64];
             if (mshtml_snapshot_dispparams(dp, 1, &sdp, args)) {
-                const VARIANT &v = args[sdp.cArgs - 1];
+                VARIANT v;
+                if (!mshtml_unwrap_byref(args[sdp.cArgs - 1], &v)) return E_INVALIDARG;
                 if (v.vt == VT_BOOL) deep = v.boolVal;
                 else if (v.vt == VT_I4 && v.lVal != 0) deep = VARIANT_TRUE;
+                else if (v.vt == VT_I2 && v.iVal != 0) deep = VARIANT_TRUE;
             }
             IHTMLDOMNode_d *cl = nullptr;
             HRESULT hr = cloneNode(deep, &cl);
@@ -5928,7 +5920,8 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             if (!mshtml_snapshot_dispparams(dp, 2, &sdp, args)) return E_INVALIDARG;
             std::u16string ev;
             if (!variant_to_u16(args[sdp.cArgs - 1], ev)) return E_INVALIDARG;
-            const VARIANT &vf = args[sdp.cArgs - 2];
+            VARIANT vf;
+            if (!mshtml_unwrap_byref(args[sdp.cArgs - 2], &vf)) return E_INVALIDARG;
             IDispatch *fn = (vf.vt == VT_DISPATCH) ? vf.pdispVal : nullptr;
             BSTR bev = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(ev.c_str()), (UINT)ev.size());
             tt::UnwindUndo bev_u(bev, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
@@ -5947,7 +5940,8 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             if (!mshtml_snapshot_dispparams(dp, 2, &sdp, args)) return E_INVALIDARG;
             std::u16string ev;
             if (!variant_to_u16(args[sdp.cArgs - 1], ev)) return E_INVALIDARG;
-            const VARIANT &vf = args[sdp.cArgs - 2];
+            VARIANT vf;
+            if (!mshtml_unwrap_byref(args[sdp.cArgs - 2], &vf)) return E_INVALIDARG;
             IDispatch *fn = (vf.vt == VT_DISPATCH) ? vf.pdispVal : nullptr;
             BSTR bev = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(ev.c_str()), (UINT)ev.size());
             tt::UnwindUndo bev_u(bev, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
@@ -5979,12 +5973,15 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             if (!mshtml_snapshot_dispparams(dp, 2, &sdp, args)) return E_INVALIDARG;
             std::u16string ev;
             if (!variant_to_u16(args[sdp.cArgs - 1], ev)) return E_INVALIDARG;
-            const VARIANT &vf = args[sdp.cArgs - 2];
+            VARIANT vf;
+            if (!mshtml_unwrap_byref(args[sdp.cArgs - 2], &vf)) return E_INVALIDARG;
             IDispatch *fn = (vf.vt == VT_DISPATCH) ? vf.pdispVal : nullptr;
             VARIANT_BOOL cap = VARIANT_FALSE;
             if (sdp.cArgs >= 3) {
-                const VARIANT &vc = args[sdp.cArgs - 3];
-                if ((vc.vt == VT_BOOL && vc.boolVal != VARIANT_FALSE) || (vc.vt == VT_I4 && vc.lVal != 0))
+                VARIANT vc;
+                if (!mshtml_unwrap_byref(args[sdp.cArgs - 3], &vc)) return E_INVALIDARG;
+                if ((vc.vt == VT_BOOL && vc.boolVal != VARIANT_FALSE) ||
+                    (vc.vt == VT_I4 && vc.lVal != 0) || (vc.vt == VT_I2 && vc.iVal != 0))
                     cap = VARIANT_TRUE;
             }
             BSTR bev = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(ev.c_str()), (UINT)ev.size());
@@ -5998,7 +5995,8 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
         if (id == 55 /* dispatchEvent */) {
             DISPPARAMS sdp{}; VARIANT args[64];
             if (!mshtml_snapshot_dispparams(dp, 1, &sdp, args)) return E_INVALIDARG;
-            const VARIANT &ve = args[sdp.cArgs - 1];
+            VARIANT ve;
+            if (!mshtml_unwrap_byref(args[sdp.cArgs - 1], &ve)) return E_INVALIDARG;
             void *evt = (ve.vt == VT_DISPATCH) ? static_cast<void *>(ve.pdispVal)
                       : ((ve.vt == VT_UNKNOWN) ? static_cast<void *>(ve.punkVal) : nullptr);
             VARIANT_BOOL ok = VARIANT_FALSE;
@@ -6014,7 +6012,8 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
         if (id == 72 /* contains */) {
             DISPPARAMS sdp{}; VARIANT args[64];
             if (!mshtml_snapshot_dispparams(dp, 1, &sdp, args)) return E_INVALIDARG;
-            const VARIANT &vc = args[sdp.cArgs - 1];
+            VARIANT vc;
+            if (!mshtml_unwrap_byref(args[sdp.cArgs - 1], &vc)) return E_INVALIDARG;
             tt::IUnknown *u = (vc.vt == VT_DISPATCH) ? static_cast<tt::IUnknown *>(vc.pdispVal)
                             : ((vc.vt == VT_UNKNOWN) ? vc.punkVal : nullptr);
             IHTMLElement_d *ch = nullptr;
@@ -6269,24 +6268,35 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             if (hr != kDispEMember) return hr;
         }
         if (id == 89 || id == 90) {
+            VARIANT arg0{}, v;
+            memcpy(&arg0, &dp->rgvarg[0], sizeof(arg0));
+            if (!mshtml_unwrap_byref(arg0, &v)) return E_INVALIDARG;
             LONG lv = 0;
-            const VARIANT &v = dp->rgvarg[0];
             if (v.vt == VT_I4) lv = v.lVal;
             else if (v.vt == VT_I2) lv = v.iVal;
+            else if (v.vt == VT_UI4) lv = (LONG)v.ulVal;
+            else if (v.vt == VT_INT) lv = v.intVal;
             else if (v.vt == VT_R8) lv = (LONG)v.dblVal;
+            else if (v.vt == VT_R4) lv = (LONG)v.fltVal;
             return (id == 89) ? elem2_.put_scrollLeft(lv) : elem2_.put_scrollTop(lv);
         }
         if (id == 93) {
+            VARIANT arg0{}, v;
+            memcpy(&arg0, &dp->rgvarg[0], sizeof(arg0));
+            if (!mshtml_unwrap_byref(arg0, &v)) return E_INVALIDARG;
             short sv = 0;
-            const VARIANT &v = dp->rgvarg[0];
             if (v.vt == VT_I2) sv = v.iVal;
             else if (v.vt == VT_I4) sv = (short)v.lVal;
+            else if (v.vt == VT_UI2) sv = (short)v.uiVal;
             else if (v.vt == VT_R8) sv = (short)v.dblVal;
             return elem2_.put_tabIndex(sv);
         }
         if (id == 94) {
-            const VARIANT &v = dp->rgvarg[0];
-            bool dis = (v.vt == VT_BOOL && v.boolVal != VARIANT_FALSE) || (v.vt == VT_I4 && v.lVal != 0);
+            VARIANT arg0{}, v;
+            memcpy(&arg0, &dp->rgvarg[0], sizeof(arg0));
+            if (!mshtml_unwrap_byref(arg0, &v)) return E_INVALIDARG;
+            bool dis = (v.vt == VT_BOOL && v.boolVal != VARIANT_FALSE) ||
+                       (v.vt == VT_I4 && v.lVal != 0) || (v.vt == VT_I2 && v.iVal != 0);
             return elem3_.put_disabled(dis ? VARIANT_TRUE : VARIANT_FALSE);
         }
     }
@@ -11448,10 +11458,10 @@ void tt_mshtml_dom_ingest_html(const std::shared_ptr<DomTree> &tree, const std::
 }
 
 /* the page as text for the painter: what a reader needs of an agreement, without CSS, images or scripts */
-HtmlText tt_mshtml_dom_to_text(const std::shared_ptr<DomTree> &tree)
+HtmlText tt_mshtml_dom_to_text(const std::shared_ptr<DomTree> &tree, size_t max_chars)
 {
     HtmlText out;
-    if (!tree) return out;
+    if (!tree || max_chars == 0) return out;
     enum Kind { INLINE, SKIP, BLOCK, PARA /* a blank line around it */, LIST, ITEM, CELL };
     static constexpr struct { const char16_t *tag; Kind kind; } kTags[] = {
         { u"SCRIPT", SKIP }, { u"STYLE", SKIP }, { u"TITLE", SKIP }, { u"TEMPLATE", SKIP },
@@ -11471,23 +11481,29 @@ HtmlText tt_mshtml_dom_to_text(const std::shared_ptr<DomTree> &tree)
     bool space = false;            /* white space seen, not written yet */
     bool marker = false;           /* a list item's marker was written last: its text goes beside it */
     uint8_t style = 0;
-    auto put = [&](char16_t c) { out.text.push_back(c); out.style.push_back(style); };
+    auto put = [&](char16_t c) {
+        if (out.text.size() < max_chars) {
+            out.text.push_back(c);
+            out.style.push_back(style);
+        }
+    };
     auto end_line = [&](int want) {
         space = false;
         if (marker) return;
         style = 0;   /* an empty line is a normal one high, also after a heading */
-        for (; newlines < want; newlines++) put(u'\n');
+        for (; newlines < want && out.text.size() < max_chars; newlines++) put(u'\n');
     };
 
     pthread_mutex_lock(&tree->mu_);
     if (tree->root_) stack.push_back({ tree->root_, 0, INLINE, 0, false });
-    while (!stack.empty()) {
+    while (!stack.empty() && out.text.size() < max_chars) {
         Frame &f = stack.back();
         style = f.style;
         if (f.next < f.node->children_.size()) {
             DomNode *n = f.node->children_[f.next++];
             if (n->type_ == DOM_NODE_TEXT) {
                 for (char16_t c : n->data_) {
+                    if (out.text.size() >= max_chars) break;
                     if (f.pre && c == u'\n') { put(c); newlines++; marker = false; continue; }
                     if (f.pre && c == u'\t') c = u' ';
                     if (c < 0x20 || (c == u' ' && !f.pre)) { if (!f.pre) space = true; continue; }
@@ -12643,12 +12659,9 @@ HRESULT tt_mshtml_dom_frame_item(const std::shared_ptr<DomTree> &tree, VARIANT *
 {
     if (!out || !tt_mem_writable(out, sizeof(VARIANT))) return E_POINTER;
     tt_VariantInit(out);
-    if (!tree || !idx || !tt_mem_readable(idx, sizeof(VARIANT))) return E_INVALIDARG;
-    VARIANT v = *idx;
-    if (v.vt == (VT_VARIANT | VT_BYREF)) {
-        if (!v.pvarVal || !tt_mem_readable(v.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
-        memcpy(&v, v.pvarVal, sizeof(v));
-    }
+    if (!tree || !idx) return E_INVALIDARG;
+    VARIANT raw{}, v;
+    if (!tt_peek_copy(&raw, idx, sizeof(raw)) || !mshtml_unwrap_byref(raw, &v)) return E_INVALIDARG;
     bool by_name = false;
     std::u16string nm;
     LONG want_idx = -1;

@@ -1489,7 +1489,7 @@ public:
         DOC_IUNK_DELEGATE
         HRESULT WINAPI Draw(DWORD aspect, LONG, void *, void *, HANDLE, HANDLE dc, const RECT_dc *bounds, const RECT_dc *, void *, ULONG_PTR) override
         {
-            return tt_mshtml_draw_view(aspect, (HDC)dc, bounds, tt_mshtml_dom_to_text(e_->tree_), 0);
+            return tt_mshtml_draw_dom_view(aspect, (HDC)dc, bounds, e_->tree_);
         }
         HRESULT WINAPI GetColorSet(DWORD, LONG, void *, void *, HANDLE, void **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
         HRESULT WINAPI Freeze(DWORD, LONG, void *, DWORD *p) override { if (p && tt_mem_writable(p, sizeof(DWORD))) *p = 0; return S_OK; }

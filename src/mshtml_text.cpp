@@ -9,6 +9,7 @@
 #include "util/charset.h"
 #include "util/str_conv.h"
 #include <algorithm>
+#include <climits>
 
 namespace tt_mshtml {
 
@@ -106,7 +107,7 @@ static bool may_break(const std::u16string &t, size_t i)   /* between t[i - 1] a
     return a == u' ' || tt_cjk_break(a, b) || (a == u'-' && !tt_cjk_char(b));
 }
 
-HtmlLayout tt_mshtml_layout_text(HDC dc, const HtmlText &t, int width)
+HtmlLayout tt_mshtml_layout_text(HDC dc, const HtmlText &t, int width, int max_y)
 {
     UI("gdi32", GetTextExtentExPointW, BOOL (WINAPI *)(HDC, LPCWSTR, int, int, int *, int *, SIZE *));
     HtmlLayout l;
@@ -114,27 +115,36 @@ HtmlLayout tt_mshtml_layout_text(HDC dc, const HtmlText &t, int width)
     const size_t n = t.text.size();
     l.width = width;
     l.line_height = fonts.select(0);
-    l.advance.resize(n);
-    int dx[1024];
-    for (size_t i = 0; i < n;) {
-        size_t e = i + 1;
-        while (e < n && e - i < 1024 && t.style[e] == t.style[i]) e++;
-        if (e < n && e - i > 1 && t.text[e] >= 0xDC00 && t.text[e] < 0xE000) e--;   /* a pair stays whole */
-        fonts.select(t.style[i]);
-        SIZE sz;
-        int last = 0;
-        if (!GetTextExtentExPointW_(dc, (LPCWSTR)t.text.data() + i, (int)(e - i), 0, nullptr, dx, &sz)) std::fill_n(dx, e - i, 0);
-        for (size_t k = i; k < e; k++) { l.advance[k] = t.text[k] == u'\n' ? 0 : dx[k - i] - last; last = dx[k - i]; }
-        i = e;
-    }
+    size_t measured = 0;
+    auto ensure = [&](size_t need) {
+        int dx[512];
+        while (measured <= need && measured < n) {
+            size_t i = measured, e = i + 1;
+            while (e < n && e - i < 512 && t.style[e] == t.style[i]) e++;
+            if (e < n && e - i > 1 && t.text[e] >= 0xDC00 && t.text[e] < 0xE000) e--;   /* a pair stays whole */
+            fonts.select(t.style[i]);
+            SIZE sz;
+            int last = 0;
+            if (!GetTextExtentExPointW_(dc, (LPCWSTR)t.text.data() + i, (int)(e - i), 0, nullptr, dx, &sz))
+                std::fill_n(dx, e - i, 0);
+            l.advance.resize(e);
+            for (size_t k = i; k < e; k++) {
+                l.advance[k] = t.text[k] == u'\n' ? 0 : dx[k - i] - last;
+                last = dx[k - i];
+            }
+            measured = e;
+        }
+    };
 
     const int margin = fonts.px(8), indent = fonts.px(24);
     int y = margin;
-    for (size_t i = 0; i < n;) {
+    for (size_t i = 0; i < n && y < max_y;) {
+        ensure(i);
         const int x = margin + (t.style[i] >> 4) * indent, room = std::max(width - margin - x, indent);
         size_t j = i, brk = i;
         int w = 0;
         for (; j < n && t.text[j] != u'\n'; w += l.advance[j++]) {
+            ensure(j);
             if (j > i && may_break(t.text, j)) brk = j;
             if (j > i && ((w + l.advance[j] > room && t.text[j] != u' ') || j - i >= 4096)) {
                 if (brk > i) j = brk;
@@ -142,13 +152,13 @@ HtmlLayout tt_mshtml_layout_text(HDC dc, const HtmlText &t, int width)
                 break;
             }
         }
-        int h = fonts.height[t.style[i] & 7];
+        int h = std::max(1, fonts.height[t.style[i] & 7]);
         for (size_t k = i; k < j; k++) h = std::max(h, fonts.height[t.style[k] & 7]);
         l.lines.push_back({ (uint32_t)i, (uint32_t)(j - i), x, y });
-        y += h;
+        y = (y <= INT_MAX - h) ? y + h : INT_MAX;
         i = j + (j < n && t.text[j] == u'\n');
     }
-    l.height = y + margin;
+    l.height = (y <= INT_MAX - margin) ? y + margin : INT_MAX;
     return l;
 }
 
@@ -180,7 +190,7 @@ void tt_mshtml_draw_text(HDC dc, const RECT &rc, const HtmlText &t, const HtmlLa
     }
 }
 
-HRESULT tt_mshtml_draw_view(DWORD aspect, HDC dc, const void *bounds, const HtmlText &t, int scroll)
+static HRESULT prepare_view(DWORD aspect, HDC dc, const void *bounds, RECT *out_rc, DWORD *out_type)
 {
     if (aspect != 1 /* DVASPECT_CONTENT */) return (HRESULT)0x8004006Bu;   /* DV_E_DVASPECT */
     UI("gdi32", GetObjectType, DWORD (WINAPI *)(HDC));
@@ -191,7 +201,7 @@ HRESULT tt_mshtml_draw_view(DWORD aspect, HDC dc, const void *bounds, const Html
     if (type != 3 /* OBJ_DC */ && type != 4 /* OBJ_METADC */ && type != 10 /* OBJ_MEMDC */ && type != 12 /* OBJ_ENHMETADC */)
         return E_INVALIDARG;   /* inferred, not seen on Windows */
     memcpy(&rc, bounds, sizeof rc);
-    if (rc.left == rc.right || rc.top == rc.bottom) return S_OK;
+    if (rc.left == rc.right || rc.top == rc.bottom) return S_FALSE;
     for (LONG *v : { &rc.left, &rc.top, &rc.right, &rc.bottom }) *v = std::clamp<LONG>(*v, -(1 << 28), 1 << 28);   /* sums of them fit an int */
     /* the page's top left corner is the bounds' on the device: y may point up. A Windows metafile has no device: as given */
     POINT p[2] = { { rc.left, rc.top }, { rc.right, rc.bottom } };
@@ -199,12 +209,78 @@ HRESULT tt_mshtml_draw_view(DWORD aspect, HDC dc, const void *bounds, const Html
         if (p[0].x > p[1].x) std::swap(rc.left, rc.right);
         if (p[0].y > p[1].y) std::swap(rc.top, rc.bottom);
     }
+    *out_rc = rc;
+    *out_type = type;
+    return S_OK;
+}
+
+static int view_visible_height(HDC dc, const RECT &rc, DWORD type)
+{
+    int vis_h = std::abs(rc.bottom - rc.top);
+    if (type != 4 /* OBJ_METADC */ && type != 12 /* OBJ_ENHMETADC */) {
+        UI("gdi32", GetClipBox, int (WINAPI *)(HDC, RECT *));
+        RECT clip{};
+        int cr = GetClipBox_(dc, &clip);
+        if (cr == 1 /* NULLREGION */) {
+            return 0;
+        }
+        if (cr == 2 /* SIMPLEREGION */ || cr == 3 /* COMPLEXREGION */) {
+            const LONG rleft = std::min(rc.left, rc.right), rright = std::max(rc.left, rc.right);
+            const LONG cleft = std::min(clip.left, clip.right), cright = std::max(clip.left, clip.right);
+            const LONG rtop = std::min(rc.top, rc.bottom), rbot = std::max(rc.top, rc.bottom);
+            const LONG ctop = std::min(clip.top, clip.bottom), cbot = std::max(clip.top, clip.bottom);
+            if (cright <= rleft || cleft >= rright || cbot <= rtop || ctop >= rbot) return 0;
+            const int down = rc.bottom < rc.top ? -1 : 1;
+            const LONG vis_end = down > 0 ? std::min(rbot, cbot) : std::max(rtop, ctop);
+            const int64_t dist = ((int64_t)vis_end - (int64_t)rc.top) * down;
+            vis_h = dist <= 0 ? 0 : (int)std::min<int64_t>(dist, vis_h);
+        }
+    }
+    return vis_h;
+}
+
+static void draw_view_rect(HDC dc, const RECT &rc, const HtmlText &t, int scroll, int vis_h)
+{
     if (scroll) {   /* it is in the window's pixels */
         tt_ui::window_dc screen(nullptr, false);
         scroll = tt_ui::muldiv(scroll, units_per_inch(dc), units_per_inch(screen.dc));
     }
     tt_ui::gdi(dc).fill({ std::min(rc.left, rc.right), std::min(rc.top, rc.bottom), std::max(rc.left, rc.right), std::max(rc.top, rc.bottom) }, tt_ui::sysbrush(5 /* COLOR_WINDOW */));
-    tt_mshtml_draw_text(dc, rc, t, tt_mshtml_layout_text(dc, t, std::abs(rc.right - rc.left)), scroll);
+    if (vis_h <= 0) return;
+    const int64_t limit = (int64_t)scroll + vis_h;
+    const int max_y = limit <= 0 ? 0 : (limit >= INT_MAX ? INT_MAX : (int)limit);
+    tt_mshtml_draw_text(dc, rc, t, tt_mshtml_layout_text(dc, t, std::abs(rc.right - rc.left), max_y), scroll);
+}
+
+HRESULT tt_mshtml_draw_view(DWORD aspect, HDC dc, const void *bounds, const HtmlText &t, int scroll)
+{
+    RECT rc;
+    DWORD type = 0;
+    HRESULT hr = prepare_view(aspect, dc, bounds, &rc, &type);
+    if (hr != S_OK) return hr == S_FALSE ? S_OK : hr;
+    draw_view_rect(dc, rc, t, scroll, view_visible_height(dc, rc, type));
+    return S_OK;
+}
+
+HRESULT tt_mshtml_draw_dom_view(DWORD aspect, HDC dc, const void *bounds, const std::shared_ptr<DomTree> &tree)
+{
+    RECT rc;
+    DWORD type = 0;
+    HRESULT hr = prepare_view(aspect, dc, bounds, &rc, &type);
+    if (hr != S_OK) return hr == S_FALSE ? S_OK : hr;
+    const int vis_h = view_visible_height(dc, rc, type);
+    size_t max_chars = 0;
+    if (vis_h > 0) {
+        int min_h = 1;
+        {
+            PageFonts fonts(dc);
+            min_h = std::max(1, std::min(fonts.select(0), fonts.select(6)));
+        }
+        const size_t max_lines = ((size_t)vis_h + (size_t)min_h - 1) / (size_t)min_h + 1;
+        if (!tt::checked_mul(max_lines, (size_t)4097, &max_chars)) max_chars = SIZE_MAX;
+    }
+    HtmlText t = tt_mshtml_dom_to_text(tree, max_chars);
+    draw_view_rect(dc, rc, t, 0, vis_h);
     return S_OK;
 }
 

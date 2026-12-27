@@ -16697,3 +16697,15 @@ src/oleaut32_typelib.cpp             ^test_sib_disp_byref_b1_1440\b
 src/oleaut32_ext.cpp                 ^test_sib_disp_byref_b1_1440\b
 src/profile.cpp                      ^test_sib_disp_byref_b1_1440\b
 tests/test_sib_disp_byref_b1_1440.c  ^test_sib_disp_byref_b1_1440\b
+
+# test_sib_disp_byref_b2_1440: SIB-DISP-BYREF-3/6/7 (mshtml_internal, mshtml_dom, mshtml_location, mshtml_style, mshtml_xhr, msxml_http) + viewport-bounded DOM Draw
+src/mshtml_internal.h                ^test_sib_disp_byref_b2_1440\b
+src/mshtml_dom.cpp                   ^test_sib_disp_byref_b2_1440\b
+src/mshtml_location.cpp              ^test_sib_disp_byref_b2_1440\b
+src/mshtml_style.cpp                 ^test_sib_disp_byref_b2_1440\b
+src/mshtml_xhr.cpp                   ^test_sib_disp_byref_b2_1440\b
+src/msxml_http.cpp                   ^test_sib_disp_byref_b2_1440\b
+src/mshtml_text.h                    ^test_sib_disp_byref_b2_1440\b
+src/mshtml_text.cpp                  ^test_sib_disp_byref_b2_1440\b
+src/mshtml_doc.cpp                   ^test_sib_disp_byref_b2_1440\b
+tests/test_sib_disp_byref_b2_1440.c  ^test_sib_disp_byref_b2_1440\b

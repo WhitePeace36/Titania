@@ -1713,20 +1713,14 @@ static bool variant_to_css_value(const VARIANT &v_in, bool is_color,
 {
     out.clear();
     is_numeric = false;
-    VARIANT v = v_in;
-    if ((v.vt & VT_BYREF) && (v.vt & ~VT_BYREF) == VT_VARIANT) {
-        if (!v.pvarVal || !tt_mem_readable(v.pvarVal, sizeof(VARIANT))) return false;
-        memcpy(&v, v.pvarVal, sizeof(VARIANT));
-    }
+    VARIANT v;
+    if (!mshtml_unwrap_byref(v_in, &v)) return false;
     switch (v.vt) {
     case VT_EMPTY:
     case VT_NULL:
         return true;
     case VT_BSTR:
         return read_bstr_s(v.bstrVal, out);
-    case VT_BSTR | VT_BYREF:
-        if (!v.pbstrVal || !tt_mem_readable(v.pbstrVal, sizeof(BSTR))) return false;
-        return read_bstr_s(*v.pbstrVal, out);
     case VT_I2:
     case VT_I4:
     case VT_UI4:

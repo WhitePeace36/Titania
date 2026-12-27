@@ -5,6 +5,7 @@
 #pragma once
 #include "com.h"
 #include "user.h"
+#include <climits>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -29,10 +30,11 @@ std::u16string tt_mshtml_decode_html(const std::string &bytes, const std::string
 std::string tt_mshtml_encode_html(const std::u16string &html);   /* for a Save; the function above reads it back */
 HtmlText tt_mshtml_html_to_text(const std::u16string &html);   /* src/mshtml_dom.cpp */
 struct DomTree;
-HtmlText tt_mshtml_dom_to_text(const std::shared_ptr<DomTree> &tree);
-HtmlLayout tt_mshtml_layout_text(HDC dc, const HtmlText &t, int width);
+HtmlText tt_mshtml_dom_to_text(const std::shared_ptr<DomTree> &tree, size_t max_chars = SIZE_MAX);
+HtmlLayout tt_mshtml_layout_text(HDC dc, const HtmlText &t, int width, int max_y = INT_MAX);
 void tt_mshtml_draw_text(HDC dc, const RECT &rc, const HtmlText &t, const HtmlLayout &l, int scroll);
 /* IViewObject::Draw of a page; bounds is the caller's RECTL */
 HRESULT tt_mshtml_draw_view(DWORD aspect, HDC dc, const void *bounds, const HtmlText &t, int scroll);
+HRESULT tt_mshtml_draw_dom_view(DWORD aspect, HDC dc, const void *bounds, const std::shared_ptr<DomTree> &tree);
 
 } // namespace tt_mshtml
