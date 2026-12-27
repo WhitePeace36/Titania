@@ -2109,13 +2109,29 @@ static bool eval_fxlc(const EffectImpl *fx, const FxBuf &blob, uint32_t out_regs
         }
         return 0u;
     };
-    auto wr_u32 = [&](UINT ty, uint64_t idx, uint32_t v) {
+    auto wr_u32 = [&](UINT ty, uint64_t idx, uint32_t v) -> bool {
         if (ty == 4) {
             if (idx < 64u) o_regs[(size_t)idx] = v;
         } else if (ty == 7) {
-            if (idx < r_regs.size()) r_regs[(size_t)idx] = v;
-            else r_regs_hi[idx] = v;
+            if (idx < r_regs.size()) {
+                r_regs[(size_t)idx] = v;
+            } else {
+                auto it = r_regs_hi.find(idx);
+                if (it != r_regs_hi.end()) {
+                    it->second = v;
+                } else {
+                    size_t next_b = r_regs_hi.size() + 1 > r_regs_hi.bucket_count()
+                                    ? std::max<size_t>(16, r_regs_hi.bucket_count() * 2) : 0;
+                    size_t rehash_b = 0, need = 0;
+                    if (!tt::checked_mul(next_b, sizeof(void *), &rehash_b) ||
+                        !tt::checked_add(rehash_b, (size_t)64, &need) ||
+                        !tt::try_alloc_probe(need))
+                        return false;
+                    r_regs_hi.emplace(idx, v);
+                }
+            }
         }
+        return true;
     };
     auto u2f = [](uint32_t u) -> float { float f; memcpy(&f, &u, 4); return f; };
     auto f2u = [](float f) -> uint32_t { uint32_t u; memcpy(&u, &f, 4); return u; };
@@ -2167,7 +2183,7 @@ static bool eval_fxlc(const EffectImpl *fx, const FxBuf &blob, uint32_t out_regs
             float sum = 0.0f;
             for (UINT k = 0; k < comp; k++)
                 sum += u2f(rd_u32(args[0].ty, args[0].idx + k)) * u2f(rd_u32(args[1].ty, args[1].idx + k));
-            wr_u32(dst_t, dst_i, f2u(sum));
+            if (!wr_u32(dst_t, dst_i, f2u(sum))) return false;
             if (dst_t == 4 && dst_i < 64u && (UINT)dst_i + 1u > max_o) max_o = (UINT)dst_i + 1u;
             continue;
         }
@@ -2176,7 +2192,7 @@ static bool eval_fxlc(const EffectImpl *fx, const FxBuf &blob, uint32_t out_regs
             float sum = 0.0f;
             for (UINT k = 0; k < half; k++)
                 sum += u2f(rd_u32(args[k].ty, args[k].idx)) * u2f(rd_u32(args[half + k].ty, args[half + k].idx));
-            wr_u32(dst_t, dst_i, f2u(sum));
+            if (!wr_u32(dst_t, dst_i, f2u(sum))) return false;
             if (dst_t == 4 && dst_i < 64u && (UINT)dst_i + 1u > max_o) max_o = (UINT)dst_i + 1u;
             continue;
         }
@@ -2243,7 +2259,7 @@ static bool eval_fxlc(const EffectImpl *fx, const FxBuf &blob, uint32_t out_regs
             case 0x301: res = a0 ? a1 : a2; break; /* movc */
             default: res = a0; break;
             }
-            wr_u32(dst_t, dst_i + k, res);
+            if (!wr_u32(dst_t, dst_i + k, res)) return false;
             if (dst_t == 4 && dst_i + k < 64u && (UINT)(dst_i + k) + 1u > max_o) max_o = (UINT)(dst_i + k) + 1u;
         }
     }

@@ -2172,7 +2172,7 @@ static bool x_to_u32(double v, DWORD &out)
 
 struct XTextParser {
     const char *s;
-    size_t len, pos = 0, nodes = 0, total_nums = 0;
+    size_t len, pos = 0, nodes = 0;
 
     void skip_ws()
     {
@@ -2276,7 +2276,6 @@ struct XTextParser {
                 if (end == s + pos || !isfinite(v) || !d3drm_vec_ready(node.nums)) return false;
                 pos = (size_t)(end - s);
                 node.nums.push_back(v);
-                total_nums++;
                 continue;
             }
             if (x_is_ident0((unsigned char)c)) {
@@ -2314,7 +2313,7 @@ struct XTextParser {
 
 struct XBinParser {
     const BYTE *b;
-    size_t len, pos = 0, nodes = 0, total_nums = 0;
+    size_t len, pos = 0, nodes = 0;
     bool f64;
 
     bool read_u16(uint16_t &v)
@@ -2377,7 +2376,6 @@ struct XBinParser {
                 uint32_t v = 0;
                 if (!read_u32(v) || !d3drm_vec_ready(node.nums)) return false;
                 node.nums.push_back((double)v);
-                total_nums++;
                 continue;
             }
             if (t == 6) {
@@ -2389,7 +2387,6 @@ struct XBinParser {
                     memcpy(&v, b + pos, 4); pos += 4;
                     node.nums.push_back((double)v);
                 }
-                total_nums += cnt;
                 continue;
             }
             if (t == 7) {
@@ -2404,7 +2401,6 @@ struct XBinParser {
                     if (!isfinite(v)) return false;
                     node.nums.push_back(v);
                 }
-                total_nums += cnt;
                 continue;
             }
             if (t == 2) {
@@ -2486,7 +2482,7 @@ static HRESULT xfile_parse(const char *data, size_t len, std::vector<XNode> &roo
         XTextParser p{ data + 16, len - 16 };
         ok = p.parse_all(roots);
     } else {
-        XBinParser p{ (const BYTE *)data + 16, len - 16, 0, 0, 0, is_f64 };
+        XBinParser p{ (const BYTE *)data + 16, len - 16, 0, 0, is_f64 };
         ok = p.parse_all(roots);
     }
     if (!ok) return D3DRMERR_BADFILE_;

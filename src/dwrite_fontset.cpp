@@ -109,6 +109,8 @@ bool read_guest_wstr_unbounded(const WCHAR *p, ws &out, bool allow_null = false)
     std::unique_ptr<char16_t[]> tmp(new (std::nothrow) char16_t[len]);
     if (!tmp) return false;
     if (!tt_peek_copy(tmp.get(), p, bytes)) return false;
+    size_t probe = 0;
+    if (!tt::checked_add(bytes, sizeof(char16_t), &probe) || !tt::try_alloc_probe(probe)) return false;
     out.assign(tmp.get(), len);
     return true;
 }
@@ -771,7 +773,7 @@ void read_localized_strings(IDWriteLocalizedStrings *ls, std::vector<std::pair<w
         if (llen) { tt::AppCall app; lhr = ls->GetLocaleName(i, glb, (UINT32)lcap); }
         { tt::AppCall app; shr = ls->GetString(i, gsb, (UINT32)scap); }
         gbuf_undo.end();
-        if (!FAILED(shr) && slen && tt::try_alloc_probe(tot_bytes) && vec_ready(out)) {
+        if (!FAILED(shr) && slen && vec_ready(out) && tt::try_alloc_probe(tot_bytes)) {
             ws loc, val;
             if (llen && !FAILED(lhr)) loc.assign((const char16_t *)glb, llen);
             val.assign((const char16_t *)gsb, slen);
@@ -1080,7 +1082,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!fontset || !tt_mem_writable(fontset, sizeof(*fontset))) return E_INVALIDARG;
         *fontset = NULL;
         ws fam;
-        if (!family || !tt_read_guest_wstr(family, fam, 4096)) return E_INVALIDARG;
+        if (!family || !read_guest_wstr_unbounded(family, fam, false)) return E_INVALIDARG;
         std::vector<std::pair<int64_t, size_t>> scored;
         for (size_t i = 0; i < entries.size(); i++) {
             const FontSetEntry &e = *entries[i];
@@ -1091,12 +1093,13 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
             if (weight < 400) s += wd <= 0 ? -wd : 1000 + wd;
             else if (weight > 500) s += wd >= 0 ? wd : 1000 - wd;
             else s += (e.weight >= weight && e.weight <= 500) ? wd : 2000 + llabs(wd);
+            if (!vec_ready(scored)) return E_OUTOFMEMORY;
             scored.push_back({ s, i });
         }
         std::stable_sort(scored.begin(), scored.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
         auto *fs = new (std::nothrow) FontSet();
         if (!fs) return E_OUTOFMEMORY;
-        fs->entries.reserve(scored.size());
+        if (!vec_ready(fs->entries, scored.size())) { delete fs; return E_OUTOFMEMORY; }
         for (const auto &p : scored) fs->entries.push_back(entries[p.second]);
         fs->publish();
         *fontset = fs;
@@ -1120,7 +1123,10 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
                 uint32_t bit = 1u << (unsigned)p.propertyId;
                 if (!(matched & bit) && e->matches_prop(p)) matched |= bit;
             }
-            if (matched == needed) fs->entries.push_back(e);
+            if (matched == needed) {
+                if (!vec_ready(fs->entries)) { delete fs; return E_OUTOFMEMORY; }
+                fs->entries.push_back(e);
+            }
         }
         fs->publish();
         *fontset = fs;
@@ -1145,12 +1151,13 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         std::vector<std::pair<double, size_t>> scored;
         for (size_t i = 0; i < entries.size(); i++) {
             if (!own.empty() && !entries[i]->matches_prop(own[0])) continue;
+            if (!vec_ready(scored)) return E_OUTOFMEMORY;
             scored.push_back({ entries[i]->axis_distance(av.data(), num_values), i });
         }
         std::stable_sort(scored.begin(), scored.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
         auto *fs = new (std::nothrow) FontSet();
         if (!fs) return E_OUTOFMEMORY;
-        fs->entries.reserve(scored.size());
+        if (!vec_ready(fs->entries, scored.size())) { delete fs; return E_OUTOFMEMORY; }
         for (const auto &p : scored) fs->entries.push_back(entries[p.second]);
         fs->publish();
         *fontset = fs;
@@ -1306,7 +1313,10 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
                 if (select_any_range) { if (m) { ok = true; break; } }
                 else { if (!m) { ok = false; break; } }
             }
-            if (ok) fs->entries.push_back(e);
+            if (ok) {
+                if (!vec_ready(fs->entries)) { delete fs; return E_OUTOFMEMORY; }
+                fs->entries.push_back(e);
+            }
         }
         fs->publish();
         *fontset = fs;
@@ -1328,7 +1338,10 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
                 if (select_any_property) { if (m) { ok = true; break; } }
                 else { if (!m) { ok = false; break; } }
             }
-            if (ok) fs->entries.push_back(e);
+            if (ok) {
+                if (!vec_ready(fs->entries)) { delete fs; return E_OUTOFMEMORY; }
+                fs->entries.push_back(e);
+            }
         }
         fs->publish();
         *fontset = fs;
@@ -1358,7 +1371,10 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
                 if (select_any_range) { if (m) { ok = true; break; } }
                 else { if (!m) { ok = false; break; } }
             }
-            if (ok) found.push_back((UINT32)idx);
+            if (ok) {
+                if (!vec_ready(found)) return E_OUTOFMEMORY;
+                found.push_back((UINT32)idx);
+            }
         }
         size_t copy_n = std::min<size_t>(num_indices, found.size());
         if (copy_n && (!tt::checked_mul(copy_n, sizeof(UINT32), &cb) || !tt_mem_writable(indices, cb))) return E_INVALIDARG;
@@ -1382,7 +1398,10 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
                 if (select_any_property) { if (m) { ok = true; break; } }
                 else { if (!m) { ok = false; break; } }
             }
-            if (ok) found.push_back((UINT32)idx);
+            if (ok) {
+                if (!vec_ready(found)) return E_OUTOFMEMORY;
+                found.push_back((UINT32)idx);
+            }
         }
         size_t cb = 0, copy_n = std::min<size_t>(num_indices, found.size());
         if (copy_n && (!tt::checked_mul(copy_n, sizeof(UINT32), &cb) || !tt_mem_writable(indices, cb))) return E_INVALIDARG;
@@ -1531,12 +1550,13 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         std::vector<std::pair<double, size_t>> scored;
         for (size_t i = 0; i < entries.size(); i++) {
             if (!entries[i]->matches_family(fam)) continue;
+            if (!vec_ready(scored)) return E_OUTOFMEMORY;
             scored.push_back({ entries[i]->axis_distance(ax_copy.empty() ? nullptr : ax_copy.data(), axis_value_count), i });
         }
         std::stable_sort(scored.begin(), scored.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
         auto *fs = new (std::nothrow) FontSet();
         if (!fs) return E_OUTOFMEMORY;
-        fs->entries.reserve(scored.size());
+        if (!vec_ready(fs->entries, scored.size())) { delete fs; return E_OUTOFMEMORY; }
         for (const auto &p : scored) fs->entries.push_back(entries[p.second]);
         fs->publish();
         *fonts = fs;
@@ -1611,9 +1631,8 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
             { tt::AppCall app; e->index = ref->GetFontFaceIndex(); e->sims = ref->GetSimulations(); }
         }
         bool has_w = false, has_st = false, has_sl = false;
-        for (const auto &p : wk->own) {
+        for (auto &p : wk->own) {
             int pid = p.propertyId;
-            e->props[(size_t)pid].push_back({ p.localeName, p.propertyValue });
             int parsed = 0;
             if (pid == DWRITE_FONT_PROPERTY_ID_WEIGHT_ && parse_u16_int(p.propertyValue, &parsed) && parsed >= 1 && parsed <= 999) {
                 e->weight = parsed; has_w = true;
@@ -1622,6 +1641,8 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
             } else if (pid == DWRITE_FONT_PROPERTY_ID_STYLE_ && parse_u16_int(p.propertyValue, &parsed) && parsed >= 0 && parsed <= 2) {
                 e->style = parsed; has_sl = true;
             }
+            if (!vec_ready(e->props[(size_t)pid])) return E_OUTOFMEMORY;
+            e->props[(size_t)pid].push_back({ std::move(p.localeName), std::move(p.propertyValue) });
         }
         if (!has_w || !has_st || !has_sl) {
             if (is_own || tt_probe_com_slots(ref, { 3 })) {
@@ -1705,6 +1726,7 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
         if (!fontset) return E_INVALIDARG;
         if (auto fs = as_font_set(fontset)) {
             tt::ScopedLock g(lock);
+            if (!vec_ready(entries, fs->entries.size())) return E_OUTOFMEMORY;
             entries.insert(entries.end(), fs->entries.begin(), fs->entries.end());
             return S_OK;
         }
@@ -1778,6 +1800,7 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
         if (!fs) { *fontset = NULL; return E_OUTOFMEMORY; }
         {
             tt::ScopedLock g(lock);
+            if (!vec_ready(fs->entries, entries.size())) { g.unlock(); delete fs; *fontset = NULL; return E_OUTOFMEMORY; }
             fs->entries = entries;
         }
         fs->publish();
@@ -1825,8 +1848,7 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
             (num_properties && (!props || !tt::checked_mul((size_t)num_properties, sizeof(DWRITE_FONT_PROPERTY_), &prop_cb) || !tt_mem_readable(props, prop_cb))))
             return E_INVALIDARG;
         size_t ax_tot = 0;
-        if (!tt::checked_add(val_cb, rng_cb, &ax_tot) || (ax_tot && !tt::try_alloc_probe(ax_tot)))
-            return E_OUTOFMEMORY;
+        if (!tt::checked_add(val_cb, rng_cb, &ax_tot)) return E_OUTOFMEMORY;
         struct Work {
             std::vector<FontProp> own;
             std::shared_ptr<FontSetEntry> e;
@@ -1840,6 +1862,7 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
         tt::UnwindUndo wk_undo(wk, [](void *p) { delete static_cast<Work *>(p); });
         wk->e = tt::try_make_shared<FontSetEntry>();
         if (!wk->e) return E_OUTOFMEMORY;
+        if (ax_tot && !tt::try_alloc_probe(ax_tot)) return E_OUTOFMEMORY;
         auto &e = wk->e;
         if (num_values) { e->axis_values.reserve(num_values); e->axis_values.assign(axis_values, axis_values + num_values); }
         if (num_ranges) { e->axis_ranges.reserve(num_ranges); e->axis_ranges.assign(axis_ranges, axis_ranges + num_ranges); }
@@ -1849,14 +1872,14 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
         e->index = face_index;
         e->sims = simulations;
         if (!wk->own.empty()) {
-            for (const auto &p : wk->own) {
+            for (auto &p : wk->own) {
                 int pid = p.propertyId;
-                if (!vec_ready(e->props[(size_t)pid])) return E_OUTOFMEMORY;
-                e->props[(size_t)pid].push_back({ p.localeName, p.propertyValue });
                 int parsed = 0;
                 if (pid == DWRITE_FONT_PROPERTY_ID_WEIGHT_ && parse_u16_int(p.propertyValue, &parsed) && parsed >= 1 && parsed <= 999) e->weight = parsed;
                 else if (pid == DWRITE_FONT_PROPERTY_ID_STRETCH_ && parse_u16_int(p.propertyValue, &parsed) && parsed >= 1 && parsed <= 9) e->stretch = parsed;
                 else if (pid == DWRITE_FONT_PROPERTY_ID_STYLE_ && parse_u16_int(p.propertyValue, &parsed) && parsed >= 0 && parsed <= 2) e->style = parsed;
+                if (!vec_ready(e->props[(size_t)pid])) return E_OUTOFMEMORY;
+                e->props[(size_t)pid].push_back({ std::move(p.localeName), std::move(p.propertyValue) });
             }
             if (num_values) dwrite_axes_to_wss(e->axis_values.data(), num_values, &e->weight, &e->stretch, &e->style);
         } else {

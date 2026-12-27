@@ -1111,7 +1111,7 @@ static void test_h14b34_trace_unwind_races(HMODULE d47)
         InfTrace tr2 = { g_inf_vtbl, 0, 0, 0 };
         out = (ID3DBlob *)(uintptr_t)0xdead;
         hr = pTrace(g_ps_dxbc, sizeof g_ps_dxbc, &tr2, 0, 262200, 0, &out);
-        CHECK((hr == S_OK && out != NULL && tr2.step_calls == 262200) || (hr == E_OUTOFMEMORY && out == NULL),
+        CHECK(hr == S_OK && out != NULL && tr2.step_calls == 262200,
               "H14B-34/H20-S2-38: uncapped >262144-step trace hr=%#lx out=%p steps=%u", (unsigned long)hr, (void *)out, tr2.step_calls);
         if (out) out->lpVtbl->Release(out);
     }

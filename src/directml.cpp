@@ -977,9 +977,9 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
             size_t cb = 0;
             if (!tt::checked_mul((size_t)c.ChannelCount, sizeof(float), &cb) || !tt_probe_read_array(c.Bias, c.ChannelCount, sizeof(float)))
                 return false;
-            std::unique_ptr<float[]> tmp(new (std::nothrow) float[c.ChannelCount]);
-            if (!tmp || !tt_peek_copy(tmp.get(), c.Bias, cb)) return false;
-            spec->channel_bias.assign(tmp.get(), tmp.get() + c.ChannelCount);
+            if (!tt::try_alloc_probe(cb)) return false;
+            spec->channel_bias.resize(c.ChannelCount);
+            if (!tt_peek_copy(spec->channel_bias.data(), c.Bias, cb)) { spec->channel_bias.clear(); return false; }
         }
         spec->scale = c.Scale;
         spec->inputs.push_back(std::move(in));

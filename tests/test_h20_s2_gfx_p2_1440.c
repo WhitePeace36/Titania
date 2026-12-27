@@ -511,6 +511,31 @@ static void test_dwrite_caps(void)
             hr = IDWriteFontSetBuilder2_AddFont(b2, sys_file, 0, DWRITE_FONT_SIMULATIONS_NONE, axes, N4100, rngs, N4100, NULL, 0);
             CHECK(hr == S_OK, "H20-S2-31g: FontSetBuilder2::AddFont(4100 axes/ranges) hr=%#lx", (unsigned long)hr);
 
+            /* AddFont with num_properties = 4100 (> 4096 cap) + IDWriteFontSet::GetMatchingFonts with > 4096-char family name */
+            WCHAR *long_fam = (WCHAR *)malloc(4201 * sizeof(WCHAR));
+            for (int i = 0; i < 4200; i++) long_fam[i] = L'F';
+            long_fam[4200] = 0;
+            DWRITE_FONT_PROPERTY *props = (DWRITE_FONT_PROPERTY *)malloc(N4100 * sizeof(*props));
+            for (UINT32 i = 0; i < N4100; i++) {
+                props[i].propertyId = DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME;
+                props[i].propertyValue = (i == N4100 - 1) ? long_fam : L"P2PropFam";
+                props[i].localeName = L"en-us";
+            }
+            hr = IDWriteFontSetBuilder2_AddFont(b2, sys_file, 0, DWRITE_FONT_SIMULATIONS_NONE, NULL, 0, NULL, 0, props, N4100);
+            CHECK(hr == S_OK, "H20-S2-31g2: FontSetBuilder2::AddFont(4100 props) hr=%#lx", (unsigned long)hr);
+            IDWriteFontSet *built_p = NULL;
+            if (hr == S_OK && IDWriteFontSetBuilder_CreateFontSet((IDWriteFontSetBuilder *)b2, &built_p) == S_OK && built_p) {
+                IDWriteFontSet *matched = NULL;
+                hr = IDWriteFontSet_GetMatchingFonts_(built_p, long_fam, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, &matched);
+                CHECK(hr == S_OK && matched && IDWriteFontSet_GetFontCount(matched) == 1,
+                      "H20-S2-31l: IDWriteFontSet::GetMatchingFonts(>4096-char family) hr=%#lx cnt=%u",
+                      (unsigned long)hr, matched ? IDWriteFontSet_GetFontCount(matched) : 0u);
+                if (matched) IDWriteFontSet_Release(matched);
+                IDWriteFontSet_Release(built_p);
+            }
+            free(props);
+            free(long_fam);
+
             /* AddFontFile with Analyze returning num_faces = 4097 -> must NOT fail with E_OUTOFMEMORY from 4096 cap */
             MockManyFaceFile mmf = { g_mmf_vtbl, 1 };
             hr = IDWriteFontSetBuilder1_AddFontFile((IDWriteFontSetBuilder1 *)b2, (IDWriteFontFile *)&mmf);

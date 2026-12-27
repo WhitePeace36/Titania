@@ -3890,7 +3890,7 @@ static constexpr size_t KMT_FUTEX_WAITV_MAX = 128;
 
 static void kmt_fence_watch_kick(void)
 {
-    kmt_state *st = g_kmt;
+    kmt_state *st = __atomic_load_n(&g_kmt, __ATOMIC_ACQUIRE);
     if (!st) return;
     __atomic_add_fetch(&st->fence_ctl, 1u, __ATOMIC_SEQ_CST);
     kmt_futex_wake(&st->fence_ctl, 1);

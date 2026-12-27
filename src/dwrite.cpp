@@ -696,7 +696,13 @@ std::string key_to_unix(const void *key, UINT32 size)
     if (wlen > (size_t)INT_MAX) return std::string();
     int ulen = (wlen == max_w && max_w > 0) ? (int)(max_w - 1) : (int)wlen;
     char *u = tt_w2u(p, ulen), *x = tt_win_to_unix(u); free(u);
-    std::string r = x ? x : ""; free(x);
+    std::string r;
+    if (x) {
+        size_t xl = strlen(x), probe = 0;
+        if (tt::checked_add(xl, (size_t)1, &probe) && tt::try_alloc_probe(probe))
+            r.assign(x, xl);
+        free(x);
+    }
     return r;
 }
 struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
@@ -744,6 +750,7 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
         if (s->size && s->map == MAP_FAILED) { s->Release(); return E_FAIL; }
         if (!ckey.empty()) {
             MappedStream *existing = nullptr;
+            bool cache_oom = false;
             {
                 tt::ScopedWrLock l(local_stream_cache_lock);
                 auto &m = local_stream_cache();
@@ -751,10 +758,23 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
                 if (it != m.end() && it->second->try_addref()) {
                     existing = it->second;
                 } else {
-                    s->cache_key = std::move(ckey);
-                    m[s->cache_key] = s;
+                    size_t next_b = (it == m.end() && m.size() + 1 > m.bucket_count())
+                                    ? std::max<size_t>(16, m.bucket_count() * 2) : 0;
+                    size_t rehash_b = 0, key_b = 0, need = 0;
+                    if (it == m.end() &&
+                        (!tt::checked_mul(next_b, sizeof(void *), &rehash_b) ||
+                         !tt::checked_add(ckey.size(), (size_t)65, &key_b) ||
+                         !tt::checked_add(rehash_b, key_b, &need) ||
+                         !tt::try_alloc_probe(need))) {
+                        cache_oom = true;
+                    } else {
+                        s->cache_key = std::move(ckey);
+                        if (it != m.end()) it->second = s;
+                        else m.emplace(s->cache_key, s);
+                    }
                 }
             }
+            if (cache_oom) { delete s; return E_OUTOFMEMORY; }
             if (existing) {
                 delete s;
                 if (!tt_poke(stream, static_cast<IDWriteFontFileStream *>(existing))) { existing->Release(); return E_INVALIDARG; }
@@ -4376,6 +4396,12 @@ HRESULT dwrite_create_collection_from_descs(std::vector<DWriteFontDesc> descs, I
     auto *data = new (std::nothrow) CollectionData();
     if (!data) { hdescs_undo.end(); delete hdescs; return E_OUTOFMEMORY; }
     tt::UnwindUndo data_undo(data, [](void *p) { delete static_cast<CollectionData *>(p); });
+    size_t fbytes = 0;
+    if (!tt::checked_mul(hdescs->size(), sizeof(FontEntry), &fbytes) || (fbytes && !tt::try_alloc_probe(fbytes))) {
+        data_undo.end(); delete data;
+        hdescs_undo.end(); delete hdescs;
+        return E_OUTOFMEMORY;
+    }
     data->fonts.reserve(hdescs->size());
     for (DWriteFontDesc &d : *hdescs) {
         if (d.index > (UINT32)INT32_MAX) continue;
