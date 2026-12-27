@@ -23,6 +23,8 @@
 #include <wincrypt.h>
 #include <wintrust.h>
 #include <softpub.h>
+#include <mscat.h>
+#include <mssip.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -486,11 +488,102 @@ static void test_h19c8_crypt_msg_and_fileview(void)
         VirtualFree(big_cert, 0, MEM_RELEASE);
     }
 
-    /* 4b. FileView::map_fd PROT_NONE hide/unhide race (tight VirtualQuery scan) */
-    WCHAR tmpdir[MAX_PATH], fpath[MAX_PATH];
+    /* 4b. CryptQueryObject(BLOB) ASCII & UTF-16LE PEM decode (decode_b64_a/w/any) +
+     *     WTD_CHOICE_CATALOG with cbCalculatedFileHash = 300 (> old 256-byte artificial cap) */
+    WCHAR tmpdir[MAX_PATH], fpath[MAX_PATH], catpath[MAX_PATH];
     DWORD tn = GetTempPathW(MAX_PATH, tmpdir);
     CHECK(tn > 0 && tn < MAX_PATH - 32, "FileView GetTempPathW");
     if (tn > 0 && tn < MAX_PATH - 32) {
+        swprintf(catpath, MAX_PATH, L"%sh19c8_cat_%lu.cat", tmpdir, GetCurrentProcessId());
+        HANDLE hcat = CryptCATOpen(catpath, CRYPTCAT_OPEN_CREATENEW, 0, CRYPTCAT_VERSION_2, 0);
+        BOOL cat_ok = hcat != INVALID_HANDLE_VALUE && CryptCATPersistStore(hcat);
+        if (hcat != INVALID_HANDLE_VALUE) CryptCATClose(hcat);
+        CHECK(cat_ok, "H19C-8 create test catalog for PEM/WTD_CHOICE_CATALOG");
+        if (cat_ok) {
+            HANDLE hcf = CreateFileW(catpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+            DWORD cat_sz = hcf != INVALID_HANDLE_VALUE ? GetFileSize(hcf, NULL) : 0;
+            BYTE *cat_der = (cat_sz > 0 && cat_sz < (1u << 20)) ? (BYTE *)malloc(cat_sz) : NULL;
+            DWORD rd = 0;
+            if (cat_der && ReadFile(hcf, cat_der, cat_sz, &rd, NULL) && rd == cat_sz) {
+                /* ASCII PEM via decode_b64_a */
+                DWORD acch = 0;
+                if (CryptBinaryToStringA(cat_der, cat_sz, CRYPT_STRING_BASE64HEADER, NULL, &acch) && acch > 0) {
+                    char *apem = (char *)malloc(acch);
+                    if (apem && CryptBinaryToStringA(cat_der, cat_sz, CRYPT_STRING_BASE64HEADER, apem, &acch)) {
+                        CERT_BLOB ab = { acch, (BYTE *)apem };
+                        DWORD et = 0, ct = 0, ft = 0;
+                        HCRYPTMSG hmsg = NULL;
+                        BOOL qok = CryptQueryObject(CERT_QUERY_OBJECT_BLOB, &ab,
+                                                    CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED,
+                                                    CERT_QUERY_FORMAT_FLAG_BASE64_ENCODED,
+                                                    0, &et, &ct, &ft, NULL, &hmsg, NULL);
+                        CHECK(qok && ct == CERT_QUERY_CONTENT_PKCS7_SIGNED && ft == CERT_QUERY_FORMAT_BASE64_ENCODED && hmsg != NULL,
+                              "H19C-8 CryptQueryObject(BLOB, ASCII PEM) ok=%d ct=%lu ft=%lu err=%#lx",
+                              qok, ct, ft, GetLastError());
+                        if (hmsg) CryptMsgClose(hmsg);
+                    } else {
+                        CHECK(0, "H19C-8 CryptBinaryToStringA failed");
+                    }
+                    free(apem);
+                } else {
+                    CHECK(0, "H19C-8 CryptBinaryToStringA size query failed");
+                }
+                /* UTF-16LE PEM via decode_b64_w */
+                DWORD wcch = 0;
+                if (CryptBinaryToStringW(cat_der, cat_sz, CRYPT_STRING_BASE64HEADER, NULL, &wcch) && wcch > 0) {
+                    WCHAR *wpem = (WCHAR *)malloc((size_t)wcch * sizeof(WCHAR));
+                    if (wpem && CryptBinaryToStringW(cat_der, cat_sz, CRYPT_STRING_BASE64HEADER, wpem, &wcch)) {
+                        CERT_BLOB wb = { (DWORD)((size_t)wcch * sizeof(WCHAR)), (BYTE *)wpem };
+                        DWORD et = 0, ct = 0, ft = 0;
+                        HCRYPTMSG hmsg = NULL;
+                        BOOL qok = CryptQueryObject(CERT_QUERY_OBJECT_BLOB, &wb,
+                                                    CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED,
+                                                    CERT_QUERY_FORMAT_FLAG_BASE64_ENCODED,
+                                                    0, &et, &ct, &ft, NULL, &hmsg, NULL);
+                        CHECK(qok && ct == CERT_QUERY_CONTENT_PKCS7_SIGNED && ft == CERT_QUERY_FORMAT_BASE64_ENCODED && hmsg != NULL,
+                              "H19C-8 CryptQueryObject(BLOB, UTF-16LE PEM) ok=%d ct=%lu ft=%lu err=%#lx",
+                              qok, ct, ft, GetLastError());
+                        if (hmsg) CryptMsgClose(hmsg);
+                    } else {
+                        CHECK(0, "H19C-8 CryptBinaryToStringW failed");
+                    }
+                    free(wpem);
+                } else {
+                    CHECK(0, "H19C-8 CryptBinaryToStringW size query failed");
+                }
+            } else {
+                CHECK(0, "H19C-8 read test catalog failed");
+            }
+            free(cat_der);
+            if (hcf != INVALID_HANDLE_VALUE) CloseHandle(hcf);
+
+            /* WTD_CHOICE_CATALOG with cbCalculatedFileHash = 300 (> old 256-byte cap): must reach
+             * digest mismatch (TRUST_E_BAD_DIGEST 0x80096010), NOT E_INVALIDARG (0x80070057) */
+            BYTE hash300[300];
+            memset(hash300, 0x5A, sizeof hash300);
+            WINTRUST_CATALOG_INFO wcat;
+            memset(&wcat, 0, sizeof wcat);
+            wcat.cbStruct = sizeof wcat;
+            wcat.pcwszCatalogFilePath = catpath;
+            wcat.pcwszMemberTag = L"no_such_member";
+            wcat.pbCalculatedFileHash = hash300;
+            wcat.cbCalculatedFileHash = sizeof hash300;
+            WINTRUST_DATA cwtd;
+            memset(&cwtd, 0, sizeof cwtd);
+            cwtd.cbStruct = sizeof cwtd;
+            cwtd.dwUIChoice = WTD_UI_NONE;
+            cwtd.fdwRevocationChecks = WTD_REVOKE_NONE;
+            cwtd.dwUnionChoice = WTD_CHOICE_CATALOG;
+            cwtd.pCatalog = &wcat;
+            cwtd.dwStateAction = WTD_STATEACTION_IGNORE;
+            LONG rcat = WinVerifyTrust(NULL, &act, &cwtd);
+            CHECK(rcat == (LONG)0x80096010,
+                  "H19C-8 WTD_CHOICE_CATALOG(cbCalculatedFileHash=300) returned %#lx (want TRUST_E_BAD_DIGEST 0x80096010, not E_INVALIDARG 0x80070057)",
+                  (unsigned long)rcat);
+            DeleteFileW(catpath);
+        }
+
+        /* 4c. FileView::map_fd PROT_NONE hide/unhide race (tight VirtualQuery scan) */
         swprintf(fpath, MAX_PATH, L"%sfv_race_%lu.bin", tmpdir, GetCurrentProcessId());
         HANDLE hf = CreateFileW(fpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         CHECK(hf != INVALID_HANDLE_VALUE, "FileView CreateFileW (%lu)", GetLastError());
