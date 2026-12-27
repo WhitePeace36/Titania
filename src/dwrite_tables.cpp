@@ -1227,7 +1227,7 @@ void dwrite_axes_to_wss(const DWRITE_FONT_AXIS_VALUE_ *vals, UINT32 n, int *weig
 UINT32 dwrite_wss_to_axes(const DWRITE_FONT_AXIS_VALUE_ *in_vals, UINT32 in_count, int weight, int stretch, int style, FLOAT size, DWRITE_FONT_AXIS_VALUE_ *out_vals)
 {
     size_t cb = 0;
-    if (in_count > 4096 || (in_count && (!in_vals || !tt::checked_mul((size_t)in_count, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(in_vals, cb))))
+    if (in_count && (!in_vals || !tt::checked_mul((size_t)in_count, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(in_vals, cb)))
         return 0;
     auto has_tag = [&](UINT32 tag) {
         for (UINT32 i = 0; in_vals && i < in_count; i++) if (in_vals[i].axisTag == tag) return true;

@@ -30,6 +30,7 @@
 #include "util/guest_array.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/read_once.h"
 #include "util/rwlock.h"
@@ -679,15 +680,22 @@ std::string key_to_unix(const void *key, UINT32 size)
 {
     if (!key || size < 8 + 2) return std::string();
     const WCHAR *p = (const WCHAR *)((const uint8_t *)key + 8);
+    size_t max_w = (size_t)(size - 8) / 2;
+    size_t wlen = 0;
+    while (wlen < max_w && p[wlen]) wlen++;
     {
-        ws w((size - 8) / 2, 0);
-        memcpy(w.data(), p, w.size() * 2);
-        w.resize(tt_wcslen((const WCHAR *)w.c_str()));
+        size_t wbytes = 0;
+        if (!tt::checked_mul(wlen + 1, sizeof(char16_t), &wbytes) || !tt::try_alloc_probe(wbytes))
+            return std::string();
+        ws w(wlen, 0);
+        if (wlen) memcpy(w.data(), p, wlen * sizeof(char16_t));
         tt::ScopedRdLock l(local_stream_cache_lock);
         auto it = local_paths().find(w);
         if (it != local_paths().end() && !access(it->second.c_str(), F_OK)) return it->second;
     }
-    char *u = tt_w2u(p, (int)((size - 8) / 2) - 1), *x = tt_win_to_unix(u); free(u);
+    if (wlen > (size_t)INT_MAX) return std::string();
+    int ulen = (wlen == max_w && max_w > 0) ? (int)(max_w - 1) : (int)wlen;
+    char *u = tt_w2u(p, ulen), *x = tt_win_to_unix(u); free(u);
     std::string r = x ? x : ""; free(x);
     return r;
 }
@@ -699,9 +707,14 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
     {
         if (!stream || !tt_mem_writable(stream, sizeof *stream)) return E_INVALIDARG;
         *stream = NULL;
-        if (key && size && (size > 65536 || !tt_mem_readable(key, size))) return E_INVALIDARG;
+        if (key && size && !tt_mem_readable(key, size)) return E_INVALIDARG;
         std::string ckey;
-        if (key && size) ckey.assign((const char *)key, (size_t)size);
+        if (key && size) {
+            size_t probe = 0;
+            if (!tt::checked_add((size_t)size, (size_t)1, &probe) || !tt::try_alloc_probe(probe))
+                return E_OUTOFMEMORY;
+            ckey.assign((const char *)key, (size_t)size);
+        }
         if (!ckey.empty()) {
             MappedStream *cached = nullptr;
             {
@@ -874,9 +887,16 @@ std::shared_ptr<FaceData> open_custom_stream_face(IDWriteFontFileLoader *ldr, co
         if (out_hr) *out_hr = E_INVALIDARG;
         return nullptr;
     }
-    if (key && key_size && (key_size > 65536 || !tt_mem_readable(key, key_size))) {
+    if (key && key_size && !tt_mem_readable(key, key_size)) {
         if (out_hr) *out_hr = E_INVALIDARG;
         return nullptr;
+    }
+    if (key && key_size) {
+        size_t probe = 0;
+        if (!tt::checked_add((size_t)key_size, (size_t)1, &probe) || !tt::try_alloc_probe(probe)) {
+            if (out_hr) *out_hr = E_OUTOFMEMORY;
+            return nullptr;
+        }
     }
     struct StreamFaceHold { CustomFaceKey ck; std::shared_ptr<FaceData> d; };
     auto *hold = new (std::nothrow) StreamFaceHold{ { ldr, key && key_size ? std::string((const char *)key, key_size) : std::string(), index }, {} };
@@ -4319,8 +4339,9 @@ bool dwrite_face_identity(IDWriteFontFace *face, std::string *unix_path, tt::Com
     UINT32 n = 0;
     HRESULT hr;
     { tt::CallOut app; hr = face->GetFiles(&n, NULL); }
-    if (FAILED(hr) || n == 0 || n > 256) return false;
-    auto **gfiles = (IDWriteFontFile **)tt_heap_alloc((size_t)n * sizeof(IDWriteFontFile *), true);
+    size_t gbytes = 0;
+    if (FAILED(hr) || n == 0 || !tt::checked_mul((size_t)n, sizeof(IDWriteFontFile *), &gbytes)) return false;
+    auto **gfiles = (IDWriteFontFile **)tt_heap_alloc(gbytes, true);
     if (!gfiles) return false;
     tt::UnwindUndo gfiles_undo(gfiles, tt_heap_free);
     UINT32 got = n;

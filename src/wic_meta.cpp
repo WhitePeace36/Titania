@@ -539,14 +539,17 @@ public:
         if (!buf_heap) return E_OUTOFMEMORY;
         tt::UnwindUndo buf_undo(buf_heap, [](void *p) { delete (tt::TryBuf *)p; });
         struct BufGuard { tt::TryBuf *p; tt::UnwindUndo &u; ~BufGuard() { u.end(); delete p; } } buf_guard{ buf_heap, buf_undo };
-        BYTE tmp[4096];
+        BYTE *tmp = (BYTE *)tt_heap_alloc(4096, false);
+        if (!tmp) return E_OUTOFMEMORY;
+        tt::UnwindUndo tmp_undo(tmp, tt_heap_free);
+        struct TmpGuard { BYTE *p; tt::UnwindUndo &u; ~TmpGuard() { u.end(); tt_heap_free(p); } } tmp_guard{ tmp, tmp_undo };
         for (;;) {
             ULONG got = 0;
             HRESULT hr;
-            { tt::AppCall app; hr = s->Read(tmp, sizeof tmp, &got); }
+            { tt::AppCall app; hr = s->Read(tmp, 4096, &got); }
             if (FAILED(hr)) return hr;
             if (!got) break;
-            if (got > sizeof tmp) got = sizeof tmp;
+            if (got > 4096) got = 4096;
             if (!buf_heap->append(tmp, got)) return E_OUTOFMEMORY;
             if (hr == S_FALSE) break;
         }

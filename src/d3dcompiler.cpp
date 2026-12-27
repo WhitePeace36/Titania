@@ -2721,7 +2721,7 @@ const char *trace_reg_prefix(UINT reg_type)
     }
 }
 
-bool format_trace_reg(tt::TryBuf &out, size_t max_bytes, const char *tag, const D3D11_TRACE_REGISTER_ &reg, const D3D11_TRACE_VALUE_ &val)
+bool format_trace_reg(tt::TryBuf &out, const char *tag, const D3D11_TRACE_REGISTER_ &reg, const D3D11_TRACE_VALUE_ &val)
 {
     char buf[192];
     bool is_2d = (reg.RegType == 5 /* x */ || reg.RegType == 8 /* cb */ ||
@@ -2738,7 +2738,6 @@ bool format_trace_reg(tt::TryBuf &out, size_t max_bytes, const char *tag, const 
     }
     if (n <= 0) return true;
     size_t len = (size_t)n < sizeof buf ? (size_t)n : sizeof(buf) - 1;
-    if (len >= max_bytes || out.size() >= max_bytes - len) return false;
     return out.append(buf, len);
 }
 } // namespace
@@ -2800,16 +2799,12 @@ static WINAPI HRESULT tt_D3DDisassemble11Trace(const void *src, SIZE_T src_size,
     }
     bool use_vk = ts->disasm_lines.size() == ts->insts.size();
 
-    constexpr UINT MAX_TRACE_STEPS = 262144u;
-    constexpr size_t MAX_TRACE_TEXT = 64u * 1024u * 1024u;
     auto append_str = [&](const char *s, size_t n) -> bool {
-        if (n >= MAX_TRACE_TEXT || ts->text.size() >= MAX_TRACE_TEXT - n) return false;
         return ts->text.append(s, n);
     };
     static const char hdr[] = "// Shader trace disassembly\n";
     if (!append_str(hdr, sizeof(hdr) - 1)) return finish(E_OUTOFMEMORY_);
     for (UINT k = 0; k < num_steps; k++) {
-        if (k >= MAX_TRACE_STEPS) return finish(E_OUTOFMEMORY_);
         if (k > 0xffffffffu - start_step) break;
         UINT step_idx = start_step + k;
         sc->step = {};
@@ -2838,13 +2833,13 @@ static WINAPI HRESULT tt_D3DDisassemble11Trace(const void *src, SIZE_T src_size,
             sc->reg = {}; sc->val = {};
             HRESULT rhr = E_FAIL_;
             { tt::AppCall app; rhr = trace->GetReadRegister(step_idx, r, &sc->reg, &sc->val); }
-            if (rhr >= 0 && !format_trace_reg(ts->text, MAX_TRACE_TEXT, "read", sc->reg, sc->val)) return finish(E_OUTOFMEMORY_);
+            if (rhr >= 0 && !format_trace_reg(ts->text, "read", sc->reg, sc->val)) return finish(E_OUTOFMEMORY_);
         }
         for (UINT w = 0; w < step.NumRegistersWritten; w++) {
             sc->reg = {}; sc->val = {};
             HRESULT whr = E_FAIL_;
             { tt::AppCall app; whr = trace->GetWrittenRegister(step_idx, w, &sc->reg, &sc->val); }
-            if (whr >= 0 && !format_trace_reg(ts->text, MAX_TRACE_TEXT, "write", sc->reg, sc->val)) return finish(E_OUTOFMEMORY_);
+            if (whr >= 0 && !format_trace_reg(ts->text, "write", sc->reg, sc->val)) return finish(E_OUTOFMEMORY_);
         }
     }
     if (!ts->text.append("", 1)) return finish(E_OUTOFMEMORY_);

@@ -2137,7 +2137,26 @@ static HRESULT xfile_read_source(void *source, D3DRMLOADOPTIONS flags, XBuf &out
 static bool x_is_ident0(unsigned char c) { return isalpha(c) || c == '_'; }
 static bool x_is_ident(unsigned char c) { return isalnum(c) || c == '_' || c == '-'; }
 
-static constexpr size_t kXMaxNums = 2u * 1024u * 1024u;
+template <class T> static bool d3drm_vec_ready(std::vector<T> &v, size_t add = 1)
+{
+    size_t need = 0;
+    if (!tt::checked_add(v.size(), add, &need)) return false;
+    if (need <= v.capacity()) return true;
+    size_t cap = v.capacity() ? v.capacity() : 16;
+    while (cap < need) {
+        size_t dbl = 0;
+        if (!tt::checked_mul(cap, (size_t)2, &dbl)) { cap = need; break; }
+        cap = dbl;
+    }
+    size_t bytes = 0;
+    if (!tt::checked_mul(cap, sizeof(T), &bytes) || !tt::try_alloc_probe(bytes)) {
+        if (cap == need) return false;
+        if (!tt::checked_mul(need, sizeof(T), &bytes) || !tt::try_alloc_probe(bytes)) return false;
+        cap = need;
+    }
+    v.reserve(cap);
+    return true;
+}
 static bool x_to_count(double v, size_t max_v, size_t &out)
 {
     if (!isfinite(v) || v < 0.0 || v > (double)max_v) return false;
@@ -2254,7 +2273,7 @@ struct XTextParser {
             if (isdigit((unsigned char)c) || c == '-' || c == '+' || c == '.') {
                 char *end = nullptr;
                 double v = strtod(s + pos, &end);
-                if (end == s + pos || !isfinite(v) || total_nums >= kXMaxNums) return false;
+                if (end == s + pos || !isfinite(v) || !d3drm_vec_ready(node.nums)) return false;
                 pos = (size_t)(end - s);
                 node.nums.push_back(v);
                 total_nums++;
@@ -2311,7 +2330,8 @@ struct XBinParser {
     bool read_str_payload(std::string &out)
     {
         uint32_t n = 0;
-        if (!read_u32(n) || n > 65536u || (size_t)n > len - pos) return false;
+        size_t probe = 0;
+        if (!read_u32(n) || (size_t)n > len - pos || !tt::checked_add((size_t)n, (size_t)1, &probe) || !tt::try_alloc_probe(probe)) return false;
         out.assign((const char *)b + pos, n);
         pos += n;
         return true;
@@ -2355,14 +2375,14 @@ struct XBinParser {
             if (t == 5) { if (16u > len - pos) return false; pos += 16; continue; }
             if (t == 3) {
                 uint32_t v = 0;
-                if (!read_u32(v) || total_nums >= kXMaxNums) return false;
+                if (!read_u32(v) || !d3drm_vec_ready(node.nums)) return false;
                 node.nums.push_back((double)v);
                 total_nums++;
                 continue;
             }
             if (t == 6) {
                 uint32_t cnt = 0;
-                if (!read_u32(cnt) || cnt > 0x100000u || (size_t)cnt > (len - pos) / 4 || (size_t)cnt > kXMaxNums - total_nums)
+                if (!read_u32(cnt) || (size_t)cnt > (len - pos) / 4 || !d3drm_vec_ready(node.nums, cnt))
                     return false;
                 for (uint32_t i = 0; i < cnt; i++) {
                     uint32_t v = 0;
@@ -2375,7 +2395,7 @@ struct XBinParser {
             if (t == 7) {
                 uint32_t cnt = 0;
                 size_t esz = f64 ? 8 : 4;
-                if (!read_u32(cnt) || cnt > 0x100000u || (size_t)cnt > (len - pos) / esz || (size_t)cnt > kXMaxNums - total_nums)
+                if (!read_u32(cnt) || (size_t)cnt > (len - pos) / esz || !d3drm_vec_ready(node.nums, cnt))
                     return false;
                 for (uint32_t i = 0; i < cnt; i++) {
                     double v = 0.0;
@@ -4999,10 +5019,11 @@ struct ID3DExecBuf_ : tt::IUnknown {
 class D3DExecBufImpl final : public tt::Com<D3DExecBufImpl, ID3DExecBuf_> {
 public:
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<BYTE> data_;
+    tt::Malloc<BYTE> data_;
+    size_t size_ = 0;
     DWORD caps_ = 1;
     D3DExecuteData_ exec_data_{};
-    D3DExecBufImpl(size_t sz, DWORD caps) : data_(sz, 0), caps_(caps) { exec_data_.dwSize = sizeof(D3DExecuteData_); }
+    D3DExecBufImpl(BYTE *data, size_t sz, DWORD caps) : data_(data), size_(sz), caps_(caps) { exec_data_.dwSize = sizeof(D3DExecuteData_); }
     ~D3DExecBufImpl() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -5015,8 +5036,8 @@ public:
         if (!desc || !tt_mem_writable(desc, sizeof(*desc))) return E_INVALIDARG;
         desc->dwFlags = 1u | 2u | 4u;
         desc->dwCaps = caps_;
-        desc->dwBufferSize = (DWORD)data_.size();
-        desc->lpData = data_.empty() ? nullptr : data_.data();
+        desc->dwBufferSize = (DWORD)size_;
+        desc->lpData = size_ ? data_.get() : nullptr;
         return S_OK;
     }
     HRESULT WINAPI Unlock() override { return S_OK; }
@@ -5238,7 +5259,7 @@ class D3DRM_D3DDevice1 final {
             if (!tt_mem_writable(dst, sizeof(DWORD))) return E_INVALIDARG;
             DWORD sz = 0;
             memcpy(&sz, dst, sizeof(sz));
-            if (sz < 16 || sz > 4096 || !tt_mem_writable(dst, sz)) return E_INVALIDARG;
+            if (sz < 16 || !tt_mem_writable(dst, sz)) return E_INVALIDARG;
             memset(dst, 0, sz);
             memcpy(dst, &sz, sizeof(sz));
             DWORD flags = 0x3FFu;
@@ -5259,7 +5280,7 @@ class D3DRM_D3DDevice1 final {
         if (!stats || !tt_mem_writable(stats, sizeof(DWORD))) return E_INVALIDARG;
         DWORD sz = 0;
         memcpy(&sz, stats, sizeof(sz));
-        if (sz < 32 || sz > 1024 || !tt_mem_writable(stats, sz)) return E_INVALIDARG;
+        if (sz < 32 || !tt_mem_writable(stats, sz)) return E_INVALIDARG;
         memset(stats, 0, sz);
         memcpy(stats, &sz, sizeof(sz));
         return S_OK;
@@ -5470,10 +5491,12 @@ public:
             if (!desc_raw || !tt_mem_readable(desc_raw, sizeof(D3DExecBufDesc_))) return E_INVALIDARG;
             D3DExecBufDesc_ d{};
             memcpy(&d, desc_raw, sizeof(d));
-            if (d.dwSize < sizeof(D3DExecBufDesc_) || d.dwBufferSize > 16u * 1024u * 1024u) return E_INVALIDARG;
-            size_t sz = d.dwBufferSize ? d.dwBufferSize : 64u;
-            auto *eb = new (std::nothrow) D3DExecBufImpl(sz, d.dwCaps ? d.dwCaps : 1u);
-            if (!eb) return E_OUTOFMEMORY;
+            if (d.dwSize < sizeof(D3DExecBufDesc_)) return E_INVALIDARG;
+            size_t sz = d.dwBufferSize ? (size_t)d.dwBufferSize : 64u;
+            BYTE *raw = (BYTE *)calloc(1, sz);
+            if (!raw) return E_OUTOFMEMORY;
+            auto *eb = new (std::nothrow) D3DExecBufImpl(raw, sz, d.dwCaps ? d.dwCaps : 1u);
+            if (!eb) { free(raw); return E_OUTOFMEMORY; }
             *out = eb;
             return S_OK;
         }

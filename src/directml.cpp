@@ -660,7 +660,7 @@ struct TensorInfo {
     bool                 present = false;
     UINT32               dtype = DML_TENSOR_DATA_TYPE_UNKNOWN;
     std::vector<UINT32>  sizes;
-    std::vector<UINT32>  strides;
+    std::vector<UINT64>  strides;
     UINT64               total_bytes = 0;
     UINT64               elem_count = 0;
     UINT64               required_elems = 0;
@@ -692,28 +692,25 @@ static bool parse_tensor_desc(const DML_TENSOR_DESC *td, TensorInfo *out)
         if (d == 0) return false;
         if (__builtin_mul_overflow(count, (UINT64)d, &count)) return false;
     }
-    if (count > (64ULL * 1024ULL * 1024ULL)) return false; /* sanity cap for CPU fallback */
-
     out->strides.resize(bd.DimensionCount);
     if (bd.Strides) {
-        memcpy(out->strides.data(), bd.Strides, bd.DimensionCount * sizeof(UINT32));
+        for (UINT32 i = 0; i < bd.DimensionCount; ++i) out->strides[i] = bd.Strides[i];
     } else {
-        UINT32 stride = 1;
+        UINT64 stride = 1;
         for (int i = (int)bd.DimensionCount - 1; i >= 0; --i) {
             out->strides[i] = stride;
-            stride *= out->sizes[i];
+            if (i > 0 && __builtin_mul_overflow(stride, (UINT64)out->sizes[i], &stride)) return false;
         }
     }
 
     UINT64 max_off = 0;
     for (size_t i = 0; i < out->sizes.size(); ++i) {
         UINT64 span = 0;
-        if (__builtin_mul_overflow((UINT64)(out->sizes[i] - 1u), (UINT64)out->strides[i], &span)) return false;
+        if (__builtin_mul_overflow((UINT64)(out->sizes[i] - 1u), out->strides[i], &span)) return false;
         if (__builtin_add_overflow(max_off, span, &max_off)) return false;
     }
     UINT64 req_elems = 0;
     if (__builtin_add_overflow(max_off, 1ULL, &req_elems)) return false;
-    if (req_elems > (64ULL * 1024ULL * 1024ULL)) return false;
     UINT64 req_bytes = 0;
     if (__builtin_mul_overflow(req_elems, (UINT64)eb, &req_bytes)) return false;
     if (req_bytes > (UINT64)SIZE_MAX) return false;

@@ -179,7 +179,8 @@ const GpFontFamily *listed_begin, *listed_end;   /* the installed collection's a
 /* the installed families, listed once (Windows: the installed collection is one shared object) */
 GpFontCollection *make_installed()
 {
-    GpFontCollection *n = new GpFontCollection();
+    GpFontCollection *n = new (std::nothrow) GpFontCollection();
+    if (!n) return nullptr;
     n->installed = true;
     std::vector<std::u16string> names;
     tt_gdi_family_names(names);
@@ -241,12 +242,15 @@ static std::vector<const GpFontCollection *> &live_private()
 /* null or a deleted private collection (a font's copy can outlive it): the installed one */
 GpFontFamily *gp_collection_family(const GpFontCollection *cc, const WCHAR *name)
 {
-    if (!cc)
-        if (GpFontFamily *f = listed_family(installed(), name)) return f;
+    if (!cc) {
+        if (GpFontCollection *inst = installed())
+            if (GpFontFamily *f = listed_family(inst, name)) return f;
+    }
     std::u16string l = lower(name, 31);
     tt::ScopedLock lk(family_mu);
     const auto &live = live_private();
     GpFontCollection *c = cc && std::find(live.begin(), live.end(), cc) != live.end() ? const_cast<GpFontCollection *>(cc) : installed();
+    if (!c) return nullptr;
     if (cc && c->installed)
         if (GpFontFamily *f = listed_family(c, name)) return f;
     if (auto it = c->objs.find(l); it != c->objs.end()) { it->second->refs++; return it->second; }
@@ -280,7 +284,9 @@ static WINAPI GpStatus tt_GdipNewInstalledFontCollection(GpFontCollection **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     if (!gp_initialized()) return GdiplusNotInitialized;
-    *out = installed();
+    GpFontCollection *c = installed();
+    if (!c) return OutOfMemory;
+    *out = c;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipNewPrivateFontCollection(GpFontCollection **out)
@@ -680,13 +686,17 @@ static WINAPI GpStatus tt_GdipMeasureDriverString(GpGraphics *g, const WORD *tex
     if (!gp_obj_valid(font, GP_KIND_FONT)) return InvalidParameter;
     if (n == -1) {
         size_t slen = 0;
-        if (!tt_safe_wcsnlen((const WCHAR *)text, 65536, &slen)) return InvalidParameter;
+        if (!tt_safe_wcsnlen((const WCHAR *)text, (size_t)INT_MAX, &slen) || slen >= (size_t)INT_MAX) return InvalidParameter;
         n = (INT)slen;
     }
-    if (n < 0 || n > 65536) return InvalidParameter;   /* Windows ignores unknown option bits (0x10, 0x100) */
-    if (n && (!tt_mem_readable(text, (size_t)n * sizeof(WORD)) ||
-              !tt_mem_readable(pos, (flags & DriverStringOptionsRealizedAdvance) ? sizeof(GpPointF) : (size_t)n * sizeof(GpPointF))))
-        return InvalidParameter;
+    if (n < 0) return InvalidParameter;   /* Windows ignores unknown option bits (0x10, 0x100) */
+    if (n) {
+        size_t text_bytes = 0, pos_bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(WORD), &text_bytes) || !tt_mem_readable(text, text_bytes)) return InvalidParameter;
+        if (flags & DriverStringOptionsRealizedAdvance) pos_bytes = sizeof(GpPointF);
+        else if (!tt::checked_mul((size_t)n, sizeof(GpPointF), &pos_bytes)) return InvalidParameter;
+        if (!tt_mem_readable(pos, pos_bytes)) return InvalidParameter;
+    }
     GpRectF r{};
     {
         GP_LOCK(g);

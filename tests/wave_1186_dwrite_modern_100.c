@@ -507,7 +507,7 @@ static void test_fontface_resource_paint_and_collections(IDWriteFactory8 *f8)
     CHECK(IDWriteFontFaceReference1_GetFontAxisValueCount(res_ref1) == 2);
     IDWriteFontFaceReference1_Release(res_ref1);
     res_ref1 = (IDWriteFontFaceReference1 *)BAD_PTR;
-    CHECK(IDWriteFactory6_CreateFontFaceReference(f6, rfile, 0, DWRITE_FONT_SIMULATIONS_NONE, ax, 10000, &res_ref1) == E_OUTOFMEMORY && res_ref1 == NULL);
+    CHECK(IDWriteFactory6_CreateFontFaceReference(f6, rfile, 0, DWRITE_FONT_SIMULATIONS_NONE, ax, 0x40000000u, &res_ref1) == E_INVALIDARG && res_ref1 == NULL);
     res_ref1 = (IDWriteFontFaceReference1 *)BAD_PTR;
     CHECK(IDWriteFactory6_CreateFontFaceReference(f6, rfile, 0, DWRITE_FONT_SIMULATIONS_NONE, (const DWRITE_FONT_AXIS_VALUE *)BAD_PTR, 1, &res_ref1) == E_INVALIDARG && res_ref1 == NULL);
     IDWriteFontFile_Release(rfile);
@@ -692,7 +692,7 @@ static void test_fontsets_and_builders(IDWriteFactory8 *f8)
 
     DWRITE_FONT_PROPERTY custom_props[1] = { { DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME, L"CustomTestFam1186", L"en-us" } };
     CHECK(IDWriteFontSetBuilder2_AddFont(b2, ffile, 0, DWRITE_FONT_SIMULATIONS_NONE, &qax, 1, &wrng, 1, custom_props, 1) == S_OK);
-    CHECK(IDWriteFontSetBuilder2_AddFont(b2, ffile, 0, DWRITE_FONT_SIMULATIONS_NONE, &qax, 10000, NULL, 0, NULL, 0) == E_OUTOFMEMORY);
+    CHECK(IDWriteFontSetBuilder2_AddFont(b2, ffile, 0, DWRITE_FONT_SIMULATIONS_NONE, &qax, 0x40000000u, NULL, 0, NULL, 0) == E_INVALIDARG);
     CHECK(IDWriteFontSetBuilder2_AddFont(b2, ffile, 0, DWRITE_FONT_SIMULATIONS_NONE, (const DWRITE_FONT_AXIS_VALUE *)BAD_PTR, 1, NULL, 0, NULL, 0) == E_INVALIDARG);
     CHECK(IDWriteFontSetBuilder2_AddFontFile(b2, src_path) == S_OK);
     IDWriteFontSet *built2 = NULL;

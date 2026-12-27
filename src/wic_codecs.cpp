@@ -1077,7 +1077,7 @@ public:
                         zs.next_in = (Bytef *)comp;
                         zs.avail_in = (uInt)clen;
                         tt::TryBuf dec;
-                        BYTE buf[4096];
+                        BYTE buf[2048];
                         int ret = Z_OK;
                         bool overflow = false;
                         while (ret == Z_OK) {
@@ -2644,7 +2644,7 @@ static HRESULT tiff_write_multi(tt::TryBuf &out, const std::vector<std::shared_p
         uint32_t strip_off = (uint32_t)out.size();
         uint32_t strip_bytes = (uint32_t)strip_bytes64;
         if (swap_bgr) {
-            BYTE chunk[4096];
+            BYTE chunk[2048];
             UINT per = spp == 3 ? (UINT)(sizeof(chunk) / 3) : (UINT)(sizeof(chunk) / 4);
             for (UINT y = 0; y < f.h; y++) {
                 const BYTE *r = f.px.p + (size_t)y * f.stride;

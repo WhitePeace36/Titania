@@ -1547,19 +1547,27 @@ static HRESULT read_stream(tt::IUnknown *u, tt::TryBuf &out)
     SvgStream *s = qi_svg_stream(u);
     if (!s) return E_INVALIDARG;
     tt::UnwindUndo s_undo(s, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; ((SvgStream *)p)->Release(); } });
-    char chunk[4096];
+    char *chunk = (char *)tt_heap_alloc(4096, false);
+    if (!chunk) {
+        s_undo.end();
+        { tt::AppCall ac; s->Release(); }
+        return E_OUTOFMEMORY;
+    }
+    tt::UnwindUndo chunk_undo(chunk, tt_heap_free);
     HRESULT hr = S_OK;
     {
         tt::AppCall ac;
         for (;;) {
             ULONG got = 0;
-            hr = s->Read(chunk, (ULONG)sizeof(chunk), &got);
-            if (got > sizeof(chunk)) got = 0;
+            hr = s->Read(chunk, 4096, &got);
+            if (got > 4096) got = 0;
             if (got && !out.append(chunk, got)) { hr = E_OUTOFMEMORY; break; }
             if (FAILED(hr)) break;
             if (hr != S_OK || !got) { hr = S_OK; break; }
         }
     }
+    chunk_undo.end();
+    tt_heap_free(chunk);
     s_undo.end();
     { tt::AppCall ac; s->Release(); }
     return hr;

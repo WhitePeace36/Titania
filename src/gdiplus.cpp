@@ -1397,7 +1397,8 @@ ULONG find_save_flag(const EncoderParameters_ *params)
     if (!params || !tt_mem_readable(params, sizeof(UINT))) return 0;
     UINT cnt = 0;
     tt_read_once(cnt, &params->Count);
-    if (cnt == 0 || cnt > 1024 || !tt_mem_readable(params->Parameter, (size_t)cnt * sizeof(EncoderParameter_))) return 0;
+    size_t bytes = 0;
+    if (cnt == 0 || !tt::checked_mul((size_t)cnt, sizeof(EncoderParameter_), &bytes) || !tt_mem_readable(params->Parameter, bytes)) return 0;
     for (UINT i = 0; i < cnt; i++) {
         EncoderParameter_ p;
         tt_read_once(p, &params->Parameter[i]);
@@ -1471,7 +1472,8 @@ HRESULT encode_one_frame(GpBitmap *b, IWICBitmapEncoder_ *e, const GUID &contain
     if (SUCCEEDED(hr) && bag && params && container == GUID_ContainerFormatJpeg && tt_mem_readable(params, sizeof(UINT))) {
         UINT count = 0;
         tt_read_once(count, &params->Count);
-        if (count <= 1024 && tt_mem_readable(params->Parameter, (size_t)count * sizeof(EncoderParameter_)))
+        size_t bytes = 0;
+        if (count && tt::checked_mul((size_t)count, sizeof(EncoderParameter_), &bytes) && tt_mem_readable(params->Parameter, bytes))
             for (UINT i = 0; i < count; i++) {
                 EncoderParameter_ p;
                 tt_read_once(p, &params->Parameter[i]);

@@ -22,6 +22,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <new>
 #include <vector>
@@ -1687,6 +1688,16 @@ HRESULT WINAPI StringView::GetStringArray(const char **strs, UINT off, UINT n)
     for (UINT i = 0; i < n; i++) strs[i] = v->strings[off + i].c_str();
     return S_OK;
 }
+static HRESULT ensure_res_arr(EffectVarImpl *v)
+{
+    if (!v->resources.empty()) return S_OK;
+    UINT want = std::max<UINT>(1u, v->type ? v->type->elements : 1u);
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)want, sizeof(void *), &bytes) || !tt::try_alloc_probe(bytes))
+        return E_OUTOFMEMORY;
+    v->resources.assign(want, nullptr);
+    return S_OK;
+}
 static HRESULT set_res_arr(EffectVarImpl *v, void **in, UINT off, UINT n)
 {
     if (v->res_owner) {
@@ -1695,7 +1706,8 @@ static HRESULT set_res_arr(EffectVarImpl *v, void **in, UINT off, UINT n)
         v = v->res_owner;
     }
     if (n && (!in || n > SIZE_MAX / sizeof(*in) || !user_readable(in, (size_t)n * sizeof(*in)))) return E_INVALIDARG;
-    if (v->resources.empty()) v->resources.resize(std::min<UINT>(std::max<UINT>(1u, v->type ? v->type->elements : 1u), 4096u), nullptr);
+    HRESULT er = ensure_res_arr(v);
+    if (FAILED(er)) return er;
     if (off > v->resources.size() || n > v->resources.size() - off) return E_INVALIDARG;
     if (!n) return S_OK;
     tt::guest_array<void *, 16> staged(n);
@@ -1727,7 +1739,8 @@ static HRESULT get_res_arr(EffectVarImpl *v, void **out, UINT off, UINT n)
         v = v->res_owner;
     }
     if (n && (!out || n > SIZE_MAX / sizeof(*out) || !user_writable(out, (size_t)n * sizeof(*out)))) return E_INVALIDARG;
-    if (v->resources.empty()) v->resources.resize(std::min<UINT>(std::max<UINT>(1u, v->type ? v->type->elements : 1u), 4096u), nullptr);
+    HRESULT er = ensure_res_arr(v);
+    if (FAILED(er)) return er;
     if (off > v->resources.size() || n > v->resources.size() - off) return E_INVALIDARG;
     if (!n) return S_OK;
     tt::guest_array<void *, 16> got(n);
@@ -2044,6 +2057,7 @@ static bool eval_fxlc(const EffectImpl *fx, const FxBuf &blob, uint32_t out_regs
     find_dxbc_chunk(blob.data(), blob.size(), "CLI4", &cli4, &cli4_sz);
 
     std::vector<uint32_t> c_regs(256, 0), r_regs(256, 0), l_regs;
+    std::unordered_map<uint64_t, uint32_t> r_regs_hi;
     uint32_t o_regs[64] = {};
     if (cli4 && cli4_sz >= 4) {
         UINT lcnt = 0;
@@ -2088,17 +2102,19 @@ static bool eval_fxlc(const EffectImpl *fx, const FxBuf &blob, uint32_t out_regs
         if (ty == 1) return idx < l_regs.size() ? l_regs[(size_t)idx] : 0u;
         if (ty == 2) return idx < c_regs.size() ? c_regs[(size_t)idx] : 0u;
         if (ty == 4) return idx < 64u ? o_regs[(size_t)idx] : 0u;
-        if (ty == 7) return idx < r_regs.size() ? r_regs[(size_t)idx] : 0u;
+        if (ty == 7) {
+            if (idx < r_regs.size()) return r_regs[(size_t)idx];
+            auto it = r_regs_hi.find(idx);
+            return it != r_regs_hi.end() ? it->second : 0u;
+        }
         return 0u;
     };
     auto wr_u32 = [&](UINT ty, uint64_t idx, uint32_t v) {
         if (ty == 4) {
             if (idx < 64u) o_regs[(size_t)idx] = v;
         } else if (ty == 7) {
-            if (idx < 4096u) {
-                if (idx >= r_regs.size()) r_regs.resize((size_t)idx + 1u, 0);
-                r_regs[(size_t)idx] = v;
-            }
+            if (idx < r_regs.size()) r_regs[(size_t)idx] = v;
+            else r_regs_hi[idx] = v;
         }
     };
     auto u2f = [](uint32_t u) -> float { float f; memcpy(&f, &u, 4); return f; };

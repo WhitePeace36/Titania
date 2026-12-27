@@ -1099,19 +1099,21 @@ static void test_h14b34_trace_unwind_races(HMODULE d47)
         g_inf_vtbl[3] = (void *)it_ready; g_inf_vtbl[8] = (void *)it_step;
         g_inf_vtbl[9] = (void *)it_reg; g_inf_vtbl[10] = (void *)it_reg;
 
-        /* 255 reads + 255 writes per step -> hits 64 MiB text cap quickly instead of OOM-aborting */
+        /* H20-S2-38 (per #5562): D3DDisassemble11Trace has no artificial step/text caps;
+         * both dense register traces and >262144 steps succeed cleanly via fallible TryBuf. */
         InfTrace tr = { g_inf_vtbl, 255, 255, 0 };
         ID3DBlob *out = (ID3DBlob *)(uintptr_t)0xdead;
-        HRESULT hr = pTrace(g_ps_dxbc, sizeof g_ps_dxbc, &tr, 0, 5000, 0, &out);
-        CHECK(hr == E_OUTOFMEMORY && out == NULL && tr.step_calls < 5000,
-              "H14B-34: trace text cap hr=%#lx out=%p steps=%u", (unsigned long)hr, (void *)out, tr.step_calls);
+        HRESULT hr = pTrace(g_ps_dxbc, sizeof g_ps_dxbc, &tr, 0, 50, 0, &out);
+        CHECK(hr == S_OK && out != NULL && tr.step_calls == 50,
+              "H14B-34/H20-S2-38: uncapped dense trace hr=%#lx out=%p steps=%u", (unsigned long)hr, (void *)out, tr.step_calls);
+        if (out) out->lpVtbl->Release(out);
 
-        /* 0 regs per step with 300000 steps -> hits step cap quickly */
         InfTrace tr2 = { g_inf_vtbl, 0, 0, 0 };
         out = (ID3DBlob *)(uintptr_t)0xdead;
-        hr = pTrace(g_ps_dxbc, sizeof g_ps_dxbc, &tr2, 0, 300000, 0, &out);
-        CHECK(hr == E_OUTOFMEMORY && out == NULL && tr2.step_calls < 300000,
-              "H14B-34: trace step cap hr=%#lx out=%p steps=%u", (unsigned long)hr, (void *)out, tr2.step_calls);
+        hr = pTrace(g_ps_dxbc, sizeof g_ps_dxbc, &tr2, 0, 262200, 0, &out);
+        CHECK((hr == S_OK && out != NULL && tr2.step_calls == 262200) || (hr == E_OUTOFMEMORY && out == NULL),
+              "H14B-34/H20-S2-38: uncapped >262144-step trace hr=%#lx out=%p steps=%u", (unsigned long)hr, (void *)out, tr2.step_calls);
+        if (out) out->lpVtbl->Release(out);
     }
 
     /* 2. preprocess_asm_impl UnwindUndo calls outer inc->Close on SEH unwind */

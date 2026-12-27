@@ -17380,3 +17380,20 @@ src/console_output.cpp               ^test_h20_s6_caps_1440\b
 src/ansi_compat.cpp                  ^test_h20_s6_caps_1440\b
 src/comm.cpp                         ^test_h20_s6_caps_1440\b
 tests/test_h20_s6_caps_1440.c        ^test_h20_s6_caps_1440\b
+# Bug Hunt 20 Slice 2 Remaining GFX/Font/WIC/D3D P2 (H20-S2-27..41)
+src/gdiplus.cpp                      ^test_h20_s2_gfx_p2_1440\b
+src/gdiplus_text.cpp                 ^test_h20_s2_gfx_p2_1440\b
+src/d2d1_svg.cpp                     ^test_h20_s2_gfx_p2_1440\b
+src/dwrite.cpp                       ^test_h20_s2_gfx_p2_1440\b
+src/dwrite_fontset.cpp               ^test_h20_s2_gfx_p2_1440\b
+src/dwrite_tables.cpp                ^test_h20_s2_gfx_p2_1440\b
+src/wic.cpp                          ^test_h20_s2_gfx_p2_1440\b
+src/wic_codecs.cpp                   ^test_h20_s2_gfx_p2_1440\b
+src/wic_meta.cpp                     ^test_h20_s2_gfx_p2_1440\b
+src/xps.cpp                          ^test_h20_s2_gfx_p2_1440\b
+src/d3dkmt.cpp                       ^test_h20_s2_gfx_p2_1440\b
+src/d3dcompiler.cpp                  ^test_h20_s2_gfx_p2_1440\b
+src/d3d10.cpp                        ^test_h20_s2_gfx_p2_1440\b
+src/d3drm.cpp                        ^test_h20_s2_gfx_p2_1440\b
+src/directml.cpp                     ^test_h20_s2_gfx_p2_1440\b
+tests/test_h20_s2_gfx_p2_1440.c      ^test_h20_s2_gfx_p2_1440\b

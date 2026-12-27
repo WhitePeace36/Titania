@@ -1758,16 +1758,18 @@ static pthread_once_t kmt_once = PTHREAD_ONCE_INIT;
 static kmt_state *g_kmt = nullptr;
 static void init_kmt_state(void)
 {
-    g_kmt = new kmt_state();
+    kmt_state *s = new (std::nothrow) kmt_state();
+    if (!s) return;
     struct timespec ts = {};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     uint32_t seed = ((uint32_t)getpid() * 2654435761u) ^ (uint32_t)ts.tv_nsec ^ ((uint32_t)ts.tv_sec << 12) ^
-                    (uint32_t)((uintptr_t)g_kmt >> 4);
+                    (uint32_t)((uintptr_t)s >> 4);
     seed &= 0x00FFFFFFu;
     if (!seed) seed = 1u;
-    g_kmt->next_global_seq = seed;
+    s->next_global_seq = seed;
+    __atomic_store_n(&g_kmt, s, __ATOMIC_RELEASE);
 }
-static kmt_state *kmt(void) { pthread_once(&kmt_once, init_kmt_state); return g_kmt; }
+static kmt_state *kmt(void) { pthread_once(&kmt_once, init_kmt_state); return __atomic_load_n(&g_kmt, __ATOMIC_ACQUIRE); }
 
 static GUID kmt_adapter_guid(const tt_display_adapter &a);
 
@@ -2201,6 +2203,7 @@ static NTSTATUS kmt_insert_named_bundle(tt_object *o, kmt_nt_bundle *b, const st
     o->name = strdup(canon.c_str());
     if (!o->name) return KMT_STATUS_NO_MEMORY;
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     tt_object *drop_ex = nullptr;
     NTSTATUS status = KMT_STATUS_SUCCESS;
     {
@@ -2265,6 +2268,7 @@ static tt_object *kmt_lookup_named_bundle_ci(const std::string &canon, bool allo
     std::string exact;
     {
         kmt_state *st = kmt();
+        if (!st) return nullptr;
         tt::ScopedRdLock l(st->lock);
         auto it = st->named_ci_map.find(lc);
         if (it != st->named_ci_map.end()) exact = it->second.first;
@@ -2293,6 +2297,7 @@ static bool has_integrated_gpu(const std::vector<tt_display_adapter> &list)
 static UINT kmt_open_adapter_entry(const std::vector<tt_display_adapter> &list, size_t idx)
 {
     kmt_state *st = kmt();
+    if (!st) return 0;
     bool has_igpu = has_integrated_gpu(list);
     tt::ScopedWrLock l(st->lock);
     UINT h = alloc_handle_locked(st);
@@ -2306,6 +2311,7 @@ static bool kmt_find_open_adapter(UINT hAdapter, kmt_adapter_entry *out)
 {
     if (!hAdapter) return false;
     kmt_state *st = kmt();
+    if (!st) return false;
     tt::ScopedRdLock l(st->lock);
     for (const auto &e : st->adapters) {
         if (e.handle == hAdapter) {
@@ -2418,6 +2424,7 @@ static WINAPI NTSTATUS tt_D3DKMTEnumAdapters2(void *p)
 
     std::vector<KMT_ADAPTERINFO> out(count);
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     bool has_igpu = has_integrated_gpu(adapters);
     {
         tt::ScopedWrLock l(st->lock);
@@ -2454,6 +2461,7 @@ static WINAPI NTSTATUS tt_D3DKMTEnumAdapters(void *p)
     d.NumAdapters = count;
 
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     bool has_igpu = has_integrated_gpu(adapters);
     {
         tt::ScopedWrLock l(st->lock);
@@ -2673,6 +2681,7 @@ static WINAPI NTSTATUS tt_D3DKMTCloseAdapter(void *p)
     memcpy(&hAdapter, p, sizeof hAdapter);
     if (!hAdapter) return KMT_STATUS_INVALID_PARAMETER;
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     tt::ScopedWrLock l(st->lock);
     auto it = std::find_if(st->adapters.begin(), st->adapters.end(),
                            [hAdapter](const kmt_adapter_entry &e) { return e.handle == hAdapter; });
@@ -2740,6 +2749,7 @@ static WINAPI NTSTATUS tt_D3DKMTCreateDevice(void *p)
     if (!kmt_find_open_adapter(d.hAdapter, &ent)) return KMT_STATUS_INVALID_PARAMETER;
 
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     auto alive = tt::try_make_shared<bool>(true);
     if (!alive) return KMT_STATUS_NO_MEMORY;
     UINT hdev = 0;
@@ -2771,6 +2781,7 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p)
     memcpy(&hDevice, p, sizeof hDevice);
     if (!hDevice) return KMT_STATUS_INVALID_PARAMETER;
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     std::vector<std::shared_ptr<bool>> dead_alives;
     std::vector<std::shared_ptr<kmt_sync_obj>> dead_objs;
     {
@@ -2849,6 +2860,7 @@ static WINAPI NTSTATUS tt_D3DKMTSetVidPnSourceOwner(void *p)
     if (d.VidPnSourceCount == 0) {
         if (d.pType || d.pVidPnSourceId) return KMT_STATUS_INVALID_PARAMETER;
         kmt_state *st = kmt();
+        if (!st) return KMT_STATUS_NO_MEMORY;
         tt::ScopedWrLock l(st->lock);
         if (!find_device_locked(st, d.hDevice)) return KMT_STATUS_INVALID_PARAMETER;
         vidpn_release_locked(st, d.hDevice);
@@ -2882,6 +2894,7 @@ static WINAPI NTSTATUS tt_D3DKMTSetVidPnSourceOwner(void *p)
     }
 
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     tt::ScopedWrLock l(st->lock);
     kmt_device *dev = find_device_locked(st, d.hDevice);
     if (!dev) return KMT_STATUS_INVALID_PARAMETER;
@@ -2905,6 +2918,7 @@ static WINAPI NTSTATUS tt_D3DKMTCheckVidPnExclusiveOwnership(void *p)
     if (!kmt_find_open_adapter(d.hAdapter, &ent)) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS status = KMT_STATUS_SUCCESS;
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     tt::ScopedRdLock l(st->lock);
     for (const auto &o : st->vidpn_owners)
         if (o.device && o.adapter_idx == ent.adapter_idx && o.source == d.VidPnSourceId && o.type == VIDPN_EXCLUSIVE)
@@ -2930,6 +2944,7 @@ static WINAPI NTSTATUS tt_D3DKMTCheckOcclusion(void *p)
         mon = window_monitor(d.hWnd);
     }
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     tt::ScopedRdLock l(st->lock);
     for (const auto &o : st->vidpn_owners)
         if (o.device && o.adapter_idx == 0 && o.source == (UINT)mon && o.type == VIDPN_EXCLUSIVE)
@@ -2951,6 +2966,7 @@ static WINAPI NTSTATUS tt_D3DKMTSetQueuedLimit(void *p)
         return KMT_STATUS_INVALID_PARAMETER;
 
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     if (d.Type == KMT_SET_QUEUEDLIMIT_PRESENT) {
         tt::ScopedWrLock l(st->lock);
         kmt_device *dev = find_device_locked(st, d.hDevice);
@@ -3998,6 +4014,7 @@ static void kmt_fence_watch_need_locked(kmt_state *st, const std::shared_ptr<kmt
 static bool kmt_fence_watch_add(const std::shared_ptr<kmt_fence_map> &m)
 {
     kmt_state *st = kmt();
+    if (!st) return false;
     {
         tt::ScopedLock l(st->sync_lock);
         if (!st->fence_watch_running) {
@@ -4065,6 +4082,7 @@ static NTSTATUS kmt_create_sync_impl(KMT_CREATESYNCHRONIZATIONOBJECT2 &d)
     auto alive = tt::try_make_shared<bool>(true);
     if (!alive) return KMT_STATUS_NO_MEMORY;
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     UINT h_local = 0, h_global = 0;
     if (shared && !nt_shared) {
         h_global = kmt_alloc_global_published(st);
@@ -4171,6 +4189,7 @@ static NTSTATUS kmt_destroy_sync_handle(UINT hSyncObject)
     if (!hSyncObject) return KMT_STATUS_INVALID_PARAMETER;
 
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     std::shared_ptr<kmt_sync_obj> dropped;
     std::shared_ptr<kmt_sync_obj> wake_obj;
     std::shared_ptr<bool> dead_alive;
@@ -4218,6 +4237,7 @@ static WINAPI NTSTATUS tt_D3DKMTOpenSynchronizationObject(void *p)
     if (!is_kmt_global(d.hSharedHandle)) return KMT_STATUS_INVALID_PARAMETER;
 
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     std::shared_ptr<kmt_sync_obj> obj;
     {
         tt::ScopedWrLock l(st->lock);
@@ -4283,6 +4303,7 @@ static WINAPI NTSTATUS tt_D3DKMTOpenSyncObjectFromNtHandle(void *p)
     if (!bundle->sync) return KMT_STATUS_OBJECT_TYPE_MISMATCH;
 
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     auto alive = tt::try_make_shared<bool>(true);
     if (!alive) return KMT_STATUS_NO_MEMORY;
     UINT h_local = 0;
@@ -4313,6 +4334,7 @@ static WINAPI NTSTATUS tt_D3DKMTOpenSyncObjectFromNtHandle2(void *p)
     if (!bundle->sync) return KMT_STATUS_OBJECT_TYPE_MISMATCH;
 
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     auto alive = tt::try_make_shared<bool>(true);
     if (!alive) return KMT_STATUS_NO_MEMORY;
     UINT h_local = 0;
@@ -4451,6 +4473,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_signal_sync_slow(cons
         return KMT_STATUS_ACCESS_VIOLATION;
 
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     {
         tt::ScopedRdLock l(st->lock);
         if (!find_device_locked(st, d.hDevice)) return KMT_STATUS_INVALID_PARAMETER;
@@ -4590,6 +4613,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_sync_slow(const 
     }
 
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     std::shared_ptr<bool> dev_alive;
     {
         tt::ScopedRdLock l(st->lock);
@@ -4785,6 +4809,7 @@ static NTSTATUS kmt_create_mutex_impl(KMT_CREATEKEYEDMUTEX2 &d)
     auto alive = tt::try_make_shared<bool>(true);
     if (!alive) return KMT_STATUS_NO_MEMORY;
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     UINT h_local = 0, h_global = 0;
     if (!nt_shared) {
         h_global = kmt_alloc_global_published(st);
@@ -4850,6 +4875,7 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyKeyedMutex(void *p)
     if (!d.hKeyedMutex) return KMT_STATUS_INVALID_PARAMETER;
 
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     std::shared_ptr<kmt_mutex_obj> obj;
     std::shared_ptr<bool> alive;
     UINT gh = 0;
@@ -4918,6 +4944,7 @@ static NTSTATUS kmt_open_mutex_common(const std::shared_ptr<kmt_mutex_obj> &obj,
     auto alive = tt::try_make_shared<bool>(true);
     if (!alive) return KMT_STATUS_NO_MEMORY;
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     UINT h_local = 0;
     {
         tt::ScopedWrLock l(st->lock);
@@ -4935,6 +4962,7 @@ static NTSTATUS kmt_open_mutex_global_impl(UINT hSharedHandle, void *priv_buf, U
 {
     if (!is_kmt_global(hSharedHandle)) return KMT_STATUS_INVALID_PARAMETER;
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     std::shared_ptr<kmt_mutex_obj> obj;
     {
         tt::ScopedWrLock l(st->lock);
@@ -5162,6 +5190,7 @@ static NTSTATUS kmt_acquire_mutex_impl(UINT hKeyedMutex, UINT64 key, const LONGL
 
     /* Validate handle BEFORE probing optional timeout or private runtime buffer. */
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     std::shared_ptr<kmt_mutex_obj> obj;
     std::shared_ptr<bool> local_alive;
     {
@@ -5271,6 +5300,7 @@ static NTSTATUS kmt_release_mutex_impl(UINT hKeyedMutex, UINT64 key, UINT64 fenc
     if (priv_size && !priv_buf) return KMT_STATUS_INVALID_PARAMETER;
 
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     std::shared_ptr<kmt_mutex_obj> obj;
     {
         tt::ScopedRdLock l(st->lock);
@@ -5419,6 +5449,7 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
     }
 
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     kmt_vec<UINT> new_allocs;
     if (!new_allocs.alloc(d.NumAllocations)) return KMT_STATUS_NO_MEMORY;
     UINT h_res = 0, h_global = 0;
@@ -5548,6 +5579,7 @@ static NTSTATUS kmt_destroy_allocation_impl(UINT hDevice, UINT hResource, const 
     }
 
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     std::shared_ptr<kmt_resource_obj> dropped_res;
     UINT dropped_gh = 0;
     {
@@ -5631,6 +5663,7 @@ static NTSTATUS kmt_query_resource_common(const std::shared_ptr<kmt_resource_obj
     UINT rt_sz = 0;
     {
         kmt_state *st = kmt();
+        if (!st) return KMT_STATUS_NO_MEMORY;
         tt::ScopedRdLock l(st->lock);
         rt_sz = (UINT)res->private_runtime_data.size();
     }
@@ -5651,6 +5684,7 @@ static WINAPI NTSTATUS tt_D3DKMTQueryResourceInfo(void *p)
     if (!is_kmt_global(d.hGlobalShare)) return KMT_STATUS_INVALID_PARAMETER;
 
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     std::shared_ptr<kmt_resource_obj> res;
     {
         tt::ScopedWrLock l(st->lock);
@@ -5688,6 +5722,7 @@ static WINAPI NTSTATUS tt_D3DKMTQueryResourceInfoFromNtHandle(void *p)
 
     {
         kmt_state *st = kmt();
+        if (!st) return KMT_STATUS_NO_MEMORY;
         tt::ScopedRdLock l(st->lock);
         if (!find_device_locked(st, d.hDevice)) return KMT_STATUS_INVALID_PARAMETER;
     }
@@ -5727,6 +5762,7 @@ static NTSTATUS kmt_open_resource_common(UINT hDevice, const std::shared_ptr<kmt
     kmt_blob rt_copy;
     {
         kmt_state *st = kmt();
+        if (!st) return KMT_STATUS_NO_MEMORY;
         tt::ScopedRdLock l(st->lock);
         if (!rt_copy.copy_from(res->private_runtime_data)) return KMT_STATUS_NO_MEMORY;
     }
@@ -5772,6 +5808,7 @@ static NTSTATUS kmt_open_resource_common(UINT hDevice, const std::shared_ptr<kmt
         if (!sync_alive) return KMT_STATUS_NO_MEMORY;
     }
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     UINT h_res = 0, h_km = 0, h_sync = 0;
     kmt_vec<UINT> new_allocs, res_allocs;
     if (!new_allocs.alloc(num_allocs) || !res_allocs.alloc(num_allocs)) return KMT_STATUS_NO_MEMORY;
@@ -5862,6 +5899,7 @@ static NTSTATUS kmt_open_resource_global(void *p, bool is_v2)
     if (!is_kmt_global(d.hGlobalShare)) return KMT_STATUS_INVALID_PARAMETER;
 
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     std::shared_ptr<kmt_resource_obj> res;
     {
         tt::ScopedWrLock l(st->lock);
@@ -5946,6 +5984,7 @@ static WINAPI NTSTATUS tt_D3DKMTShareObjects(UINT count, const UINT *objects, vo
     std::shared_ptr<kmt_sync_obj> sync;
     {
         kmt_state *st = kmt();
+        if (!st) return KMT_STATUS_NO_MEMORY;
         tt::ScopedRdLock l(st->lock);
         if (count == 1) {
             UINT h = handles[0];
@@ -6030,6 +6069,7 @@ static WINAPI NTSTATUS tt_D3DKMTEscape(void *p)
         return pst;
 
     kmt_state *st = kmt();
+    if (!st) return KMT_STATUS_NO_MEMORY;
     tt::ScopedWrLock l(st->lock);
     if (d.hDevice && !find_device_locked(st, d.hDevice)) return KMT_STATUS_INVALID_PARAMETER;
     auto rit = st->resources.find(d.hContext);
@@ -6290,6 +6330,7 @@ static std::shared_ptr<kmt_mutex_obj> kmt_resource_get_km(const std::shared_ptr<
     if (bundle_km) return bundle_km;
     if (!res) return nullptr;
     kmt_state *st = kmt();
+    if (!st) return nullptr;
     tt::ScopedRdLock l(st->lock);
     return res->keyed_mutex;
 }
@@ -6332,6 +6373,7 @@ bool tt_kmt_export_vk_memory_sd(int fd, bool nt_handle, const WCHAR *name, DWORD
     }
 
     kmt_state *st = kmt();
+    if (!st) return false;
     UINT h_global = kmt_alloc_global_published(st);
     if (!h_global) return false;
     {
@@ -6363,6 +6405,7 @@ int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
         UINT h_global = (UINT)raw;
         if ((uintptr_t)h_global != raw || !is_kmt_global(h_global)) return -1;
         kmt_state *st = kmt();
+        if (!st) return -1;
         std::shared_ptr<kmt_resource_obj> res;
         {
             tt::ScopedWrLock l(st->lock);
@@ -6496,6 +6539,7 @@ bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out)
         bool copy_ok = true;
         {
             kmt_state *st = kmt();
+            if (!st) return false;
             tt::ScopedRdLock l(st->lock);
             if (!res_priv_rt.copy_from(b->resource->private_runtime_data) ||
                 !res_drv.copy_from(b->resource->resource_driver_data) ||
@@ -6886,6 +6930,7 @@ void tt_kmt_release_vk_memory_kmt(UINT global_kmt)
 {
     if (!global_kmt) return;
     kmt_state *st = kmt();
+    if (!st) return;
     std::shared_ptr<kmt_resource_obj> drop;
     {
         tt::ScopedWrLock l(st->lock);
@@ -6933,6 +6978,7 @@ bool tt_kmt_export_vk_semaphore_sd(int fd, bool nt_handle, const WCHAR *name, DW
     }
 
     kmt_state *st = kmt();
+    if (!st) return false;
     UINT h_global = kmt_alloc_global_published(st);
     if (!h_global) return false;
     {
@@ -6976,6 +7022,7 @@ int tt_kmt_dup_vk_semaphore_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
         UINT h_global = (UINT)raw;
         if ((uintptr_t)h_global != raw || !is_kmt_global(h_global)) return -1;
         kmt_state *st = kmt();
+        if (!st) return -1;
         std::shared_ptr<kmt_sync_obj> sync;
         {
             tt::ScopedWrLock l(st->lock);
@@ -7023,6 +7070,7 @@ void tt_kmt_release_vk_semaphore_kmt(UINT global_kmt)
 {
     if (!global_kmt) return;
     kmt_state *st = kmt();
+    if (!st) return;
     std::shared_ptr<kmt_sync_obj> drop;
     {
         tt::ScopedWrLock l(st->lock);
@@ -7061,6 +7109,7 @@ bool tt_kmt_export_vk_fence_sd(int fd, bool nt_handle, const WCHAR *name, DWORD 
     }
 
     kmt_state *st = kmt();
+    if (!st) return false;
     UINT h_global = kmt_alloc_global_published(st);
     if (!h_global) return false;
     {
@@ -7088,6 +7137,7 @@ int tt_kmt_dup_vk_fence_fd(HANDLE handle, const WCHAR *name, bool nt_handle)
         UINT h_global = (UINT)raw;
         if ((uintptr_t)h_global != raw || !is_kmt_global(h_global)) return -1;
         kmt_state *st = kmt();
+        if (!st) return -1;
         std::shared_ptr<kmt_fence_obj> fence;
         {
             tt::ScopedWrLock l(st->lock);
@@ -7135,6 +7185,7 @@ void tt_kmt_release_vk_fence_kmt(UINT global_kmt)
 {
     if (!global_kmt) return;
     kmt_state *st = kmt();
+    if (!st) return;
     std::shared_ptr<kmt_fence_obj> drop;
     {
         tt::ScopedWrLock l(st->lock);
@@ -7179,6 +7230,7 @@ DWORD tt_kmt_serve_broker(uint32_t is_global, uint32_t handle, uint32_t want_kin
 
     if (!is_kmt_global(handle)) return 6 /* ERROR_INVALID_HANDLE */;
     kmt_state *st = kmt();
+    if (!st) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
     std::shared_ptr<kmt_resource_obj> res;
     std::shared_ptr<kmt_mutex_obj> mtx;
     std::shared_ptr<kmt_sync_obj> sync;
@@ -7309,6 +7361,7 @@ static WINAPI NTSTATUS tt_D3DKMTSetVidPnSourceOwner2(void *p) { return tt_D3DKMT
 static WINAPI BOOLEAN  tt_D3DKMTCheckExclusiveOwnership(void)
 {
     kmt_state *st = kmt();
+    if (!st) return FALSE;
     tt::ScopedRdLock l(st->lock);
     for (const auto &o : st->vidpn_owners)
         if (o.type == VIDPN_EXCLUSIVE || o.type == VIDPN_EMULATED) return TRUE;
@@ -7325,6 +7378,7 @@ static WINAPI NTSTATUS tt_D3DKMTReleaseProcessVidPnSourceOwners(HANDLE hProc)
     }
     if (is_self) {
         kmt_state *st = kmt();
+        if (!st) return KMT_STATUS_NO_MEMORY;
         tt::ScopedWrLock l(st->lock);
         st->vidpn_owners.clear();
     }
@@ -7612,6 +7666,7 @@ static WINAPI NTSTATUS tt_D3DKMTCreatePagingQueue(void *p)
     uint32_t h = kmt_aux_alloc(4u, d.hDevice, sd.hSyncObject);
     {
         kmt_state *kst = kmt();
+        if (!kst) { kmt_aux_free(h); kmt_destroy_sync_handle(sd.hSyncObject); return KMT_STATUS_NO_MEMORY; }
         tt::ScopedRdLock l(kst->lock);
         if (!find_device_locked(kst, d.hDevice)) {
             l.unlock();
@@ -7700,6 +7755,7 @@ static WINAPI NTSTATUS tt_D3DKMTGetSharedResourceAdapterLuid(void *p)
     if (has_global) {
         if (!is_kmt_global(d.hGlobalShare)) return KMT_STATUS_INVALID_PARAMETER;
         kmt_state *st = kmt();
+        if (!st) return KMT_STATUS_NO_MEMORY;
         {
             tt::ScopedWrLock l(st->lock);
             auto git = st->global_resources.find(d.hGlobalShare);

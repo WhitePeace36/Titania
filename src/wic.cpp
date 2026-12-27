@@ -901,13 +901,20 @@ std::vector<WICColor> wic_palette_get(IWICPalette_ *p, DWORD *type)
     }
     HRESULT hr;
     { tt::AppCall app; hr = p->GetColorCount(&n); }
-    if (hr != S_OK || !n || n > 65536) return c;
-    auto *gc = (WICColor *)tt_heap_alloc((size_t)n * sizeof(WICColor), true);
+    size_t bytes = 0;
+    if (hr != S_OK || !n || !tt::checked_mul((size_t)n, sizeof(WICColor), &bytes)) return c;
+    auto *gc = (WICColor *)tt_heap_alloc(bytes, true);
     if (!gc) return c;
     tt::UnwindUndo gc_undo(gc, tt_heap_free);
     UINT got = 0;
     { tt::AppCall app; hr = p->GetColors(n, gc, &got); }
-    if (hr == S_OK) c.assign(gc, gc + std::min(got, n));
+    if (hr == S_OK) {
+        UINT cnt = std::min(got, n);
+        if (cnt && tt::try_alloc_probe((size_t)cnt * sizeof(WICColor))) {
+            c.reserve(cnt);
+            c.assign(gc, gc + cnt);
+        }
+    }
     gc_undo.end();
     tt_heap_free(gc);
     return c;
