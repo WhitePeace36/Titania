@@ -20,7 +20,7 @@
  *  - WM_IME_SETCONTEXT goes to the windows that lose and gain the focus; ImmGetDefaultIMEWnd is the
  *    thread's hidden "IME" window.
  */
-#include "user.h"
+#include "tsf_ime_bridge.h"
 #include "util/code_ptr.h"
 #include "util/acp_cut.h"
 #include "util/guest_copy.h"
@@ -28,10 +28,12 @@
 #include "util/k32_alloc.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/utf8_span.h"
 #include "util/win_id.h"
 #include "xwindow.h"
 #include <atomic>
 #include <climits>
+#include <deque>
 #include <list>
 #include <string>
 #include <unordered_map>
@@ -226,6 +228,8 @@ std::list<DWORD> active_ime_layouts_lru;
 std::unordered_map<DWORD, std::pair<void *, std::list<DWORD>::iterator>> active_ime_layouts; /* ImmActivateLayout per thread */
 DWORD g_ctf_toolbar_state = 0;
 HWND ti_wanted_top = nullptr;   /* toplevel HWND currently requesting Wayland text-input-v3 (under imm_lock) */
+HWND xembed_ime_hwnd = nullptr; /* last foreign xembed child that sent enable state (under imm_lock) */
+bool xembed_ime_enable = false; /* its requested text-input-v3 enable state (under imm_lock) */
 std::unordered_set<DWORD> creating_ime_tids;   /* threads currently creating an IME / IME UI window (under imm_lock) */
 std::unordered_map<HWND, BOOL> g_winnls_enabled;
 std::list<HWND> g_console_ime_lru;
@@ -511,54 +515,126 @@ std::u16string from_acp(const char *s, int len)
 }
 int acp_len(const std::u16string &s, int chars) { return (int)to_acp(s.substr(0, (size_t)chars)).size(); }
 
-/* the text cursor for the compositor's candidate window: the composition form, else the caret, in
- * the toplevel surface's coordinates */
+/* Cross-process xembed IME wire sub-opcodes and fixed-width 32<->64 payloads (XM_IME). */
+enum : uint32_t { IME_XPROC_ENABLE = 1, IME_XPROC_CURSOR = 2, IME_XPROC_INPUT = 3 };
+struct ime_xproc_enable_wire { uint32_t enable; };
+struct ime_xproc_cursor_wire { int32_t x, y, w, h; };
+struct ime_xproc_input_wire  { int32_t cbegin, cend; uint32_t del_before, del_after, pre_units, com_units; };
+static_assert(sizeof(ime_xproc_enable_wire) == 4 && sizeof(ime_xproc_cursor_wire) == 16 &&
+              sizeof(ime_xproc_input_wire) == 24, "fixed-width 32/64 wire layout");
+
+/* Async dispatcher for TEB-less Wayland event thread so xembed IME forwarding never blocks Wayland. */
+struct xproc_ime_job { pid_t pid; HWND h; uint32_t sub; std::vector<uint8_t> data; };
+pthread_mutex_t xproc_ime_mu = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t  xproc_ime_cv = PTHREAD_COND_INITIALIZER;
+std::deque<xproc_ime_job> xproc_ime_q;
+bool xproc_ime_started = false;
+
+static void *xproc_ime_worker(void *)
+{
+    pthread_setname_np(pthread_self(), "tt-ime-xproc");
+    for (;;) {
+        xproc_ime_job job{};
+        pthread_mutex_lock(&xproc_ime_mu);
+        while (xproc_ime_q.empty()) pthread_cond_wait(&xproc_ime_cv, &xproc_ime_mu);
+        job = std::move(xproc_ime_q.front());
+        xproc_ime_q.pop_front();
+        pthread_mutex_unlock(&xproc_ime_mu);
+        tt_xwin_send_ime(job.pid, job.h, job.sub, job.data.empty() ? nullptr : job.data.data(), job.data.size(), false);
+    }
+    return nullptr;
+}
+
+static void xproc_ime_dispatch(pid_t pid, HWND h, uint32_t sub, const void *data, size_t len)
+{
+    if (pid <= 0) return;
+    if (tt_thread_has_teb()) {
+        tt_xwin_send_ime(pid, h, sub, data, len, true);
+        return;
+    }
+    pthread_mutex_lock(&xproc_ime_mu);
+    if (!xproc_ime_started) {
+        pthread_t th; pthread_attr_t at; pthread_attr_init(&at);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&at, 256 << 10);
+        if (pthread_create(&th, &at, xproc_ime_worker, nullptr) == 0) xproc_ime_started = true;
+        pthread_attr_destroy(&at);
+    }
+    if (xproc_ime_started && xproc_ime_q.size() < 256) {
+        xproc_ime_job j;
+        j.pid = pid; j.h = h; j.sub = sub;
+        if (data && len) j.data.assign((const uint8_t *)data, (const uint8_t *)data + len);
+        xproc_ime_q.push_back(std::move(j));
+        pthread_cond_signal(&xproc_ime_cv);
+    }
+    pthread_mutex_unlock(&xproc_ime_mu);
+}
+
+/* the text cursor for the compositor's candidate window: TSF GetTextExt/GetScreenExt, else
+ * composition/candidate form, else caret, in the toplevel surface's coordinates */
 void report_cursor(HWND h)
 {
     if (!h) return;
-    imc_ref c = window_ctx(h);
-    POINT p = { 0, 0 }; int width = 1, height = 16;
-    bool have_pos = false;
-    if (c) {
-        tt::ScopedLock l(imm_lock);
-        if (c->ic.cfCandForm[0].dwIndex != (DWORD)-1 &&
-            (c->ic.cfCandForm[0].dwStyle & (0x40 /* CFS_CANDIDATEPOS */ | 0x80 /* CFS_EXCLUDE */))) {
-            p = c->ic.cfCandForm[0].ptCurrentPos;
-            if (c->ic.cfCandForm[0].dwStyle & 0x80 /* CFS_EXCLUDE */) {
-                int rw = c->ic.cfCandForm[0].rcArea.right - c->ic.cfCandForm[0].rcArea.left;
-                int rh = c->ic.cfCandForm[0].rcArea.bottom - c->ic.cfCandForm[0].rcArea.top;
-                if (rw > 0) width = rw;
-                if (rh > 0) height = rh;
+    int sx = 0, sy = 0, width = 1, height = 16;
+    RECT tsf_rc = {};
+    if (tt_msctf_get_cursor_rect(h, &tsf_rc)) {
+        sx = tsf_rc.left;
+        sy = tsf_rc.top;
+        if (tsf_rc.right > tsf_rc.left) width = tsf_rc.right - tsf_rc.left;
+        if (tsf_rc.bottom > tsf_rc.top) height = tsf_rc.bottom - tsf_rc.top;
+    } else {
+        imc_ref c = window_ctx(h);
+        POINT p = { 0, 0 };
+        bool have_pos = false;
+        if (c) {
+            tt::ScopedLock l(imm_lock);
+            if (c->ic.cfCandForm[0].dwIndex != (DWORD)-1 &&
+                (c->ic.cfCandForm[0].dwStyle & (0x40 /* CFS_CANDIDATEPOS */ | 0x80 /* CFS_EXCLUDE */))) {
+                p = c->ic.cfCandForm[0].ptCurrentPos;
+                if (c->ic.cfCandForm[0].dwStyle & 0x80 /* CFS_EXCLUDE */) {
+                    int rw = c->ic.cfCandForm[0].rcArea.right - c->ic.cfCandForm[0].rcArea.left;
+                    int rh = c->ic.cfCandForm[0].rcArea.bottom - c->ic.cfCandForm[0].rcArea.top;
+                    if (rw > 0) width = rw;
+                    if (rh > 0) height = rh;
+                }
+                have_pos = true;
+            } else if ((c->ic.fdwInit & INIT_COMPFORM_) &&
+                       (c->ic.cfCompForm.dwStyle & (2 /* CFS_POINT */ | 1 /* CFS_RECT */ | 0x20 /* CFS_FORCE_POSITION */))) {
+                p = c->ic.cfCompForm.ptCurrentPos;
+                if (c->ic.cfCompForm.dwStyle & 1 /* CFS_RECT */) {
+                    int rh = c->ic.cfCompForm.rcArea.bottom - c->ic.cfCompForm.rcArea.top;
+                    if (rh > 0) height = rh;
+                }
+                have_pos = true;
             }
-            have_pos = true;
-        } else if ((c->ic.fdwInit & INIT_COMPFORM_) &&
-                   (c->ic.cfCompForm.dwStyle & (2 /* CFS_POINT */ | 1 /* CFS_RECT */ | 0x20 /* CFS_FORCE_POSITION */))) {
-            p = c->ic.cfCompForm.ptCurrentPos;
-            if (c->ic.cfCompForm.dwStyle & 1 /* CFS_RECT */) {
-                int rh = c->ic.cfCompForm.rcArea.bottom - c->ic.cfCompForm.rcArea.top;
-                if (rh > 0) height = rh;
+        }
+        tt::GuestScratch<POINT> ps;
+        if (!ps) return;
+        *ps.get() = p;
+        if (!have_pos) {
+            HWND ch = nullptr; RECT cr = {}; bool vis = false;
+            if (tt_caret_info(&ch, &cr, &vis) && ch == h) {
+                ps->x = cr.left; ps->y = cr.top;
+                if (cr.right > cr.left) width = cr.right - cr.left;
+                if (cr.bottom > cr.top) height = cr.bottom - cr.top;
+            } else {
+                api<BOOL (WINAPI *)(POINT *)>("user32", "GetCaretPos")(ps.get());
             }
-            have_pos = true;
+        }
+        api<BOOL (WINAPI *)(HWND, POINT *)>("user32", "ClientToScreen")(h, ps.get());
+        sx = ps->x; sy = ps->y;
+    }
+    if (HWND eroot = tt_user_embed_root(h)) {
+        if (pid_t host = tt_xembed_host(eroot)) {
+            ime_xproc_cursor_wire cw = { sx, sy, width > 0 ? width : 1, height > 0 ? height : 1 };
+            xproc_ime_dispatch(host, h, IME_XPROC_CURSOR, &cw, sizeof cw);
+            return;
         }
     }
-    tt::GuestScratch<POINT> ps;
-    if (!ps) return;
-    *ps.get() = p;
-    if (!have_pos) {
-        HWND ch = nullptr; RECT cr = {}; bool vis = false;
-        if (tt_caret_info(&ch, &cr, &vis) && ch == h) {
-            ps->x = cr.left; ps->y = cr.top;
-            if (cr.right > cr.left) width = cr.right - cr.left;
-            if (cr.bottom > cr.top) height = cr.bottom - cr.top;
-        } else {
-            api<BOOL (WINAPI *)(POINT *)>("user32", "GetCaretPos")(ps.get());
-        }
-    }
-    api<BOOL (WINAPI *)(HWND, POINT *)>("user32", "ClientToScreen")(h, ps.get());
     tt_window *top = tt_window_get(api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(h, 2 /* GA_ROOT */));
     if (!top) return;
     RECT sr; tt_window_surface_rect(top, &sr);
-    tt_wl_text_input_cursor(top->wl, ps->x - sr.left, ps->y - sr.top, width > 0 ? width : 1, height > 0 ? height : 1);
+    tt_wl_text_input_cursor(top->wl, sx - sr.left, sy - sr.top, width > 0 ? width : 1, height > 0 ? height : 1);
 }
 
 /* builtin text-input controls (EDIT, RichEdit*, Msftedit) accept text without an explicit Imm* opt-in */
@@ -591,16 +667,36 @@ void sync_text_input(HWND h)
 {
     DWORD saved_err = tt_get_last_error();
     tt_window *w = h ? tt_window_get(h) : nullptr;
-    HWND top_hwnd = w ? api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(h, 2 /* GA_ROOT */) : nullptr;
+    HWND eroot = w ? tt_user_embed_root(h) : nullptr;
+    pid_t ehost = eroot ? tt_xembed_host(eroot) : 0;
+    HWND top_hwnd = (w && !ehost) ? api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(h, 2 /* GA_ROOT */) : nullptr;
     tt_window *top = top_hwnd ? tt_window_get(top_hwnd) : nullptr;
     bool enable = false;
-    if (w && top && !thread_disabled(current_tid())) {
-        imc_ref c = window_ctx(h);
-        if (c) {
-            bool open = false, opt_in = false;
-            { tt::ScopedLock l(imm_lock); open = c->ic.fOpen != 0; opt_in = c->ti_opt_in; }
-            if (open && (opt_in || is_text_input_class(w) || has_active_caret(h)))
-                enable = true;
+    if (w && (top || ehost)) {
+        if (tt_msctf_has_focus_doc(h)) {
+            enable = true;
+        } else if (!thread_disabled(current_tid())) {
+            imc_ref c = window_ctx(h);
+            if (c) {
+                bool open = false, opt_in = false;
+                { tt::ScopedLock l(imm_lock); open = c->ic.fOpen != 0; opt_in = c->ti_opt_in; }
+                if (open && (opt_in || is_text_input_class(w) || has_active_caret(h)))
+                    enable = true;
+            }
+        }
+        if (ehost) {
+            ime_xproc_enable_wire ew = { enable ? 1u : 0u };
+            xproc_ime_dispatch(ehost, h, IME_XPROC_ENABLE, &ew, sizeof ew);
+            { tt::ScopedLock l(imm_lock); ti_wanted_top = enable ? eroot : nullptr; imm_sync_hwnd_state_locked(); }
+            tt_set_last_error(saved_err);
+            return;
+        }
+    } else if (h && !w) {
+        if (HWND xtop = tt_xembed_focus_top(h)) {
+            top_hwnd = xtop;
+            top = tt_window_get(xtop);
+            tt::ScopedLock l(imm_lock);
+            enable = (xembed_ime_hwnd == h) ? xembed_ime_enable : false;
         }
     }
     { tt::ScopedLock l(imm_lock); ti_wanted_top = enable ? top_hwnd : nullptr; imm_sync_hwnd_state_locked(); }
@@ -632,13 +728,69 @@ void composition_changed(HWND h, imc *c, bool had_result)
  * ime_event held back behind a skipped key/button message during filtered PeekMessage is dropped
  * rather than replaying stale preedit/commit/deletions after focus bounced or composition reset */
 uint64_t ime_state_gen;
+/* Convert Wayland UTF-8 byte counts (delete_surrounding_text) to exact Backspace / Delete
+ * keypress counts for built-in EDIT/RichEdit controls without over-deleting CJK or splitting emoji. */
+void convert_surrounding_del(HWND h, unsigned *del_before, unsigned *del_after)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w || !is_text_input_class(w)) return;
+    DWORD *sel = (DWORD *)tt_heap_alloc(sizeof(DWORD) * 2, true);
+    if (!sel) return;
+    tt::UnwindUndo sel_guard(sel, tt_heap_free);
+    send(h, 0x00B0 /* EM_GETSEL */, (WPARAM)&sel[0], (LPARAM)&sel[1]);
+    size_t sel_lo = sel[0], sel_hi = sel[1];
+    sel_guard.end();
+    tt_heap_free(sel);
+
+    LRESULT tlen_lr = send(h, 0x000E /* WM_GETTEXTLENGTH */, 0, 0);
+    if (tlen_lr <= 0) { *del_before = 0; *del_after = 0; return; }
+    size_t tlen = (size_t)tlen_lr;
+    size_t wbytes = 0;
+    if (!tt::checked_mul(tlen + 1u, sizeof(WCHAR), &wbytes)) return;
+    WCHAR *wbuf = (WCHAR *)tt_heap_alloc(wbytes, true);
+    if (!wbuf) return;
+    tt::UnwindUndo txt_guard(wbuf, tt_heap_free);
+    LRESULT got_lr = send(h, 0x000D /* WM_GETTEXT */, (WPARAM)(tlen + 1u), (LPARAM)wbuf);
+    size_t got = (got_lr > 0 && (size_t)got_lr <= tlen) ? (size_t)got_lr : 0;
+    if (sel_lo > got) sel_lo = got;
+    if (sel_hi > got) sel_hi = got;
+    if (sel_lo > sel_hi) std::swap(sel_lo, sel_hi);
+    if (*del_before > 0) {
+        size_t u16_b = 0;
+        tt_utf8_bytes_before_u16((const char16_t *)wbuf, sel_lo, *del_before, &u16_b, nullptr);
+        size_t keys_b = u16_b;
+        for (size_t k = sel_lo - u16_b; k + 1 < sel_lo; k++) {
+            if (wbuf[k] == u'\r' && wbuf[k + 1] == u'\n') { keys_b--; k++; }
+        }
+        *del_before = (unsigned)keys_b;
+    }
+    if (*del_after > 0) {
+        size_t u16_a = 0;
+        tt_utf8_bytes_after_u16((const char16_t *)wbuf + sel_hi, got - sel_hi, *del_after, &u16_a, nullptr);
+        size_t keys_a = u16_a;
+        for (size_t k = sel_hi; k + 1 < sel_hi + u16_a; k++) {
+            if (wbuf[k] == u'\r' && wbuf[k + 1] == u'\n') { keys_a--; k++; }
+        }
+        *del_after = (unsigned)keys_a;
+    }
+    txt_guard.end();
+    tt_heap_free(wbuf);
+}
+
 /* one text-input "done": preedit (cursor range in UTF-16 units, -1 hidden), commit, deletions */
-struct ime_event { HWND target; uint64_t gen; std::u16string preedit, commit; int cbegin, cend; unsigned del_before, del_after; };
+struct ime_event { HWND target; uint64_t gen; std::u16string preedit, commit; int cbegin, cend; unsigned del_before, del_after; bool del_from_keys; };
 void apply(void *p)
 {
     ime_event *e = (ime_event *)p;
     HWND h = e->target;
     if (h && tt_window_get(h) && focus_window() == h && __atomic_load_n(&ime_state_gen, __ATOMIC_ACQUIRE) == e->gen) {
+        /* TSF first: when the focused thread has an active TSF ITfContext with an advised
+         * ITextStoreACP, deliver preedit/commit/delete to TSF without double-delivering to IMM. */
+        if (!e->del_from_keys && tt_msctf_on_text_input(h, e->preedit.c_str(), e->cbegin, e->cend,
+                                                        e->commit.c_str(), e->del_before, e->del_after)) {
+            delete e;
+            return;
+        }
         /* deletions first, characters with them, and the rest of the event (commit, preedit) only
          * after the program retrieved them: a second call in the order of input runs after the posted
          * keys (bug: the Backspace's WM_CHAR came after the commit and deleted the new text; then, for a
@@ -646,8 +798,10 @@ void apply(void *p)
         if (e->del_before || e->del_after) {
             /* keys and the second stage go where this event was, ahead of input queued after it */
             unsigned b = e->del_before, d = e->del_after;
+            convert_surrounding_del(h, &b, &d);
             e->del_before = e->del_after = 0;
-            if (tt_post_ime_keys_then_call(h, b, d, apply, e)) return;
+            e->del_from_keys = true;
+            if ((b || d) && tt_post_ime_keys_then_call(h, b, d, apply, e)) return;
         }
         imc_ref c = thread_disabled(current_tid()) ? imc_ref() : window_ctx(h);
         bool open = false;
@@ -681,14 +835,146 @@ void apply(void *p)
 /* text-input-v3 (event thread) or the test hook: what the input method did in one "done" */
 void tt_imm_on_text_input(const char16_t *preedit, int cbegin, int cend, const char16_t *commit, unsigned del_before, unsigned del_after)
 {
-    uint64_t gen = __atomic_load_n(&ime_state_gen, __ATOMIC_ACQUIRE);
     HWND target = focus_window();   /* GetFocus only reads user32's focus variable: safe on the event thread */
+    if (!target) return;
     tt_window *w = tt_window_get(target);
-    if (!w || !w->thread) return;
-    ime_event *e = new (std::nothrow) ime_event{ target, gen, preedit ? preedit : u"", commit ? commit : u"", cbegin, cend, del_before, del_after };
+    if (!w) {
+        if (tt_xembed_owns_child(target)) {
+            pid_t pid = tt_xwin_owner(target, nullptr);
+            if (pid > 0) {
+                std::u16string pre = preedit ? preedit : u"";
+                std::u16string com = commit ? commit : u"";
+                if (pre.size() <= UINT32_MAX && com.size() <= UINT32_MAX) {
+                    ime_xproc_input_wire hdr = { (int32_t)cbegin, (int32_t)cend, del_before, del_after,
+                                                 (uint32_t)pre.size(), (uint32_t)com.size() };
+                    size_t str_bytes = 0, total = 0;
+                    if (tt::checked_mul(pre.size() + com.size(), sizeof(char16_t), &str_bytes) &&
+                        tt::checked_add(sizeof hdr, str_bytes, &total)) {
+                        std::vector<uint8_t> pkt(total);
+                        memcpy(pkt.data(), &hdr, sizeof hdr);
+                        size_t off = sizeof hdr;
+                        if (!pre.empty()) { memcpy(pkt.data() + off, pre.data(), pre.size() * 2); off += pre.size() * 2; }
+                        if (!com.empty()) memcpy(pkt.data() + off, com.data(), com.size() * 2);
+                        xproc_ime_dispatch(pid, target, IME_XPROC_INPUT, pkt.data(), pkt.size());
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (!w->thread) return;
+    uint64_t gen = __atomic_load_n(&ime_state_gen, __ATOMIC_ACQUIRE);
+    ime_event *e = new (std::nothrow) ime_event{ target, gen, preedit ? preedit : u"", commit ? commit : u"", cbegin, cend, del_before, del_after, false };
     if (!e) return;
     /* in the order of input: text committed after a key that is still queued comes after that key */
     if (!tt_post_thread_call_input(w->thread, apply, e)) delete e;
+}
+
+bool tt_imm_xproc_handle(pid_t peer, HWND h, uint32_t sub, const uint8_t *data, size_t len)
+{
+    if (!h || peer <= 0) return false;
+    if (sub == IME_XPROC_ENABLE) {
+        if (len != sizeof(ime_xproc_enable_wire)) return false;
+        if (tt_xwin_owner(h, nullptr) != peer) return false;
+        ime_xproc_enable_wire ew{};
+        memcpy(&ew, data, sizeof ew);
+        bool en = ew.enable != 0;
+        HWND top_hwnd = tt_xembed_focus_top(h);
+        tt_window *top = top_hwnd ? tt_window_get(top_hwnd) : nullptr;
+        {
+            tt::ScopedLock l(imm_lock);
+            HWND f = focus_window();
+            if (!xembed_ime_hwnd || f != xembed_ime_hwnd || h == xembed_ime_hwnd) {
+                xembed_ime_hwnd = h;
+                xembed_ime_enable = en;
+            }
+            if (top && f == h) {
+                ti_wanted_top = en ? top_hwnd : nullptr;
+                imm_sync_hwnd_state_locked();
+            } else {
+                top = nullptr;
+            }
+        }
+        if (top) tt_wl_text_input_enable(top->wl, en);
+        return true;
+    }
+    if (sub == IME_XPROC_CURSOR) {
+        if (len != sizeof(ime_xproc_cursor_wire)) return false;
+        if (tt_xwin_owner(h, nullptr) != peer) return false;
+        if (focus_window() != h) return false;
+        HWND top_hwnd = tt_xembed_focus_top(h);
+        tt_window *top = top_hwnd ? tt_window_get(top_hwnd) : nullptr;
+        if (!top) return false;
+        ime_xproc_cursor_wire cw{};
+        memcpy(&cw, data, sizeof cw);
+        RECT sr; tt_window_surface_rect(top, &sr);
+        tt_wl_text_input_cursor(top->wl, cw.x - sr.left, cw.y - sr.top, cw.w > 0 ? cw.w : 1, cw.h > 0 ? cw.h : 1);
+        return true;
+    }
+    if (sub == IME_XPROC_INPUT) {
+        if (len < sizeof(ime_xproc_input_wire)) return false;
+        tt_window *w = tt_window_get(h);
+        if (!w || !w->thread) return false;
+        HWND eroot = tt_user_embed_root(h);
+        if (!eroot || tt_xembed_host(eroot) != peer) return false;
+        ime_xproc_input_wire hdr{};
+        memcpy(&hdr, data, sizeof hdr);
+        size_t units = 0, str_bytes = 0, total = 0;
+        if (!tt::checked_add((size_t)hdr.pre_units, (size_t)hdr.com_units, &units) ||
+            !tt::checked_mul(units, sizeof(char16_t), &str_bytes) ||
+            !tt::checked_add(sizeof hdr, str_bytes, &total) || total != len)
+            return false;
+        std::u16string pre, com;
+        size_t off = sizeof hdr;
+        if (hdr.pre_units) {
+            pre.resize(hdr.pre_units);
+            memcpy(&pre[0], data + off, (size_t)hdr.pre_units * 2);
+            off += (size_t)hdr.pre_units * 2;
+        }
+        if (hdr.com_units) {
+            com.resize(hdr.com_units);
+            memcpy(&com[0], data + off, (size_t)hdr.com_units * 2);
+        }
+        uint64_t gen = __atomic_load_n(&ime_state_gen, __ATOMIC_ACQUIRE);
+        ime_event *e = new (std::nothrow) ime_event{ h, gen, std::move(pre), std::move(com),
+                                                     hdr.cbegin, hdr.cend, hdr.del_before, hdr.del_after, false };
+        if (!e) return false;
+        if (!tt_post_thread_call_input(w->thread, apply, e)) { delete e; return false; }
+        return true;
+    }
+    return false;
+}
+
+void tt_imm_xembed_focus_changed(HWND top_hwnd, HWND child_focus)
+{
+    tt_window *top = top_hwnd ? tt_window_get(top_hwnd) : nullptr;
+    bool en = false;
+    {
+        tt::ScopedLock l(imm_lock);
+        if (child_focus) {
+            en = (xembed_ime_hwnd == child_focus) ? xembed_ime_enable : false;
+            ti_wanted_top = (en && top) ? top_hwnd : nullptr;
+            imm_sync_hwnd_state_locked();
+        } else if (!focus_window() || !tt_window_get(focus_window())) {
+            ti_wanted_top = nullptr;
+            imm_sync_hwnd_state_locked();
+        } else {
+            return;
+        }
+    }
+    tt_wl_text_input_enable(top ? top->wl : nullptr, en);
+}
+
+void tt_imm_sync_text_input(HWND h)
+{
+    if (!h) return;
+    tt_window *w = tt_window_get(h);
+    if (!w || w->thread != tt_ensure_thread()) return;
+    if (h != focus_window()) return;
+    DWORD saved_err = tt_get_last_error();
+    sync_text_input(h);
+    if (tt_msctf_has_focus_doc(h)) report_cursor(h);
+    tt_set_last_error(saved_err);
 }
 static WINAPI LRESULT ime_default_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -880,7 +1166,7 @@ void tt_imm_window_destroyed(bool on_thread_exit)
 }
 static void drain_deferred_imm();
 static WINAPI BOOL tt_ImmSetActiveContext(HWND hWnd, void *himc, BOOL fFlag);
-/* user32's SetFocus: WM_IME_SETCONTEXT to both windows; text-input follows the new focus */
+/* user32's SetFocus & activation_run: WM_IME_SETCONTEXT to both windows; TSF & text-input follow focus */
 void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
 {
     __atomic_add_fetch(&ime_state_gen, 1, __ATOMIC_RELEASE);
@@ -888,13 +1174,25 @@ void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
         tt::ScopedLock l(imm_lock);
         if (imc *def = default_imc_for_locked(hwnd_tid(old_focus))) def->ti_opt_in = false;
     }
-    if (old_focus && tt_window_get(old_focus) && !thread_disabled(hwnd_tid(old_focus)) && !thread_disabled(current_tid())) {
+    if (old_focus && old_focus != new_focus && tt_window_get(old_focus) &&
+        !thread_disabled(hwnd_tid(old_focus)) && !thread_disabled(current_tid())) {
         imc_ref oc = window_ctx(old_focus);
         if (oc) {
             imc_unwind_guard oc_guard(oc);
+            bool cancel_wl_comp = false;
+            {
+                tt::ScopedLock l(imm_lock);
+                if (oc->composing && !oc->app_comp) {
+                    oc->comp.clear();
+                    oc->cursor = 0;
+                    cancel_wl_comp = true;
+                }
+            }
+            if (cancel_wl_comp) composition_changed(old_focus, oc.get(), false);
             tt_ImmSetActiveContext(old_focus, oc.get(), FALSE);
         }
     }
+    tt_msctf_focus_changed(old_focus, new_focus);
     imc_ref c = new_focus ? window_ctx(new_focus) : imc_ref();
     imc_unwind_guard c_guard(c);
     if (tt_window *w = new_focus ? tt_window_get(new_focus) : nullptr) tt_imm_window_active(w);
@@ -907,9 +1205,11 @@ void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
         if (c && !thread_disabled(hwnd_tid(new_focus)) && !thread_disabled(current_tid())) {
             tt_ImmSetActiveContext(new_focus, c.get(), TRUE);
             report_cursor(new_focus);
+        } else if (tt_msctf_has_focus_doc(new_focus)) {
+            report_cursor(new_focus);
         }
     }
-    if (!new_focus || new_focus == focus_window()) sync_text_input(new_focus);
+    if (new_focus == focus_window()) sync_text_input(new_focus);
 }
 LRESULT tt_imm_def_window_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, bool unicode)
 {
@@ -4374,6 +4674,10 @@ static WINAPI BOOL tt_TitaniaInjectIme(const WCHAR *preedit, int cbegin, int cen
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
     if (!e || e[0] != '1') return FALSE;
+    if (!preedit && !commit && cbegin == -2 && cend == -2) {
+        tt_wl_test_text_input_leave();
+        return TRUE;
+    }
     tt_imm_on_text_input((const char16_t *)preedit, cbegin, cend, (const char16_t *)commit, del_before, del_after);
     return TRUE;
 }

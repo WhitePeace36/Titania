@@ -20,6 +20,7 @@
  *     DllGetClassObject / DllCanUnloadNow.
  */
 #include "titania.h"
+#include "tsf_ime_bridge.h"
 #include "com.h"
 #include "oleauto.h"
 #include "util/com_alloc.h"
@@ -30,6 +31,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
+#include "util/utf8_span.h"
 #include "util/win_id.h"
 
 #include <pthread.h>
@@ -37,6 +39,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <new>
 #include <string>
@@ -563,6 +566,12 @@ struct ITfCompositionSink_ : IUnknown {
     virtual HRESULT WINAPI OnCompositionTerminated(TfEditCookie ecWrite, ITfComposition_ *pComposition) = 0;
 };
 
+struct ITfContextOwnerCompositionSink_ : IUnknown {
+    virtual HRESULT WINAPI OnStartComposition(ITfCompositionView_ *pComposition, BOOL *pfOk) = 0;
+    virtual HRESULT WINAPI OnUpdateComposition(ITfCompositionView_ *pComposition, ITfRange_ *pRangeNew) = 0;
+    virtual HRESULT WINAPI OnEndComposition(ITfCompositionView_ *pComposition) = 0;
+};
+
 struct IEnumITfCompositionView_ : IUnknown {
     virtual HRESULT WINAPI Clone(IEnumITfCompositionView_ **ppEnum) = 0;
     virtual HRESULT WINAPI Next(ULONG ulCount, ITfCompositionView_ **rgCompositionView, ULONG *pcFetched) = 0;
@@ -761,6 +770,8 @@ TT_GUID(IID_ITfInputScope_,                    0xfde1eaee, 0x6924, 0x4cdf, 0x91,
 TT_GUID(IID_IEnumITfCompositionView_,          0x5efd22ba, 0x7838, 0x46cb, 0x88, 0xe2, 0xca, 0xdb, 0x14, 0x12, 0x4f, 0x8f);
 TT_GUID(IID_ITfContextComposition_,            0xd40c8aae, 0xac92, 0x4fc7, 0x9a, 0x11, 0x0e, 0xe0, 0xe2, 0x3a, 0xa3, 0x9b);
 TT_GUID(IID_ITfContextOwnerCompositionServices_, 0x86462810, 0x593b, 0x4916, 0x97, 0x64, 0x19, 0xc0, 0x8e, 0x9c, 0xe1, 0x10);
+TT_GUID(IID_ITfContextOwnerCompositionSink_,   0x5f20aa40, 0xb57a, 0x4f34, 0x96, 0xab, 0x35, 0x76, 0xf3, 0x77, 0xcc, 0x79);
+TT_GUID(IID_ITfEditSession_,                   0xaa80e803, 0x2021, 0x11d2, 0x93, 0xe0, 0x00, 0x60, 0xb0, 0x67, 0xb8, 0x6e);
 TT_GUID(IID_ITfContextOwnerServices_,          0xb23eb630, 0x3e1c, 0x11d3, 0xa7, 0x45, 0x00, 0x50, 0x04, 0x0a, 0xb4, 0x07);
 TT_GUID(IID_ITfInsertAtSelection_,             0x55ce16ba, 0x3014, 0x41c1, 0x9c, 0xeb, 0xfa, 0xde, 0x14, 0x46, 0xac, 0x6c);
 TT_GUID(IID_ITextStoreACP_,                    0x28888fe3, 0xc2a0, 0x483a, 0xa3, 0xea, 0x8c, 0xb1, 0xce, 0x51, 0xff, 0x3d);
@@ -1900,8 +1911,8 @@ public:
     }
 
     HRESULT WINAPI OnTextChange(DWORD, const TS_TEXTCHANGE_ *) override { return S_OK; }
-    HRESULT WINAPI OnSelectionChange() override { return S_OK; }
-    HRESULT WINAPI OnLayoutChange(DWORD, DWORD) override { return S_OK; }
+    HRESULT WINAPI OnSelectionChange() override;
+    HRESULT WINAPI OnLayoutChange(DWORD, DWORD) override;
     HRESULT WINAPI OnStatusChange(DWORD dwFlags) override;
     HRESULT WINAPI OnAttrsChange(LONG, LONG, ULONG, const GUID *) override { return S_OK; }
     HRESULT WINAPI OnLockGranted(DWORD dwLockFlags) override;
@@ -1911,6 +1922,7 @@ public:
 
 class CompositionImpl;
 class PropertyImpl;
+static void release_composition(CompositionImpl *c);
 
 class ContextImpl final : public ITfContext_ {
     LONG refs_ = 1;
@@ -1921,12 +1933,29 @@ class ContextImpl final : public ITfContext_ {
     TfClientId write_tid_ = 0;
     TfEditCookie active_cookie_ = 0;
     TfEditCookie next_cookie_ = 1;
-    ComBox<ITfEditSession_> pending_session_; /* guarded by lock_ */
-    TfClientId pending_tid_ = 0;
-    uint64_t pending_seq_ = 0;                /* monotonic id for pending_session_, guarded by lock_ */
-    ComBox<ITextStoreACP_> text_store_;       /* guarded by lock_; retained off-lock via ComBox */
-    bool store_advised_ = false;              /* guarded by lock_ */
-    AcpSinkImpl *acp_sink_ = nullptr;         /* guarded by lock_; detached before release */
+    struct PendingSessionEntry {
+        uint64_t seq = 0;
+        TfClientId tid = 0;
+        DWORD lock_flags = 0;
+        ComBox<ITfEditSession_> pes;
+    };
+    struct WaylandImeState {
+        bool active = false;
+        LONG comp_start = 0;
+        LONG comp_end = 0;
+        CompositionImpl *comp = nullptr; /* addref'd active Wayland composition */
+    };
+    std::deque<PendingSessionEntry> pending_sessions_; /* guarded by lock_ */
+    uint64_t pending_seq_ = 0;                         /* monotonic id for pending_sessions_, guarded by lock_ */
+    ComBox<ITextStoreACP_> text_store_;                /* guarded by lock_; retained off-lock via ComBox */
+    ComBox<ITfContextOwnerCompositionSink_> owner_comp_sink_; /* guarded by lock_; QI'd on advise, dropped on unadvise */
+    bool store_advised_ = false;                       /* guarded by lock_ */
+    AcpSinkImpl *acp_sink_ = nullptr;                  /* guarded by lock_; detached before release */
+    WaylandImeState wl_ime_;                           /* guarded by lock_ */
+    bool ime_sess_pending_ = false;                    /* guarded by lock_ */
+    bool in_cursor_query_ = false;                     /* guarded by lock_; prevents recursive RequestLock */
+    bool has_cached_cursor_rc_ = false;                /* guarded by lock_ */
+    RECT_ cached_cursor_rc_{};                         /* guarded by lock_; screen coordinates */
     std::vector<CompositionImpl *> compositions_;            /* weak non-owning registry guarded by lock_ */
     std::map<GUID, PropertyImpl *, GuidLess> props_;         /* weak non-owning registry guarded by lock_ */
     std::map<GUID, PropertyImpl *, GuidLess> app_props_;     /* weak non-owning registry guarded by lock_ */
@@ -2085,6 +2114,18 @@ class ContextImpl final : public ITfContext_ {
     } insert_tearoff_;
 
 public:
+    struct PendingImeEdit {
+        std::u16string preedit;
+        std::u16string commit;
+        int cbegin = -1;
+        int cend = -1;
+        unsigned del_before = 0;
+        unsigned del_after = 0;
+        bool cancel_only = false;
+    };
+private:
+    std::deque<PendingImeEdit> ime_queue_;             /* guarded by lock_ */
+public:
     ContextImpl(TfClientId tidOwner, DocumentMgrImpl *dm,
                 ComBox<ITextStoreACP_> text_store = {}, AcpSinkImpl *acp_sink = nullptr);
     ~ContextImpl();
@@ -2118,6 +2159,14 @@ public:
         return ok;
     }
 
+    bool has_advised_text_store()
+    {
+        pthread_mutex_lock(&lock_);
+        bool ok = (text_store_ != nullptr && store_advised_);
+        pthread_mutex_unlock(&lock_);
+        return ok;
+    }
+
     ComBox<ITextStoreACP_> retain_text_store()
     {
         ComBox<ITextStoreACP_> acp;
@@ -2126,6 +2175,24 @@ public:
         pthread_mutex_unlock(&lock_);
         return acp;
     }
+
+    ComBox<ITfContextOwnerCompositionSink_> retain_owner_comp_sink()
+    {
+        ComBox<ITfContextOwnerCompositionSink_> s;
+        pthread_mutex_lock(&lock_);
+        s = owner_comp_sink_;
+        pthread_mutex_unlock(&lock_);
+        return s;
+    }
+
+    bool notify_owner_start_comp(CompositionImpl *comp, BOOL *pfOk);
+    void notify_owner_update_comp(CompositionImpl *comp, LONG s, LONG e);
+    void notify_owner_end_comp(CompositionImpl *comp);
+    HRESULT run_wayland_ime_edits(TfEditCookie ec);
+    bool enqueue_wayland_ime_edit(PendingImeEdit ev);
+    void cancel_wayland_composition();
+    bool query_cursor_rect(RECT *screen_rc, bool allow_edit_session = true);
+    void on_selection_or_layout_change();
 
     HRESULT advise_text_store()
     {
@@ -2157,6 +2224,7 @@ public:
         AcpSinkImpl *sink = cand;
 
         HRESULT ahr = E_FAIL;
+        ComBox<ITfContextOwnerCompositionSink_> ocs;
         auto *acp_h = acp.release_holder();
         {
             tt::UnwindUndo sink_guard(sink, [](void *p) { static_cast<AcpSinkImpl *>(p)->Release(); });
@@ -2164,8 +2232,18 @@ public:
                 tt::UnwindUndo acp_guard(acp_h, ComBox<ITextStoreACP_>::unref_holder);
                 if (acp_h && tt_probe_com_iface(acp_h->ptr, 5, true)) {
                     GUID g_sink = IID_ITextStoreACPSink_;
-                    tt::AppCall app;
-                    ahr = acp_h->ptr->AdviseSink(g_sink, sink, TS_AS_ALL_SINKS_);
+                    {
+                        tt::AppCall app;
+                        ahr = acp_h->ptr->AdviseSink(g_sink, sink, TS_AS_ALL_SINKS_);
+                    }
+                    if (ahr >= 0) {
+                        void *q = nullptr;
+                        if (ctf_qi_local(acp_h->ptr, IID_ITfContextOwnerCompositionSink_, &q) == S_OK && q) {
+                            auto *os = (ITfContextOwnerCompositionSink_ *)q;
+                            if (tt_probe_com_iface(os, 6, true)) ocs = adopt_com(os);
+                            else com_safe_release(os);
+                        }
+                    }
                 }
                 acp_guard.end();
             }
@@ -2174,6 +2252,7 @@ public:
         }
         sink->Release();
         if (ahr < 0) {
+            ocs.reset();
             AcpSinkImpl *drop = nullptr;
             pthread_mutex_lock(&lock_);
             if (acp_sink_ == sink) {
@@ -2186,6 +2265,17 @@ public:
                 drop->detach_ctx();
                 drop->Release();
             }
+        } else if (ocs) {
+            ComBox<ITfContextOwnerCompositionSink_> drop_ocs;
+            pthread_mutex_lock(&lock_);
+            if (store_advised_) {
+                drop_ocs = std::move(owner_comp_sink_);
+                owner_comp_sink_ = std::move(ocs);
+            } else {
+                drop_ocs = std::move(ocs);
+            }
+            pthread_mutex_unlock(&lock_);
+            drop_ocs.reset();
         }
         return ahr;
     }
@@ -2193,16 +2283,30 @@ public:
     void unadvise_text_store(bool call_unadvise = true)
     {
         ComBox<ITextStoreACP_> acp;
+        ComBox<ITfContextOwnerCompositionSink_> ocs;
+        std::deque<PendingSessionEntry> drop_pending;
+        CompositionImpl *drop_comp = nullptr;
         AcpSinkImpl *sink = nullptr;
         bool was_advised = false;
         pthread_mutex_lock(&lock_);
         acp = std::move(text_store_);
+        ocs = std::move(owner_comp_sink_);
+        drop_pending.swap(pending_sessions_);
+        ime_queue_.clear();
+        ime_sess_pending_ = false;
+        wl_ime_.active = false;
+        drop_comp = wl_ime_.comp;
+        wl_ime_.comp = nullptr;
+        has_cached_cursor_rc_ = false;
         sink = acp_sink_;
         was_advised = store_advised_;
         acp_sink_ = nullptr;
         store_advised_ = false;
         pthread_mutex_unlock(&lock_);
 
+        drop_pending.clear();
+        release_composition(drop_comp);
+        ocs.reset();
         if (sink) sink->detach_ctx();
         auto *acp_h = acp.release_holder();
         {
@@ -2257,9 +2361,12 @@ public:
             ComBox<ITextStoreACP_> drop_acp = std::move(u->acp);
             ComBox<ITfEditSession_> leftover;
             pthread_mutex_lock(&c->lock_);
-            if (c->pending_session_ && c->pending_seq_ == seq) {
-                leftover = std::move(c->pending_session_);
-                c->pending_tid_ = 0;
+            for (auto it = c->pending_sessions_.begin(); it != c->pending_sessions_.end(); ++it) {
+                if (it->seq == seq) {
+                    leftover = std::move(it->pes);
+                    c->pending_sessions_.erase(it);
+                    break;
+                }
             }
             pthread_mutex_unlock(&c->lock_);
             delete u;
@@ -2307,9 +2414,14 @@ public:
         TfEditCookie cookie = 0;
         bool write = (dwLockFlags & TS_LF_READWRITE_) == TS_LF_READWRITE_;
         pthread_mutex_lock(&lock_);
-        u->pes = std::move(pending_session_);
-        tid = pending_tid_;
-        pending_tid_ = 0;
+        for (auto it = pending_sessions_.begin(); it != pending_sessions_.end(); ++it) {
+            bool need_write = (it->lock_flags & TS_LF_READWRITE_) == TS_LF_READWRITE_;
+            if (need_write && !write) continue;
+            u->pes = std::move(it->pes);
+            tid = it->tid;
+            pending_sessions_.erase(it);
+            break;
+        }
         u->prev_cookie = active_cookie_;
         u->prev_in_write = in_write_session_;
         u->prev_write_tid = write_tid_;
@@ -2442,17 +2554,13 @@ public:
             AddRef();
             tt::UnwindUndo pending_guard(nullptr, PendingUndo::run);
 
-            ComBox<ITfEditSession_> old_pending;
+            DWORD lock_flags = (dwFlags & 0x6u) | ((dwFlags & 0x1u) ? TS_LF_SYNC_ : 0u);
             pthread_mutex_lock(&lock_);
-            old_pending = std::move(pending_session_);
-            pending_session_ = std::move(pes_box);
-            pending_tid_ = tid;
             pu->seq = ++pending_seq_;
+            pending_sessions_.push_back(PendingSessionEntry{ pu->seq, tid, lock_flags, std::move(pes_box) });
             pending_guard.held(pu);
             pthread_mutex_unlock(&lock_);
-            old_pending.reset();
 
-            DWORD lock_flags = (dwFlags & 0x6u) | ((dwFlags & 0x1u) ? TS_LF_SYNC_ : 0u);
             HRESULT lock_hr = E_FAIL;
             HRESULT req_hr = E_FAIL;
             if (tt_probe_com_iface(pu->acp->ptr, 6, true)) {
@@ -2799,6 +2907,24 @@ public:
         pthread_mutex_lock(&g_dm_ctx_lock);
         for (ContextImpl *c : owned_ctxs_) {
             if (static_cast<ITfContext_ *>(c) == pic) {
+                found = c;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_dm_ctx_lock);
+        return found;
+    }
+    ContextImpl *get_top_ctx_impl()
+    {
+        ComBox<ITfContext_> top;
+        pthread_mutex_lock(&lock_);
+        top = stack_[0];
+        pthread_mutex_unlock(&lock_);
+        if (!top) return nullptr;
+        ContextImpl *found = nullptr;
+        pthread_mutex_lock(&g_dm_ctx_lock);
+        for (ContextImpl *c : owned_ctxs_) {
+            if (static_cast<ITfContext_ *>(c) == top->ptr && c->try_addref()) {
                 found = c;
                 break;
             }
@@ -3651,6 +3777,73 @@ public:
         return p;
     }
 
+    bool has_any_hwnd_focus()
+    {
+        pthread_mutex_lock(&g_dm_ctx_lock);
+        bool any = !hwnd_focus_.empty();
+        pthread_mutex_unlock(&g_dm_ctx_lock);
+        return any;
+    }
+
+    DocumentMgrImpl *find_owned_dm(ITfDocumentMgr_ *pdim)
+    {
+        if (!pdim) return nullptr;
+        DocumentMgrImpl *found = nullptr;
+        pthread_mutex_lock(&g_dm_ctx_lock);
+        for (DocumentMgrImpl *d : docs_) {
+            if (static_cast<ITfDocumentMgr_ *>(d) == pdim && d->try_addref()) {
+                found = d;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_dm_ctx_lock);
+        return found;
+    }
+
+    ContextImpl *get_focus_ctx_impl(HWND h)
+    {
+        ComBox<ITfDocumentMgr_> f;
+        pthread_mutex_lock(&lock_);
+        f = focus_;
+        pthread_mutex_unlock(&lock_);
+        ITfDocumentMgr_ *raw = f ? f->ptr : nullptr;
+        ITfDocumentMgr_ *looked = nullptr;
+        if (!raw && h) {
+            lookup_hwnd_focus(h, &looked);
+            raw = looked;
+        }
+        ContextImpl *ctx = nullptr;
+        if (DocumentMgrImpl *dm = find_owned_dm(raw)) {
+            ctx = dm->get_top_ctx_impl();
+            dm->Release();
+        }
+        if (looked) com_safe_release(looked);
+        return ctx;
+    }
+
+    void cancel_dm_wayland_comp(ITfDocumentMgr_ *pdim)
+    {
+        if (DocumentMgrImpl *dm = find_owned_dm(pdim)) {
+            ContextImpl *ctx = dm->get_top_ctx_impl();
+            dm->Release();
+            if (ctx) {
+                tt::UnwindUndo cg(ctx, [](void *p) { static_cast<ContextImpl *>(p)->Release(); });
+                ctx->cancel_wayland_composition();
+                cg.end();
+                ctx->Release();
+            }
+        }
+    }
+
+    static void sync_imm_for_current_focus()
+    {
+        typedef HWND (WINAPI *gf_t)(void);
+        auto gf = (gf_t)tt_builtin_lookup("user32", "GetFocus");
+        if (gf) {
+            if (HWND fh = gf()) tt_imm_sync_text_input(fh);
+        }
+    }
+
     bool has_active_tip(const GUID &clsid)
     {
         pthread_mutex_lock(&lock_);
@@ -3869,7 +4062,10 @@ public:
                 tt::UnwindUndo tips_guard(tip_vec, [](void *p) {
                     delete static_cast<std::vector<std::pair<GUID, ComBox<ITfTextInputProcessor_>>> *>(p);
                 });
-                if (pf_h) notify_set_focus(nullptr, pf_h->ptr);
+                if (pf_h) {
+                    cancel_dm_wayland_comp(pf_h->ptr);
+                    notify_set_focus(nullptr, pf_h->ptr);
+                }
                 if (tip_vec) {
                     for (auto &p : *tip_vec) {
                         if (p.second && tt_probe_com_iface(p.second->ptr, 5, true)) {
@@ -3883,6 +4079,7 @@ public:
             delete tip_vec;
             pf_guard.end();
             ComBox<ITfDocumentMgr_>::unref_holder(pf_h);
+            sync_imm_for_current_focus();
         }
         return S_OK;
     }
@@ -3923,6 +4120,7 @@ public:
             tt::UnwindUndo n_guard(nh, ComBox<ITfDocumentMgr_>::unref_holder);
             {
                 tt::UnwindUndo p_guard(ph, ComBox<ITfDocumentMgr_>::unref_holder);
+                if (ph && (!nh || ph->ptr != nh->ptr)) cancel_dm_wayland_comp(ph->ptr);
                 notify_set_focus(nh ? nh->ptr : nullptr, ph ? ph->ptr : nullptr);
                 p_guard.end();
             }
@@ -3930,6 +4128,7 @@ public:
             n_guard.end();
         }
         ComBox<ITfDocumentMgr_>::unref_holder(nh);
+        sync_imm_for_current_focus();
         return S_OK;
     }
 
@@ -3980,6 +4179,7 @@ public:
             auto gf = (gf_t)tt_builtin_lookup("user32", "GetFocus");
             if (gf && gf() == hwnd) {
                 if (current_focus_raw() != pdimNew) SetFocus(pdimNew);
+                else tt_imm_sync_text_input(hwnd);
             }
         }
         return S_OK;
@@ -4335,6 +4535,22 @@ public:
 
     ITfCompositionView_ *view_iface() { return &view_tearoff_; }
 
+    bool is_ended()
+    {
+        pthread_mutex_lock(&lock_);
+        bool e = ended_;
+        pthread_mutex_unlock(&lock_);
+        return e;
+    }
+
+    void set_range_bounds(LONG s, LONG e)
+    {
+        pthread_mutex_lock(&lock_);
+        start_ = s;
+        end_ = e >= s ? e : s;
+        pthread_mutex_unlock(&lock_);
+    }
+
     bool try_addref()
     {
         LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
@@ -4401,8 +4617,10 @@ public:
 
     void terminate_now(TfEditCookie ec)
     {
+        ContextImpl *prev_ctx = nullptr;
         pthread_mutex_lock(&g_ctx_sub_lock);
         if (ctx_) {
+            if (ctx_->try_addref()) prev_ctx = ctx_;
             ctx_->unregister_composition_locked(this);
             ctx_ = nullptr;
         }
@@ -4414,20 +4632,32 @@ public:
         ended_ = true;
         old_sink = std::move(sink_);
         pthread_mutex_unlock(&lock_);
-        if (!was_ended && old_sink && tt_probe_com_iface(old_sink->ptr, 4, true)) {
-            auto *sh = old_sink.release_holder();
-            tt::UnwindUndo sink_guard(sh, ComBox<ITfCompositionSink_>::unref_holder);
-            AddRef();
-            tt::UnwindUndo self_guard(this, [](void *p) { static_cast<CompositionImpl *>(p)->Release(); });
-            {
-                tt::AppCall app;
-                sh->ptr->OnCompositionTerminated(ec, this);
+        tt::UnwindUndo ctx_guard(prev_ctx, [](void *p) { if (p) static_cast<ContextImpl *>(p)->Release(); });
+        if (!was_ended) {
+            if (old_sink && tt_probe_com_iface(old_sink->ptr, 4, true)) {
+                auto *sh = old_sink.release_holder();
+                tt::UnwindUndo sink_guard(sh, ComBox<ITfCompositionSink_>::unref_holder);
+                AddRef();
+                tt::UnwindUndo self_guard(this, [](void *p) { static_cast<CompositionImpl *>(p)->Release(); });
+                {
+                    tt::AppCall app;
+                    sh->ptr->OnCompositionTerminated(ec, this);
+                }
+                self_guard.end();
+                Release();
+                sink_guard.end();
+                ComBox<ITfCompositionSink_>::unref_holder(sh);
             }
-            self_guard.end();
-            Release();
-            sink_guard.end();
-            ComBox<ITfCompositionSink_>::unref_holder(sh);
+            if (prev_ctx) {
+                AddRef();
+                tt::UnwindUndo self_guard(this, [](void *p) { static_cast<CompositionImpl *>(p)->Release(); });
+                prev_ctx->notify_owner_end_comp(this);
+                self_guard.end();
+                Release();
+            }
         }
+        ctx_guard.end();
+        if (prev_ctx) prev_ctx->Release();
         old_sink.reset();
     }
 
@@ -4478,15 +4708,20 @@ public:
         pthread_mutex_unlock(&lock_);
         if (ended || !c) { if (c) c->Release(); return E_FAIL; }
         bool ok = c->is_valid_cookie(ecWrite);
-        c->Release();
-        if (!ok) return TF_E_NOLOCK_;
+        if (!ok) { c->Release(); return TF_E_NOLOCK_; }
+        tt::UnwindUndo ctx_guard(c, [](void *p) { static_cast<ContextImpl *>(p)->Release(); });
         CtfSelfPin<CompositionImpl> self_pin(this);
         LONG ns = 0, ne = 0;
-        if (!range_get_acp_bounds(pNewStart, &ns, &ne)) return E_INVALIDARG;
+        if (!range_get_acp_bounds(pNewStart, &ns, &ne)) { ctx_guard.end(); c->Release(); return E_INVALIDARG; }
+        LONG cur_s = 0, cur_e = 0;
         pthread_mutex_lock(&lock_);
         start_ = ns;
         if (end_ < start_) end_ = start_;
+        cur_s = start_; cur_e = end_;
         pthread_mutex_unlock(&lock_);
+        c->notify_owner_update_comp(this, cur_s, cur_e);
+        ctx_guard.end();
+        c->Release();
         return S_OK;
     }
     HRESULT WINAPI ShiftEnd(TfEditCookie ecWrite, ITfRange_ *pNewEnd) override
@@ -4498,15 +4733,20 @@ public:
         pthread_mutex_unlock(&lock_);
         if (ended || !c) { if (c) c->Release(); return E_FAIL; }
         bool ok = c->is_valid_cookie(ecWrite);
-        c->Release();
-        if (!ok) return TF_E_NOLOCK_;
+        if (!ok) { c->Release(); return TF_E_NOLOCK_; }
+        tt::UnwindUndo ctx_guard(c, [](void *p) { static_cast<ContextImpl *>(p)->Release(); });
         CtfSelfPin<CompositionImpl> self_pin(this);
         LONG ns = 0, ne = 0;
-        if (!range_get_acp_bounds(pNewEnd, &ns, &ne)) return E_INVALIDARG;
+        if (!range_get_acp_bounds(pNewEnd, &ns, &ne)) { ctx_guard.end(); c->Release(); return E_INVALIDARG; }
+        LONG cur_s = 0, cur_e = 0;
         pthread_mutex_lock(&lock_);
         end_ = ne;
         if (start_ > end_) start_ = end_;
+        cur_s = start_; cur_e = end_;
         pthread_mutex_unlock(&lock_);
+        c->notify_owner_update_comp(this, cur_s, cur_e);
+        ctx_guard.end();
+        c->Release();
         return S_OK;
     }
     HRESULT WINAPI EndComposition(TfEditCookie ecWrite) override
@@ -5312,10 +5552,15 @@ static HRESULT context_unserialize_property(ContextImpl *ctx, ITfProperty_ *pPro
 
 ContextImpl::~ContextImpl()
 {
-    ComBox<ITfEditSession_> drop_pending;
+    std::deque<PendingSessionEntry> drop_pending;
+    CompositionImpl *drop_comp = nullptr;
     pthread_mutex_lock(&lock_);
-    drop_pending = std::move(pending_session_);
-    pending_tid_ = 0;
+    drop_pending.swap(pending_sessions_);
+    ime_queue_.clear();
+    ime_sess_pending_ = false;
+    wl_ime_.active = false;
+    drop_comp = wl_ime_.comp;
+    wl_ime_.comp = nullptr;
     pthread_mutex_unlock(&lock_);
 
     std::vector<ComBox<ITfCompositionSink_>> drop_sinks;
@@ -5328,7 +5573,8 @@ ContextImpl::~ContextImpl()
     app_props_.clear();
     pthread_mutex_unlock(&g_ctx_sub_lock);
     drop_sinks.clear();
-    drop_pending.reset();
+    drop_pending.clear();
+    release_composition(drop_comp);
 
     unadvise_text_store(false);
     pthread_mutex_lock(&g_dm_ctx_lock);
@@ -5371,6 +5617,11 @@ HRESULT WINAPI ContextImpl::ContextCompositionTearOff::StartComposition(
     }
     auto *comp = new (std::nothrow) CompositionImpl(o_, s, e, GUID_NULL_, std::move(sink_box));
     if (!comp) return E_OUTOFMEMORY;
+    BOOL owner_ok = TRUE;
+    if (!o_->notify_owner_start_comp(comp, &owner_ok) || !owner_ok) {
+        comp->Release();
+        return S_OK;
+    }
     pthread_mutex_lock(&g_ctx_sub_lock);
     o_->compositions_.push_back(comp);
     pthread_mutex_unlock(&g_ctx_sub_lock);
@@ -6036,6 +6287,26 @@ HRESULT WINAPI AcpSinkImpl::ServicesTearOff::CreateRange(LONG acpStart, LONG acp
     *ppRange = r;
     return S_OK;
 }
+HRESULT WINAPI AcpSinkImpl::OnSelectionChange()
+{
+    ContextImpl *c = lock_ctx();
+    if (!c) return S_OK;
+    tt::UnwindUndo ctx_guard(c, [](void *p) { static_cast<ContextImpl *>(p)->Release(); });
+    c->on_selection_or_layout_change();
+    ctx_guard.end();
+    c->Release();
+    return S_OK;
+}
+HRESULT WINAPI AcpSinkImpl::OnLayoutChange(DWORD, DWORD)
+{
+    ContextImpl *c = lock_ctx();
+    if (!c) return S_OK;
+    tt::UnwindUndo ctx_guard(c, [](void *p) { static_cast<ContextImpl *>(p)->Release(); });
+    c->on_selection_or_layout_change();
+    ctx_guard.end();
+    c->Release();
+    return S_OK;
+}
 HRESULT WINAPI AcpSinkImpl::OnStatusChange(DWORD dwFlags)
 {
     ContextImpl *c = lock_ctx();
@@ -6177,8 +6448,10 @@ HRESULT WINAPI DocumentMgrImpl::Push(ITfContext_ *pic)
         tt::UnwindUndo tm_guard(tm, [](void *p) { static_cast<ThreadMgrImpl *>(p)->Release(); });
         if (was_empty) tm->notify_init_dm(this);
         tm->notify_push_ctx(bh->ptr);
+        bool is_focused = (tm->current_focus_raw() == static_cast<ITfDocumentMgr_ *>(this));
         tm_guard.end();
         tm->Release();
+        if (is_focused) ThreadMgrImpl::sync_imm_for_current_focus();
     }
     box_guard.end();
     ComBox<ITfContext_>::unref_holder(bh);
@@ -6188,6 +6461,7 @@ HRESULT WINAPI DocumentMgrImpl::Push(ITfContext_ *pic)
 HRESULT WINAPI DocumentMgrImpl::Pop(DWORD dwFlags)
 {
     if (dwFlags != 0 && dwFlags != TF_POPF_ALL_) return E_INVALIDARG;
+    CtfSelfPin<DocumentMgrImpl> self_pin(this);
 
     if (dwFlags == TF_POPF_ALL_) {
         bool had_any = false;
@@ -6204,6 +6478,7 @@ HRESULT WINAPI DocumentMgrImpl::Pop(DWORD dwFlags)
             auto *th = top.release_holder();
             {
                 tt::UnwindUndo top_guard(th, ComBox<ITfContext_>::unref_holder);
+                if (ContextImpl *ci = find_owned_ctx(th->ptr)) ci->cancel_wayland_composition();
                 if (tm) tm->notify_pop_ctx(th->ptr);
                 ComBox<ITfContext_> popped;
                 pthread_mutex_lock(&lock_);
@@ -6240,8 +6515,10 @@ HRESULT WINAPI DocumentMgrImpl::Pop(DWORD dwFlags)
         bool now_empty = (stack_[0] == nullptr && stack_[1] == nullptr);
         pthread_mutex_unlock(&lock_);
         if (now_empty && tm) tm->notify_uninit_dm(this);
+        bool is_focused = tm && (tm->current_focus_raw() == static_cast<ITfDocumentMgr_ *>(this));
         tm_guard.end();
         if (tm) tm->Release();
+        if (is_focused) ThreadMgrImpl::sync_imm_for_current_focus();
         return S_OK;
     }
 
@@ -6255,12 +6532,15 @@ HRESULT WINAPI DocumentMgrImpl::Pop(DWORD dwFlags)
     pthread_mutex_unlock(&lock_);
 
     auto *th = top.release_holder();
+    bool is_focused = false;
     {
         tt::UnwindUndo top_guard(th, ComBox<ITfContext_>::unref_holder);
+        if (ContextImpl *ci = find_owned_ctx(th->ptr)) ci->cancel_wayland_composition();
         /* Fire OnPopContext while context is still on top and GetDocumentMgr still returns this */
         if (ThreadMgrImpl *tm = lock_tm()) {
             tt::UnwindUndo tm_guard(tm, [](void *p) { static_cast<ThreadMgrImpl *>(p)->Release(); });
             tm->notify_pop_ctx(th->ptr);
+            is_focused = (tm->current_focus_raw() == static_cast<ITfDocumentMgr_ *>(this));
             tm_guard.end();
             tm->Release();
         }
@@ -6288,7 +6568,745 @@ HRESULT WINAPI DocumentMgrImpl::Pop(DWORD dwFlags)
         top_guard.end();
     }
     ComBox<ITfContext_>::unref_holder(th);
+    if (is_focused) ThreadMgrImpl::sync_imm_for_current_focus();
     return S_OK;
+}
+
+/* ================================================================== Wayland text-input-v3 <-> TSF Bridge */
+
+static void release_composition(CompositionImpl *c)
+{
+    if (c) c->Release();
+}
+
+bool ContextImpl::notify_owner_start_comp(CompositionImpl *comp, BOOL *pfOk)
+{
+    if (pfOk) *pfOk = TRUE;
+    ComBox<ITfContextOwnerCompositionSink_> ocs = retain_owner_comp_sink();
+    if (!ocs || !tt_probe_com_iface(ocs->ptr, 6, true)) return true;
+    BOOL *ok_buf = (BOOL *)tt_heap_alloc(sizeof(BOOL), true);
+    if (!ok_buf) return false;
+    *ok_buf = TRUE;
+    tt::UnwindUndo ok_guard(ok_buf, tt_heap_free);
+    auto *oh = ocs.release_holder();
+    HRESULT hr = S_OK;
+    {
+        tt::UnwindUndo ocs_guard(oh, ComBox<ITfContextOwnerCompositionSink_>::unref_holder);
+        {
+            tt::AppCall app;
+            hr = oh->ptr->OnStartComposition(comp->view_iface(), ok_buf);
+        }
+        ocs_guard.end();
+    }
+    ComBox<ITfContextOwnerCompositionSink_>::unref_holder(oh);
+    BOOL ok = *ok_buf;
+    ok_guard.end();
+    tt_heap_free(ok_buf);
+    if (pfOk) *pfOk = ok;
+    return hr >= 0 && ok != FALSE;
+}
+
+void ContextImpl::notify_owner_update_comp(CompositionImpl *comp, LONG s, LONG e)
+{
+    ComBox<ITfContextOwnerCompositionSink_> ocs = retain_owner_comp_sink();
+    if (!ocs || !tt_probe_com_iface(ocs->ptr, 6, true)) return;
+    auto *rng = new (std::nothrow) RangeImpl(this, s, e);
+    if (!rng) return;
+    tt::UnwindUndo r_guard(rng, [](void *p) { static_cast<RangeImpl *>(p)->Release(); });
+    auto *oh = ocs.release_holder();
+    {
+        tt::UnwindUndo ocs_guard(oh, ComBox<ITfContextOwnerCompositionSink_>::unref_holder);
+        {
+            tt::AppCall app;
+            oh->ptr->OnUpdateComposition(comp->view_iface(), rng);
+        }
+        ocs_guard.end();
+    }
+    ComBox<ITfContextOwnerCompositionSink_>::unref_holder(oh);
+    r_guard.end();
+    rng->Release();
+}
+
+void ContextImpl::notify_owner_end_comp(CompositionImpl *comp)
+{
+    ComBox<ITfContextOwnerCompositionSink_> ocs = retain_owner_comp_sink();
+    if (!ocs || !tt_probe_com_iface(ocs->ptr, 6, true)) return;
+    auto *oh = ocs.release_holder();
+    {
+        tt::UnwindUndo ocs_guard(oh, ComBox<ITfContextOwnerCompositionSink_>::unref_holder);
+        {
+            tt::AppCall app;
+            oh->ptr->OnEndComposition(comp->view_iface());
+        }
+        ocs_guard.end();
+    }
+    ComBox<ITfContextOwnerCompositionSink_>::unref_holder(oh);
+}
+
+/* Guest-buffer-safe ITextStoreACP helpers (called only inside an active lock session). */
+static bool acp_get_selection(ITextStoreACP_ *acp, LONG *out_s, LONG *out_e)
+{
+    *out_s = 0; *out_e = 0;
+    struct SelStage { ULONG fetched; TS_SELECTION_ACP_ sel; LONG end_acp; };
+    auto *st = (SelStage *)tt_heap_alloc(sizeof(SelStage), true);
+    if (!st) return false;
+    tt::UnwindUndo st_guard(st, tt_heap_free);
+    HRESULT hr = E_FAIL;
+    if (tt_probe_com_iface(acp, 9, true)) {
+        tt::AppCall app;
+        hr = acp->GetSelection(0xFFFFFFFFu /* TF_DEFAULT_SELECTION */, 1, &st->sel, &st->fetched);
+    }
+    if (hr >= 0 && st->fetched >= 1 && st->sel.acpStart >= 0 && st->sel.acpEnd >= st->sel.acpStart) {
+        *out_s = st->sel.acpStart;
+        *out_e = st->sel.acpEnd;
+        st_guard.end();
+        tt_heap_free(st);
+        return true;
+    }
+    if (tt_probe_com_iface(acp, 24, true)) {
+        tt::AppCall app;
+        if (acp->GetEndACP(&st->end_acp) >= 0 && st->end_acp >= 0) {
+            *out_s = *out_e = st->end_acp;
+        }
+    }
+    st_guard.end();
+    tt_heap_free(st);
+    return true;
+}
+
+static void acp_set_selection(ITextStoreACP_ *acp, LONG s, LONG e)
+{
+    if (!tt_probe_com_iface(acp, 10, true)) return;
+    auto *sel = (TS_SELECTION_ACP_ *)tt_heap_alloc(sizeof(TS_SELECTION_ACP_), true);
+    if (!sel) return;
+    sel->acpStart = s;
+    sel->acpEnd = e >= s ? e : s;
+    sel->style.ase = 1 /* TS_AE_END */;
+    sel->style.fInterimChar = FALSE;
+    tt::UnwindUndo sel_guard(sel, tt_heap_free);
+    {
+        tt::AppCall app;
+        acp->SetSelection(1, sel);
+    }
+    sel_guard.end();
+    tt_heap_free(sel);
+}
+
+static bool acp_get_text_slice(ITextStoreACP_ *acp, LONG s, LONG e, ULONG max_cch, std::u16string *out)
+{
+    out->clear();
+    if (!max_cch || !tt_probe_com_iface(acp, 11, true)) return false;
+    size_t wbytes = 0, total = 0;
+    struct GetTxtHdr { ULONG ret; LONG next; };
+    if (!tt::checked_mul((size_t)max_cch + 1u, sizeof(WCHAR), &wbytes) ||
+        !tt::checked_add(sizeof(GetTxtHdr), wbytes, &total))
+        return false;
+    auto *raw = (uint8_t *)tt_heap_alloc(total, true);
+    if (!raw) return false;
+    tt::UnwindUndo g_guard(raw, tt_heap_free);
+    auto *hdr = (GetTxtHdr *)raw;
+    auto *wbuf = (WCHAR *)(raw + sizeof(GetTxtHdr));
+    HRESULT hr = E_FAIL;
+    {
+        tt::AppCall app;
+        hr = acp->GetText(s, e, wbuf, max_cch, &hdr->ret, nullptr, 0, nullptr, &hdr->next);
+    }
+    bool ok = (hr >= 0);
+    if (ok) {
+        ULONG n = hdr->ret <= max_cch ? hdr->ret : max_cch;
+        out->assign((const char16_t *)wbuf, (size_t)n);
+    }
+    g_guard.end();
+    tt_heap_free(raw);
+    return ok;
+}
+
+static bool acp_set_text(ITextStoreACP_ *acp, LONG s, LONG e, const std::u16string &text, LONG *new_end)
+{
+    *new_end = e;
+    if (!tt_probe_com_iface(acp, 12, true)) return false;
+    size_t wbytes = 0, total = 0;
+    if (!tt::checked_mul(text.size() + 1u, sizeof(WCHAR), &wbytes) ||
+        !tt::checked_add(sizeof(TS_TEXTCHANGE_), wbytes, &total))
+        return false;
+    auto *raw = (uint8_t *)tt_heap_alloc(total, true);
+    if (!raw) return false;
+    tt::UnwindUndo g_guard(raw, tt_heap_free);
+    auto *tc = (TS_TEXTCHANGE_ *)raw;
+    tc->acpStart = s;
+    tc->acpOldEnd = e;
+    tc->acpNewEnd = s + (LONG)text.size();
+    auto *wbuf = (WCHAR *)(raw + sizeof(TS_TEXTCHANGE_));
+    if (!text.empty()) memcpy(wbuf, text.data(), text.size() * sizeof(WCHAR));
+    wbuf[text.size()] = 0;
+    HRESULT hr = E_FAIL;
+    {
+        tt::AppCall app;
+        hr = acp->SetText(0, s, e, wbuf, (ULONG)text.size(), tc);
+    }
+    bool ok = (hr >= 0);
+    if (ok) *new_end = (tc->acpNewEnd >= s) ? tc->acpNewEnd : (s + (LONG)text.size());
+    g_guard.end();
+    tt_heap_free(raw);
+    return ok;
+}
+
+static bool acp_insert_at_selection(ITextStoreACP_ *acp, const std::u16string &text, LONG *out_s, LONG *out_e)
+{
+    if (tt_probe_com_iface(acp, 17, true)) {
+        struct InsHdr { LONG s, e; TS_TEXTCHANGE_ tc; };
+        size_t wbytes = 0, total = 0;
+        if (tt::checked_mul(text.size() + 1u, sizeof(WCHAR), &wbytes) &&
+            tt::checked_add(sizeof(InsHdr), wbytes, &total)) {
+            auto *raw = (uint8_t *)tt_heap_alloc(total, true);
+            if (raw) {
+                tt::UnwindUndo g_guard(raw, tt_heap_free);
+                auto *hdr = (InsHdr *)raw;
+                auto *wbuf = (WCHAR *)(raw + sizeof(InsHdr));
+                if (!text.empty()) memcpy(wbuf, text.data(), text.size() * sizeof(WCHAR));
+                wbuf[text.size()] = 0;
+                HRESULT hr = E_FAIL;
+                {
+                    tt::AppCall app;
+                    hr = acp->InsertTextAtSelection(0, wbuf, (ULONG)text.size(), &hdr->s, &hdr->e, &hdr->tc);
+                }
+                bool ok = (hr >= 0);
+                if (ok) {
+                    *out_s = hdr->s;
+                    *out_e = hdr->e >= hdr->s ? hdr->e : (hdr->s + (LONG)text.size());
+                }
+                g_guard.end();
+                tt_heap_free(raw);
+                if (ok) return true;
+            }
+        }
+    }
+    LONG s = 0, e = 0, ne = 0;
+    acp_get_selection(acp, &s, &e);
+    if (!acp_set_text(acp, s, e, text, &ne)) return false;
+    *out_s = s;
+    *out_e = ne;
+    return true;
+}
+
+static bool acp_query_cursor_rect_in_lock(ITextStoreACP_ *acp, RECT_ *out_rc)
+{
+    if (!acp || !out_rc) return false;
+    struct RectStage { DWORD vc; RECT_ rc; BOOL clipped; };
+    auto *st = (RectStage *)tt_heap_alloc(sizeof(RectStage), true);
+    if (!st) return false;
+    tt::UnwindUndo st_guard(st, tt_heap_free);
+    DWORD vc = 0;
+    if (tt_probe_com_iface(acp, 25, true)) {
+        tt::AppCall app;
+        if (acp->GetActiveView(&st->vc) >= 0) vc = st->vc;
+    }
+    LONG s = 0, e = 0;
+    acp_get_selection(acp, &s, &e);
+    bool got = false;
+    if (tt_probe_com_iface(acp, 27, true)) {
+        st->rc = {}; st->clipped = FALSE;
+        HRESULT hr = E_FAIL;
+        {
+            tt::AppCall app;
+            hr = acp->GetTextExt(vc, s, e, &st->rc, &st->clipped);
+        }
+        if (hr >= 0 && (st->rc.right > st->rc.left || st->rc.bottom > st->rc.top || st->rc.left != 0 || st->rc.top != 0)) {
+            *out_rc = st->rc;
+            got = true;
+        }
+    }
+    if (!got && tt_probe_com_iface(acp, 28, true)) {
+        st->rc = {};
+        HRESULT hr = E_FAIL;
+        {
+            tt::AppCall app;
+            hr = acp->GetScreenExt(vc, &st->rc);
+        }
+        if (hr >= 0 && (st->rc.right > st->rc.left || st->rc.bottom > st->rc.top)) {
+            *out_rc = st->rc;
+            got = true;
+        }
+    }
+    st_guard.end();
+    tt_heap_free(st);
+    return got;
+}
+
+class WaylandImeEditSession final : public tt::Com<WaylandImeEditSession, ITfEditSession_> {
+    ContextImpl *ctx_;
+    bool ran_ = false;
+public:
+    explicit WaylandImeEditSession(ContextImpl *ctx) : ctx_(ctx)
+    {
+        obj_inc();
+        if (ctx_) ctx_->AddRef();
+    }
+    ~WaylandImeEditSession()
+    {
+        if (ctx_) ctx_->Release();
+        obj_dec();
+    }
+    bool did_run() const { return ran_; }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_ITfEditSession_ });
+    }
+    HRESULT WINAPI DoEditSession(TfEditCookie ec) override
+    {
+        ran_ = true;
+        return ctx_ ? ctx_->run_wayland_ime_edits(ec) : S_OK;
+    }
+};
+
+class WaylandCursorReadSession final : public tt::Com<WaylandCursorReadSession, ITfEditSession_> {
+    ContextImpl *ctx_;
+    RECT_ rc_{};
+    bool ok_ = false;
+public:
+    explicit WaylandCursorReadSession(ContextImpl *ctx) : ctx_(ctx)
+    {
+        obj_inc();
+        if (ctx_) ctx_->AddRef();
+    }
+    ~WaylandCursorReadSession()
+    {
+        if (ctx_) ctx_->Release();
+        obj_dec();
+    }
+    bool got(RECT_ *out) const { if (!ok_) return false; *out = rc_; return true; }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_ITfEditSession_ });
+    }
+    HRESULT WINAPI DoEditSession(TfEditCookie) override
+    {
+        if (!ctx_) return S_OK;
+        ComBox<ITextStoreACP_> acp = ctx_->retain_text_store();
+        if (!acp) return S_OK;
+        auto *ah = acp.release_holder();
+        tt::UnwindUndo g(ah, ComBox<ITextStoreACP_>::unref_holder);
+        ok_ = acp_query_cursor_rect_in_lock(ah->ptr, &rc_);
+        g.end();
+        ComBox<ITextStoreACP_>::unref_holder(ah);
+        return S_OK;
+    }
+};
+
+HRESULT ContextImpl::run_wayland_ime_edits(TfEditCookie ec)
+{
+    CtfSelfPin<ContextImpl> self_pin(this);
+    auto reset_ime_pending = [](void *p) {
+        auto *c = static_cast<ContextImpl *>(p);
+        pthread_mutex_lock(&c->lock_);
+        c->ime_queue_.clear();
+        c->ime_sess_pending_ = false;
+        pthread_mutex_unlock(&c->lock_);
+    };
+    tt::UnwindUndo ime_unwind(this, reset_ime_pending);
+    auto sync_active_comp = [&]() {
+        CompositionImpl *stale = nullptr;
+        pthread_mutex_lock(&lock_);
+        if (wl_ime_.active && (!wl_ime_.comp || wl_ime_.comp->is_ended())) {
+            wl_ime_.active = false;
+            stale = wl_ime_.comp;
+            wl_ime_.comp = nullptr;
+        }
+        pthread_mutex_unlock(&lock_);
+        release_composition(stale);
+    };
+    auto end_active_comp = [&](ITextStoreACP_ *acp, bool clear_text) {
+        CompositionImpl *comp = nullptr;
+        LONG cs = 0, ce = 0;
+        pthread_mutex_lock(&lock_);
+        if (wl_ime_.active) {
+            wl_ime_.active = false;
+            cs = wl_ime_.comp_start;
+            ce = wl_ime_.comp_end;
+            comp = wl_ime_.comp;
+            wl_ime_.comp = nullptr;
+        }
+        pthread_mutex_unlock(&lock_);
+        if (!comp) return;
+        tt::UnwindUndo cg(comp, [](void *p) { static_cast<CompositionImpl *>(p)->Release(); });
+        if (clear_text && ce > cs) {
+            LONG ne = ce;
+            if (acp_set_text(acp, cs, ce, u"", &ne)) {
+                acp_set_selection(acp, ne, ne);
+                comp->set_range_bounds(cs, ne);
+            }
+        }
+        comp->EndComposition(ec);
+        cg.end();
+        comp->Release();
+    };
+
+    for (;;) {
+        PendingImeEdit ev;
+        pthread_mutex_lock(&lock_);
+        if (ime_queue_.empty()) {
+            ime_sess_pending_ = false;
+            pthread_mutex_unlock(&lock_);
+            break;
+        }
+        ev = std::move(ime_queue_.front());
+        ime_queue_.pop_front();
+        pthread_mutex_unlock(&lock_);
+
+        ComBox<ITextStoreACP_> acp = retain_text_store();
+        if (!acp) {
+            pthread_mutex_lock(&lock_);
+            ime_queue_.clear();
+            ime_sess_pending_ = false;
+            pthread_mutex_unlock(&lock_);
+            break;
+        }
+        auto *ah = acp.release_holder();
+        tt::UnwindUndo acp_guard(ah, ComBox<ITextStoreACP_>::unref_holder);
+        sync_active_comp();
+
+        if (ev.cancel_only) {
+            end_active_comp(ah->ptr, true);
+            acp_guard.end();
+            ComBox<ITextStoreACP_>::unref_holder(ah);
+            continue;
+        }
+
+        /* 1. delete_surrounding_text (UTF-8 byte counts -> exact UTF-16 code units). */
+        if (ev.del_before > 0 || ev.del_after > 0) {
+            end_active_comp(ah->ptr, true);
+            LONG sel_s = 0, sel_e = 0;
+            acp_get_selection(ah->ptr, &sel_s, &sel_e);
+            if (sel_s < 0) sel_s = 0;
+            if (sel_e < sel_s) sel_e = sel_s;
+            LONG del_s = sel_s, del_e = sel_e;
+            if (ev.del_before > 0 && sel_s > 0) {
+                uint64_t avail_b = (uint64_t)sel_s;
+                LONG max_u16 = (LONG)((uint64_t)ev.del_before < avail_b ? (uint64_t)ev.del_before : avail_b);
+                std::u16string before_txt;
+                if (acp_get_text_slice(ah->ptr, sel_s - max_u16, sel_s, (ULONG)max_u16, &before_txt)) {
+                    size_t u16_b = 0;
+                    tt_utf8_bytes_before_u16(before_txt.data(), before_txt.size(), ev.del_before, &u16_b, nullptr);
+                    del_s = sel_s - (LONG)(u16_b <= (size_t)sel_s ? u16_b : (size_t)sel_s);
+                } else {
+                    del_s = sel_s - max_u16;
+                }
+            }
+            if (ev.del_after > 0) {
+                LONG end_acp = -1;
+                if (tt_probe_com_iface(ah->ptr, 24, true)) {
+                    LONG *ep = (LONG *)tt_heap_alloc(sizeof(LONG), true);
+                    if (ep) {
+                        tt::UnwindUndo eg(ep, tt_heap_free);
+                        { tt::AppCall app; if (ah->ptr->GetEndACP(ep) >= 0 && *ep >= sel_e) end_acp = *ep; }
+                        eg.end(); tt_heap_free(ep);
+                    }
+                }
+                if (end_acp > sel_e) {
+                    uint64_t rem = (uint64_t)(end_acp - sel_e);
+                    LONG max_u16 = (LONG)((uint64_t)ev.del_after < rem ? (uint64_t)ev.del_after : rem);
+                    std::u16string after_txt;
+                    if (acp_get_text_slice(ah->ptr, sel_e, sel_e + max_u16, (ULONG)max_u16, &after_txt)) {
+                        size_t u16_a = 0;
+                        tt_utf8_bytes_after_u16(after_txt.data(), after_txt.size(), ev.del_after, &u16_a, nullptr);
+                        del_e = sel_e + (LONG)(u16_a <= (size_t)rem ? u16_a : (size_t)rem);
+                    } else {
+                        del_e = sel_e + max_u16;
+                    }
+                } else if (end_acp < 0) {
+                    /* GetEndACP unavailable: stream bounded chunks without huge upfront allocation. */
+                    std::u16string after_txt;
+                    LONG pos = sel_e;
+                    while (after_txt.size() < (size_t)ev.del_after && pos < INT32_MAX) {
+                        uint64_t need = (uint64_t)ev.del_after - (uint64_t)after_txt.size();
+                        uint64_t room = (uint64_t)(INT32_MAX - pos);
+                        uint64_t step = need < room ? need : room;
+                        ULONG chunk = (ULONG)(step < 4096u ? step : 4096u);
+                        std::u16string piece;
+                        if (!acp_get_text_slice(ah->ptr, pos, -1, chunk, &piece) || piece.empty()) break;
+                        after_txt.append(piece);
+                        pos += (LONG)piece.size();
+                    }
+                    if (!after_txt.empty()) {
+                        size_t u16_a = 0;
+                        tt_utf8_bytes_after_u16(after_txt.data(), after_txt.size(), ev.del_after, &u16_a, nullptr);
+                        del_e = sel_e + (LONG)(u16_a <= (size_t)(INT32_MAX - sel_e) ? u16_a : (size_t)(INT32_MAX - sel_e));
+                    }
+                }
+            }
+            if (del_e > del_s) {
+                LONG ne = del_e;
+                if (acp_set_text(ah->ptr, del_s, del_e, u"", &ne))
+                    acp_set_selection(ah->ptr, ne, ne);
+            }
+        }
+
+        /* 2. commit_string */
+        if (!ev.commit.empty()) {
+            sync_active_comp();
+            bool has_act = false;
+            LONG cs = 0, ce = 0;
+            CompositionImpl *comp_pin = nullptr;
+            pthread_mutex_lock(&lock_);
+            has_act = wl_ime_.active && wl_ime_.comp != nullptr && wl_ime_.comp->try_addref();
+            if (has_act) {
+                cs = wl_ime_.comp_start;
+                ce = wl_ime_.comp_end;
+                comp_pin = wl_ime_.comp;
+            }
+            pthread_mutex_unlock(&lock_);
+            if (has_act) {
+                tt::UnwindUndo cpg(comp_pin, [](void *p) { static_cast<CompositionImpl *>(p)->Release(); });
+                LONG ne = ce;
+                bool set_ok = acp_set_text(ah->ptr, cs, ce, ev.commit, &ne);
+                if (set_ok) {
+                    pthread_mutex_lock(&lock_);
+                    if (wl_ime_.comp == comp_pin) wl_ime_.comp_end = ne;
+                    pthread_mutex_unlock(&lock_);
+                    comp_pin->set_range_bounds(cs, ne);
+                    notify_owner_update_comp(comp_pin, cs, ne);
+                    acp_set_selection(ah->ptr, ne, ne);
+                }
+                cpg.end();
+                comp_pin->Release();
+                if (set_ok) end_active_comp(ah->ptr, false);
+            } else {
+                LONG ins_s = 0, ins_e = 0;
+                if (acp_insert_at_selection(ah->ptr, ev.commit, &ins_s, &ins_e))
+                    acp_set_selection(ah->ptr, ins_e, ins_e);
+            }
+        }
+
+        /* 3. preedit_string (start, update, or clear) */
+        if (!ev.preedit.empty()) {
+            sync_active_comp();
+            bool has_act = false;
+            LONG cs = 0, ce = 0;
+            CompositionImpl *comp_pin = nullptr;
+            pthread_mutex_lock(&lock_);
+            has_act = wl_ime_.active && wl_ime_.comp != nullptr && wl_ime_.comp->try_addref();
+            if (has_act) {
+                cs = wl_ime_.comp_start;
+                ce = wl_ime_.comp_end;
+                comp_pin = wl_ime_.comp;
+            }
+            pthread_mutex_unlock(&lock_);
+            if (!has_act) {
+                LONG ins_s = 0, ins_e = 0;
+                acp_get_selection(ah->ptr, &ins_s, &ins_e);
+                auto *rng = new (std::nothrow) RangeImpl(this, ins_s, ins_e);
+                ITfComposition_ *new_comp = nullptr;
+                if (rng) {
+                    tt::UnwindUndo rg(rng, [](void *p) { static_cast<RangeImpl *>(p)->Release(); });
+                    comp_svc_tearoff_.StartComposition(ec, rng, nullptr, &new_comp);
+                    rg.end();
+                    rng->Release();
+                }
+                if (new_comp) {
+                    auto *ci = static_cast<CompositionImpl *>(new_comp);
+                    tt::UnwindUndo cig(ci, [](void *p) { static_cast<CompositionImpl *>(p)->Release(); });
+                    LONG ne = ins_e;
+                    if (acp_set_text(ah->ptr, ins_s, ins_e, ev.preedit, &ne)) {
+                        ci->set_range_bounds(ins_s, ne);
+                        CompositionImpl *old_c = nullptr;
+                        pthread_mutex_lock(&lock_);
+                        if (store_advised_ && ci->try_addref()) {
+                            old_c = wl_ime_.comp;
+                            wl_ime_.active = true;
+                            wl_ime_.comp_start = ins_s;
+                            wl_ime_.comp_end = ne;
+                            wl_ime_.comp = ci;
+                        }
+                        pthread_mutex_unlock(&lock_);
+                        release_composition(old_c);
+                        notify_owner_update_comp(ci, ins_s, ne);
+                        LONG plen = ne >= ins_s ? (ne - ins_s) : 0;
+                        LONG cb = (ev.cbegin >= 0 && ev.cbegin <= plen) ? (ins_s + ev.cbegin) : ne;
+                        LONG ce_sel = (ev.cbegin >= 0 && ev.cend >= ev.cbegin && ev.cend <= plen) ? (ins_s + ev.cend) : cb;
+                        acp_set_selection(ah->ptr, cb, ce_sel);
+                    } else if (has_advised_text_store()) {
+                        ci->EndComposition(ec);
+                    }
+                    cig.end();
+                    ci->Release();
+                }
+            } else {
+                tt::UnwindUndo cpg(comp_pin, [](void *p) { static_cast<CompositionImpl *>(p)->Release(); });
+                LONG ne = ce;
+                if (acp_set_text(ah->ptr, cs, ce, ev.preedit, &ne)) {
+                    pthread_mutex_lock(&lock_);
+                    if (wl_ime_.comp == comp_pin) wl_ime_.comp_end = ne;
+                    pthread_mutex_unlock(&lock_);
+                    comp_pin->set_range_bounds(cs, ne);
+                    notify_owner_update_comp(comp_pin, cs, ne);
+                    LONG plen = ne >= cs ? (ne - cs) : 0;
+                    LONG cb = (ev.cbegin >= 0 && ev.cbegin <= plen) ? (cs + ev.cbegin) : ne;
+                    LONG ce_sel = (ev.cbegin >= 0 && ev.cend >= ev.cbegin && ev.cend <= plen) ? (cs + ev.cend) : cb;
+                    acp_set_selection(ah->ptr, cb, ce_sel);
+                }
+                cpg.end();
+                comp_pin->Release();
+            }
+        } else if (ev.commit.empty()) {
+            end_active_comp(ah->ptr, true);
+        }
+
+        /* Cache cursor rect while we already hold the lock. */
+        RECT_ rc{};
+        if (acp_query_cursor_rect_in_lock(ah->ptr, &rc)) {
+            pthread_mutex_lock(&lock_);
+            cached_cursor_rc_ = rc;
+            has_cached_cursor_rc_ = true;
+            pthread_mutex_unlock(&lock_);
+        }
+        acp_guard.end();
+        ComBox<ITextStoreACP_>::unref_holder(ah);
+    }
+    ime_unwind.end();
+    return S_OK;
+}
+
+bool ContextImpl::enqueue_wayland_ime_edit(PendingImeEdit ev)
+{
+    if (!has_advised_text_store()) return false;
+    bool need_req = false;
+    TfClientId tid = owner_tid_;
+    pthread_mutex_lock(&lock_);
+    bool is_noop = ev.cancel_only ? (!wl_ime_.active && ime_queue_.empty())
+                                  : (!wl_ime_.active && ime_queue_.empty() && ev.preedit.empty() &&
+                                     ev.commit.empty() && ev.del_before == 0 && ev.del_after == 0);
+    if (is_noop) {
+        pthread_mutex_unlock(&lock_);
+        return true;
+    }
+    ime_queue_.push_back(std::move(ev));
+    if (!ime_sess_pending_) {
+        ime_sess_pending_ = true;
+        need_req = true;
+    }
+    pthread_mutex_unlock(&lock_);
+    if (!need_req) return true;
+
+    auto reset_ime_pending = [](void *p) {
+        auto *c = static_cast<ContextImpl *>(p);
+        pthread_mutex_lock(&c->lock_);
+        c->ime_queue_.clear();
+        c->ime_sess_pending_ = false;
+        pthread_mutex_unlock(&c->lock_);
+    };
+    auto *sess = new (std::nothrow) WaylandImeEditSession(this);
+    if (!sess) {
+        reset_ime_pending(this);
+        return true;
+    }
+    tt::UnwindUndo pend_guard(this, reset_ime_pending);
+    tt::UnwindUndo sg(sess, [](void *p) { static_cast<WaylandImeEditSession *>(p)->Release(); });
+    HRESULT hr_sess = E_FAIL;
+    HRESULT hr = RequestEditSession(tid, sess, 0x6u /* TF_ES_READWRITE | TF_ES_ASYNCDONTCARE */, &hr_sess);
+    bool ran = sess->did_run();
+    sg.end();
+    pend_guard.end();
+    sess->Release();
+    if (hr < 0 || (hr_sess < 0 && hr_sess != TS_S_ASYNC_)) {
+        reset_ime_pending(this);
+    } else if (hr_sess != TS_S_ASYNC_) {
+        if (!ran) {
+            /* No-op RequestLock returned S_OK without invoking OnLockGranted: do not wedge future edits. */
+            reset_ime_pending(this);
+        } else {
+            /* Synchronous edit finished: push refreshed cursor rect to Wayland text-input-v3 off-lock. */
+            ThreadMgrImpl::sync_imm_for_current_focus();
+        }
+    }
+    return true;
+}
+
+void ContextImpl::cancel_wayland_composition()
+{
+    pthread_mutex_lock(&lock_);
+    bool active = wl_ime_.active || !ime_queue_.empty();
+    pthread_mutex_unlock(&lock_);
+    if (!active) return;
+    PendingImeEdit ev;
+    ev.cancel_only = true;
+    enqueue_wayland_ime_edit(std::move(ev));
+}
+
+bool ContextImpl::query_cursor_rect(RECT *screen_rc, bool allow_edit_session)
+{
+    if (!screen_rc || !has_advised_text_store()) return false;
+    bool use_cached = false;
+    RECT_ cached{};
+    bool has_cached = false;
+    pthread_mutex_lock(&lock_);
+    if (!allow_edit_session || in_cursor_query_ || active_cookie_ != 0) {
+        use_cached = true;
+        has_cached = has_cached_cursor_rc_;
+        cached = cached_cursor_rc_;
+    } else {
+        in_cursor_query_ = true;
+    }
+    pthread_mutex_unlock(&lock_);
+    if (use_cached) {
+        if (!has_cached) return false;
+        screen_rc->left = cached.left; screen_rc->top = cached.top;
+        screen_rc->right = cached.right; screen_rc->bottom = cached.bottom;
+        return true;
+    }
+    auto clear_flag = [](void *p) {
+        auto *c = static_cast<ContextImpl *>(p);
+        pthread_mutex_lock(&c->lock_);
+        c->in_cursor_query_ = false;
+        pthread_mutex_unlock(&c->lock_);
+    };
+    tt::UnwindUndo q_guard(this, clear_flag);
+    bool got = false;
+    RECT_ rc{};
+    if (auto *sess = new (std::nothrow) WaylandCursorReadSession(this)) {
+        tt::UnwindUndo sg(sess, [](void *p) { static_cast<WaylandCursorReadSession *>(p)->Release(); });
+        HRESULT hr_sess = E_FAIL;
+        HRESULT hr = RequestEditSession(owner_tid_, sess, 0x3u /* TF_ES_READ | TF_ES_SYNC */, &hr_sess);
+        if (hr >= 0 && hr_sess >= 0 && sess->got(&rc)) {
+            got = true;
+            pthread_mutex_lock(&lock_);
+            cached_cursor_rc_ = rc;
+            has_cached_cursor_rc_ = true;
+            pthread_mutex_unlock(&lock_);
+        }
+        sg.end();
+        sess->Release();
+    }
+    q_guard.end();
+    clear_flag(this);
+    if (!got) {
+        pthread_mutex_lock(&lock_);
+        got = has_cached_cursor_rc_;
+        rc = cached_cursor_rc_;
+        pthread_mutex_unlock(&lock_);
+    }
+    if (!got) return false;
+    screen_rc->left = rc.left; screen_rc->top = rc.top;
+    screen_rc->right = rc.right; screen_rc->bottom = rc.bottom;
+    return true;
+}
+
+void ContextImpl::on_selection_or_layout_change()
+{
+    pthread_mutex_lock(&lock_);
+    bool skip = in_cursor_query_ || active_cookie_ != 0 || !store_advised_;
+    pthread_mutex_unlock(&lock_);
+    if (skip) return;
+    ThreadMgrImpl *tm = nullptr;
+    pthread_mutex_lock(&g_tm_lock);
+    auto it = g_thread_mgrs.find(current_tid());
+    if (it != g_thread_mgrs.end() && it->second->try_addref()) tm = it->second;
+    pthread_mutex_unlock(&g_tm_lock);
+    if (!tm) return;
+    ContextImpl *fctx = tm->get_focus_ctx_impl(nullptr);
+    tm->Release();
+    bool is_focused = (fctx == this);
+    if (fctx) fctx->Release();
+    if (is_focused) ThreadMgrImpl::sync_imm_for_current_focus();
 }
 
 /* ================================================================== InputProcessorProfiles */
@@ -8550,6 +9568,145 @@ static HRESULT WINAPI tt_TF_RunInputCPL(void)
     /* Headless/sandbox-safe CPL entry: ensure current layout/profile tables are initialized without spawning UI. */
     (void)current_hkl();
     return S_OK;
+}
+
+/* External-linkage TSF <-> Wayland/IMM bridge functions (declared in src/tsf_ime_bridge.h). */
+
+static ThreadMgrImpl *msctf_retain_thread_mgr(DWORD tid)
+{
+    if (__atomic_load_n(&g_thread_mgrs_count, __ATOMIC_ACQUIRE) == 0) return nullptr;
+    ThreadMgrImpl *tm = nullptr;
+    pthread_mutex_lock(&g_tm_lock);
+    auto it = g_thread_mgrs.find(tid);
+    if (it != g_thread_mgrs.end() && it->second->try_addref()) tm = it->second;
+    pthread_mutex_unlock(&g_tm_lock);
+    return tm;
+}
+
+static DWORD msctf_hwnd_tid(HWND h)
+{
+    if (h) {
+        if (tt_window *w = tt_window_get(h); w && w->thread)
+            return tt_win_id(w->thread->tid);
+    }
+    return current_tid();
+}
+
+bool tt_msctf_has_focus_doc(HWND h)
+{
+    if (!h) return false;
+    ThreadMgrImpl *tm = msctf_retain_thread_mgr(msctf_hwnd_tid(h));
+    if (!tm) return false;
+    ContextImpl *ctx = tm->get_focus_ctx_impl(h);
+    tm->Release();
+    if (!ctx) return false;
+    bool has = ctx->has_advised_text_store();
+    ctx->Release();
+    return has;
+}
+
+void tt_msctf_focus_changed(HWND old_focus, HWND new_focus)
+{
+    if (__atomic_load_n(&g_thread_mgrs_count, __ATOMIC_ACQUIRE) == 0) return;
+    ThreadMgrImpl *tm = msctf_retain_thread_mgr(current_tid());
+    if (!tm) return;
+    tt::UnwindUndo tm_guard(tm, [](void *p) { static_cast<ThreadMgrImpl *>(p)->Release(); });
+    typedef HWND (WINAPI *gf_t)(void);
+    HWND cur_focus = nullptr;
+    if (auto gf = (gf_t)tt_builtin_lookup("user32", "GetFocus")) cur_focus = gf();
+    /* When activation_run passes new_focus == NULL after WM_ACTIVATE redirected focus to another live
+     * window on this thread, cancel only old_focus's own doc and do not wipe cur_focus's TSF focus. */
+    bool redirected = (!new_focus && cur_focus && cur_focus != old_focus);
+    if (old_focus && old_focus != new_focus) {
+        ContextImpl *ctx = nullptr;
+        if (redirected) {
+            ITfDocumentMgr_ *old_dm = nullptr;
+            if (tm->lookup_hwnd_focus(old_focus, &old_dm)) {
+                tt::UnwindUndo odg(old_dm, [](void *p) { com_safe_release(static_cast<ITfDocumentMgr_ *>(p)); });
+                if (old_dm && old_dm != tm->current_focus_raw()) {
+                    if (DocumentMgrImpl *dm = tm->find_owned_dm(old_dm)) {
+                        ctx = dm->get_top_ctx_impl();
+                        dm->Release();
+                    }
+                }
+                odg.end();
+                com_safe_release(old_dm);
+            }
+        } else {
+            ctx = tm->get_focus_ctx_impl(old_focus);
+        }
+        if (ctx) {
+            tt::UnwindUndo cg(ctx, [](void *p) { static_cast<ContextImpl *>(p)->Release(); });
+            ctx->cancel_wayland_composition();
+            cg.end();
+            ctx->Release();
+        }
+    }
+    if (!redirected && tm->has_any_hwnd_focus()) {
+        ITfDocumentMgr_ *target = nullptr;
+        if (new_focus) tm->lookup_hwnd_focus(new_focus, &target);
+        tt::UnwindUndo tg(target, [](void *p) { com_safe_release(static_cast<ITfDocumentMgr_ *>(p)); });
+        if (tm->current_focus_raw() != target) tm->SetFocus(target);
+        tg.end();
+        com_safe_release(target);
+    }
+    tm_guard.end();
+    tm->Release();
+}
+
+bool tt_msctf_on_text_input(HWND h, const char16_t *preedit, int cbegin, int cend,
+                            const char16_t *commit, unsigned del_before, unsigned del_after)
+{
+    if (!h) return false;
+    ThreadMgrImpl *tm = msctf_retain_thread_mgr(current_tid());
+    if (!tm) return false;
+    tt::UnwindUndo tm_guard(tm, [](void *p) { static_cast<ThreadMgrImpl *>(p)->Release(); });
+    ContextImpl *ctx = tm->get_focus_ctx_impl(h);
+    if (!ctx) {
+        tm_guard.end();
+        tm->Release();
+        return false;
+    }
+    tt::UnwindUndo cg(ctx, [](void *p) { static_cast<ContextImpl *>(p)->Release(); });
+    bool handled = false;
+    if (ctx->has_advised_text_store()) {
+        ContextImpl::PendingImeEdit ev;
+        ev.preedit = preedit ? preedit : u"";
+        ev.commit = commit ? commit : u"";
+        ev.cbegin = cbegin;
+        ev.cend = cend;
+        ev.del_before = del_before;
+        ev.del_after = del_after;
+        handled = ctx->enqueue_wayland_ime_edit(std::move(ev));
+    }
+    cg.end();
+    ctx->Release();
+    tm_guard.end();
+    tm->Release();
+    return handled;
+}
+
+bool tt_msctf_get_cursor_rect(HWND h, RECT *screen_rc)
+{
+    if (!h || !screen_rc) return false;
+    DWORD htid = msctf_hwnd_tid(h);
+    ThreadMgrImpl *tm = msctf_retain_thread_mgr(htid);
+    if (!tm) return false;
+    tt::UnwindUndo tm_guard(tm, [](void *p) { static_cast<ThreadMgrImpl *>(p)->Release(); });
+    ContextImpl *ctx = tm->get_focus_ctx_impl(h);
+    if (!ctx) {
+        tm_guard.end();
+        tm->Release();
+        return false;
+    }
+    tt::UnwindUndo cg(ctx, [](void *p) { static_cast<ContextImpl *>(p)->Release(); });
+    /* Never invoke another thread's STA ITextStoreACP::RequestLock cross-thread; fall back to cached rect. */
+    bool ok = ctx->query_cursor_rect(screen_rc, htid == current_tid());
+    cg.end();
+    ctx->Release();
+    tm_guard.end();
+    tm->Release();
+    return ok;
 }
 
 TT_EXPORTS("msctf", msctf,

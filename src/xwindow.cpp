@@ -18,6 +18,7 @@
  *     wraps them as wl_buffers (zwp_linux_dmabuf_v1) and attaches them to the window's content
  *     subsurface, the one its own swapchains would use: zero copies, as for local swapchains.
  */
+#include "tsf_ime_bridge.h"
 #include "xwindow.h"
 #include "util/flock_ns.h"
 #include "util/plain_lock.h"
@@ -675,6 +676,7 @@ bool tt_xm_read(int fd, tt_xm_hdr *h, std::vector<uint8_t> *out)
 extern bool tt_user_xproc_set_foreground(HWND h, const uint8_t *tok, size_t n);   /* user32_geom.cpp */
 namespace {
 constexpr uint32_t XM_SETFG = 10;   /* cross-process SetForegroundWindow (payload: optional xdg_activation token) */
+constexpr uint32_t XM_IME   = 11;   /* cross-process xembed IME enable/cursor/text-input handoff */
 constexpr uint64_t XM_IDLE_EVICT_MS = 1000;
 struct xm_peer { pid_t pid; int n; };
 struct xm_srv { pid_t pid; int sock; bool idle, closing, counted; uint64_t idle_since; };
@@ -755,6 +757,38 @@ bool tt_xwin_set_foreground(pid_t pid, HWND h, const char *token)
     tt_xm_release(fd, ok);
     return ok && rep.result != 0;
 }
+bool tt_xwin_send_ime(pid_t pid, HWND h, uint32_t sub, const void *data, size_t len, bool wait_reply)
+{
+    if (pid <= 0 || pid == (pid_t)tt_self_pid()) return false;
+    tt_xm_hdr req = {};
+    req.op = XM_IME;
+    req.hwnd = (uint32_t)(uintptr_t)h;
+    req.msg = sub;
+    int timeout_ms = wait_reply ? 500 : 100;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int err = 0;
+        int fd = tt_xm_acquire(pid, false, &err);
+        if (fd < 0) return false;
+        if (!tt_xm_write(fd, &req, data, len)) {
+            tt_xm_release(fd, false);
+            continue;
+        }
+        tt_xm_hdr rep = {};
+        std::vector<uint8_t> out;
+        int pr = tt_poll_fd_eintr(fd, POLLIN, timeout_ms);
+        bool got_rep = (pr > 0) && tt_xm_read(fd, &rep, &out);
+        if (!got_rep) {
+            tt_xm_release(fd, false);
+            /* Peer may have evicted a pooled fd after idle timeout right as we wrote: retry once on EOF. */
+            if (pr > 0) continue;
+            return false;
+        }
+        bool ok = (rep.op == XM_IME);
+        tt_xm_release(fd, ok);
+        return ok && rep.result != 0;
+    }
+    return false;
+}
 static void *xm_thread(void *arg)
 {
     xm_srv *s = (xm_srv *)arg;
@@ -784,6 +818,8 @@ static void *xm_thread(void *arg)
         out.clear();
         if (h.op == XM_SETFG)
             r.result = tt_user_xproc_set_foreground((HWND)(uintptr_t)h.hwnd, (const uint8_t *)in.data(), in.size()) ? 1 : 0;
+        else if (h.op == XM_IME)
+            r.result = tt_imm_xproc_handle(peer, (HWND)(uintptr_t)h.hwnd, h.msg, (const uint8_t *)in.data(), in.size()) ? 1 : 0;
         else
             tt_user_xm_serve(&h, (const uint8_t *)in.data(), in.size(), &r, &out, sock, peer);
         in = tt::TryBuf();   /* release large incoming payload before waiting again */
@@ -1489,8 +1525,11 @@ bool embed_message(channel *c, const tt_xp_msg &m)
         if (take && ok >= 0 && kbd == e) e->refocus = NULL;
         if (take && ok <= 0) { if (kbd == e) kbd = NULL; e->focus = false; }
         if (m.id && !ok) embed_post(e, XE_KILLFOCUS, 0, 0, 0);
+        HWND top_h = e->top;
         tt_wl_unlock();
         if ((!m.id || ok <= 0) && was) tt_user_xembed_focus_changed(hp, NULL);
+        if (take && ok > 0) tt_imm_xembed_focus_changed(top_h, f);
+        else if ((!m.id || ok <= 0) && was) tt_imm_xembed_focus_changed(top_h, NULL);
         return true;
     }
     case XE_SUBCLIENT: {   /* topic 107: a window of the child's process that hosts nested children; capped as XE_GEOM */
@@ -2126,6 +2165,7 @@ HWND tt_xembed_activate(HWND top, bool active)
         }
     }
     tt_wl_unlock();
+    if (r) tt_imm_xembed_focus_changed(top, active ? r : NULL);
     return r;
 }
 bool tt_xembed_owns_child(HWND h)
@@ -2137,6 +2177,18 @@ bool tt_xembed_owns_child(HWND h)
     for (embed *e : embeds) if (!e->dead && e->pid == pid) yes = true;
     tt_wl_unlock();
     return pid && yes;
+}
+HWND tt_xembed_focus_top(HWND focus)
+{
+    if (!__atomic_load_n(&nembeds, __ATOMIC_RELAXED) || !focus) return NULL;
+    pid_t pid = tt_xwin_owner(focus, NULL);
+    if (!pid) return NULL;
+    HWND top = NULL;
+    tt_wl_lock();
+    if (kbd && !kbd->dead && kbd->pid == pid && kbd->top) top = kbd->top;
+    else for (embed *e : embeds) if (!e->dead && e->pid == pid && e->top) { top = e->top; break; }
+    tt_wl_unlock();
+    return top;
 }
 bool tt_xembed_take_focus(HWND focus)
 {

@@ -1,5 +1,6 @@
 /* wayland_input.cpp: the pointer, SetCursorPos (pointer warp), the keyboard, the input method (text-input-v3) (split from wayland.cpp) */
 #include "wayland_internal.h"
+#include "tsf_ime_bridge.h"
 #include "user_focus.h"
 #include <cmath>
 #include <sys/socket.h>
@@ -1248,6 +1249,7 @@ const struct wl_keyboard_listener tt_wl::keyboard_listener = { kb_keymap, kb_ent
 static struct {
     struct tt_wl_window *entered, *want;   /* the surface with text-input focus, the one imm32 enabled */
     bool enabled;
+    bool active_preedit;
     int cx, cy, cw, ch;
     std::u16string preedit, commit; int cbegin = -1, cend = -1; unsigned before, after; bool pending;
 } ti;
@@ -1295,12 +1297,17 @@ static void ti_apply_state(void)
 static void ti_enter(void *d, struct zwp_text_input_v3 *t, struct wl_surface *s) { tt_wl_lock(); ti.entered = surface_window(s); ti_apply_state(); tt_wl_unlock(); flush(); }
 static void ti_leave(void *d, struct zwp_text_input_v3 *t, struct wl_surface *s)
 {
+    bool had_pre = !ti.preedit.empty() || __atomic_exchange_n(&ti.active_preedit, false, __ATOMIC_ACQ_REL);
     ti.preedit.clear(); ti.commit.clear(); ti.cbegin = ti.cend = -1; ti.before = ti.after = 0; ti.pending = false;
     tt_wl_lock();
+    bool was_enabled = ti.enabled;
     ti.entered = NULL;
     ti_apply_state();
     tt_wl_unlock();
     flush();
+    /* Compositor cleared its preedit on leave without sending a final empty done: cancel active composition. */
+    if (was_enabled || had_pre)
+        tt_imm_on_text_input(u"", -1, -1, u"", 0, 0);
 }
 static void ti_preedit(void *d, struct zwp_text_input_v3 *t, const char *text, int32_t b, int32_t e)
 {
@@ -1314,7 +1321,13 @@ static void ti_done(void *d, struct zwp_text_input_v3 *t, uint32_t serial)
     std::u16string pre = ti.preedit, com = ti.commit;
     int b = ti.cbegin, e = ti.cend; unsigned bf = ti.before, af = ti.after;
     ti.preedit.clear(); ti.commit.clear(); ti.cbegin = ti.cend = -1; ti.before = ti.after = 0; ti.pending = false;
+    __atomic_store_n(&ti.active_preedit, !pre.empty(), __ATOMIC_RELEASE);
     tt_imm_on_text_input(pre.c_str(), b, e, com.c_str(), bf, af);
+}
+void tt_wl_test_text_input_leave(void)
+{
+    __atomic_store_n(&ti.active_preedit, true, __ATOMIC_RELEASE);
+    ti_leave(NULL, NULL, NULL);
 }
 static const struct zwp_text_input_v3_listener ti_listener = { ti_enter, ti_leave, ti_preedit, ti_commit, ti_delete, ti_done };
 bool tt_wl_text_input_available(void) { return tt_wl_available() && wl.ti_mgr; }
@@ -1343,13 +1356,12 @@ void tt_wl_text_input_enable(struct tt_wl_window *ww, bool on)
 void tt_wl::text_input_forget(struct tt_wl_window *ww)
 {
     bool changed = false;
-    if (ti.entered == ww) { ti.entered = NULL; changed = true; }
+    if (ti.entered == ww) { ti.entered = NULL; __atomic_store_n(&ti.active_preedit, false, __ATOMIC_RELEASE); changed = true; }
     if (ti.want == ww) { ti.want = NULL; changed = true; }
     if (changed) { ti_apply_state(); wl_mark_flush(); }
 }
 void tt_wl_text_input_cursor(struct tt_wl_window *ww, int x, int y, int w, int h)
 {
-    if (!tt_wl_text_input_available()) return;
     if (w < 1) w = 1;
     if (h < 1) h = 1;
     bool send = false;
@@ -1357,7 +1369,7 @@ void tt_wl_text_input_cursor(struct tt_wl_window *ww, int x, int y, int w, int h
     if (ti.want && ww && ti.want != ww) { tt_wl_unlock(); return; }
     bool changed = (ti.cx != x || ti.cy != y || ti.cw != w || ti.ch != h);
     ti.cx = x; ti.cy = y; ti.cw = w; ti.ch = h;
-    if (changed && ti.enabled && ti.want == ww) {
+    if (changed && ti.enabled && ti.want == ww && tt_wl_text_input_available()) {
         ti_send_rect(ww);
         zwp_text_input_v3_commit(wl.text_input);
         send = true;

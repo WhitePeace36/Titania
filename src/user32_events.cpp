@@ -1207,7 +1207,10 @@ static void activation_run(void *p)
     if (!a.on) app();
     if (a.killed) tell(a.killed, WM_KILLFOCUS, (WPARAM)a.killed_to, 0);
     HWND f = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
-    if (a.focus && (!f || f == a.focus)) tell(a.focus, WM_SETFOCUS, (WPARAM)a.killed, 0);   /* else its WM_ACTIVATE set the focus elsewhere */
+    HWND gain = (a.focus && (!f || f == a.focus) && alive(tt_window_get(a.focus))) ? a.focus : NULL;
+    HWND killed_live = (a.killed && a.killed != f && alive(tt_window_get(a.killed))) ? a.killed : NULL;
+    if (killed_live || gain || (!a.on && !f)) tt_imm_focus_changed(killed_live, gain);
+    if (gain) tell(gain, WM_SETFOCUS, (WPARAM)a.killed, 0);   /* else its WM_ACTIVATE set the focus elsewhere */
 }
 static void post_activation(tt_thread *t, const activation &a)
 {
