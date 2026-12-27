@@ -1,8 +1,8 @@
-# Phase 7.2 3-Tier Differential Multi-Stage Stateful Sequence Fuzzers on real Windows 11 (windows-latest, 10.0.26100).
+# Differential Multi-Stage Stateful Sequence Fuzzers (Phase 7.2 + Phase 8 3-Stage) on real Windows 11 (windows-latest, 10.0.26100).
 #
 # bins:    cross-compile the exact same MinGW x64/x86 fuzzer binaries used by Titania's Makefile;
-# run:     execute Part 1 (core), Part 2 (sec), and Part 3 (tail) on windows-latest with --diff-log;
-# publish: commit normalized Win11 traces + stderr + summary to orphan branch win-seq-fuzz-results.
+# run:     execute every selected suite twice on windows-latest with --diff-log and verify flaky=0;
+# publish: overlay-merge normalized Win11 traces + flaky logs + summary into orphan branch win-seq-fuzz-results.
 name: win-seq-fuzz
 on:
   push:
@@ -11,8 +11,16 @@ on:
   workflow_dispatch:
     inputs:
       seeds:
-        description: 'Number of seeds per pool'
-        default: '32'
+        description: 'Number of seeds per pool (blank = 32 for p7f*, 16 for p8*)'
+        default: ''
+        type: string
+      suites:
+        description: 'Comma-separated suites to run, or all'
+        default: 'all'
+        type: string
+      stage:
+        description: 'Stage filter for p8* suites (1|2|3|all)'
+        default: 'all'
         type: string
 
 permissions:
@@ -23,27 +31,95 @@ jobs:
     runs-on: ubuntu-24.04
     container: archlinux:latest
     timeout-minutes: 30
+    outputs:
+      suites: ${{ steps.build.outputs.suites }}
     steps:
       - run: pacman -Syu --noconfirm --needed git mingw-w64-gcc >/dev/null
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
       - name: Build x64 and x86 fuzzer binaries
+        id: build
+        shell: bash
+        env:
+          REQ_SUITES: ${{ github.event.inputs.suites || 'all' }}
         run: |
-          set -eu
+          set -euo pipefail
           mkdir -p stage/x64 stage/x86
           TEST_LIBS="-lqwave -llz32 -lshell32 -limm32 -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -ladvapi32 -lcrypt32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lhttpapi -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid"
           SEC_EXTRA="-lncrypt -ld2d1 -ldwrite -lwindowscodecs -lmf -lmfplat -lmfuuid -lstrmiids -lmmdevapi -ldinput8 -ldxguid -lhid -lole32 -loleaut32 -luuid"
+
+          declare -A SUITE_SRC=(
+            [core]="tests/seq_fuzz/seq_fuzz_core.c"
+            [sec]="tests/test_p7f2_seq_fuzz_sec_1440.c"
+            [tail]="tests/test_p7f3_seq_fuzz_tail_1440.c"
+            [gaps]="tests/test_p7f4_seq_fuzz_gaps_1440.c"
+            [ui_img]="tests/test_p7f5_seq_fuzz_ui_img_1440.c"
+            [kern_data]="tests/test_p7f6_seq_fuzz_kern_data_1440.c"
+          )
+          ALL_SUITES=(core sec tail gaps ui_img kern_data)
+          for f in tests/test_p8*_1440.c; do
+            [ -f "$f" ] || continue
+            b="${f##*/test_}"
+            s="${b%%_*}"
+            SUITE_SRC[$s]="$f"
+            ALL_SUITES+=("$s")
+          done
+
+          SELECTED=()
+          if [ "$REQ_SUITES" = "all" ] || [ -z "$REQ_SUITES" ]; then
+            SELECTED=("${ALL_SUITES[@]}")
+          else
+            declare -A SEEN=()
+            IFS=',' read -r -a req_arr <<< "$REQ_SUITES"
+            for s in "${req_arr[@]}"; do
+              s="${s//[[:space:]]/}"
+              [ -n "$s" ] || continue
+              if [[ ! "$s" =~ ^[a-z0-9_]+$ ]] || [ -z "${SUITE_SRC[$s]+x}" ]; then
+                echo "::error::unknown or unbuilt suite: $s" >&2
+                exit 1
+              fi
+              if [ -z "${SEEN[$s]+x}" ]; then
+                SEEN[$s]=1
+                SELECTED+=("$s")
+              fi
+            done
+          fi
+          if [ "${#SELECTED[@]}" -eq 0 ]; then
+            echo "::error::no suites selected" >&2
+            exit 1
+          fi
+
           for pair in "x64:x86_64-w64-mingw32-gcc" "x86:i686-w64-mingw32-gcc"; do
             arch="${pair%%:*}"; cc="${pair#*:}"
-            $cc -O2 -Wall -Wextra -static -Itests/seq_fuzz -o stage/$arch/core.exe tests/seq_fuzz/seq_fuzz_core.c -lws2_32 -lole32 -loleaut32 -luuid -luser32
-            $cc -O2 -static -Ithird_party/vulkan -o stage/$arch/sec.exe tests/test_p7f2_seq_fuzz_sec_1440.c $TEST_LIBS $SEC_EXTRA
-            $cc -O2 -static -Ithird_party/vulkan -o stage/$arch/tail.exe tests/test_p7f3_seq_fuzz_tail_1440.c $TEST_LIBS
-            $cc -O2 -static -Ithird_party/vulkan -o stage/$arch/gaps.exe tests/test_p7f4_seq_fuzz_gaps_1440.c $TEST_LIBS
-            $cc -O2 -static -Ithird_party/vulkan -o stage/$arch/ui_img.exe tests/test_p7f5_seq_fuzz_ui_img_1440.c $TEST_LIBS
-            $cc -O2 -static -Ithird_party/vulkan -o stage/$arch/kern_data.exe tests/test_p7f6_seq_fuzz_kern_data_1440.c $TEST_LIBS
+            for s in "${SELECTED[@]}"; do
+              src="${SUITE_SRC[$s]}"
+              case "$s" in
+                core)
+                  $cc -O2 -Wall -Wextra -static -Itests/seq_fuzz -o "stage/$arch/$s.exe" "$src" -lws2_32 -lole32 -loleaut32 -luuid -luser32
+                  ;;
+                sec)
+                  $cc -O2 -static -Ithird_party/vulkan -o "stage/$arch/$s.exe" "$src" $TEST_LIBS $SEC_EXTRA
+                  ;;
+                tail|gaps|ui_img|kern_data)
+                  $cc -O2 -static -Ithird_party/vulkan -o "stage/$arch/$s.exe" "$src" $TEST_LIBS
+                  ;;
+                p8*)
+                  $cc -O2 -Wall -Wextra -static -Itests/seq_fuzz -Ithird_party/vulkan -o "stage/$arch/$s.exe" "$src" $TEST_LIBS $SEC_EXTRA
+                  ;;
+              esac
+            done
           done
           ls -lh stage/x64 stage/x86
+
+          json="["
+          sep=""
+          for s in "${SELECTED[@]}"; do
+            json="${json}${sep}\"${s}\""
+            sep=","
+          done
+          json="${json}]"
+          echo "suites=${json}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: seq-fuzz-bins
@@ -58,50 +134,107 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [core, sec, tail, gaps, ui_img, kern_data]
+        suite: ${{ fromJson(needs.bins.outputs.suites) }}
         arch: [x64, x86]
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: seq-fuzz-bins
           path: bins
-      - name: Run ${{ matrix.suite }} (${{ matrix.arch }}) on Windows 11
+      - name: Run ${{ matrix.suite }} (${{ matrix.arch }}) on Windows 11 (2-run flaky check)
         shell: pwsh
         timeout-minutes: 20
         continue-on-error: true
         env:
-          SEEDS: ${{ github.event.inputs.seeds || '32' }}
+          SEEDS: ${{ github.event.inputs.seeds || '' }}
+          STAGE: ${{ github.event.inputs.stage || 'all' }}
         run: |
           $ErrorActionPreference = 'Continue'
           $suite = "${{ matrix.suite }}"
           $arch  = "${{ matrix.arch }}"
+          $isP8  = $suite -like 'p8*'
           $seeds = $env:SEEDS
-          if (-not ($seeds -match '^\d+$')) { $seeds = '32' }
+          if (-not ($seeds -match '^\d+$')) { $seeds = if ($isP8) { '16' } else { '32' } }
+          $stage = $env:STAGE
+          if (-not ($stage -match '^(all|[123](,[123])*)$')) { $stage = 'all' }
+          $timeoutMs = if ($isP8) { 60000 } else { 300000 }
+
           New-Item -ItemType Directory -Force -Path out | Out-Null
           $sum = "out\summary_${suite}_${arch}.txt"
           $ver = (cmd /c ver | Out-String).Trim()
-          "winver=$ver seeds=$seeds" | Out-File -Encoding utf8 $sum
+          "winver=$ver seeds=$seeds stage=$stage" | Out-File -Encoding utf8 $sum
 
           $exe = ".\bins\$arch\$suite.exe"
-          $stdout = "out\${suite}_win26100_${arch}.tsv"
-          $stderr = "out\${suite}_win26100_${arch}_err.log"
-          $args = @("--seeds", $seeds, "--diff-log")
-          $t0 = Get-Date
-          $p = Start-Process -FilePath $exe -ArgumentList $args -RedirectStandardOutput $stdout -RedirectStandardError $stderr -NoNewWindow -PassThru
-          $null = $p.Handle
-          if (-not $p.WaitForExit(300000)) {
-            try { $p.Kill($true) } catch { try { $p.Kill() } catch {} }
-            $dt = [int]((Get-Date) - $t0).TotalSeconds
-            "${suite}_${arch} TIMEOUT_300S elapsed=${dt}s" | Out-File -Append -Encoding utf8 $sum
-          } else {
+          $stdout  = "out\${suite}_win26100_${arch}.tsv"
+          $stderr  = "out\${suite}_win26100_${arch}_err.log"
+          $stdout2 = "out\${suite}_win26100_${arch}_run2.tsv"
+          $stderr2 = "out\${suite}_win26100_${arch}_run2_err.log"
+          $fuzzArgs = @("--seeds", $seeds, "--diff-log")
+          if ($isP8) { $fuzzArgs += @("--stage", $stage) }
+
+          function Invoke-Fuzz($outPath, $errPath, $tag) {
+            $t0 = Get-Date
+            $p = Start-Process -FilePath $exe -ArgumentList $fuzzArgs -RedirectStandardOutput $outPath -RedirectStandardError $errPath -NoNewWindow -PassThru
+            $null = $p.Handle
+            if (-not $p.WaitForExit($timeoutMs)) {
+              try { $p.Kill($true) } catch { try { $p.Kill() } catch {} }
+              try { $p.WaitForExit(10000) | Out-Null } catch {}
+              $dt = [int]((Get-Date) - $t0).TotalSeconds
+              "$tag TIMEOUT_$($timeoutMs/1000)S elapsed=${dt}s" | Out-File -Append -Encoding utf8 $sum
+              return $false
+            }
             $p.WaitForExit()
             $rc = $p.ExitCode
             $dt = [int]((Get-Date) - $t0).TotalSeconds
-            $lines = if (Test-Path $stdout) { (Get-Content $stdout | Measure-Object -Line).Lines } else { 0 }
-            $errs  = if (Test-Path $stderr) { (Get-Content $stderr | Measure-Object -Line).Lines } else { 0 }
-            "${suite}_${arch} rc=$rc elapsed=${dt}s lines=$lines err_lines=$errs" | Out-File -Append -Encoding utf8 $sum
+            $lines = if (Test-Path $outPath) { [IO.File]::ReadAllLines((Resolve-Path $outPath).Path).Length } else { 0 }
+            $errs  = if (Test-Path $errPath) { [IO.File]::ReadAllLines((Resolve-Path $errPath).Path).Length } else { 0 }
+            "$tag rc=$rc elapsed=${dt}s lines=$lines err_lines=$errs" | Out-File -Append -Encoding utf8 $sum
+            return $true
           }
+
+          function Read-DiffLines($path) {
+            if (-not (Test-Path $path)) { return ,([string[]]@()) }
+            return ,([string[]]@([IO.File]::ReadAllLines((Resolve-Path $path).Path) | Where-Object { $_.StartsWith("DIFF`t") }))
+          }
+
+          $ok1 = Invoke-Fuzz $stdout $stderr "${suite}_${arch}"
+          if ($ok1) {
+            $ok2 = Invoke-Fuzz $stdout2 $stderr2 "${suite}_${arch}_run2"
+            if ($ok2) {
+              $d1 = Read-DiffLines $stdout
+              $d2 = Read-DiffLines $stdout2
+              $nmax = [Math]::Max($d1.Count, $d2.Count)
+              $flaky = [Collections.Generic.List[string]]::new()
+              for ($i = 0; $i -lt $nmax; $i++) {
+                $a = if ($i -lt $d1.Count) { $d1[$i] } else { '<EOF>' }
+                $b = if ($i -lt $d2.Count) { $d2[$i] } else { '<EOF>' }
+                if ($a -cne $b) {
+                  $flaky.Add("line=$i`trun1=$a`trun2=$b")
+                }
+              }
+              [IO.File]::WriteAllLines((Join-Path $PWD "out\flaky-${suite}-${arch}.txt"), $flaky)
+              "${suite}_${arch} flaky=$($flaky.Count)" | Out-File -Append -Encoding utf8 $sum
+            } else {
+              "run2 timed out" | Out-File -Encoding utf8 "out\flaky-${suite}-${arch}.txt"
+              "${suite}_${arch} flaky=TIMEOUT" | Out-File -Append -Encoding utf8 $sum
+            }
+          } else {
+            "run1 timed out" | Out-File -Encoding utf8 "out\flaky-${suite}-${arch}.txt"
+            "${suite}_${arch} flaky=TIMEOUT" | Out-File -Append -Encoding utf8 $sum
+          }
+          Remove-Item -Force -ErrorAction SilentlyContinue $stdout2, $stderr2
           exit 0
+      - name: Ensure summary exists before upload
+        if: always()
+        shell: pwsh
+        run: |
+          $suite = "${{ matrix.suite }}"
+          $arch  = "${{ matrix.arch }}"
+          $sum = "out\summary_${suite}_${arch}.txt"
+          if (-not (Test-Path $sum)) {
+            New-Item -ItemType Directory -Force -Path out | Out-Null
+            "${suite}_${arch} STEP_TIMED_OUT_OR_ABORTED" | Out-File -Append -Encoding utf8 $sum
+          }
       - name: Upload trace artifact
         if: always()
         uses: actions/upload-artifact@v4
@@ -125,22 +258,55 @@ jobs:
           path: out
           pattern: win-seq-fuzz-*
           merge-multiple: true
-      - name: Publish Win11 fuzzer traces to win-seq-fuzz-results branch
+      - name: Overlay-merge Win11 fuzzer traces into win-seq-fuzz-results branch
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -eu
+          set -euo pipefail
+          OUT="$PWD/out"
+          if [ -z "$(ls -A "$OUT" 2>/dev/null)" ]; then echo "no artifacts, nothing to publish"; exit 0; fi
           rm -rf /tmp/seq-fuzz-repo
-          mkdir -p /tmp/seq-fuzz-repo
-          cp -r out/* /tmp/seq-fuzz-repo/
+          git init -q /tmp/seq-fuzz-repo
           cd /tmp/seq-fuzz-repo
-          cat summary_*.txt > summary_all.txt 2>/dev/null || true
-          git init -b win-seq-fuzz-results
           git config --global --add safe.directory '*'
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git add .
-          git commit -m "win-seq-fuzz results for ${GITHUB_SHA} (${GITHUB_REF_NAME})"
-          git push --force origin HEAD:refs/heads/win-seq-fuzz-results 2>&1
+          TREE=/tmp/seq-fuzz-tree
+          for attempt in 1 2 3 4 5; do
+            rm -rf "$TREE"; mkdir -p "$TREE"
+            base=
+            rc=0; git ls-remote --exit-code --heads origin win-seq-fuzz-results >/dev/null || rc=$?
+            if [ "$rc" = 0 ]; then
+              git fetch -q --depth=1 origin win-seq-fuzz-results
+              base=$(git rev-parse FETCH_HEAD)
+              git archive "$base" | tar -x -C "$TREE"
+            elif [ "$rc" != 2 ]; then
+              echo "::error::git ls-remote failed (rc=$rc): not publishing"; exit 1
+            fi
+            # Drop only previous files for suites/arches that ran in this workflow run (preserving other waves' baselines).
+            for s in "$OUT"/summary_*_*.txt; do
+              [ -e "$s" ] || continue
+              b=$(basename "$s" .txt); b=${b#summary_}; suite=${b%_*}; arch=${b##*_}
+              rm -f "$TREE/${suite}_win26100_${arch}.tsv" \
+                    "$TREE/${suite}_win26100_${arch}_err.log" \
+                    "$TREE/flaky-${suite}-${arch}.txt" \
+                    "$TREE/summary_${suite}_${arch}.txt"
+            done
+            cp -r "$OUT"/. "$TREE"/
+            rm -f "$TREE/summary_all.txt"
+            cat "$TREE"/summary_*.txt > /tmp/summary_all.txt 2>/dev/null || true
+            mv /tmp/summary_all.txt "$TREE/summary_all.txt"
+            rm -f /tmp/seq-fuzz.index
+            (cd "$TREE" && GIT_INDEX_FILE=/tmp/seq-fuzz.index git --git-dir=/tmp/seq-fuzz-repo/.git --work-tree=. add -A .)
+            new=$(GIT_INDEX_FILE=/tmp/seq-fuzz.index git write-tree)
+            if [ -n "$base" ] && [ "$new" = "$(git rev-parse "$base^{tree}")" ]; then echo "no change"; exit 0; fi
+            commit=$(git commit-tree "$new" -m "win-seq-fuzz results for ${GITHUB_SHA} (${GITHUB_REF_NAME})")
+            if git push --force-with-lease="refs/heads/win-seq-fuzz-results:$base" origin "$commit:refs/heads/win-seq-fuzz-results"; then
+              exit 0
+            fi
+            echo "push lost a race (attempt $attempt): refetching"
+            sleep $((attempt * 5))
+          done
+          echo "::error::could not publish after 5 attempts"; exit 1
