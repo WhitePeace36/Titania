@@ -408,7 +408,8 @@ struct nap { uintptr_t slot, call_at; int nr; uint32_t n; char in[40]; };
 struct napping { uint32_t tid, looks, asleep; nap at[NAP_SITES]; } naps[NAPS];   /* late_mu; the watcher alone writes them. tid 0: free */
 /* Active wait caller stashed by timed_wait / timed_vk* so look_at_naps reads the real caller instead of stale stack debris (DLL_THREAD_ATTACH) */
 struct alignas(64) active_wait { uint32_t tid, gen; uintptr_t sp, slot, pc; uint8_t known; } active_waits[SLOTS];
-bool late_active;   /* true while watch() is sampling a late frame */
+bool late_active;   /* true while watch() is sampling a late or usual frame */
+bool late_hitch_active;   /* true only while watch() is sampling a real hitch (never on short usual frames) */
 void forget_samples(void)
 {
     for (sampled &s : samples) {
@@ -1164,7 +1165,7 @@ void *watch(void *)
             else if (look(id, __atomic_load_n(&presenting.frame, __ATOMIC_RELAXED), __atomic_load_n(&presenting.again, __ATOMIC_RELAXED), p)) looked = p;
             else next = std::min(next, t + MS);
         }
-        bool over = true, pending_line = false;   /* the late frame, and what is written about it */
+        bool over = true, pending_line = false, is_usual = false;   /* the late frame, and what is written about it */
         {
             tt::ScopedLock l(mu);
             for (const chain &c : chains) {
@@ -1182,7 +1183,7 @@ void *watch(void *)
                 if (due > t) { next = std::min(next, due); continue; }
                 if (pending_line) { next = std::min(next, t + MS); continue; }
                 c.watched = c.last;
-                if (c.last != late.frame) frame = c.last;   /* (else another swapchain of the same presents) */
+                if (c.last != late.frame) { frame = c.last; is_usual = (c.usual_frame == c.last); }   /* (else another swapchain of the same presents) */
             }
         }
         drain_snap();   /* flush any frame pushed right before c.line_from was cleared, before touching late/samples */
@@ -1190,6 +1191,7 @@ void *watch(void *)
             forget_samples();
             const bool can_sample = __atomic_load_n(&refused, __ATOMIC_ACQUIRE) == 0;
             __atomic_store_n(&late_active, can_sample, __ATOMIC_RELAXED);
+            __atomic_store_n(&late_hitch_active, can_sample && !is_usual, __ATOMIC_RELAXED);
             uint64_t read[2];
             n_seen = read_clocks(seen);
             seen_at = now();
@@ -1203,14 +1205,17 @@ void *watch(void *)
         } else {
             if (over) {
                 __atomic_store_n(&late_active, false, __ATOMIC_RELAXED);
+                __atomic_store_n(&late_hitch_active, false, __ATOMIC_RELAXED);
                 if (late.frame) forget_samples();
                 late.frame = 0;
                 look_again = 0;
             } else if (look_again && t >= late.at + SAMPLE_FOR) {
                 __atomic_store_n(&late_active, false, __ATOMIC_RELAXED);
+                __atomic_store_n(&late_hitch_active, false, __ATOMIC_RELAXED);
                 for (sampled &s : samples) stop_sampling(s);
                 look_again = 0;
             } else if (look_again && t >= look_again) {
+                if (t - late.at >= LATE_MIN) __atomic_store_n(&late_hitch_active, true, __ATOMIC_RELAXED);
                 sample_busy();
                 const uint64_t done = now();
                 const uint64_t step = done - late.at >= FAST_SAMPLE_WINDOW ? LONG_SAMPLE_STEP : LATE_MIN;
@@ -1677,7 +1682,7 @@ template <int cause> long timed_wait(long nr, long a, long op, long v, long ts, 
     const uint32_t id = tid();
     const void *ip = nullptr;
     const void *const *slot = nullptr;
-    const bool known = find_wait_caller(frame, ret, __builtin_expect(__atomic_load_n(&late_active, __ATOMIC_RELAXED), 0), &ip, &slot);
+    const bool known = find_wait_caller(frame, ret, __builtin_expect(__atomic_load_n(&late_hitch_active, __ATOMIC_RELAXED), 0), &ip, &slot);
     uint64_t from = now();
     long r;
     {

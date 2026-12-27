@@ -3213,19 +3213,27 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                 else if (obj_spin_misses >= 2) n = (n + 1) >> 1;
                 if (n) {
                     obj_spin_skips = 0;
-                    int i = 0;
+                    int total = 0, limit = n;
+                    const int total_cap = n * 2;
                     tt_object *track = (count == 1 && !all) ? objs[0] : nullptr;
                     void *seen_head = track ? (void *)__atomic_load_n(&track->wait_head, __ATOMIC_RELAXED) : nullptr;
-                    int advances = 0;
-                    for (; i < n; i++) {
-                        if (__atomic_load_n(&q.signaled, __ATOMIC_RELAXED) != Q_PENDING || __atomic_load_n(&me->wake_seq, __ATOMIC_RELAXED) != seq) break;
-                        if (track && advances < 16) {
+                    bool woke = false;
+                    for (; total < limit; total++) {
+                        if (__atomic_load_n(&q.signaled, __ATOMIC_RELAXED) != Q_PENDING || __atomic_load_n(&me->wake_seq, __ATOMIC_RELAXED) != seq) {
+                            woke = true;
+                            break;
+                        }
+                        if (track && limit < total_cap) {
                             void *hd = (void *)__atomic_load_n(&track->wait_head, __ATOMIC_RELAXED);
-                            if (hd != seen_head) { seen_head = hd; advances++; i = 0; }
+                            if (hd != seen_head) {
+                                seen_head = hd;
+                                limit = total + n;
+                                if (limit > total_cap) limit = total_cap;
+                            }
                         }
                         __builtin_ia32_pause();
                     }
-                    if (i < n) { obj_spin_misses = 0; continue; }
+                    if (woke) { obj_spin_misses = 0; continue; }
                     if (obj_spin_misses < 4) obj_spin_misses++;
                 }
             }

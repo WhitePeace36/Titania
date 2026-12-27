@@ -3374,7 +3374,7 @@ static int clr_exe_main(const uint8_t *base, size_t size, uint32_t cor_rva)
     return cor_exe_main();
 }
 
-/* TITANIA_DEBUG>=1: capture guest thread stacks when killed externally with SIGTERM or SIGINT (e.g. Steam Stop).
+/* TITANIA_DEBUG>=1 or TITANIA_LOG: capture guest thread stacks when killed externally with SIGTERM or SIGINT (e.g. Steam Stop).
  * Installed only after tt_seh_init() registers SIG_STACKDUMP so SIGTERM/SIGINT can never trigger default SIG_STACKDUMP.
  * Signal handlers only atomically record the signal and futex-wake the watcher (100% async-signal-safe);
  * duplicate SIGTERM/SIGINT signals (e.g. process-group + steam_sig_forward) are absorbed while the ~200 ms dump
@@ -3384,7 +3384,7 @@ static uint32_t debug_sig_num;
 static uint32_t debug_sig_dumping;
 extern "C" bool tt_debug_signal_dump(int sig)
 {
-    if (tt_debug < 1 || !__atomic_load_n(&debug_sig_ready, __ATOMIC_ACQUIRE)) return false;
+    if (!__atomic_load_n(&debug_sig_ready, __ATOMIC_ACQUIRE)) return false;
     int e = errno;
     uint32_t expected = 0;
     uint32_t want = (uint32_t)(sig > 0 ? sig : SIGTERM);
@@ -3396,7 +3396,7 @@ extern "C" bool tt_debug_signal_dump(int sig)
 }
 static void sigterm_debug_init(void)
 {
-    if (tt_debug < 1) return;
+    if (tt_debug < 1 && tt_log_fd_cached() < 0) return;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -3412,7 +3412,7 @@ static void sigterm_debug_init(void)
         extern void tt_relay_dump_all(int n);
         tt_log("%s: thread stacks\n", sig == SIGINT ? "SIGINT" : "SIGTERM");
         tt_dump_thread_stacks();
-        tt_relay_dump_all(60);
+        if (tt_debug >= 1) tt_relay_dump_all(60);
         fflush(stderr);
         struct timespec ts = { 0, 200000000 }, rem = {};   /* let SIG_STACKDUMP handlers flush to stderr */
         while (nanosleep(&ts, &rem) < 0 && errno == EINTR) ts = rem;

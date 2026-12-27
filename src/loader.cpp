@@ -11496,6 +11496,7 @@ void tt_loader_mark_shutdown(void)
 #endif
 }
 
+extern "C" { void tt_shutdown_set_detach_dll(const char *name); }   /* process_thread.cpp */
 void tt_loader_process_detach(void)
 {
     if (!ldr_data) return;
@@ -11506,8 +11507,10 @@ void tt_loader_process_detach(void)
      * called from inside DLL_PROCESS_ATTACH). */
     if (tt_main_module && tt_main_module->initialized) {
         tt_main_module->initialized = false;
+        tt_shutdown_set_detach_dll(tt_main_module->name);
         TT_TRACE("DllMain(%s, PROCESS_DETACH, process exit)\n", tt_main_module->name);
         call_tls_callbacks(tt_main_module, DLL_PROCESS_DETACH);
+        tt_shutdown_set_detach_dll(nullptr);
     }
     LIST_ENTRY *head = &ldr_data->InInitializationOrderModuleList;
     for (;;) {
@@ -11527,9 +11530,11 @@ void tt_loader_process_detach(void)
         }
         if (!found) break;
         found->initialized = false;   /* detached once */
+        tt_shutdown_set_detach_dll(found->name);
         TT_TRACE("DllMain(%s, PROCESS_DETACH, process exit)\n", found->name);
         call_tls_callbacks(found, DLL_PROCESS_DETACH);
         if (tt_module_entry(found)) call_dllmain(found, DLL_PROCESS_DETACH, (void *)1);
+        tt_shutdown_set_detach_dll(nullptr);
     }
     loader_mirror_leave();
 }

@@ -1955,7 +1955,7 @@ static WINAPI TT_NOSP void *tt_VirtualAlloc2(HANDLE process, void *base, SIZE_T 
 {
     if (__builtin_expect(count == 0 && (!process || process == (HANDLE)(LONG_PTR)-1) &&
                          type == MEM_COMMIT_ && base != NULL && size != 0 && size < 0x10000u &&
-                         (prot == 0x04u || prot == 0x40u), 0)) {
+                         (prot == 0x04u || prot == 0x40u), 1)) {
         void *r = tt_virtual_commit_fast_ms(base, size, prot, nullptr);
         if (__builtin_expect(r != NULL, 1)) return r;
     }

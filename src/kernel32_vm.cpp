@@ -5647,7 +5647,7 @@ WINAPI TT_NOSP __attribute__((noipa)) void *tt_k32::tt_VirtualAlloc(void *addr, 
 {
     if (__builtin_expect(addr != NULL && type == MEM_COMMIT &&
                          prot - 1 < 0x80 && !(prot & (prot - 1)) &&
-                         (prot & 0xFF) != 0x08 && (prot & 0xFF) != 0x80, 0)) {
+                         (prot & 0xFF) != 0x08 && (prot & 0xFF) != 0x80, 1)) {
         void *r = tt_virtual_commit_fast_ms(addr, size, prot, nullptr);
         if (__builtin_expect(r != NULL, 1)) return r;
     }

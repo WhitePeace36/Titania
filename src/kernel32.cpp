@@ -189,10 +189,10 @@ static WINAPI TT_K32_NOSP __attribute__((noinline)) uint64_t ms_now_filetime_slo
     return tt_unix_sec_to_ft100(t.sec) + t.nsec / 100;
 }
 
-/* Per-thread monotonic QPC floor: guarantees zero single-thread regressions across fast/slow
+/* Per-thread monotonic clock floor (ns): guarantees zero single-thread regressions across fast/slow
  * fallback transitions or inter-core TSC skew at zero cross-core cache-line cost. Read and written in one piece, also on
- * i386: a signal between two halves would leave a floor 7 minutes ahead. */
-alignas(8) static __thread uint64_t clock_thread_floor[2];
+ * i386: a signal between two halves would leave a floor ahead. */
+alignas(8) static __thread uint64_t clock_thread_floor_ns[2];
 
 /* a field of tt_qpc_tsc_state (the sequence number says whether the halves belong together) */
 static TT_K32_AI uint64_t tsc_field(const uint64_t *p)
@@ -204,17 +204,17 @@ static TT_K32_AI uint64_t tsc_field(const uint64_t *p)
     return __atomic_load_n(p, __ATOMIC_RELAXED);
 #endif
 }
-template <bool awake> static TT_K32_AI uint64_t clock_clamp_100ns(uint64_t v)
+template <bool awake> static TT_K32_AI uint64_t clock_clamp_ns(uint64_t ns)
 {
-    uint64_t prev = __atomic_load_n(&clock_thread_floor[awake], __ATOMIC_RELAXED);
-    if (__builtin_expect(v < prev, 0)) return prev;
-    __atomic_store_n(&clock_thread_floor[awake], v, __ATOMIC_RELAXED);
-    return v;
+    uint64_t prev = __atomic_load_n(&clock_thread_floor_ns[awake], __ATOMIC_RELAXED);
+    if (__builtin_expect(ns < prev, 0)) return prev;
+    __atomic_store_n(&clock_thread_floor_ns[awake], ns, __ATOMIC_RELAXED);
+    return ns;
 }
-/* Lock-free ms_abi single-attempt invariant-TSC QPC (10 MHz, 100 ns ticks), synced every 1 ms by kuser.cpp.
+/* Lock-free ms_abi single-attempt invariant-TSC clock in ns, synced every 1 ms by kuser.cpp.
  * Zero XMM6-15 spills, zero SysV calls, zero vDSO calls, zero callee-saved regs / stack-realign on the fast path;
  * retries, suspend tests, calibration, and non-tsc fallbacks live out-of-line in clock_slow_100ns. */
-template <bool awake> static TT_K32_AI bool clock_try_fast_100ns(uint64_t *out)
+template <bool awake> static TT_K32_AI bool clock_try_fast_ns(uint64_t *out_ns)
 {
     if (__builtin_expect(!__atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE) ||
                          __atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED), 0))
@@ -230,13 +230,31 @@ template <bool awake> static TT_K32_AI bool clock_try_fast_100ns(uint64_t *out)
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED) != s1, 0))
         return false;
-    uint32_t frac = 0, rem;
-    *out = clock_clamp_100ns<awake>(tt_div64_32(t0_ns + tt_mul_q32((uint32_t)dtsc, mul_ns, &frac), 100, &rem));
+    uint32_t frac = 0;
+    *out_ns = clock_clamp_ns<awake>(t0_ns + tt_mul_q32((uint32_t)dtsc, mul_ns, &frac));
+    return true;
+}
+template <bool awake> static TT_K32_AI bool clock_try_fast_100ns(uint64_t *out)
+{
+    uint64_t ns;
+    if (__builtin_expect(!clock_try_fast_ns<awake>(&ns), 0)) return false;
+    uint32_t rem;
+    *out = tt_div64_32(ns, 100u, &rem);
+    return true;
+}
+/* Single-divide ns -> ms fast path when no TITANIA_TICK_START_MS offset is active (all normal runs). */
+static TT_K32_AI bool clock_try_fast_tick_ms(uint64_t *out)
+{
+    if (__builtin_expect(tt_tick_offset_100ns != 0, 0)) return false;
+    uint64_t ns;
+    if (__builtin_expect(!clock_try_fast_ns<false>(&ns), 0)) return false;
+    uint32_t rem;
+    *out = tt_div64_32(ns, 1000000u, &rem);
     return true;
 }
 template <bool awake> static WINAPI TT_K32_NOSP __attribute__((noinline)) uint64_t clock_slow_100ns(void)
 {
-    uint64_t v = 0;
+    uint32_t rem;
     if (__atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED)) {
         /* an update under way (odd seq: ~100 cycles) is waited out: the slow path's CLOCK_BOOTTIME differs from the disciplined
@@ -258,16 +276,16 @@ template <bool awake> static WINAPI TT_K32_NOSP __attribute__((noinline)) uint64
             if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED) == s1, 1)) {
                 uint64_t dtsc = tsc - tsc0;
                 if (__builtin_expect(dtsc <= max_dtsc, 1)) {   /* (max_dtsc: 0.1 s, less than 2^32) */
-                    uint32_t frac = 0, rem;
-                    v = tt_div64_32(t0_ns + tt_mul_q32((uint32_t)dtsc, mul_ns, &frac), 100, &rem);
-                    return clock_clamp_100ns<awake>(v);
+                    uint32_t frac = 0;
+                    uint64_t ns = clock_clamp_ns<awake>(t0_ns + tt_mul_q32((uint32_t)dtsc, mul_ns, &frac));
+                    return tt_div64_32(ns, 100u, &rem);
                 }
                 break;
             }
         }
     }
-    v = awake ? ms_awake_100ns_slow() : ms_qpc_100ns_slow();
-    return clock_clamp_100ns<awake>(v);
+    uint64_t v = awake ? ms_awake_100ns_slow() : ms_qpc_100ns_slow();
+    return tt_div64_32(clock_clamp_ns<awake>(v * 100u), 100u, &rem);
 }
 static TT_K32_AI uint64_t tick_from_100ns(uint64_t q) { uint32_t rem; return tt_div64_32(q + tt_tick_offset_100ns, 10000, &rem); }
 static WINAPI TT_K32_NOSP __attribute__((noinline)) BOOL qpc_slow_ms(LONGLONG *c) { *c = (LONGLONG)clock_slow_100ns<false>(); return TRUE; }
@@ -306,23 +324,23 @@ static WINAPI TT_K32_NOSP BOOL tt_QueryPerformanceFrequency(LONGLONG *f) { TT_LE
  * invariant-TSC clock plus tt_tick_offset_100ns: 1 ms resolution, zero XMM spills, zero vDSO calls. */
 static WINAPI TT_K32_NOSP __attribute__((no_icf)) DWORD tt_GetTickCount(void)
 {
-    uint64_t v;
-    return __builtin_expect(clock_try_fast_100ns<false>(&v), 1) ? (DWORD)tick_from_100ns(v) : (DWORD)tick_slow_ms();
+    uint64_t ms;
+    return __builtin_expect(clock_try_fast_tick_ms(&ms), 1) ? (DWORD)ms : (DWORD)tick_slow_ms();
 }
 static WINAPI __attribute__((noinline, no_icf)) TT_K32_NOSP ULONGLONG tt_GetTickCount64(void)
 {
-    uint64_t v;
-    return __builtin_expect(clock_try_fast_100ns<false>(&v), 1) ? tick_from_100ns(v) : tick_slow_ms();
+    uint64_t ms;
+    return __builtin_expect(clock_try_fast_tick_ms(&ms), 1) ? ms : tick_slow_ms();
 }
 extern "C" WINAPI TT_K32_NOSP __attribute__((no_icf)) uint64_t tt_tick_fast_ms(void)
 {
-    uint64_t v;
-    return __builtin_expect(clock_try_fast_100ns<false>(&v), 1) ? tick_from_100ns(v) : tick_slow_ms();
+    uint64_t ms;
+    return __builtin_expect(clock_try_fast_tick_ms(&ms), 1) ? ms : tick_slow_ms();
 }
 static WINAPI TT_K32_NOSP __attribute__((no_icf)) DWORD tt_timeGetTime(void)
 {
-    uint64_t v;
-    return __builtin_expect(clock_try_fast_100ns<false>(&v), 1) ? (DWORD)tick_from_100ns(v) : (DWORD)tick_slow_ms();
+    uint64_t ms;
+    return __builtin_expect(clock_try_fast_tick_ms(&ms), 1) ? (DWORD)ms : (DWORD)tick_slow_ms();
 }
 static WINAPI TT_K32_NOSP void tt_GetSystemTimeAsFileTime(FILETIME *ft)
 {

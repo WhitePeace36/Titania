@@ -8053,6 +8053,29 @@ run "test_fuzz_f1_1440 (Pass-1 Win11 26100 Diff Fuzzer Wave F1: CreateDirectory2
 run "test_s149_w2_f3_1440 (Sweep 149 W2 + Pass-1 Wave F3 + S148-OPEN-22: ADODB GetRows/DeleteRecord/GetChunk, SAPI SetInterest/GetEvents/CbFn/SpStream Clone, CColorControlDmo, MSHTML moveTo/dataTransfer/GetMasterElement, MFPlay rates, EnableNonClientDpiScaling, CleanROTForApartment, CoRegisterActivationFilter, CreateDispTypeInfo::GetTypeComp)" "TEST_S149_W2_F3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s149_w2_f3_1440.exe
 run "test_fuzz_f6_1440 (Pass-1 Win11 26100 Wave F6: ML-KEM, explicit ECC, Curve25519 SPKI, AES-KW wrap rejection, RSA2->RSA3 NTSTATUS, PKCS#8 ASN.1 parity)" "TEST_FUZZ_F6_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_fuzz_f6_1440.exe
 run "test_fuzz_f5_1440 (Wave F5 + H1: RtlGetSystemGlobalData, RtlIsPartialPlaceholderFileInfo, WIMEnumImageFiles 3-arg HRESULT/WIM_FIND_DATA, DnsQueryEx/W/A/UTF8)" "TEST_FUZZ_F5_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_fuzz_f5_1440.exe
+run_serial "test_dayz_perf_1440 (DayZ live-game perf & exit diag: wait_core spin cap, single-div GetTickCount/64/timeGetTime, MEM_COMMIT fast path, frame_trace short-wait, TITANIA_LOG SIGINT/SIGTERM stacks under TITANIA_DEBUG=0 & zero-noise clean exit)" "TEST_DAYZ_PERF_1440_ALL OK" bash -c '
+    set -m
+    rm -f dayz_err_$$.log dayz_clean_$$.log dayz_int_$$.log dayz_term_$$.log dayz_int_$$.ready dayz_term_$$.ready
+    ok=1
+    o0=$(env -u TITANIA_DEBUG -u TITANIA_LOG -u TITANIA_TRACE_SYSCALLS WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_dayz_perf_1440.exe 2>dayz_err_$$.log | tr -d "\015")
+    [ "$o0" = "TEST_DAYZ_PERF_1440 OK" ] || ok=0
+    [ ! -s dayz_err_$$.log ] || ok=0
+    o1=$(env -u TITANIA_DEBUG -u TITANIA_TRACE_SYSCALLS TITANIA_LOG=dayz_clean_$$.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_dayz_perf_1440.exe 2>/dev/null | tr -d "\015")
+    [ "$o1" = "TEST_DAYZ_PERF_1440 OK" ] || ok=0
+    [ ! -s dayz_clean_$$.log ] || ok=0
+    oft=$(env -u TITANIA_DEBUG -u TITANIA_LOG TITANIA_FRAME_TRACE=1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_dayz_perf_1440.exe 2>/dev/null | tr -d "\015")
+    [ "$oft" = "TEST_DAYZ_PERF_1440 OK" ] || ok=0
+    env TITANIA_DEBUG=0 TITANIA_LOG=dayz_int_$$.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_dayz_perf_1440.exe hang dayz_int_$$.ready </dev/null >/dev/null 2>&1 & p=$!
+    i=0; while [ ! -e dayz_int_$$.ready ] && [ $i -lt 400 ]; do sleep 0.02; i=$((i+1)); done
+    kill -INT $p; wait $p; r_int=$?
+    [ "$r_int" = 130 ] && grep -q "SIGINT: thread stacks" dayz_int_$$.log || ok=0
+    env TITANIA_DEBUG=0 TITANIA_LOG=dayz_term_$$.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_dayz_perf_1440.exe hang dayz_term_$$.ready </dev/null >/dev/null 2>&1 & p=$!
+    i=0; while [ ! -e dayz_term_$$.ready ] && [ $i -lt 400 ]; do sleep 0.02; i=$((i+1)); done
+    kill -TERM $p; wait $p; r_term=$?
+    [ "$r_term" = 143 ] && grep -q "SIGTERM: thread stacks" dayz_term_$$.log || ok=0
+    if [ "$ok" = 1 ]; then echo "TEST_DAYZ_PERF_1440_ALL OK"; else echo "o0=$o0 o1=$o1 oft=$oft r_int=$r_int r_term=$r_term"; cat dayz_err_$$.log dayz_clean_$$.log dayz_int_$$.log dayz_term_$$.log 2>/dev/null; fi
+    rm -f dayz_err_$$.log dayz_clean_$$.log dayz_int_$$.log dayz_term_$$.log dayz_int_$$.ready dayz_term_$$.ready
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

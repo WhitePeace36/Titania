@@ -1464,25 +1464,41 @@ void tt_exit_process(int code)
     tt_own_exit_claim((uint32_t)code);   /* claim early so racing threads cannot overwrite with 0xc0000005 */
     exit_on_own_stack(code);
 }
+static const char *shutdown_phase;
+static const char *shutdown_detach_dll;
+static inline void set_shutdown_phase(const char *p) { __atomic_store_n(&shutdown_phase, p, __ATOMIC_RELEASE); }
+extern "C" void tt_shutdown_set_detach_dll(const char *name)
+{
+    __atomic_store_n(&shutdown_detach_dll, name, __ATOMIC_RELEASE);
+}
 static void exit_teardown(int code)
 {
+    __atomic_store_n(&shutdown_detach_dll, (const char *)nullptr, __ATOMIC_RELEASE);
+    set_shutdown_phase("dbg_process_exit");
     if (tt_dbg_on) tt_dbg_process_exit((DWORD)code);   /* EXIT_PROCESS_DEBUG_EVENT: the debugger sees it before the process ends */
     shutdown_watchdog_arm((UINT)code, false);
+    set_shutdown_phase("timer_rundown");
     tt_timer_rundown(NULL);   /* the process's threads end: its timers with a completion routine stop everywhere */
     { extern void tt_exc_log_flush(void); tt_exc_log_flush(); }
     for (FILE *f : { stdout, stderr })   /* the runtime's own streams: not while a stopped thread is inside one */
         if (ftrylockfile(f) == 0) { fflush_unlocked(f); funlockfile(f); }
+    set_shutdown_phase("crt_flush");
     extern void tt_crt_flush_all_exit(int mode);
     tt_crt_flush_all_exit(__atomic_load_n(&shutdown_tid, __ATOMIC_ACQUIRE) == (pid_t)syscall(SYS_gettid) ? 2 : 1);   /* 2: ExitProcess stopped the others */
     exit_hold(2);
+    set_shutdown_phase("anticheat_exit");
     { extern void tt_anticheat_process_exit(void); tt_anticheat_process_exit(); }
+    set_shutdown_phase("orpc_exit");
     { extern void tt_orpc_exit(void); tt_orpc_exit(); }
     { extern void tt_relay_counts_dump(void); tt_relay_counts_dump(); }
     tt_console_exit();   /* the terminal's mode (console_input.cpp) */
+    set_shutdown_phase("registry_save");
     tt_registry_save();
     { extern void tt_shortcuts_exit(void); tt_shortcuts_exit(); }
+    set_shutdown_phase("share_settle");
     { extern void tt_share_settle(bool own); tt_share_settle(true); }   /* PC-1: settle this process's DELETE_ON_CLOSE handles */
     tt_proclist_unregister();   /* (late: a process that is still saving its registry is a process) */
+    set_shutdown_phase("hbroker_stop");
     { extern void tt_hbroker_stop(void); tt_hbroker_stop(); }   /* its socket file, last before _exit so peers never race a dead broker while we flush/save */
     if (tt_spawn_info && tt_spawn_info->size >= sizeof(tt_spawn_shared))
         __atomic_store_n(&tt_spawn_info->finalizing, 1, __ATOMIC_RELEASE);
@@ -1506,14 +1522,42 @@ static void shutdown_watchdog(int, siginfo_t *, void *)
     tt_own_exit_claim((uint32_t)code);
     /* the message must not block the exit: TITANIA_LOG (a file) or stderr when it is a file, else a
      * non-blocking reopen of stderr (a pipe nobody reads, a stopped terminal: the line is dropped) */
-    static const char msg_detach[] = "titania: ExitProcess: DLL_PROCESS_DETACH did not finish within 5 s, ending the process\n";
-    static const char msg_exit[] = "titania: the process exit did not finish within 5 s, ending the process\n";
-    const char *msg = shutdown_in_detach ? msg_detach : msg_exit;
-    size_t len = shutdown_in_detach ? sizeof msg_detach - 1 : sizeof msg_exit - 1;
+    static const char msg_detach[] = "titania: ExitProcess: DLL_PROCESS_DETACH did not finish within 5 s, ending the process";
+    static const char msg_exit[] = "titania: the process exit did not finish within 5 s, ending the process";
+    const char *base = shutdown_in_detach ? msg_detach : msg_exit;
+    size_t blen = shutdown_in_detach ? sizeof msg_detach - 1 : sizeof msg_exit - 1;
+    char buf[320];
+    size_t p = 0;
+    auto put = [&](const char *s, size_t n) {
+        if (!s || p >= sizeof buf - 1) return;
+        size_t room = sizeof buf - 1 - p;
+        if (n > room) n = room;
+        memcpy(buf + p, s, n);
+        p += n;
+    };
+    auto puts_s = [&](const char *s) {
+        if (!s) return;
+        size_t n = 0;
+        while (n < 128 && s[n]) n++;
+        put(s, n);
+    };
+    put(base, blen);
+    const char *phase = __atomic_load_n(&shutdown_phase, __ATOMIC_ACQUIRE);
+    const char *dll = __atomic_load_n(&shutdown_detach_dll, __ATOMIC_ACQUIRE);
+    if (phase || dll) {
+        put(" (phase=", 8);
+        puts_s(phase ? phase : "?");
+        if (dll && dll[0]) {
+            put(" dll=", 5);
+            puts_s(dll);
+        }
+        put(")", 1);
+    }
+    buf[p++] = '\n';
     int fd = tt_log_fd_cached();
     struct stat st;
     if (fd < 0 && fstat(2, &st) == 0) fd = S_ISREG(st.st_mode) ? 2 : open("/proc/self/fd/2", O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
-    if (fd >= 0 && write(fd, msg, len) < 0) { /* dropped */ }
+    if (fd >= 0 && write(fd, buf, p) < 0) { /* dropped */ }
     exit_by_signal();
     syscall(SYS_exit_group, code);
 }
@@ -1602,6 +1646,7 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
     exit_wait_other();
     exit_hold(3);
     tt_unwind_locks_end();   /* called back out of a call of the runtime that will not go on */
+    set_shutdown_phase("terminate_other_threads");
     bool locked = (pthread_mutex_trylock(&tt_loader_lock) == 0);
     if (!terminate_other_threads(code, false)) {   /* the process ends: no per-thread rundown */
         if (locked) pthread_mutex_unlock(&tt_loader_lock);
@@ -1611,17 +1656,24 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
     alarm(5);   /* (again: a thread stopped in its debug event had put it off, send_event) */
     /* Win11 26100 (kernel32:loader Phase 5): ExitProcess acquires FastPebLock directly and
      * intentionally deadlocks (never running DLL_PROCESS_DETACH) if a terminated thread held it. */
+    set_shutdown_phase("fast_peb_lock");
     tt_fast_peb_lock_acquire();
     if (!locked) {
         /* A thread that was waiting for it, or was in the runtime, stops a little later (term_deferred) and can have it only then: so
          * look again until it is ours (bug: we waited for the ended thread) */
+        set_shutdown_phase("loader_lock");
         do reclaim_abandoned_loader_lock(); while (tt_mutex_lock_for(&tt_loader_lock, 5));
     }
+    set_shutdown_phase("clipboard");
     { extern void tt_clip_process_exit(void); tt_clip_process_exit(); }   /* the clipboard it left open */
+    set_shutdown_phase("fls_callbacks");
     { extern void tt_fls_thread_callbacks(tt_thread *t); tt_fls_thread_callbacks(tt_current()); }
+    set_shutdown_phase("dll_detach");
     extern void tt_loader_process_detach(void);
     tt_loader_process_detach();
+    set_shutdown_phase("fls_free");
     { extern void tt_fls_thread_free(tt_thread *t); tt_fls_thread_free(tt_current()); }
+    set_shutdown_phase("exit_process");
     tt_exit_process((int)code);
 }
 /* NtTerminateProcess(NULL, code): every thread but the caller ends with that code; the caller goes on (it is the

@@ -18467,3 +18467,12 @@ src/user32_window.cpp                ^test_dayz_popup_min_1440\b
 src/user32_geom.cpp                  ^test_dayz_popup_min_1440\b
 src/user32_events.cpp                ^test_dayz_popup_min_1440\b
 tests/test_dayz_popup_min_1440.c     ^test_dayz_popup_min_1440\b
+src/sync.cpp                         ^test_dayz_perf_1440\b
+src/kernel32.cpp                     ^test_dayz_perf_1440\b
+src/kernel32_vm.cpp                  ^test_dayz_perf_1440\b
+src/ntdll_vm.cpp                     ^test_dayz_perf_1440\b
+src/frame_trace.cpp                  ^test_dayz_perf_1440\b
+src/process.cpp                      ^test_dayz_perf_1440\b
+src/process_thread.cpp               ^test_dayz_perf_1440\b
+src/loader.cpp                       ^test_dayz_perf_1440\b
+tests/test_dayz_perf_1440.c          ^test_dayz_perf_1440\b
