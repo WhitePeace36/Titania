@@ -246,18 +246,29 @@ static void test_h7p15_sigbus(void)
     /* Verify intact checksum succeeds and preserves file seek pointer */
     struct {
         ULONG Size;
-        HANDLE FileHandle;
-        void *ImportCallbackRoutine;
-        void *CallbackContext;
-        ULONG ImageCharacteristics;
-        ULONG _pad[8];
+        ULONG Flags;
+        struct {
+            void (WINAPI *ImportCallbackRoutine)(void *, const char *);
+            void *ImportCallbackParameter;
+        } CallbackInfo;
+        struct {
+            HANDLE SectionHandle;
+            DWORD DesiredAccess;
+            void *ObjA;
+            ULONG SectionPageProtection;
+            ULONG AllocationAttributes;
+        } SectionInfo;
+        USHORT ImageCharacteristics;
     } info;
     memset(&info, 0, sizeof info);
-    info.Size = sizeof(void *) == 8 ? 0x40 : 0x28;
-    info.FileHandle = f;
+    info.Size = sizeof(info);
+    CHECK(sizeof(info) == (sizeof(void *) == 8 ? 0x40u : 0x28u), "H7P-15: LDR_VERIFY_IMAGE_INFO size=%u", (unsigned)sizeof(info));
     CHECK(SetFilePointer(f, 17, NULL, FILE_BEGIN) == 17, "H7P-15: SetFilePointer");
     NTSTATUS st = pVerify(f, &info);
     CHECK(st == 0, "H7P-15: intact LdrVerifyImageMatchesChecksumEx -> 0x%08lx", (unsigned long)st);
+    CHECK((info.ImageCharacteristics & (IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_DLL)) ==
+          (IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_DLL),
+          "H7P-15: ImageCharacteristics=0x%x", info.ImageCharacteristics);
     DWORD pos = SetFilePointer(f, 0, NULL, FILE_CURRENT);
     CHECK(pos == 17, "H7P-15: file pointer moved from 17 to %lu", (unsigned long)pos);
 
