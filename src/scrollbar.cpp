@@ -641,6 +641,7 @@ static WINAPI BOOL tt_SetScrollRange(HWND h, int bar, int lo, int hi, BOOL redra
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if ((UINT)hi - (UINT)lo > 0x7FFFFFFFu) { tt_set_last_error(1448 /* ERROR_INVALID_SCROLLBAR_RANGE */); return FALSE; }   /* documented: at most MAXLONG */
     SCROLLINFO_ si = { sizeof si, SIF_RANGE, lo, hi, 0, 0, 0 };
+    tt_set_last_error(0);
     tt_SetScrollInfo(h, bar, &si, redraw_now);
     return TRUE;
 }

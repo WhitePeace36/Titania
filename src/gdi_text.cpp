@@ -4957,7 +4957,9 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
     if (!rc || !tt_mem_readable(rc, sizeof *rc)) { tt_raise_av(false, rc); return 0; }
     if ((fmt & DT_CALCRECT) && !tt_mem_writable(rc, sizeof *rc)) { tt_raise_av(true, rc); return 0; }
     if (n == 0) {
-        if (str[0]) return lh;
+        uint16_t ch0 = 0;
+        if (!tt_mem_readable(str, sizeof ch0) || !tt_peek_u16(str, &ch0) || ch0 != 0)
+            return (fmt & DT_SINGLELINE) ? lh : 1;
     }
     if (params) {
         if (!tt_mem_readable(params, sizeof params->cbSize)) { tt_raise_av(false, params); return 0; }

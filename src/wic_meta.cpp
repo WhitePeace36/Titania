@@ -15,6 +15,8 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/stack_room.h"
+#include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
@@ -349,13 +351,29 @@ public:
         HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return outer->QueryInterface(iid, o); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
-        HRESULT WINAPI GetClassID(GUID *c) override { if (!c) return E_INVALIDARG; *c = outer->clsid; return S_OK; }
-        HRESULT WINAPI IsDirty() override { return S_FALSE; }
+        HRESULT WINAPI GetClassID(GUID *c) override { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_INVALIDARG; *c = outer->clsid; return S_OK; }
+        HRESULT WINAPI IsDirty() override { tt::ScopedLock l(outer->mu); return outer->dirty ? S_OK : S_FALSE; }
         HRESULT WINAPI Load(IStream_ *s) override { return LoadEx(s, nullptr, 0); }
         HRESULT WINAPI Save(IStream_ *s, BOOL clear) override { return SaveEx(s, 0, clear); }
-        HRESULT WINAPI GetSizeMax(uint64_t *sz) override { if (!sz) return E_INVALIDARG; *sz = 0; return S_OK; }
+        HRESULT WINAPI GetSizeMax(uint64_t *sz) override
+        {
+            if (!sz || !tt_mem_writable(sz, sizeof(*sz))) return E_INVALIDARG;
+            SelfPin self_pin(static_cast<IWICMetadataWriter_ *>(outer));
+            DWORD opts = 0;
+            { tt::ScopedLock l(outer->mu); opts = outer->persist_opts; }
+            auto *buf = new (std::nothrow) tt::TryBuf();
+            if (!buf) return E_OUTOFMEMORY;
+            tt::UnwindUndo bu(buf, [](void *p) { delete (tt::TryBuf *)p; });
+            HRESULT hr = outer->serialize_items(opts, *buf);
+            uint64_t n = buf->size();
+            bu.end();
+            delete buf;
+            if (FAILED(hr)) return hr;
+            *sz = n;
+            return S_OK;
+        }
         HRESULT WINAPI LoadEx(IStream_ *s, const GUID *vendor, DWORD opts) override { return outer->load_stream(s, vendor, opts); }
-        HRESULT WINAPI SaveEx(IStream_ *s, DWORD opts, BOOL clear) override { (void)s; (void)opts; (void)clear; return S_OK; }
+        HRESULT WINAPI SaveEx(IStream_ *s, DWORD opts, BOOL clear) override { return outer->save_stream(s, opts, clear); }
     };
     struct StreamProvSub final : IWICStreamProvider_ {
         MetaReader *outer;
@@ -420,6 +438,7 @@ public:
     GUID clsid = {};
     bool has_clsid = false;
     bool is_writer = false;
+    bool dirty = false;
     StreamBox *stream_box = nullptr;
     uint64_t load_pos = 0;
     DWORD persist_opts = 0;
@@ -833,8 +852,410 @@ public:
             tt::ScopedLock l(mu);
             items.swap(fresh);
             items_gen++;
+            dirty = false;
         }
         return S_OK;
+    }
+    static bool pv_as_u64(const PROPVARIANT &v, uint64_t *out)
+    {
+        switch (v.vt) {
+        case VT_UI1: *out = (uint8_t)v.uhVal; return true;
+        case VT_I1: *out = (uint64_t)(int8_t)v.uhVal; return true;
+        case VT_UI2: *out = (uint16_t)v.uhVal; return true;
+        case VT_I2: *out = (uint64_t)(int16_t)v.uhVal; return true;
+        case VT_UI4: case VT_UINT: *out = (uint32_t)v.uhVal; return true;
+        case VT_I4: case VT_INT: *out = (uint64_t)(int32_t)v.uhVal; return true;
+        case VT_UI8: case VT_I8: *out = v.uhVal; return true;
+        case VT_BOOL: *out = ((int16_t)v.uhVal != 0) ? 1u : 0u; return true;
+        default: return false;
+        }
+    }
+    static std::string pv_as_utf8(const PROPVARIANT &v)
+    {
+        if (v.vt == VT_LPSTR && v.pwszVal) return std::string((const char *)v.pwszVal);
+        if ((v.vt == VT_LPWSTR || v.vt == VT_BSTR) && v.pwszVal) return tt_u16_to_utf8(v.pwszVal);
+        return {};
+    }
+    static bool pv_id_eq_ascii(const PROPVARIANT &id, const char *want)
+    {
+        std::string s = pv_as_utf8(id);
+        return !strcasecmp(s.c_str(), want);
+    }
+    static bool put16(tt::TryBuf &b, uint16_t v, bool le)
+    {
+        BYTE t[2];
+        if (le) { t[0] = (BYTE)v; t[1] = (BYTE)(v >> 8); }
+        else { t[0] = (BYTE)(v >> 8); t[1] = (BYTE)v; }
+        return b.append(t, 2);
+    }
+    static bool put32(tt::TryBuf &b, uint32_t v, bool le)
+    {
+        BYTE t[4];
+        if (le) { t[0] = (BYTE)v; t[1] = (BYTE)(v >> 8); t[2] = (BYTE)(v >> 16); t[3] = (BYTE)(v >> 24); }
+        else { t[0] = (BYTE)(v >> 24); t[1] = (BYTE)(v >> 16); t[2] = (BYTE)(v >> 8); t[3] = (BYTE)v; }
+        return b.append(t, 4);
+    }
+    HRESULT serialize_items(DWORD opts, tt::TryBuf &out, uint32_t base_off = 0)
+    {
+        std::vector<ItemRef *> snap;
+        GUID cur_fmt;
+        {
+            tt::ScopedLock l(mu);
+            cur_fmt = fmt;
+            snap.reserve(items.size());
+            for (ItemRef *r : items) { r->retain(); snap.push_back(r); }
+        }
+        struct SnapDrop {
+            std::vector<ItemRef *> &v;
+            ~SnapDrop() { release_item_refs(v); }
+        } drop{ snap };
+        bool le = !(opts & 1u); /* WICPersistOptionBigEndian = 1 */
+        auto find_by_name = [&](const char *name) -> const PROPVARIANT * {
+            for (const ItemRef *r : snap) if (pv_id_eq_ascii(r->it.id, name)) return &r->it.value;
+            return nullptr;
+        };
+        auto find_by_u2 = [&](uint16_t id) -> const PROPVARIANT * {
+            for (const ItemRef *r : snap) {
+                uint64_t v = 0;
+                if (pv_as_u64(r->it.id, &v) && v == id) return &r->it.value;
+            }
+            return nullptr;
+        };
+        auto get_u64 = [&](const PROPVARIANT *p, uint64_t def = 0) -> uint64_t {
+            uint64_t v = def;
+            if (p) pv_as_u64(*p, &v);
+            return v;
+        };
+        if (cur_fmt == GUID_MetadataFormatChunktEXt) {
+            if (!snap.empty()) {
+                std::string k = pv_as_utf8(snap[0]->it.id), v = pv_as_utf8(snap[0]->it.value);
+                if (!out.append(k.data(), k.size()) || !out.append("", 1) || !out.append(v.data(), v.size()))
+                    return E_OUTOFMEMORY;
+            }
+            return S_OK;
+        }
+        if (cur_fmt == GUID_MetadataFormatChunkgAMA) {
+            uint32_t g = (uint32_t)get_u64(find_by_name("ImageGamma"), 45455);
+            return put32(out, g, false) ? S_OK : E_OUTOFMEMORY;
+        }
+        if (cur_fmt == GUID_MetadataFormatChunksRGB) {
+            BYTE v = (BYTE)get_u64(find_by_name("RenderingIntent"), 0);
+            return out.append(&v, 1) ? S_OK : E_OUTOFMEMORY;
+        }
+        if (cur_fmt == GUID_MetadataFormatChunkcHRM) {
+            static const char *const names[8] = { "WhitePointX", "WhitePointY", "RedX", "RedY", "GreenX", "GreenY", "BlueX", "BlueY" };
+            for (int i = 0; i < 8; i++)
+                if (!put32(out, (uint32_t)get_u64(find_by_name(names[i]), 0), false)) return E_OUTOFMEMORY;
+            return S_OK;
+        }
+        if (cur_fmt == GUID_MetadataFormatChunktIME) {
+            uint16_t yr = (uint16_t)get_u64(find_by_name("Year"), 1970);
+            BYTE tail[5] = {
+                (BYTE)get_u64(find_by_name("Month"), 1), (BYTE)get_u64(find_by_name("Day"), 1),
+                (BYTE)get_u64(find_by_name("Hour"), 0), (BYTE)get_u64(find_by_name("Minute"), 0),
+                (BYTE)get_u64(find_by_name("Second"), 0)
+            };
+            return (put16(out, yr, false) && out.append(tail, 5)) ? S_OK : E_OUTOFMEMORY;
+        }
+        if (cur_fmt == GUID_MetadataFormatChunkbKGD) {
+            const PROPVARIANT *v = find_by_name("BackgroundColor");
+            if (!v) return S_OK;
+            if (v->vt == VT_UI1) { BYTE b = (BYTE)v->uhVal; return out.append(&b, 1) ? S_OK : E_OUTOFMEMORY; }
+            if (v->vt == VT_UI2) return put16(out, (uint16_t)v->uhVal, false) ? S_OK : E_OUTOFMEMORY;
+            if (v->vt == (VT_VECTOR | VT_UI2) && v->blob.pBlobData) {
+                const USHORT *a = (const USHORT *)v->blob.pBlobData;
+                for (ULONG i = 0; i < v->blob.cbSize && i < 3; i++)
+                    if (!put16(out, a[i], false)) return E_OUTOFMEMORY;
+            }
+            return S_OK;
+        }
+        if (cur_fmt == GUID_MetadataFormatChunkhIST) {
+            const PROPVARIANT *v = find_by_name("Frequencies");
+            if (v && v->vt == (VT_VECTOR | VT_UI2) && v->blob.pBlobData) {
+                const USHORT *a = (const USHORT *)v->blob.pBlobData;
+                for (ULONG i = 0; i < v->blob.cbSize; i++)
+                    if (!put16(out, a[i], false)) return E_OUTOFMEMORY;
+            }
+            return S_OK;
+        }
+        if (cur_fmt == GUID_MetadataFormatApp0) {
+            if (!out.append("JFIF\0", 5)) return E_OUTOFMEMORY;
+            if (!put16(out, (uint16_t)get_u64(find_by_u2(0), 0x0101), false)) return E_OUTOFMEMORY;
+            BYTE units = (BYTE)get_u64(find_by_u2(1), 0);
+            if (!out.append(&units, 1)) return E_OUTOFMEMORY;
+            if (!put16(out, (uint16_t)get_u64(find_by_u2(2), 1), false)) return E_OUTOFMEMORY;
+            if (!put16(out, (uint16_t)get_u64(find_by_u2(3), 1), false)) return E_OUTOFMEMORY;
+            BYTE xy[2] = { (BYTE)get_u64(find_by_u2(4), 0), (BYTE)get_u64(find_by_u2(5), 0) };
+            if (!out.append(xy, 2)) return E_OUTOFMEMORY;
+            if (const PROPVARIANT *tb = find_by_u2(6); tb && tb->vt == VT_BLOB && tb->blob.cbSize && tb->blob.pBlobData)
+                if (!out.append(tb->blob.pBlobData, tb->blob.cbSize)) return E_OUTOFMEMORY;
+            return S_OK;
+        }
+        if (cur_fmt == GUID_MetadataFormatApp1) {
+            if (tt_stack_ends(32768)) return E_FAIL;
+            if (!out.append("Exif\0\0", 6)) return E_OUTOFMEMORY;
+            BYTE tiff_hdr[8];
+            memcpy(tiff_hdr, le ? "II\x2A\x00" : "MM\x00\x2A", 4);
+            if (le) { tiff_hdr[4] = 8; tiff_hdr[5] = 0; tiff_hdr[6] = 0; tiff_hdr[7] = 0; }
+            else { tiff_hdr[4] = 0; tiff_hdr[5] = 0; tiff_hdr[6] = 0; tiff_hdr[7] = 8; }
+            if (const PROPVARIANT *subv = find_by_u2(0); subv && subv->vt == VT_UNKNOWN && subv->punkVal) {
+                IWICPersistStream_ *sps = nullptr;
+                HRESULT hr;
+                { tt::AppCall app; hr = static_cast<tt::IUnknown *>(subv->punkVal)->QueryInterface(IID_IWICPersistStream, (void **)&sps); }
+                if (SUCCEEDED(hr) && sps) {
+                    tt::UnwindUndo su(sps, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+                    IStream_ *mem = nullptr;
+                    typedef HRESULT (WINAPI *csohg_t)(HANDLE, BOOL, void **);
+                    auto fn_csohg = (csohg_t)tt_builtin_lookup("ole32", "CreateStreamOnHGlobal");
+                    if (fn_csohg && SUCCEEDED(fn_csohg(nullptr, TRUE, (void **)&mem)) && mem) {
+                        tt::UnwindUndo mu2(mem, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+                        BYTE *tmp = (BYTE *)tt_heap_alloc(4096, false);
+                        if (!tmp) { mu2.end(); tt::com_release_safe(mem); su.end(); tt::com_release_safe(sps); return E_OUTOFMEMORY; }
+                        tt::UnwindUndo tu(tmp, tt_heap_free);
+                        memcpy(tmp, tiff_hdr, 8);
+                        ULONG hw = 0;
+                        HRESULT whr;
+                        { tt::AppCall app; whr = mem->Write(tmp, 8, &hw); }
+                        if (SUCCEEDED(whr) && hw == 8) {
+                            HRESULT shr;
+                            { tt::AppCall app; shr = sps->SaveEx(mem, opts, FALSE); }
+                            if (SUCCEEDED(shr)) {
+                                uint64_t np = 0;
+                                { tt::AppCall app; (void)mem->Seek(0, 0, &np); }
+                                for (;;) {
+                                    ULONG got = 0;
+                                    HRESULT rhr;
+                                    { tt::AppCall app; rhr = mem->Read(tmp, 4096, &got); }
+                                    if (FAILED(rhr) || !got) break;
+                                    if (got > 4096) got = 4096;
+                                    if (!out.append(tmp, got)) { tu.end(); tt_heap_free(tmp); mu2.end(); tt::com_release_safe(mem); su.end(); tt::com_release_safe(sps); return E_OUTOFMEMORY; }
+                                    if (rhr == S_FALSE) break;
+                                }
+                                tu.end(); tt_heap_free(tmp);
+                                mu2.end(); tt::com_release_safe(mem);
+                                su.end(); tt::com_release_safe(sps);
+                                return S_OK;
+                            }
+                        }
+                        tu.end(); tt_heap_free(tmp);
+                        mu2.end(); tt::com_release_safe(mem);
+                    }
+                    su.end(); tt::com_release_safe(sps);
+                }
+            }
+            if (!out.append(tiff_hdr, 8)) return E_OUTOFMEMORY;
+            return S_OK;
+        }
+        if (cur_fmt == GUID_MetadataFormatIfd || cur_fmt == GUID_MetadataFormatExif ||
+            cur_fmt == GUID_MetadataFormatGps || cur_fmt == GUID_MetadataFormatInterop ||
+            cur_fmt == GUID_MetadataFormatSubIfd) {
+            struct IfdRec { uint16_t tag, type; uint32_t count; tt::TryBuf raw; };
+            std::vector<IfdRec> recs;
+            recs.reserve(snap.size());
+            for (const ItemRef *r : snap) {
+                uint64_t tid = 0;
+                if (!pv_as_u64(r->it.id, &tid) || tid > 0xFFFFu) continue;
+                const PROPVARIANT &v = r->it.value;
+                IfdRec rec;
+                rec.tag = (uint16_t)tid;
+                rec.type = 0;
+                rec.count = 0;
+                auto append_u16 = [&](uint16_t x) { return put16(rec.raw, x, le); };
+                auto append_u32 = [&](uint32_t x) { return put32(rec.raw, x, le); };
+                switch (v.vt) {
+                case VT_UI1: { BYTE b = (BYTE)v.uhVal; rec.type = 1; rec.count = 1; if (!rec.raw.append(&b, 1)) return E_OUTOFMEMORY; break; }
+                case VT_I1: { BYTE b = (BYTE)v.uhVal; rec.type = 6; rec.count = 1; if (!rec.raw.append(&b, 1)) return E_OUTOFMEMORY; break; }
+                case VT_UI2: rec.type = 3; rec.count = 1; if (!append_u16((uint16_t)v.uhVal)) return E_OUTOFMEMORY; break;
+                case VT_I2: rec.type = 8; rec.count = 1; if (!append_u16((uint16_t)v.uhVal)) return E_OUTOFMEMORY; break;
+                case VT_UI4: case VT_UINT: rec.type = 4; rec.count = 1; if (!append_u32((uint32_t)v.uhVal)) return E_OUTOFMEMORY; break;
+                case VT_I4: case VT_INT: rec.type = 9; rec.count = 1; if (!append_u32((uint32_t)v.uhVal)) return E_OUTOFMEMORY; break;
+                case VT_UI8: rec.type = 5; rec.count = 1; if (!append_u32((uint32_t)(v.uhVal & 0xFFFFFFFFu)) || !append_u32((uint32_t)(v.uhVal >> 32))) return E_OUTOFMEMORY; break;
+                case VT_I8: rec.type = 10; rec.count = 1; if (!append_u32((uint32_t)(v.uhVal & 0xFFFFFFFFu)) || !append_u32((uint32_t)(v.uhVal >> 32))) return E_OUTOFMEMORY; break;
+                case VT_R4: { uint32_t bits = (uint32_t)v.uhVal; rec.type = 11; rec.count = 1; if (!append_u32(bits)) return E_OUTOFMEMORY; break; }
+                case VT_R8: {
+                    rec.type = 12; rec.count = 1;
+                    BYTE t[8];
+                    uint64_t u = v.uhVal;
+                    for (int k = 0; k < 8; k++) t[le ? k : (7 - k)] = (BYTE)(u >> (k * 8));
+                    if (!rec.raw.append(t, 8)) return E_OUTOFMEMORY;
+                    break;
+                }
+                case VT_LPSTR: case VT_LPWSTR: case VT_BSTR: {
+                    std::string s = pv_as_utf8(v);
+                    if (s.size() >= 0xFFFFFFFFu) return E_INVALIDARG;
+                    rec.type = 2; /* ASCII */
+                    rec.count = (uint32_t)(s.size() + 1);
+                    if (!rec.raw.append(s.data(), s.size()) || !rec.raw.append("", 1)) return E_OUTOFMEMORY;
+                    break;
+                }
+                case VT_BLOB: case (VT_VECTOR | VT_UI1): {
+                    rec.type = (v.vt == VT_BLOB) ? 7 /* UNDEFINED */ : 1 /* BYTE */;
+                    rec.count = v.blob.cbSize;
+                    if (v.blob.cbSize && v.blob.pBlobData && !rec.raw.append(v.blob.pBlobData, v.blob.cbSize)) return E_OUTOFMEMORY;
+                    break;
+                }
+                case (VT_VECTOR | VT_UI2): case (VT_VECTOR | VT_I2): {
+                    rec.type = (v.vt == (VT_VECTOR | VT_UI2)) ? 3 : 8;
+                    rec.count = v.blob.cbSize;
+                    const uint16_t *a = (const uint16_t *)v.blob.pBlobData;
+                    for (ULONG i = 0; i < v.blob.cbSize && a; i++) if (!append_u16(a[i])) return E_OUTOFMEMORY;
+                    break;
+                }
+                case (VT_VECTOR | VT_UI4): case (VT_VECTOR | VT_I4): {
+                    rec.type = (v.vt == (VT_VECTOR | VT_UI4)) ? 4 : 9;
+                    rec.count = v.blob.cbSize;
+                    const uint32_t *a = (const uint32_t *)v.blob.pBlobData;
+                    for (ULONG i = 0; i < v.blob.cbSize && a; i++) if (!append_u32(a[i])) return E_OUTOFMEMORY;
+                    break;
+                }
+                case (VT_VECTOR | VT_UI8): case (VT_VECTOR | VT_I8): {
+                    rec.type = (v.vt == (VT_VECTOR | VT_UI8)) ? 5 : 10;
+                    rec.count = v.blob.cbSize;
+                    const uint64_t *a = (const uint64_t *)v.blob.pBlobData;
+                    for (ULONG i = 0; i < v.blob.cbSize && a; i++)
+                        if (!append_u32((uint32_t)(a[i] & 0xFFFFFFFFu)) || !append_u32((uint32_t)(a[i] >> 32))) return E_OUTOFMEMORY;
+                    break;
+                }
+                default: continue;
+                }
+                recs.push_back(std::move(rec));
+            }
+            std::sort(recs.begin(), recs.end(), [](const IfdRec &a, const IfdRec &b) { return a.tag < b.tag; });
+            if (recs.size() > 0xFFFFu) return E_INVALIDARG;
+            uint64_t data_off = (uint64_t)base_off + 2ull + (uint64_t)recs.size() * 12ull + 4ull;
+            if (data_off > 0xFFFFFFFFull) return E_INVALIDARG;
+            if (!put16(out, (uint16_t)recs.size(), le)) return E_OUTOFMEMORY;
+            tt::TryBuf extra;
+            for (const IfdRec &rec : recs) {
+                if (!put16(out, rec.tag, le) || !put16(out, rec.type, le) || !put32(out, rec.count, le)) return E_OUTOFMEMORY;
+                if (rec.raw.size() <= 4) {
+                    BYTE inline4[4] = {};
+                    if (rec.raw.size()) memcpy(inline4, rec.raw.data(), rec.raw.size());
+                    if (!out.append(inline4, 4)) return E_OUTOFMEMORY;
+                } else {
+                    uint64_t voff = data_off + (uint64_t)extra.size();
+                    if (voff > 0xFFFFFFFFull) return E_INVALIDARG;
+                    if (!put32(out, (uint32_t)voff, le)) return E_OUTOFMEMORY;
+                    if (!extra.append(rec.raw.data(), rec.raw.size())) return E_OUTOFMEMORY;
+                    if (extra.size() & 1u) { BYTE z = 0; if (!extra.append(&z, 1)) return E_OUTOFMEMORY; }
+                }
+            }
+            if (!put32(out, 0u, le)) return E_OUTOFMEMORY; /* next IFD offset = 0 */
+            if (extra.size() && !out.append(extra.data(), extra.size())) return E_OUTOFMEMORY;
+            return S_OK;
+        }
+        if (cur_fmt == GUID_MetadataFormatGCE) {
+            BYTE packed = (BYTE)(((get_u64(find_by_name("Disposal"), 0) & 7u) << 2) |
+                                 ((get_u64(find_by_name("UserInputFlag"), 0) ? 1u : 0u) << 1) |
+                                 (get_u64(find_by_name("TransparencyFlag"), 0) ? 1u : 0u));
+            uint16_t delay = (uint16_t)get_u64(find_by_name("Delay"), 0);
+            BYTE tci = (BYTE)get_u64(find_by_name("TransparentColorIndex"), 0);
+            return (out.append(&packed, 1) && put16(out, delay, true) && out.append(&tci, 1)) ? S_OK : E_OUTOFMEMORY;
+        }
+        if (cur_fmt == GUID_MetadataFormatGifComment) {
+            const PROPVARIANT *v = find_by_name("TextEntry");
+            std::string s = v ? pv_as_utf8(*v) : std::string();
+            for (size_t pos = 0; pos < s.size(); ) {
+                size_t chunk = std::min<size_t>(255, s.size() - pos);
+                BYTE len = (BYTE)chunk;
+                if (!out.append(&len, 1) || !out.append(s.data() + pos, chunk)) return E_OUTOFMEMORY;
+                pos += chunk;
+            }
+            BYTE z = 0;
+            return out.append(&z, 1) ? S_OK : E_OUTOFMEMORY;
+        }
+        if (cur_fmt == GUID_MetadataFormatLSD) {
+            BYTE sig[6] = { 'G', 'I', 'F', '8', '9', 'a' };
+            if (const PROPVARIANT *sv = find_by_name("Signature"); sv && (sv->vt == (VT_UI1 | VT_VECTOR) || sv->vt == VT_BLOB) && sv->blob.cbSize >= 6 && sv->blob.pBlobData)
+                memcpy(sig, sv->blob.pBlobData, 6);
+            BYTE packed = (BYTE)((get_u64(find_by_name("GlobalColorTableFlag"), 0) ? 0x80u : 0u) |
+                                 ((get_u64(find_by_name("ColorResolution"), 0) & 7u) << 4) |
+                                 (get_u64(find_by_name("SortFlag"), 0) ? 8u : 0u) |
+                                 (get_u64(find_by_name("GlobalColorTableSize"), 0) & 7u));
+            BYTE tail[3] = { packed, (BYTE)get_u64(find_by_name("BackgroundColorIndex"), 0), (BYTE)get_u64(find_by_name("PixelAspectRatio"), 0) };
+            return (out.append(sig, 6) && put16(out, (uint16_t)get_u64(find_by_name("Width"), 0), true) &&
+                    put16(out, (uint16_t)get_u64(find_by_name("Height"), 0), true) && out.append(tail, 3)) ? S_OK : E_OUTOFMEMORY;
+        }
+        if (cur_fmt == GUID_MetadataFormatIMD) {
+            BYTE packed = (BYTE)((get_u64(find_by_name("LocalColorTableFlag"), 0) ? 0x80u : 0u) |
+                                 (get_u64(find_by_name("InterlaceFlag"), 0) ? 0x40u : 0u) |
+                                 (get_u64(find_by_name("SortFlag"), 0) ? 0x20u : 0u) |
+                                 (get_u64(find_by_name("LocalColorTableSize"), 0) & 7u));
+            return (put16(out, (uint16_t)get_u64(find_by_name("Left"), 0), true) &&
+                    put16(out, (uint16_t)get_u64(find_by_name("Top"), 0), true) &&
+                    put16(out, (uint16_t)get_u64(find_by_name("Width"), 0), true) &&
+                    put16(out, (uint16_t)get_u64(find_by_name("Height"), 0), true) &&
+                    out.append(&packed, 1)) ? S_OK : E_OUTOFMEMORY;
+        }
+        if (cur_fmt == GUID_MetadataFormatAPE) {
+            BYTE alen = 11, app[11] = {};
+            if (const PROPVARIANT *av = find_by_name("Application");
+                av && (av->vt == VT_BLOB || av->vt == (VT_UI1 | VT_VECTOR)) && av->blob.pBlobData)
+                memcpy(app, av->blob.pBlobData, std::min<size_t>(11, av->blob.cbSize));
+            if (!out.append(&alen, 1) || !out.append(app, 11)) return E_OUTOFMEMORY;
+            if (const PROPVARIANT *dv = find_by_name("Data");
+                dv && (dv->vt == VT_BLOB || dv->vt == (VT_UI1 | VT_VECTOR)) && dv->blob.cbSize && dv->blob.pBlobData)
+                if (!out.append(dv->blob.pBlobData, dv->blob.cbSize)) return E_OUTOFMEMORY;
+            BYTE z = 0;
+            return out.append(&z, 1) ? S_OK : E_OUTOFMEMORY;
+        }
+        if (cur_fmt == GUID_MetadataFormatXMP) {
+            static const char hdr[] = "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\"/>";
+            static const char ftr[] = "</rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
+            if (!out.append(hdr, sizeof(hdr) - 1) || !out.append(ftr, sizeof(ftr) - 1)) return E_OUTOFMEMORY;
+            return S_OK;
+        }
+        if (cur_fmt == GUID_MetadataFormatUnknown) {
+            if (!snap.empty() && snap[0]->it.value.vt == VT_BLOB && snap[0]->it.value.blob.cbSize && snap[0]->it.value.blob.pBlobData)
+                if (!out.append(snap[0]->it.value.blob.pBlobData, snap[0]->it.value.blob.cbSize)) return E_OUTOFMEMORY;
+            return S_OK;
+        }
+        return S_OK;
+    }
+    HRESULT save_stream(IStream_ *s, DWORD opts, BOOL clear)
+    {
+        if (!s || !tt_probe_com_slots(s, { 4 })) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IWICMetadataWriter_ *>(this));
+        uint32_t base_off = 0;
+        if (tt_probe_com_slots(s, { 5 })) {
+            uint64_t cur_pos = 0;
+            HRESULT shr;
+            { tt::AppCall app; shr = s->Seek(0, 1 /* STREAM_SEEK_CUR */, &cur_pos); }
+            if (SUCCEEDED(shr)) {
+                if (cur_pos > 0xFFFFFFFFull) return E_INVALIDARG;
+                base_off = (uint32_t)cur_pos;
+            }
+        }
+        auto *buf = new (std::nothrow) tt::TryBuf();
+        if (!buf) return E_OUTOFMEMORY;
+        tt::UnwindUndo bu(buf, [](void *p) { delete (tt::TryBuf *)p; });
+        HRESULT hr = serialize_items(opts, *buf, base_off);
+        if (FAILED(hr)) { bu.end(); delete buf; return hr; }
+        if (buf->size() > 0) {
+            size_t chunk_cap = std::min<size_t>(buf->size(), 65536u);
+            BYTE *gbuf = (BYTE *)tt_heap_alloc(chunk_cap, false);
+            if (!gbuf) { bu.end(); delete buf; return E_OUTOFMEMORY; }
+            tt::UnwindUndo gu(gbuf, tt_heap_free);
+            size_t off = 0;
+            while (off < buf->size()) {
+                ULONG n = (ULONG)std::min<size_t>(chunk_cap, buf->size() - off);
+                memcpy(gbuf, buf->data() + off, n);
+                ULONG written = 0;
+                { tt::AppCall app; hr = s->Write(gbuf, n, &written); }
+                if (FAILED(hr)) break;
+                if (written < n) { hr = WINCODEC_ERR_STREAMWRITE; break; }
+                off += n;
+            }
+            gu.end();
+            tt_heap_free(gbuf);
+        }
+        bu.end();
+        delete buf;
+        if (SUCCEEDED(hr) && clear) {
+            tt::ScopedLock l(mu);
+            dirty = false;
+        }
+        return hr;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
@@ -1098,6 +1519,7 @@ public:
                 items.push_back(nr);
                 items_gen++;
             }
+            dirty = true;
         }
         if (old) old->release();
         return S_OK;
@@ -1133,6 +1555,7 @@ public:
             old = items[idx];
             items[idx] = nr;
             items_gen++;
+            dirty = true;
         }
         if (old) old->release();
         return S_OK;
@@ -1165,6 +1588,7 @@ public:
                         dead = items[j];
                         items.erase(items.begin() + j);
                         items_gen++;
+                        dirty = true;
                         break;
                     }
                 }
@@ -1237,6 +1661,7 @@ public:
             dead = items[idx];
             items.erase(items.begin() + idx);
             items_gen++;
+            dirty = true;
         }
         dead->release();
         return S_OK;
@@ -2279,6 +2704,7 @@ public:
     {
         size_t nlen = 0;
         if (!name || !v || !tt_safe_cwcsnlen(name, 32768, &nlen) || !tt_mem_readable(v, sizeof(*v))) return E_INVALIDARG;
+        if (nlen == 0) return (HRESULT)0x88982F92u; /* WINCODEC_ERR_INVALIDQUERYCHARACTER (Win11 26100 S140-OPEN-11) */
         if (name[0] != '/') return WINCODEC_ERR_PROPERTYNOTSUPPORTED;
         SelfPin self_pin(static_cast<IWICMetadataQueryWriter_ *>(this));
         if (block_writer) {

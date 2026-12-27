@@ -5,6 +5,7 @@
 #include "d2d1_effect.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
+#include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -20,6 +21,45 @@
 #include <unistd.h>
 
 namespace d2d {
+extern bool lut3d_check_and_addref(tt::IUnknown *u, Factory *f, tt::IUnknown **out);
+HRESULT effect_create_dpi(Device *d, const GUID &clsid, tt::IUnknown **out, std::shared_ptr<VertexBufferCache> vb_cache, float dpix, float dpiy);
+class CustomEffect;
+static CustomEffect *custom_effect_pin(tt::IUnknown *o);
+static Factory *custom_effect_factory(CustomEffect *ce);
+
+static constexpr GUID IID_IWICBitmapSource_ = { 0x00000120, 0xa8f2, 0x4877, { 0xba, 0x0a, 0xfd, 0x2b, 0x66, 0x45, 0xfb, 0x94 } };
+
+struct WicSrcHold {
+    tt::IUnknown *src = nullptr;
+    explicit WicSrcHold(tt::IUnknown *u) : src(u) {}
+    ~WicSrcHold()
+    {
+        if (!src) return;
+        if (Factory *f = t_flock_factory; f && f->mt && f->flock_depth) {
+            if (tt::try_vec_grow(f->dropped_faces, f->dropped_faces.size() + 1)) {
+                f->dropped_faces.push_back(src);
+                return;
+            }
+        }
+        if (tt_probe_com_iface(src, 3, true)) { tt::AppCall ac; src->Release(); }
+    }
+    WicSrcHold(const WicSrcHold &) = delete;
+    WicSrcHold &operator=(const WicSrcHold &) = delete;
+};
+struct BitmapSourceSlot {
+    std::shared_ptr<WicSrcHold> wic;
+    Bitmap *bmp = nullptr;
+};
+static pthread_mutex_t g_bmpsrc_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<const void *, BitmapSourceSlot> g_bmpsrc_map;
+
+Bitmap *ext_bitmap_source_pin(const Effect &e)
+{
+    tt::ScopedLock l(g_bmpsrc_lock);
+    auto it = g_bmpsrc_map.find(static_cast<const void *>(&e));
+    if (it == g_bmpsrc_map.end() || !it->second.bmp || !it->second.bmp->try_addref()) return nullptr;
+    return it->second.bmp;
+}
 /* ---- the table ---- */
 #define BORDER_MODE { "BorderMode", T_ENUM, { 0 }, 0, 0, "Soft|Hard", 0 }
 #define OPTIMIZATION { "Optimization", T_ENUM, { 1 }, 0, 0, "Speed|Balanced|Quality", 0 }
@@ -71,6 +111,70 @@ static const Prop scale_props[] = { OF_TYPE("Scale", T_VECTOR2, 1, 1), OF_TYPE("
 static const Prop shadow_props[] = { RANGE("BlurStandardDeviation", 3, 0, 250), OF_TYPE("Color", T_VECTOR4, 0, 0, 0, 1), OPTIMIZATION };
 static const Prop tile_props[] = { OF_TYPE("Rect", T_VECTOR4, 0, 0, 100, 100) };
 static const Prop tint_props[] = { OF_TYPE("Color", T_VECTOR4, 1, 1, 1, 1), CLAMP_OUTPUT };
+/* Additional 21 built-in Win10/11 effects (indices 30..50) */
+static const Prop bitmap_source_props[] = {
+    OF_TYPE("WicBitmapSource", T_IUNKNOWN, 0),
+    OF_TYPE("Scale", T_VECTOR2, 1, 1),
+    { "InterpolationMode", T_ENUM, { 1 }, 0, 0, "NearestNeighbor|Linear|Cubic|Fant|MipmapLinear", 0 },
+    SWITCH("EnableDpiCorrection"),
+    { "AlphaMode", T_ENUM, { 1 }, 0, 0, "Premultiplied|Straight", 1 },
+    { "Orientation", T_ENUM, { 1 }, 0, 0, "Default|FlipHorizontal|RotateClockwise180|RotateClockwise180FlipHorizontal|RotateClockwise270FlipHorizontal|RotateClockwise90|RotateClockwise90FlipHorizontal|RotateClockwise270", 1 },
+};
+static const Prop dpi_comp_props[] = {
+    INTERPOLATION("|HighQualityCubic"),
+    BORDER_MODE,
+    OF_TYPE("InputDpi", T_VECTOR2, 96, 96),
+};
+#define TABLE_XFER(c) OF_TYPE(c "Table", T_BLOB, 0), SWITCH(c "Disable")
+static const Prop table_transfer_props[] = { TABLE_XFER("Red"), TABLE_XFER("Green"), TABLE_XFER("Blue"), TABLE_XFER("Alpha"), CLAMP_OUTPUT };
+static const Prop convolve_props[] = {
+    OF_TYPE("KernelUnitLength", T_VECTOR2, 1, 1),
+    { "ScaleMode", T_ENUM, { 1 }, 0, 0, "NearestNeighbor|Linear|Cubic|MultiSampleLinear|Anisotropic|HighQualityCubic", 0 },
+    { "KernelSizeX", T_UINT32, { 3 }, 1, 100, nullptr, 0 },
+    { "KernelSizeY", T_UINT32, { 3 }, 1, 100, nullptr, 0 },
+    OF_TYPE("KernelMatrix", T_BLOB, 0),
+    NUMBER("Divisor", 1),
+    NUMBER("Bias", 0),
+    OF_TYPE("KernelOffset", T_VECTOR2, 0, 0),
+    SWITCH("PreserveAlpha"),
+    BORDER_MODE,
+    CLAMP_OUTPUT,
+};
+#define CH_SELECT(n) { n, T_ENUM, { 1 }, 0, 0, "R|G|B|A", 0 }
+static const Prop displacement_props[] = { NUMBER("Scale", 0), CH_SELECT("XChannelSelect"), CH_SELECT("YChannelSelect") };
+static const Prop turbulence_props[] = {
+    OF_TYPE("Offset", T_VECTOR2, 0, 0),
+    OF_TYPE("Size", T_VECTOR2, 0, 0),
+    OF_TYPE("BaseFrequency", T_VECTOR2, 0.01f, 0.01f),
+    { "NumOctaves", T_UINT32, { 1 }, 1, 15, nullptr, 0 },
+    { "Seed", T_INT32, { 0 }, -10000, 10000, nullptr, 0 },
+    { "Noise", T_ENUM, { 0 }, 0, 0, "FractalSum|Turbulence", 0 },
+    SWITCH("Stitchable"),
+};
+static const Prop contrast_props[] = { RANGE("Contrast", 0, -1, 1), SWITCH("ClampInput") };
+static const Prop sepia_props[] = { RANGE("Intensity", 0.5f, 0, 1), ALPHA_MODE };
+static const Prop sharpen_props[] = { RANGE("Sharpness", 0, 0, 10), RANGE("Threshold", 0, 0, 1) };
+static const Prop exposure_props[] = { RANGE("ExposureValue", 0, -2, 2) };
+static const Prop temp_tint_props[] = { RANGE("Temperature", 0, -1, 1), RANGE("Tint", 0, -1, 1) };
+static const Prop chroma_key_props[] = { OF_TYPE("Color", T_VECTOR3, 0, 0, 0), RANGE("Tolerance", 0.1f, 0, 1), SWITCH("InvertAlpha"), SWITCH("Feather") };
+static const Prop lut3d_props[] = { OF_TYPE("Lut", T_IUNKNOWN, 0), ALPHA_MODE };
+static const Prop white_level_props[] = { NUMBER("InputWhiteLevel", 80), NUMBER("OutputWhiteLevel", 80) };
+static const Prop hdr_tonemap_props[] = { NUMBER("InputMaxLuminance", 1000), NUMBER("OutputMaxLuminance", 300), { "DisplayMode", T_ENUM, { 0 }, 0, 0, "SDR|HDR", 0 } };
+static const Prop cross_fade_props[] = { RANGE("Weight", 0.5f, 0, 1) };
+static const Prop edge_detect_props[] = {
+    RANGE("Strength", 0.5f, 0.01f, 1),
+    RANGE("BlurRadius", 0, 0, 10),
+    { "Mode", T_ENUM, { 0 }, 0, 0, "Sobel|Prewitt", 0 },
+    SWITCH("OverlayEdges"),
+    ALPHA_MODE,
+};
+static const Prop emboss_props[] = { RANGE("Height", 1, 0, 10), RANGE("Direction", 0, 0, 360) };
+static const Prop posterize_props[] = {
+    { "RedValueCount", T_UINT32, { 4 }, 2, 16, nullptr, 0 },
+    { "GreenValueCount", T_UINT32, { 4 }, 2, 16, nullptr, 0 },
+    { "BlueValueCount", T_UINT32, { 4 }, 2, 16, nullptr, 0 },
+};
+static const Prop vignette_props[] = { OF_TYPE("Color", T_VECTOR4, 0, 0, 0, 1), RANGE("TransitionSize", 0.1f, 0, 1), RANGE("Strength", 0.5f, 0, 1) };
 
 #define PROPS(p) p, (UINT32)(sizeof p / sizeof *p)
 #define ONE 1, 1, 1, "Source"
@@ -107,8 +211,35 @@ static const EffectDesc effects[] = {
     { { 0xb0784138, 0x3b76, 0x4bc5, { 0xb1, 0x3b, 0x0f, 0xa2, 0xad, 0x02, 0x65, 0x9f } }, FX_TILE, "Tile", "Transform", "Repeats a part of an image.", ONE, PROPS(tile_props) },
     { { 0x36312b17, 0xf7dd, 0x4014, { 0x91, 0x5d, 0xff, 0xca, 0x76, 0x8c, 0xf2, 0x11 } }, FX_TINT, "Tint", "Color", "Multiplies an image by a colour.", ONE, PROPS(tint_props) },
     { { 0xfb9ac489, 0xad8d, 0x41ed, { 0x99, 0x99, 0xbb, 0x63, 0x47, 0xd1, 0x10, 0xf7 } }, FX_UNPREMULTIPLY, "Unpremultiply", "Color", "Divides the colour by the alpha.", ONE, nullptr, 0 },
+    /* Indices 30..50: additional Win10/11 built-in effects (identified in d2d1_effect_render.cpp via ext_effect_kind) */
+    { { 0x5fb6c24d, 0xc6dd, 0x4231, { 0x94, 0x04, 0x50, 0xf4, 0xd5, 0xc3, 0x25, 0x2d } }, FX_POINT_SPECULAR, "Bitmap Source", "Source", "Produces a bitmap from a WIC source.", 0, 0, 0, "", PROPS(bitmap_source_props) },
+    { { 0x6c26c5c7, 0x34e0, 0x46fc, { 0x9c, 0xfd, 0xe5, 0x82, 0x37, 0x06, 0xe2, 0x28 } }, FX_POINT_SPECULAR, "DPI Compensation", "Transform", "Scales an image for DPI differences.", ONE, PROPS(dpi_comp_props) },
+    { { 0x5bf818c3, 0x5e43, 0x48cb, { 0xb6, 0x31, 0x86, 0x83, 0x96, 0xd6, 0xa1, 0xd4 } }, FX_POINT_SPECULAR, "Table Transfer", "Color", "Maps channels with lookup tables.", ONE, PROPS(table_transfer_props) },
+    { { 0x90866fcd, 0x488e, 0x454b, { 0xaf, 0x06, 0xe5, 0x04, 0x1b, 0x66, 0xc3, 0x6c } }, FX_POINT_SPECULAR, "Discrete Transfer", "Color", "Maps channels with discrete tables.", ONE, PROPS(table_transfer_props) },
+    { { 0x407f8c08, 0x5533, 0x4331, { 0xa3, 0x41, 0x23, 0xcc, 0x38, 0x77, 0x84, 0x3e } }, FX_POINT_SPECULAR, "Convolve Matrix", "Filter", "Applies a 2D convolution kernel.", ONE, PROPS(convolve_props) },
+    { { 0xedc48364, 0x0417, 0x4111, { 0x94, 0x50, 0x43, 0x84, 0x5f, 0xa9, 0xf8, 0x90 } }, FX_POINT_SPECULAR, "Displacement Map", "Stylize", "Displaces pixels using a second image.", TWO("Source|Displacement"), PROPS(displacement_props) },
+    { { 0xcf2bb6ae, 0x889a, 0x4ad7, { 0xba, 0x29, 0xa2, 0xfd, 0x73, 0x2c, 0x9f, 0xc9 } }, FX_POINT_SPECULAR, "Turbulence", "Source", "Generates Perlin noise turbulence.", 0, 0, 0, "", PROPS(turbulence_props) },
+    { { 0xb648a78a, 0x0ed5, 0x4f80, { 0xa9, 0x4a, 0x8e, 0x82, 0x5a, 0xca, 0x6b, 0x77 } }, FX_POINT_SPECULAR, "Contrast", "Photo", "Adjusts image contrast.", ONE, PROPS(contrast_props) },
+    { { 0x3a1af410, 0x5f1d, 0x4dbe, { 0x84, 0xdf, 0x91, 0x5d, 0xa7, 0x9b, 0x71, 0x53 } }, FX_POINT_SPECULAR, "Sepia", "Photo", "Applies a sepia tone.", ONE, PROPS(sepia_props) },
+    { { 0xc9b887cb, 0xc5ff, 0x4dc5, { 0x97, 0x79, 0x27, 0x3d, 0xcf, 0x41, 0x7c, 0x7d } }, FX_POINT_SPECULAR, "Sharpen", "Photo", "Sharpens image details.", ONE, PROPS(sharpen_props) },
+    { { 0xb56c8cfa, 0xf634, 0x41ee, { 0xbe, 0xe0, 0xff, 0xa6, 0x17, 0x10, 0x60, 0x04 } }, FX_POINT_SPECULAR, "Exposure", "Photo", "Adjusts exposure in stops.", ONE, PROPS(exposure_props) },
+    { { 0x89176087, 0x8af9, 0x4a08, { 0xae, 0xb1, 0x89, 0x5f, 0x38, 0xdb, 0x17, 0x66 } }, FX_POINT_SPECULAR, "Temperature and Tint", "Photo", "Adjusts color temperature and tint.", ONE, PROPS(temp_tint_props) },
+    { { 0x74c01f5b, 0x2a0d, 0x408c, { 0x88, 0xe2, 0xc7, 0xa3, 0xc7, 0x19, 0x77, 0x42 } }, FX_POINT_SPECULAR, "Chroma Key", "Color", "Replaces a key color with transparency.", ONE, PROPS(chroma_key_props) },
+    { { 0x349e0eda, 0x0088, 0x4a79, { 0x9c, 0xa3, 0xc7, 0xe3, 0x00, 0x20, 0x20, 0x20 } }, FX_POINT_SPECULAR, "Lookup Table 3D", "Color", "Transforms colors using a 3D LUT.", ONE, PROPS(lut3d_props) },
+    { { 0x44a1cadb, 0x6cdd, 0x4818, { 0x8f, 0xf4, 0x26, 0xc1, 0xcf, 0xe9, 0x5b, 0xdb } }, FX_POINT_SPECULAR, "White Level Adjustment", "Color", "Adjusts HDR/SDR white level.", ONE, PROPS(white_level_props) },
+    { { 0x7b0b748d, 0x4610, 0x4486, { 0xa9, 0x0c, 0x99, 0x9d, 0x9a, 0x2e, 0x2b, 0x11 } }, FX_POINT_SPECULAR, "HDR Tone Map", "Color", "Tone-maps HDR content to target luminance.", ONE, PROPS(hdr_tonemap_props) },
+    { { 0x12f575e8, 0x4db1, 0x485f, { 0x9a, 0x84, 0x03, 0xa0, 0x7d, 0xd3, 0x82, 0x9f } }, FX_POINT_SPECULAR, "Cross Fade", "Composition", "Cross-fades two images.", TWO("Destination|Source"), PROPS(cross_fade_props) },
+    { { 0xeff583ca, 0xcb07, 0x4aa9, { 0xac, 0x5d, 0x2c, 0xc4, 0x4c, 0x76, 0x46, 0x0f } }, FX_POINT_SPECULAR, "Edge Detection", "Stylize", "Detects edges with Sobel or Prewitt.", ONE, PROPS(edge_detect_props) },
+    { { 0xb1c5eb2b, 0x0348, 0x43f0, { 0x81, 0x07, 0x49, 0x57, 0xca, 0xcb, 0xa2, 0xae } }, FX_POINT_SPECULAR, "Emboss", "Stylize", "Applies directional emboss relief.", ONE, PROPS(emboss_props) },
+    { { 0x2188945e, 0x33a3, 0x4366, { 0xb7, 0xbc, 0x08, 0x6b, 0xd0, 0x2d, 0x08, 0x84 } }, FX_POINT_SPECULAR, "Posterize", "Stylize", "Reduces color levels per channel.", ONE, PROPS(posterize_props) },
+    { { 0xc00c40be, 0x5e67, 0x4ca3, { 0x95, 0xb4, 0xf4, 0xb0, 0x2c, 0x11, 0x51, 0x35 } }, FX_POINT_SPECULAR, "Vignette", "Photo", "Fades edges toward a vignette color.", ONE, PROPS(vignette_props) },
 };
 enum : UINT32 { EFFECTS = sizeof effects / sizeof *effects };
+int ext_effect_kind(const Effect &e)
+{
+    ptrdiff_t idx = &e.desc - effects;
+    return (idx >= 30 && idx < (ptrdiff_t)EFFECTS) ? (int)idx : -1;
+}
 static const EffectDesc *desc_of(const GUID &clsid)
 {
     for (const EffectDesc &d : effects) if (d.clsid == clsid) return &d;
@@ -157,9 +288,22 @@ static Entry string_entry(UINT32 index, const std::string &name, const std::stri
 /* def: which of the three values the table has: the default, the smallest, the largest */
 static void set_value(Entry &e, const Prop &p, int which)
 {
+    if (p.type == T_BLOB) {
+        if (!strcmp(p.name, "KernelMatrix")) {
+            static const float id3[9] = { 0, 0, 0, 0, 1, 0, 0, 0, 0 };
+            e.str.assign((const char *)id3, sizeof id3);
+            e.size = sizeof id3;
+        } else {
+            static const float ramp2[2] = { 0.0f, 1.0f };
+            e.str.assign((const char *)ramp2, sizeof ramp2);
+            e.size = sizeof ramp2;
+        }
+        return;
+    }
     for (int i = 0; i < 4; i++) {
         float v = which == 1 ? p.lo : which == 2 ? p.hi : p.def[i];
         if (is_number(p.type)) { if (!i) e.u[0] = (UINT32)v; }
+        else if (p.type == T_INT32) { if (!i) { int32_t iv = (int32_t)v; memcpy(e.b, &iv, 4); } }
         else if (p.type != T_IUNKNOWN) e.f[i] = v;
     }
     if (p.type == T_MATRIX_3X2 || p.type == T_MATRIX_4X4 || p.type == T_MATRIX_5X4) {
@@ -312,7 +456,10 @@ template <class I> HRESULT PropsT<I>::SetValue(UINT32 i, UINT32, const BYTE *, U
 template <class I> UINT32 PropsT<I>::GetValueSize(UINT32 i)
 {
     Entry *e = find(i);
-    return !e ? 0 : e->type == T_STRING ? (UINT32)(tt_utf8_to_u16(e->str).size() + 1) * 2 : e->size;
+    if (!e) return 0;
+    if (e->type == T_STRING) return (UINT32)(tt_utf8_to_u16(e->str).size() + 1) * 2;
+    if (e->type == T_BLOB) return (UINT32)e->str.size();
+    return e->size;
 }
 template <class I> HRESULT PropsT<I>::GetValue(UINT32 i, UINT32 type, BYTE *v, UINT32 n)
 {
@@ -320,9 +467,29 @@ template <class I> HRESULT PropsT<I>::GetValue(UINT32 i, UINT32 type, BYTE *v, U
     if (!e) return D2DERR_INVALID_PROPERTY;
     if (!v || (n && !tt_mem_writable(v, n))) return E_INVALIDARG;
     if (e->type == T_STRING && (type == T_STRING || type == T_UNKNOWN)) return put_string(e->str, (WCHAR *)v, n / 2);
+    if (e->type == T_BLOB && (type == T_BLOB || type == T_UNKNOWN)) {
+        if (n != e->str.size()) { memset(v, 0, n); return E_INVALIDARG; }
+        if (n) memcpy(v, e->str.data(), n);
+        return S_OK;
+    }
     if ((type != T_UNKNOWN && type != e->type) || n != e->size) { memset(v, 0, n); return E_INVALIDARG; }
     memcpy(v, e->b, n);
-    if (e->type == T_IUNKNOWN && e->color) e->color->AddRef();
+    if (e->type == T_IUNKNOWN && e->color) {
+        if (e->name == "WicBitmapSource") {
+            std::shared_ptr<WicSrcHold> hold;
+            {
+                tt::ScopedLock l(g_bmpsrc_lock);
+                auto it = g_bmpsrc_map.find(static_cast<const void *>(this));
+                if (it != g_bmpsrc_map.end()) hold = it->second.wic;
+            }
+            if (hold && hold->src) {
+                FUnlock unl(t_flock_factory);
+                if (tt_probe_com_iface(hold->src, 3, true)) { tt::AppCall ac; hold->src->AddRef(); }
+            }
+        } else {
+            reinterpret_cast<tt::IUnknown *>(e->color)->AddRef();
+        }
+    }
     return S_OK;
 }
 
@@ -391,7 +558,17 @@ Effect::Effect(Device *d, const EffectDesc &k) : dev(d), desc(k), inputs(k.input
 Effect::Effect(const Effect &o) : PropsT<ID2D1Effect>(o), dev(o.dev), desc(o.desc), inputs(o.inputs.size())
 {
     output.e = this;
-    for (Entry &e : entries) if (e.type == T_IUNKNOWN && e.color) e.color->AddRef();
+    if (ext_effect_kind(o) == 30) {
+        Bitmap *bm = ext_bitmap_source_pin(o);
+        if (bm) {
+            tt::ScopedLock l(g_bmpsrc_lock);
+            g_bmpsrc_map[static_cast<const void *>(this)] = { nullptr, bm };
+        }
+        if (!entries.empty()) entries[0].color = nullptr;
+    }
+    for (Entry &e : entries)
+        if (e.type == T_IUNKNOWN && e.color && e.name != "WicBitmapSource")
+            reinterpret_cast<tt::IUnknown *>(e.color)->AddRef();
     dev->AddRef();
 }
 void Effect::publish()
@@ -407,7 +584,20 @@ void Effect::unpublish()
 Effect::~Effect()
 {
     unpublish();
-    for (Entry &e : entries) if (e.type == T_IUNKNOWN && e.color) e.color->Release();
+    BitmapSourceSlot bslot;
+    {
+        tt::ScopedLock l(g_bmpsrc_lock);
+        auto it = g_bmpsrc_map.find(static_cast<const void *>(this));
+        if (it != g_bmpsrc_map.end()) {
+            bslot = std::move(it->second);
+            g_bmpsrc_map.erase(it);
+        }
+    }
+    if (bslot.bmp) bslot.bmp->Release();
+    bslot.wic.reset();
+    for (Entry &e : entries)
+        if (e.type == T_IUNKNOWN && e.color && e.name != "WicBitmapSource")
+            reinterpret_cast<tt::IUnknown *>(e.color)->Release();
     for (ID2D1Image *i : inputs) if (i) i->Release();
     dev->Release();
 }
@@ -444,7 +634,12 @@ static bool value_ok(const Entry &e, const BYTE *v)
 {
     if (e.index == P_PRECISION) { UINT32 u; memcpy(&u, v, 4); return u <= 5; }   /* D2D1_BUFFER_PRECISION */
     const Prop *p = e.prop;
-    if (!p || p->type == T_BOOL || p->type == T_IUNKNOWN) return true;
+    if (!p || p->type == T_BOOL || p->type == T_IUNKNOWN || p->type == T_BLOB) return true;
+    if (p->type == T_INT32) {
+        int32_t iv;
+        memcpy(&iv, v, 4);
+        return !(p->hi > p->lo) || ((float)iv >= p->lo && (float)iv <= p->hi);
+    }
     if (is_number(p->type)) {
         UINT32 u;
         memcpy(&u, v, 4);
@@ -530,7 +725,15 @@ HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
         Entry *e = find(i);
         if (!e) return D2DERR_INVALID_PROPERTY;
         if (frozen) return D2DERR_WRONG_STATE;
-        if (e->ro || (type != T_UNKNOWN && type != e->type) || n != e->size || !value_ok(*e, reinterpret_cast<const BYTE *>(vcopy.data()))) return E_INVALIDARG;
+        if (e->ro || (type != T_UNKNOWN && type != e->type)) return E_INVALIDARG;
+        if (e->type == T_BLOB) {
+            if (!tt::try_str_reserve(e->str, n)) return E_OUTOFMEMORY;
+            e->str.assign(vcopy.data(), n);
+            e->size = n;
+            if (i != P_CACHED) { dirty_all = true; dirty.clear(); }
+            return S_OK;
+        }
+        if (n != e->size || !value_ok(*e, reinterpret_cast<const BYTE *>(vcopy.data()))) return E_INVALIDARG;
         if (e->type == T_IUNKNOWN) {
             memcpy(&unk_in, vcopy.data(), sizeof unk_in);
         } else {
@@ -539,27 +742,68 @@ HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
             return S_OK;
         }
     }
-    /* Pin ColorContext via live map outside FLock (no untrusted guest QI). */
-    Pin<ColorContext> cpin;
+    int ext_k = ext_effect_kind(*this);
+    tt::IUnknown *new_unk = nullptr;
+    std::shared_ptr<WicSrcHold> new_wic;
+    Bitmap *new_bmp = nullptr;
     if (unk_in) {
-        cpin = live_pin<ColorContext>(unk_in, ObjKind::ColorContext);
-        if (!cpin) return E_INVALIDARG;
+        if (ext_k == 43 /* LookupTable3D */) {
+            if (!lut3d_check_and_addref(unk_in, dev->factory, &new_unk)) return E_INVALIDARG;
+        } else if (ext_k == 30 /* BitmapSource */) {
+            if (!tt_probe_com_iface(unk_in, 3, true)) return E_INVALIDARG;
+            void *qout = nullptr;
+            HRESULT qhr = qi_guest_local(unk_in, IID_IWICBitmapSource_, &qout);
+            if (FAILED(qhr) || !qout || !tt_probe_com_iface(qout, 8, true)) {
+                if (qout) safe_guest_release(qout);
+                return E_INVALIDARG;
+            }
+            auto *holder = new (std::nothrow) WicSrcHold(reinterpret_cast<tt::IUnknown *>(qout));
+            if (!holder) { safe_guest_release(qout); return E_OUTOFMEMORY; }
+            new_wic.reset(holder);
+            (void)bitmap_from_wic(dev, reinterpret_cast<IWICBitmapSource_ *>(qout), nullptr, 96.f, 96.f, 0, &new_bmp);
+        } else {
+            auto cpin = live_pin<ColorContext>(unk_in, ObjKind::ColorContext);
+            if (!cpin) return E_INVALIDARG;
+            if (cpin->factory != dev->factory) return D2DERR_WRONG_FACTORY;
+            new_unk = cpin.detach();
+        }
     }
-    if (cpin && cpin->factory != dev->factory) return D2DERR_WRONG_FACTORY;
-    ColorContext *old_color = nullptr;
+    tt::IUnknown *old_unk = nullptr;
+    BitmapSourceSlot old_slot;
     HRESULT hr = S_OK;
     {
         FLock l(dev->factory);
         Entry *e = find(i);
         if (!e) hr = D2DERR_INVALID_PROPERTY;
         else if (frozen) hr = D2DERR_WRONG_STATE;
-        else {
-            old_color = e->color;
-            e->color = cpin.detach();
+        else if (ext_k == 30 && e->name == "WicBitmapSource") {
+            e->color = reinterpret_cast<ColorContext *>(new_wic ? new_wic->src : nullptr);
+            {
+                tt::ScopedLock bl(g_bmpsrc_lock);
+                auto it = g_bmpsrc_map.find(static_cast<const void *>(this));
+                if (it != g_bmpsrc_map.end()) {
+                    old_slot = std::move(it->second);
+                    if (!new_wic && !new_bmp) g_bmpsrc_map.erase(it);
+                    else it->second = { std::move(new_wic), new_bmp };
+                } else if (new_wic || new_bmp) {
+                    g_bmpsrc_map[static_cast<const void *>(this)] = { std::move(new_wic), new_bmp };
+                }
+            }
+            new_bmp = nullptr;
+            if (i != P_CACHED) { dirty_all = true; dirty.clear(); }
+        } else {
+            old_unk = reinterpret_cast<tt::IUnknown *>(e->color);
+            e->color = reinterpret_cast<ColorContext *>(new_unk);
+            new_unk = nullptr;
             if (i != P_CACHED) { dirty_all = true; dirty.clear(); }
         }
     }
-    if (old_color) old_color->Release();
+    if (new_bmp) new_bmp->Release();
+    if (old_slot.bmp) old_slot.bmp->Release();
+    new_wic.reset();
+    old_slot.wic.reset();
+    if (new_unk) new_unk->Release();
+    if (old_unk) old_unk->Release();
     return hr;
 }
 void Effect::SetInput(UINT32 i, ID2D1Image *img, BOOL invalidate)
@@ -1748,19 +1992,38 @@ public:
     HRESULT WINAPI Unmap() override { return S_OK; }
 };
 
+/* Wrapper for ID2D1EffectContext::CreateTransformNodeFromEffect */
+class EffectTransformNodeImpl final : public tt::Com<EffectTransformNodeImpl, ID2D1TransformNode_> {
+public:
+    ID2D1Effect *eff_;
+    explicit EffectTransformNodeImpl(ID2D1Effect *e) : eff_(e) { eff_->AddRef(); }
+    ~EffectTransformNodeImpl() { eff_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1TransformNode_ }); }
+    UINT32 WINAPI GetInputCount() override { return eff_->GetInputCount(); }
+};
+
 class EffectContextImpl final : public tt::Com<EffectContextImpl, ID2D1EffectContext_> {
 public:
     Device *dev_;
     std::shared_ptr<VertexBufferCache> vb_cache_;
-    EffectContextImpl(Device *d, std::shared_ptr<VertexBufferCache> vbc) : dev_(d), vb_cache_(std::move(vbc)) { dev_->AddRef(); }
+    float dpix_ = 96.0f, dpiy_ = 96.0f;
+    EffectContextImpl(Device *d, std::shared_ptr<VertexBufferCache> vbc, float dx = 96.0f, float dy = 96.0f)
+        : dev_(d), vb_cache_(std::move(vbc)), dpix_(dx), dpiy_(dy) { dev_->AddRef(); }
     ~EffectContextImpl() { dev_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1EffectContext_ }); }
     void WINAPI GetDpi(float *dx, float *dy) override
     {
-        if (dx && tt_mem_writable(dx, sizeof(*dx))) *dx = 96.0f;
-        if (dy && tt_mem_writable(dy, sizeof(*dy))) *dy = 96.0f;
+        float x, y;
+        { FLock l(dev_->factory); x = dpix_; y = dpiy_; }
+        if (dx && tt_mem_writable(dx, sizeof(*dx))) *dx = x;
+        if (dy && tt_mem_writable(dy, sizeof(*dy))) *dy = y;
     }
-    HRESULT WINAPI CreateEffect(const GUID &clsid, tt::IUnknown **effect) override { return effect_create(dev_, clsid, effect, vb_cache_); }
+    HRESULT WINAPI CreateEffect(const GUID &clsid, tt::IUnknown **effect) override
+    {
+        float x, y;
+        { FLock l(dev_->factory); x = dpix_; y = dpiy_; }
+        return effect_create_dpi(dev_, clsid, effect, vb_cache_, x, y);
+    }
     HRESULT WINAPI GetMaximumSupportedFeatureLevel(const UINT32 *levels, UINT32 count, UINT32 *max_level) override
     {
         if (!max_level || !tt_mem_writable(max_level, sizeof(*max_level))) return E_INVALIDARG;
@@ -1770,7 +2033,34 @@ public:
         *max_level = best;
         return best ? S_OK : (HRESULT)0x88990026; /* D2DERR_INSUFFICIENT_DEVICE_CAPABILITIES */
     }
-    HRESULT WINAPI CreateTransformNodeFromEffect(tt::IUnknown *, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateTransformNodeFromEffect(tt::IUnknown *effect, tt::IUnknown **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        if (!effect) return E_INVALIDARG;
+        ID2D1Effect *ef = nullptr;
+        if (auto e = effect_of(effect)) {
+            if (e->dev->factory != dev_->factory) return D2DERR_WRONG_FACTORY;
+            ef = e.get();
+            auto *tn = new (std::nothrow) EffectTransformNodeImpl(ef);
+            if (!tn) return E_OUTOFMEMORY;
+            *out = tn;
+            return S_OK;
+        }
+        if (CustomEffect *ce = custom_effect_pin(effect)) {
+            ID2D1Effect *cef = reinterpret_cast<ID2D1Effect *>(ce);
+            if (custom_effect_factory(ce) != dev_->factory) {
+                cef->Release();
+                return D2DERR_WRONG_FACTORY;
+            }
+            auto *tn = new (std::nothrow) EffectTransformNodeImpl(cef);
+            cef->Release();
+            if (!tn) return E_OUTOFMEMORY;
+            *out = tn;
+            return S_OK;
+        }
+        return E_INVALIDARG;
+    }
     HRESULT WINAPI CreateBlendTransform(UINT32 num_inputs, const void *desc, tt::IUnknown **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
@@ -2472,10 +2762,78 @@ HRESULT WINAPI Factory::RegisterEffectFromString(const GUID &clsid, const WCHAR 
     reg->list.push_back(std::move(cd));
     return S_OK;
 }
-HRESULT WINAPI Factory::RegisterEffectFromStream(const GUID &, tt::IUnknown *, const void *, UINT32, void *)
+HRESULT WINAPI Factory::RegisterEffectFromStream(const GUID &clsid, tt::IUnknown *stream, const void *b, UINT32 n, void *factory_fn)
 {
-    TT_FIXME("d2d1: RegisterEffectFromStream is not implemented\n");
-    return E_NOTIMPL;
+    const GUID *pclsid = tt_refiid_ptr(clsid);
+    if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
+    if (!stream || !tt_probe_com_slots(stream, { 3 }) || !factory_fn || !tt_code_callable(factory_fn) || (n && !b))
+        return E_INVALIDARG;
+    auto *buf = new (std::nothrow) tt::TryBuf();
+    if (!buf) return E_OUTOFMEMORY;
+    tt::UnwindUndo bu(buf, [](void *p) { delete (tt::TryBuf *)p; });
+    BYTE *gchunk = (BYTE *)tt_heap_alloc(4096, false);
+    if (!gchunk) { bu.end(); delete buf; return E_OUTOFMEMORY; }
+    tt::UnwindUndo gu(gchunk, tt_heap_free);
+    typedef HRESULT (WINAPI *read_fn)(tt::IUnknown *, void *, ULONG, ULONG *);
+    auto fn_read = (read_fn)((*(void ***)stream)[3]);
+    HRESULT hr = S_OK;
+    for (;;) {
+        ULONG got = 0;
+        { tt::AppCall ac; hr = fn_read(stream, gchunk, 4096, &got); }
+        if (FAILED(hr)) break;
+        if (got > 4096) got = 4096;
+        if (got && !buf->append(gchunk, got)) { hr = E_OUTOFMEMORY; break; }
+        if (!got || hr == S_FALSE) { hr = S_OK; break; }
+    }
+    gu.end();
+    tt_heap_free(gchunk);
+    if (FAILED(hr)) { bu.end(); delete buf; return hr; }
+    const BYTE *d = (const BYTE *)buf->data();
+    size_t sz = buf->size();
+    std::u16string u16;
+    if (sz >= 2 && d[0] == 0xFF && d[1] == 0xFE) {
+        size_t chars = (sz - 2) / 2;
+        if (!tt::try_str_reserve(u16, chars)) { bu.end(); delete buf; return E_OUTOFMEMORY; }
+        for (size_t i = 0; i < chars; i++)
+            u16.push_back((char16_t)(d[2 + i * 2] | ((uint16_t)d[2 + i * 2 + 1] << 8)));
+    } else if (sz >= 2 && d[0] == 0xFE && d[1] == 0xFF) {
+        size_t chars = (sz - 2) / 2;
+        if (!tt::try_str_reserve(u16, chars)) { bu.end(); delete buf; return E_OUTOFMEMORY; }
+        for (size_t i = 0; i < chars; i++)
+            u16.push_back((char16_t)(((uint16_t)d[2 + i * 2] << 8) | d[2 + i * 2 + 1]));
+    } else {
+        if (sz >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF) { d += 3; sz -= 3; }
+        if (sz >= 4 && d[1] == 0 && d[3] == 0 && (sz & 1u) == 0) {
+            size_t chars = sz / 2;
+            if (!tt::try_str_reserve(u16, chars)) { bu.end(); delete buf; return E_OUTOFMEMORY; }
+            for (size_t i = 0; i < chars; i++)
+                u16.push_back((char16_t)(d[i * 2] | ((uint16_t)d[i * 2 + 1] << 8)));
+        } else {
+            if (!tt::try_str_reserve(u16, sz)) { bu.end(); delete buf; return E_OUTOFMEMORY; }
+            for (size_t i = 0; i < sz; ) {
+                uint32_t cp = d[i];
+                if (cp < 0x80u) { u16.push_back((char16_t)cp); i++; }
+                else if ((cp & 0xE0u) == 0xC0u && i + 1 < sz && (d[i + 1] & 0xC0u) == 0x80u) {
+                    cp = ((cp & 0x1Fu) << 6) | (d[i + 1] & 0x3Fu);
+                    u16.push_back((char16_t)cp); i += 2;
+                } else if ((cp & 0xF0u) == 0xE0u && i + 2 < sz && (d[i + 1] & 0xC0u) == 0x80u && (d[i + 2] & 0xC0u) == 0x80u) {
+                    cp = ((cp & 0x0Fu) << 12) | ((d[i + 1] & 0x3Fu) << 6) | (d[i + 2] & 0x3Fu);
+                    u16.push_back((char16_t)cp); i += 3;
+                } else if ((cp & 0xF8u) == 0xF0u && i + 3 < sz && (d[i + 1] & 0xC0u) == 0x80u && (d[i + 2] & 0xC0u) == 0x80u && (d[i + 3] & 0xC0u) == 0x80u) {
+                    cp = ((cp & 0x07u) << 18) | ((d[i + 1] & 0x3Fu) << 12) | ((d[i + 2] & 0x3Fu) << 6) | (d[i + 3] & 0x3Fu);
+                    if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+                        cp -= 0x10000u;
+                        u16.push_back((char16_t)(0xD800u + (cp >> 10)));
+                        u16.push_back((char16_t)(0xDC00u + (cp & 0x3FFu)));
+                    } else u16.push_back((char16_t)0xFFFDu);
+                    i += 4;
+                } else { u16.push_back((char16_t)0xFFFDu); i++; }
+            }
+        }
+    }
+    bu.end();
+    delete buf;
+    return this->RegisterEffectFromString(clsid, (const WCHAR *)u16.c_str(), b, n, factory_fn);
 }
 HRESULT WINAPI Factory::UnregisterEffect(const GUID &clsid)
 {
@@ -2495,6 +2853,10 @@ HRESULT WINAPI Factory::UnregisterEffect(const GUID &clsid)
 }
 
 HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::shared_ptr<VertexBufferCache> vb_cache)
+{
+    return effect_create_dpi(d, clsid, out, std::move(vb_cache), 96.0f, 96.0f);
+}
+HRESULT effect_create_dpi(Device *d, const GUID &clsid, tt::IUnknown **out, std::shared_ptr<VertexBufferCache> vb_cache, float dpix, float dpiy)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
@@ -2531,7 +2893,7 @@ HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::sha
     if (!probe_qi_iface(impl, 6)) return E_INVALIDARG;
     GuestPin impl_pin(impl);
     unk_pin.reset();
-    auto *ectx = new (std::nothrow) EffectContextImpl(d, std::move(vb_cache));
+    auto *ectx = new (std::nothrow) EffectContextImpl(d, std::move(vb_cache), dpix, dpiy);
     auto *graph = new (std::nothrow) TransformGraphImpl(d, (UINT32)cd->input_names_vec.size());
     if (!ectx || !graph) {
         if (ectx) ectx->Release();
@@ -2648,6 +3010,10 @@ HRESULT Factory::GetEffectProperties(const GUID &clsid, tt::IUnknown **out)
 static CustomEffect *custom_effect_pin(tt::IUnknown *o)
 {
     return live_pin<CustomEffect>(o, ObjKind::CustomEffect).detach();
+}
+static Factory *custom_effect_factory(CustomEffect *ce)
+{
+    return ce->dev->factory;
 }
 bool is_custom_effect(tt::IUnknown *o)
 {

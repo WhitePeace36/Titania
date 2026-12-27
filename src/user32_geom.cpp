@@ -245,13 +245,13 @@ static inline __attribute__((always_inline)) bool geom_writable_fast(void *p, si
 static inline __attribute__((always_inline)) bool geom_rect_out(RECT *r)
 {
     if (__builtin_expect(geom_writable_fast(r, sizeof *r), 1)) return true;
-    tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER);
+    tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_WINDOW_HANDLE);
     return false;
 }
 static inline __attribute__((always_inline)) bool geom_pt_out(POINT *p)
 {
     if (__builtin_expect(geom_writable_fast(p, sizeof *p), 1)) return true;
-    if (p) tt_set_last_error(ERROR_NOACCESS_);
+    tt_set_last_error(p ? ERROR_NOACCESS_ : ERROR_INVALID_WINDOW_HANDLE);
     return false;
 }
 static WINAPI __attribute__((noinline, cold)) BOOL get_window_rect_cold(HWND h, RECT *r)
@@ -1005,6 +1005,7 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
     }
     embed_sync(w);
     tt_xembed_relayout();   /* children of other processes embedded under it move along */
+    if (!(flags & SWP_NOSIZE)) tt_set_last_error(0);
     return TRUE;
 }
 WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move, bool check_unlinked)

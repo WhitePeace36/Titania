@@ -4,11 +4,270 @@
  * texture of that part. The device context draws the last texture like a bitmap. */
 #include "d2d1_effect.h"
 #include "d2d1_effect_shaders.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include <algorithm>
+#include <array>
 #include <float.h>
 
 namespace d2d {
+extern int ext_effect_kind(const Effect &e);
+extern bool lut3d_check_and_addref(tt::IUnknown *u, Factory *f, tt::IUnknown **out);
+extern bool lut3d_sample_pinned(const tt::IUnknown *u, float r, float g, float b, float out_rgb[3]);
+extern Bitmap *ext_bitmap_source_pin(const Effect &e);
 namespace {
+/* Extended built-in effect indices in effects[] (d2d1_effect.cpp) */
+enum {
+    FX_EXT_BITMAP_SOURCE = 30,
+    FX_EXT_DPI_COMPENSATION = 31,
+    FX_EXT_TABLE_TRANSFER = 32,
+    FX_EXT_DISCRETE_TRANSFER = 33,
+    FX_EXT_CONVOLVE_MATRIX = 34,
+    FX_EXT_DISPLACEMENT_MAP = 35,
+    FX_EXT_TURBULENCE = 36,
+    FX_EXT_CONTRAST = 37,
+    FX_EXT_SEPIA = 38,
+    FX_EXT_SHARPEN = 39,
+    FX_EXT_EXPOSURE = 40,
+    FX_EXT_TEMPERATURE_TINT = 41,
+    FX_EXT_CHROMA_KEY = 42,
+    FX_EXT_LUT3D = 43,
+    FX_EXT_WHITE_LEVEL = 44,
+    FX_EXT_HDR_TONE_MAP = 45,
+    FX_EXT_CROSS_FADE = 46,
+    FX_EXT_EDGE_DETECTION = 47,
+    FX_EXT_EMBOSS = 48,
+    FX_EXT_POSTERIZE = 49,
+    FX_EXT_VIGNETTE = 50,
+};
+
+/* ICC v2/v4 RGB matrix+TRC parser (+ mscms CLUT fallback for non-matrix/CMYK/Lab profiles) */
+struct IccRgbModel {
+    bool valid = false;
+    float m[3][3] = {};
+    float inv[3][3] = {};
+    float gamma[3] = { 2.2f, 2.2f, 2.2f };
+    bool is_srgb_trc[3] = {};
+    std::vector<float> lut[3];
+    static float s15f16(const BYTE *p) { return (float)(int32_t)(((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]) / 65536.0f; }
+    static uint32_t be32(const BYTE *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
+    static uint16_t be16(const BYTE *p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
+    static bool invert3(const float a[3][3], float o[3][3])
+    {
+        double det = a[0][0] * ((double)a[1][1] * a[2][2] - (double)a[1][2] * a[2][1])
+                   - a[0][1] * ((double)a[1][0] * a[2][2] - (double)a[1][2] * a[2][0])
+                   + a[0][2] * ((double)a[1][0] * a[2][1] - (double)a[1][1] * a[2][0]);
+        if (fabs(det) < 1e-10) return false;
+        double id = 1.0 / det;
+        o[0][0] = (float)(((double)a[1][1] * a[2][2] - (double)a[1][2] * a[2][1]) * id);
+        o[0][1] = (float)(((double)a[0][2] * a[2][1] - (double)a[0][1] * a[2][2]) * id);
+        o[0][2] = (float)(((double)a[0][1] * a[1][2] - (double)a[0][2] * a[1][1]) * id);
+        o[1][0] = (float)(((double)a[1][2] * a[2][0] - (double)a[1][0] * a[2][2]) * id);
+        o[1][1] = (float)(((double)a[0][0] * a[2][2] - (double)a[0][2] * a[2][0]) * id);
+        o[1][2] = (float)(((double)a[0][2] * a[1][0] - (double)a[0][0] * a[1][2]) * id);
+        o[2][0] = (float)(((double)a[1][0] * a[2][1] - (double)a[1][1] * a[2][0]) * id);
+        o[2][1] = (float)(((double)a[0][1] * a[2][0] - (double)a[0][0] * a[2][1]) * id);
+        o[2][2] = (float)(((double)a[0][0] * a[1][1] - (double)a[0][1] * a[1][0]) * id);
+        return true;
+    }
+    static IccRgbModel make_srgb(bool linear)
+    {
+        IccRgbModel r;
+        r.valid = true;
+        r.m[0][0] = 0.4360747f; r.m[0][1] = 0.3850649f; r.m[0][2] = 0.1430804f;
+        r.m[1][0] = 0.2225045f; r.m[1][1] = 0.7168786f; r.m[1][2] = 0.0606169f;
+        r.m[2][0] = 0.0139322f; r.m[2][1] = 0.0971045f; r.m[2][2] = 0.7141733f;
+        invert3(r.m, r.inv);
+        for (int i = 0; i < 3; i++) { r.gamma[i] = 1.0f; r.is_srgb_trc[i] = !linear; }
+        return r;
+    }
+    static IccRgbModel parse(const BYTE *p, size_t n)
+    {
+        IccRgbModel r;
+        if (!p || n < 132 || memcmp(p + 36, "acsp", 4) != 0 || memcmp(p + 16, "RGB ", 4) != 0) return r;
+        uint32_t cnt = be32(p + 128);
+        if (cnt > (n - 132) / 12) return r;
+        bool has_xyz[3] = {};
+        for (uint32_t i = 0; i < cnt; i++) {
+            const BYTE *e = p + 132 + (size_t)i * 12;
+            uint32_t off = be32(e + 4), sz = be32(e + 8);
+            if (off > n || sz > n - off) continue;
+            const BYTE *td = p + off;
+            int col = !memcmp(e, "rXYZ", 4) ? 0 : !memcmp(e, "gXYZ", 4) ? 1 : !memcmp(e, "bXYZ", 4) ? 2 : -1;
+            if (col >= 0 && sz >= 20 && !memcmp(td, "XYZ ", 4)) {
+                r.m[0][col] = s15f16(td + 8); r.m[1][col] = s15f16(td + 12); r.m[2][col] = s15f16(td + 16);
+                has_xyz[col] = true;
+            }
+            int trc = !memcmp(e, "rTRC", 4) ? 0 : !memcmp(e, "gTRC", 4) ? 1 : !memcmp(e, "bTRC", 4) ? 2 : -1;
+            if (trc >= 0 && sz >= 12) {
+                if (!memcmp(td, "curv", 4)) {
+                    uint32_t nc = be32(td + 8);
+                    if (nc == 0) r.gamma[trc] = 1.0f;
+                    else if (nc == 1 && sz >= 14) r.gamma[trc] = (float)be16(td + 12) / 256.0f;
+                    else if (nc >= 2 && (size_t)nc * 2 <= sz - 12) {
+                        if (!tt::try_vec_grow(r.lut[trc], nc)) return IccRgbModel{};
+                        r.lut[trc].resize(nc);
+                        for (uint32_t k = 0; k < nc; k++) r.lut[trc][k] = (float)be16(td + 12 + k * 2) / 65535.0f;
+                    }
+                } else if (!memcmp(td, "para", 4) && sz >= 16) {
+                    r.gamma[trc] = s15f16(td + 12);
+                }
+            }
+        }
+        if (has_xyz[0] && has_xyz[1] && has_xyz[2] && invert3(r.m, r.inv)) r.valid = true;
+        return r;
+    }
+    float to_lin(int c, float v) const
+    {
+        if (is_srgb_trc[c]) return srgb_to_linear(v);
+        if (!lut[c].empty()) {
+            float f = std::clamp(v, 0.f, 1.f) * (float)(lut[c].size() - 1);
+            size_t i = std::min((size_t)f, lut[c].size() - 1), j = std::min(i + 1, lut[c].size() - 1);
+            float t = f - (float)i;
+            return lut[c][i] * (1 - t) + lut[c][j] * t;
+        }
+        return v >= 0.f ? powf(v, gamma[c]) : -powf(-v, gamma[c]);
+    }
+    float from_lin(int c, float v) const
+    {
+        if (is_srgb_trc[c]) return linear_to_srgb(v);
+        if (!lut[c].empty()) {
+            const auto &tb = lut[c];
+            auto it = std::lower_bound(tb.begin(), tb.end(), v);
+            if (it == tb.begin()) return 0.f;
+            if (it == tb.end()) return 1.f;
+            size_t j = (size_t)(it - tb.begin()), i = j - 1;
+            float span = tb[j] - tb[i], t = span > 1e-6f ? (v - tb[i]) / span : 0.f;
+            return ((float)i + t) / (float)(tb.size() - 1);
+        }
+        float ig = gamma[c] > 1e-4f ? (1.0f / gamma[c]) : 1.0f;
+        return v >= 0.f ? powf(v, ig) : -powf(-v, ig);
+    }
+    void to_xyz(const float rgb[3], float xyz[3]) const
+    {
+        float l[3] = { to_lin(0, rgb[0]), to_lin(1, rgb[1]), to_lin(2, rgb[2]) };
+        for (int r = 0; r < 3; r++) xyz[r] = m[r][0] * l[0] + m[r][1] * l[1] + m[r][2] * l[2];
+    }
+    void from_xyz(const float xyz[3], float rgb[3]) const
+    {
+        for (int r = 0; r < 3; r++) {
+            float lv = inv[r][0] * xyz[0] + inv[r][1] * xyz[1] + inv[r][2] * xyz[2];
+            rgb[r] = from_lin(r, lv);
+        }
+    }
+};
+
+/* Standard sRGB ICC v2.1 profile for mscms custom<->sRGB CLUT conversion */
+static const BYTE *srgb_icc_v2_profile(UINT32 *out_sz)
+{
+    static const std::array<BYTE, 468> prof = [] {
+        std::array<BYTE, 468> p{};
+        auto w32 = [&](size_t o, uint32_t v) { p[o]=(BYTE)(v>>24); p[o+1]=(BYTE)(v>>16); p[o+2]=(BYTE)(v>>8); p[o+3]=(BYTE)v; };
+        auto w16 = [&](size_t o, uint16_t v) { p[o]=(BYTE)(v>>8); p[o+1]=(BYTE)v; };
+        w32(0, (uint32_t)p.size());
+        memcpy(p.data() + 8, "\x02\x10\x00\x00mntrRGB XYZ ", 16);
+        memcpy(p.data() + 36, "acsp", 4);
+        w32(68, 0x0000F6D6u); w32(72, 0x00010000u); w32(76, 0x0000D32Du);
+        w32(128, 7);
+        const char *tags[7] = { "wtpt", "rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC" };
+        const uint32_t offs[7] = { 216, 236, 256, 276, 296, 312, 328 };
+        const uint32_t szs[7]  = { 20,  20,  20,  20,  14,  14,  14 };
+        for (int i = 0; i < 7; i++) {
+            size_t t = 132 + (size_t)i * 12;
+            memcpy(p.data() + t, tags[i], 4); w32(t + 4, offs[i]); w32(t + 8, szs[i]);
+        }
+        auto wxyz = [&](size_t o, uint32_t x, uint32_t y, uint32_t z) { memcpy(p.data() + o, "XYZ ", 4); w32(o + 8, x); w32(o + 12, y); w32(o + 16, z); };
+        wxyz(216, 0x0000F351u, 0x00010000u, 0x000116CCu); /* D65 wtpt */
+        wxyz(236, 0x00006FA2u, 0x000038F5u, 0x00000390u); /* sRGB D50 rXYZ */
+        wxyz(256, 0x00006299u, 0x0000B785u, 0x000018DAu); /* sRGB D50 gXYZ */
+        wxyz(276, 0x000024A0u, 0x00000F84u, 0x0000B6CFu); /* sRGB D50 bXYZ */
+        for (int i = 0; i < 3; i++) {
+            size_t o = 296 + (size_t)i * 16;
+            memcpy(p.data() + o, "curv", 4); w32(o + 8, 1); w16(o + 12, 0x0233u);
+        }
+        return p;
+    }();
+    *out_sz = (UINT32)prof.size();
+    return prof.data();
+}
+
+/* mscms fallback for ICC profiles using CLUT (A2B0/B2A0) or non-RGB spaces */
+static bool mscms_transform_rgb(const BYTE *src_prof, UINT32 src_sz, const BYTE *dst_prof, UINT32 dst_sz,
+                                UINT32 intent, std::vector<BYTE> &rgb_bytes, UINT32 w, UINT32 h)
+{
+    if (!src_prof || !src_sz || !dst_prof || !dst_sz || !w || !h) return false;
+    struct ProfDesc { DWORD type; void *data; DWORD size; };
+    typedef HANDLE (WINAPI *open_fn)(const ProfDesc *, DWORD, DWORD, DWORD);
+    typedef BOOL (WINAPI *close_fn)(HANDLE);
+    typedef HANDLE (WINAPI *xform_fn)(HANDLE *, DWORD, DWORD *, DWORD, DWORD, DWORD);
+    typedef BOOL (WINAPI *del_fn)(HANDLE);
+    typedef BOOL (WINAPI *xlate_fn)(HANDLE, void *, DWORD, DWORD, DWORD, DWORD, void *, DWORD, DWORD, void *, LPARAM);
+    auto fn_open = (open_fn)tt_builtin_lookup("mscms", "OpenColorProfileW");
+    auto fn_close = (close_fn)tt_builtin_lookup("mscms", "CloseColorProfile");
+    auto fn_xform = (xform_fn)tt_builtin_lookup("mscms", "CreateMultiProfileTransform");
+    auto fn_del = (del_fn)tt_builtin_lookup("mscms", "DeleteColorTransform");
+    auto fn_xlate = (xlate_fn)tt_builtin_lookup("mscms", "TranslateBitmapBits");
+    if (!fn_open || !fn_close || !fn_xform || !fn_del || !fn_xlate) return false;
+    ProfDesc sp = { 2 /* PROFILE_MEMBUFFER */, (void *)src_prof, src_sz };
+    ProfDesc dp = { 2 /* PROFILE_MEMBUFFER */, (void *)dst_prof, dst_sz };
+    HANDLE hs = fn_open(&sp, 1 /* PROFILE_READ */, 1, 3 /* OPEN_EXISTING */);
+    HANDLE hd = fn_open(&dp, 1, 1, 3);
+    bool ok = false;
+    if (hs && hd) {
+        HANDLE ps[2] = { hs, hd };
+        DWORD in = intent <= 3 ? intent : 0;
+        HANDLE xf = fn_xform(ps, 2, &in, 1, 2 /* NORMAL_MODE */, 0);
+        if (xf) {
+            std::vector<BYTE> out;
+            if (tt::try_vec_grow(out, rgb_bytes.size())) {
+                out.resize(rgb_bytes.size());
+                /* Windows BM_BGRTRIPLETS (0x0004) is R,G,B byte order in memory (src/mscms.cpp:1302) */
+                ok = fn_xlate(xf, rgb_bytes.data(), 0x0004 /* BM_BGRTRIPLETS */, w, h, w * 3, out.data(), 0x0004, w * 3, nullptr, 0) != FALSE;
+                if (ok) rgb_bytes.swap(out);
+            }
+            fn_del(xf);
+        }
+    }
+    if (hs) fn_close(hs);
+    if (hd) fn_close(hd);
+    return ok;
+}
+
+static float f16_unpack(uint16_t h)
+{
+    uint32_t s = (uint32_t)(h & 0x8000u) << 16, e = (h >> 10) & 0x1Fu, m = h & 0x3FFu, f;
+    if (e == 0) {
+        if (!m) f = s;
+        else { e = 1; while (!(m & 0x400u)) { m <<= 1; e--; } f = s | ((e + 112u) << 23) | ((m & 0x3FFu) << 13); }
+    } else if (e == 31) f = s | 0x7F800000u | (m << 13);
+    else f = s | ((e + 112u) << 23) | (m << 13);
+    float out; memcpy(&out, &f, 4); return out;
+}
+static uint16_t f32_pack_f16(float v)
+{
+    uint32_t f; memcpy(&f, &v, 4);
+    uint32_t s = (f >> 16) & 0x8000u;
+    int e = (int)((f >> 23) & 0xFFu) - 112;
+    uint32_t m = f & 0x7FFFFFu;
+    if (e <= 0) return (uint16_t)s;
+    if (e >= 31) return (uint16_t)(s | 0x7C00u);
+    return (uint16_t)(s | ((uint32_t)e << 10) | (m >> 13));
+}
+static float hash2d(int x, int y, int seed)
+{
+    uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u + (uint32_t)seed * 1442695041u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return (float)((h ^ (h >> 16)) & 0xFFFFu) / 32768.0f - 1.0f;
+}
+static float vnoise(float x, float y, int seed)
+{
+    int xi = (int)floorf(x), yi = (int)floorf(y);
+    float fx = x - xi, fy = y - yi;
+    float u = fx * fx * (3 - 2 * fx), v = fy * fy * (3 - 2 * fy);
+    float a = hash2d(xi, yi, seed), b = hash2d(xi + 1, yi, seed);
+    float c = hash2d(xi, yi + 1, seed), d = hash2d(xi + 1, yi + 1, seed);
+    return (a * (1 - u) + b * u) * (1 - v) + (c * (1 - u) + d * u) * v;
+}
 /* pixels; sides may be infinite */
 struct Box {
     double l, t, r, b;
@@ -181,6 +440,30 @@ Kernel morphology_of(double size, double scale)
 /* the output's bounds from the inputs' */
 Box output_bounds(const EffectHost &h, const Effect &e, const std::vector<Box> &in)
 {
+    int ext = ext_effect_kind(e);
+    if (ext == FX_EXT_BITMAP_SOURCE) {
+        Bitmap *bm = ext_bitmap_source_pin(e);
+        if (!bm || !bm->w || !bm->h) { if (bm) bm->Release(); return NOTHING; }
+        UINT bw = bm->w, bh = bm->h;
+        bm->Release();
+        const float *sc = e.f(1);
+        double sw = fabs((double)sc[0]), sh = fabs((double)sc[1]);
+        if (!(sw > 0 && sh > 0)) return NOTHING;
+        return { 0, 0, bw * sw * h.sx(), bh * sh * h.sy() };
+    }
+    if (ext == FX_EXT_TURBULENCE) {
+        const float *sz = e.f(1), *off = e.f(0);
+        if (sz[0] > 0 && sz[1] > 0) return { off[0] * h.sx(), off[1] * h.sy(), (off[0] + sz[0]) * h.sx(), (off[1] + sz[1]) * h.sy() };
+        return EVERYTHING;
+    }
+    if (ext == FX_EXT_DPI_COMPENSATION) {
+        if (in.empty() || in[0].empty()) return NOTHING;
+        const float *idpi = e.f(2);
+        double sx = idpi[0] > 0 ? h.dpix / idpi[0] : 1.0, sy = idpi[1] > 0 ? h.dpiy / idpi[1] : 1.0;
+        return { in[0].l * sx, in[0].t * sy, in[0].r * sx, in[0].b * sy };
+    }
+    if (ext == FX_EXT_CROSS_FADE) return in.size() >= 2 ? join(in[0], in[1]) : (in.empty() ? NOTHING : in[0]);
+    if (ext == FX_EXT_DISPLACEMENT_MAP) return in.empty() ? NOTHING : in[0];
     switch (e.desc.kind) {
     case FX_FLOOD: return EVERYTHING;
     case FX_AFFINE: case FX_SCALE: case FX_PERSPECTIVE: case FX_3D: {
@@ -232,12 +515,27 @@ Box output_bounds(const EffectHost &h, const Effect &e, const std::vector<Box> &
             }
         return r;
     }
-    default: return in[0];   /* also when a colour matrix or a transfer function would make the transparent pixels around it visible */
+    default: return in.empty() ? NOTHING : in[0];   /* also when a colour matrix or a transfer function would make the transparent pixels around it visible */
     }
 }
 /* the part of an input (with the bounds ib) that `out` of the output is made of; cut to ib by the caller */
 Box input_part(const EffectHost &h, const Effect &e, const Box &out, const Box &ib)
 {
+    int ext = ext_effect_kind(e);
+    if (ext == FX_EXT_CONVOLVE_MATRIX) {
+        UINT32 kw = std::max(e.u(2), 1u), kh = std::max(e.u(3), 1u);
+        return grow(out, kw / 2 + 1, kh / 2 + 1);
+    }
+    if (ext == FX_EXT_SHARPEN || ext == FX_EXT_EDGE_DETECTION || ext == FX_EXT_EMBOSS) return grow(out, 1, 1);
+    if (ext == FX_EXT_DISPLACEMENT_MAP) {
+        double pad = ceil(fabs((double)e.f(0)[0]) * 0.5) + 1.0;
+        return grow(out, pad, pad);
+    }
+    if (ext == FX_EXT_DPI_COMPENSATION) {
+        const float *idpi = e.f(2);
+        double sx = idpi[0] > 0 ? h.dpix / idpi[0] : 1.0, sy = idpi[1] > 0 ? h.dpiy / idpi[1] : 1.0;
+        return grow({ out.l / sx, out.t / sy, out.r / sx, out.b / sy }, 2, 2);
+    }
     switch (e.desc.kind) {
     case FX_AFFINE: case FX_SCALE: case FX_PERSPECTIVE: case FX_3D: {
         Hom inv;
@@ -733,9 +1031,359 @@ struct Renderer {
     {
         ColorContext *c = e.entries[i].color;
         if (!c) return D2D1_COLOR_SPACE_SRGB;
-        if (c->space != D2D1_COLOR_SPACE_CUSTOM) return c->space;
-        TT_FIXME("d2d1: the colour management effect takes a custom profile for sRGB\n");
-        return D2D1_COLOR_SPACE_SRGB;
+        return c->space;
+    }
+    bool cpu_read(const EffectResult &src, std::vector<float> &rgba)
+    {
+        if (!src.b || !src.b->tex || !src.b->w || !src.b->h) return false;
+        UINT32 w = src.b->w, h0 = src.b->h;
+        size_t nfloats = 0;
+        if (!tt::checked_mul((size_t)w * (size_t)h0, (size_t)4, &nfloats) || !tt::try_vec_grow(rgba, nfloats)) return false;
+        rgba.assign(nfloats, 0.f);
+        d3d::TEX2D_DESC td = { w, h0, 1, 1, src.b->pf.format, 1, 0, d3d::USAGE_STAGING, 0, d3d::CPU_READ, 0 };
+        void *stg = nullptr;
+        if (FAILED(d3d::create_tex2d(dev->dev, &td, nullptr, &stg)) || !stg) return false;
+        dev->submit();
+        d3d::MAPPED m = {};
+        HRESULT mhr;
+        {
+            OwnCtxLock cl(dev);
+            d3d::copy_resource(dev->ctx, stg, src.b->tex);
+            mhr = d3d::map(dev->ctx, stg, d3d::MAP_READ, &m);
+            if (SUCCEEDED(mhr)) {
+                bool is_f16 = (src.b->pf.format == (UINT32)FMT_RGBA16F);
+                bool is_bgra = (src.b->pf.format == (UINT32)DXGI_FORMAT_B8G8R8A8_UNORM_ || src.b->pf.format == (UINT32)DXGI_FORMAT_B8G8R8X8_UNORM_);
+                for (UINT32 y = 0; y < h0; y++) {
+                    const BYTE *row = (const BYTE *)m.pData + (size_t)y * m.RowPitch;
+                    float *dst = &rgba[(size_t)y * w * 4u];
+                    for (UINT32 x = 0; x < w; x++) {
+                        if (is_f16) {
+                            uint16_t q[4]; memcpy(q, row + (size_t)x * 8, 8);
+                            dst[x * 4 + 0] = f16_unpack(q[0]); dst[x * 4 + 1] = f16_unpack(q[1]);
+                            dst[x * 4 + 2] = f16_unpack(q[2]); dst[x * 4 + 3] = f16_unpack(q[3]);
+                        } else {
+                            const BYTE *px = row + (size_t)x * 4;
+                            dst[x * 4 + 0] = px[is_bgra ? 2 : 0] / 255.f;
+                            dst[x * 4 + 1] = px[1] / 255.f;
+                            dst[x * 4 + 2] = px[is_bgra ? 0 : 2] / 255.f;
+                            dst[x * 4 + 3] = px[3] / 255.f;
+                        }
+                    }
+                }
+                d3d::unmap(dev->ctx, stg);
+            }
+        }
+        d3d::release(stg);
+        return SUCCEEDED(mhr);
+    }
+    void cpu_write(const EffectResult &o, const std::vector<float> &rgba)
+    {
+        if (!o.b || !o.b->tex || !o.b->w || !o.b->h) return;
+        UINT32 w = o.b->w, h0 = o.b->h;
+        bool is_f16 = (o.b->pf.format == (UINT32)FMT_RGBA16F);
+        bool is_bgra = (o.b->pf.format == (UINT32)DXGI_FORMAT_B8G8R8A8_UNORM_ || o.b->pf.format == (UINT32)DXGI_FORMAT_B8G8R8X8_UNORM_);
+        uint64_t pitch64 = (uint64_t)w * (is_f16 ? 8u : 4u);
+        size_t total = 0;
+        if (pitch64 > UINT32_MAX || !tt::checked_mul((size_t)pitch64, (size_t)h0, &total)) { hr = E_OUTOFMEMORY; return; }
+        UINT32 pitch = (UINT32)pitch64;
+        std::vector<BYTE> out_bytes;
+        if (!tt::try_vec_grow(out_bytes, total)) { hr = E_OUTOFMEMORY; return; }
+        out_bytes.resize(total);
+        for (UINT32 y = 0; y < h0; y++) {
+            BYTE *row = out_bytes.data() + (size_t)y * pitch;
+            const float *src = &rgba[(size_t)y * w * 4u];
+            for (UINT32 x = 0; x < w; x++) {
+                if (is_f16) {
+                    uint16_t q[4] = { f32_pack_f16(src[x * 4 + 0]), f32_pack_f16(src[x * 4 + 1]), f32_pack_f16(src[x * 4 + 2]), f32_pack_f16(src[x * 4 + 3]) };
+                    memcpy(row + (size_t)x * 8, q, 8);
+                } else {
+                    auto u8 = [](float v) -> BYTE { return (BYTE)std::clamp((int)lrintf(v * 255.f), 0, 255); };
+                    BYTE *px = row + (size_t)x * 4;
+                    px[is_bgra ? 2 : 0] = u8(src[x * 4 + 0]);
+                    px[1] = u8(src[x * 4 + 1]);
+                    px[is_bgra ? 0 : 2] = u8(src[x * 4 + 2]);
+                    px[3] = u8(src[x * 4 + 3]);
+                }
+            }
+        }
+        dev->submit();
+        OwnCtxLock cl(dev);
+        d3d::update(dev->ctx, o.b->tex, nullptr, out_bytes.data(), pitch);
+    }
+    static void sample_buf(const std::vector<float> &buf, const EffectResult &src, double px, double py, float out[4])
+    {
+        if (buf.empty() || !src.b) { out[0] = out[1] = out[2] = out[3] = 0.f; return; }
+        int ix = (int)floor((px - src.x) * src.kx), iy = (int)floor((py - src.y) * src.ky);
+        if (ix < 0 || iy < 0 || ix >= (int)src.b->w || iy >= (int)src.b->h) { out[0] = out[1] = out[2] = out[3] = 0.f; return; }
+        memcpy(out, &buf[((size_t)iy * src.b->w + (size_t)ix) * 4u], 16);
+    }
+    void draw_ext(int ext, Node &n, EffectResult &o, const EffectResult &a, const EffectResult *b)
+    {
+        const Effect &e = *n.e;
+        Fx fx = {};
+        if (ext == FX_EXT_CROSS_FADE) {
+            float w = std::clamp(e.f(0)[0], 0.f, 1.f);
+            fx.c[0][0] = 0; fx.c[0][1] = 1.f - w; fx.c[0][2] = w; fx.c[0][3] = 0;
+            simple(o, fx, OP_ARITHMETIC, a, b);
+            return;
+        }
+        if (ext == FX_EXT_SEPIA) {
+            float t = std::clamp(e.f(0)[0], 0.f, 1.f), it = 1.f - t;
+            fx.c[0][0] = it + t * 0.393f; fx.c[0][1] = t * 0.349f; fx.c[0][2] = t * 0.272f;
+            fx.c[1][0] = t * 0.769f; fx.c[1][1] = it + t * 0.686f; fx.c[1][2] = t * 0.534f;
+            fx.c[2][0] = t * 0.189f; fx.c[2][1] = t * 0.168f; fx.c[2][2] = it + t * 0.131f;
+            fx.c[3][3] = 1.f;
+            if (e.u(1) == 2) fx.flags |= F_STRAIGHT;
+            fx.flags |= F_CLAMP;
+            simple(o, fx, OP_MATRIX, a);
+            return;
+        }
+        if (ext == FX_EXT_EXPOSURE) {
+            float s = powf(2.0f, e.f(0)[0]);
+            fx.c[0][0] = s; fx.c[1][1] = s; fx.c[2][2] = s; fx.c[3][3] = 1.f;
+            if (!h.linear) fx.flags |= F_CLAMP;
+            simple(o, fx, OP_MATRIX, a);
+            return;
+        }
+        if (ext == FX_EXT_WHITE_LEVEL) {
+            float iw = e.f(0)[0], ow = e.f(1)[0];
+            float s = (ow > 1e-6f) ? (iw / ow) : 1.f;
+            fx.c[0][0] = s; fx.c[1][1] = s; fx.c[2][2] = s; fx.c[3][3] = 1.f;
+            simple(o, fx, OP_MATRIX, a);
+            return;
+        }
+        if (ext == FX_EXT_TEMPERATURE_TINT) {
+            float temp = e.f(0)[0], tint = e.f(1)[0];
+            fx.c[0][0] = 1.f + temp * 0.25f + tint * 0.1f;
+            fx.c[1][1] = 1.f - tint * 0.2f;
+            fx.c[2][2] = 1.f - temp * 0.25f + tint * 0.1f;
+            fx.c[3][3] = 1.f;
+            fx.flags |= F_CLAMP;
+            simple(o, fx, OP_MATRIX, a);
+            return;
+        }
+        if (ext == FX_EXT_DPI_COMPENSATION) {
+            const float *idpi = e.f(2);
+            double sx = idpi[0] > 0 ? h.dpix / idpi[0] : 1.0, sy = idpi[1] > 0 ? h.dpiy / idpi[1] : 1.0;
+            Hom inv = { 1 / sx, 0, 0, 0, 1 / sy, 0, 0, 0, 1 };
+            coords(o, a, inv, fx.a, true);
+            pass(o, dev->ps_fx, fx, &a, sampler(o, a, BORDER));
+            return;
+        }
+        if (ext == FX_EXT_BITMAP_SOURCE) {
+            Bitmap *tmp = ext_bitmap_source_pin(e);
+            if (tmp && tmp->w && tmp->h) {
+                EffectResult src_res = { tmp, false, 0, 0, 1.0 / fmax(fabs((double)e.f(1)[0]) * h.sx(), 1e-6), 1.0 / fmax(fabs((double)e.f(1)[1]) * h.sy(), 1e-6) };
+                coords(o, src_res, Hom(), fx.a, true);
+                pass(o, dev->ps_fx, fx, &src_res, dev->sampler(e.u(2) != 0, 0, 0));
+                tmp->Release();
+                return;
+            }
+            if (tmp) tmp->Release();
+        }
+        UINT32 ow = o.b->w, oh = o.b->h;
+        size_t out_n = 0;
+        if (!tt::checked_mul((size_t)ow, (size_t)oh, &out_n) || !tt::checked_mul(out_n, (size_t)4, &out_n)) { hr = E_OUTOFMEMORY; return; }
+        std::vector<float> out_buf;
+        if (!tt::try_vec_grow(out_buf, out_n)) { hr = E_OUTOFMEMORY; return; }
+        out_buf.assign(out_n, 0.f);
+        if (ext == FX_EXT_BITMAP_SOURCE) {
+            cpu_write(o, out_buf);
+            return;
+        }
+        if (ext == FX_EXT_TURBULENCE) {
+            const float *bf = e.f(2);
+            UINT32 oct = std::clamp(e.u(3), 1u, 15u);
+            int32_t seed = 0; memcpy(&seed, e.entries[4].b, 4);
+            bool turb = e.u(5) != 0;
+            for (UINT32 y = 0; y < oh; y++) {
+                double py = o.y + (y + 0.5) / o.ky;
+                for (UINT32 x = 0; x < ow; x++) {
+                    double px = o.x + (x + 0.5) / o.kx;
+                    float *d = &out_buf[((size_t)y * ow + x) * 4u];
+                    for (int ch = 0; ch < 4; ch++) {
+                        float sum = 0.f, amp = 1.f, fx0 = bf[0], fy0 = bf[1];
+                        for (UINT32 k = 0; k < oct; k++) {
+                            float v = vnoise((float)(px * fx0), (float)(py * fy0), seed + ch * 1013 + (int)k * 97);
+                            sum += (turb ? fabsf(v) : (v * 0.5f + 0.5f)) * amp;
+                            fx0 *= 2.f; fy0 *= 2.f; amp *= 0.5f;
+                        }
+                        d[ch] = std::clamp(sum, 0.f, 1.f);
+                    }
+                    d[0] *= d[3]; d[1] *= d[3]; d[2] *= d[3];
+                }
+            }
+            cpu_write(o, out_buf);
+            return;
+        }
+        std::vector<float> in0, in1;
+        cpu_read(a, in0);
+        if (b && b->b) cpu_read(*b, in1);
+        tt::IUnknown *lut_pin = nullptr;
+        if (ext == FX_EXT_LUT3D && e.entries[0].color)
+            lut3d_check_and_addref(reinterpret_cast<tt::IUnknown *>(e.entries[0].color), dev->factory, &lut_pin);
+        for (UINT32 y = 0; y < oh; y++) {
+            double py = o.y + (y + 0.5) / o.ky;
+            for (UINT32 x = 0; x < ow; x++) {
+                double px = o.x + (x + 0.5) / o.kx;
+                float p[4];
+                sample_buf(in0, a, px, py, p);
+                float *dst = &out_buf[((size_t)y * ow + x) * 4u];
+                auto unpre = [](float v[4]) { if (v[3] > 1e-6f) { v[0] /= v[3]; v[1] /= v[3]; v[2] /= v[3]; } else v[0] = v[1] = v[2] = 0; };
+                auto pre = [](float v[4]) { v[0] *= v[3]; v[1] *= v[3]; v[2] *= v[3]; };
+                if (ext == FX_EXT_TABLE_TRANSFER || ext == FX_EXT_DISCRETE_TRANSFER) {
+                    bool disc = (ext == FX_EXT_DISCRETE_TRANSFER);
+                    bool cl = e.u(8) != 0;
+                    unpre(p);
+                    for (int ch = 0; ch < 4; ch++) {
+                        if (e.u((UINT32)ch * 2 + 1)) continue;
+                        const std::string &tb = e.entries[ch * 2].str;
+                        size_t nt = tb.size() / 4;
+                        if (!nt) continue;
+                        const float *tv = reinterpret_cast<const float *>(tb.data());
+                        float v = std::clamp(p[ch], 0.f, 1.f);
+                        if (disc) {
+                            size_t idx = std::min((size_t)(v * (float)nt), nt - 1);
+                            p[ch] = tv[idx];
+                        } else if (nt == 1) {
+                            p[ch] = tv[0];
+                        } else {
+                            float f = v * (float)(nt - 1);
+                            size_t i0 = std::min((size_t)f, nt - 1), i1 = std::min(i0 + 1, nt - 1);
+                            float t = f - (float)i0;
+                            p[ch] = tv[i0] * (1.f - t) + tv[i1] * t;
+                        }
+                    }
+                    if (cl) for (int ch = 0; ch < 4; ch++) p[ch] = std::clamp(p[ch], 0.f, 1.f);
+                    pre(p);
+                    memcpy(dst, p, 16);
+                } else if (ext == FX_EXT_LUT3D) {
+                    bool straight = (e.u(1) == 2);
+                    if (!straight) unpre(p);
+                    float out3[3] = { p[0], p[1], p[2] };
+                    if (lut_pin) lut3d_sample_pinned(lut_pin, p[0], p[1], p[2], out3);
+                    p[0] = out3[0]; p[1] = out3[1]; p[2] = out3[2];
+                    if (!straight) pre(p);
+                    memcpy(dst, p, 16);
+                } else if (ext == FX_EXT_CHROMA_KEY) {
+                    unpre(p);
+                    const float *kc = e.f(0);
+                    float tol = e.f(1)[0];
+                    bool inv = e.u(2) != 0, feather = e.u(3) != 0;
+                    float dr = p[0] - kc[0], dg = p[1] - kc[1], db = p[2] - kc[2];
+                    float dist = sqrtf(dr * dr + dg * dg + db * db);
+                    float mask = (dist <= tol) ? 0.f : (feather && dist < tol * 1.5f ? (dist - tol) / fmaxf(tol * 0.5f, 1e-5f) : 1.f);
+                    if (inv) mask = 1.f - mask;
+                    p[3] *= mask;
+                    pre(p);
+                    memcpy(dst, p, 16);
+                } else if (ext == FX_EXT_CONTRAST) {
+                    unpre(p);
+                    float c = e.f(0)[0];
+                    bool cl = e.u(1) != 0;
+                    for (int ch = 0; ch < 3; ch++) {
+                        float v = cl ? std::clamp(p[ch], 0.f, 1.f) : p[ch];
+                        p[ch] = std::clamp((v - 0.5f) * (1.f + c) + 0.5f, 0.f, 1.f);
+                    }
+                    pre(p);
+                    memcpy(dst, p, 16);
+                } else if (ext == FX_EXT_POSTERIZE) {
+                    unpre(p);
+                    for (int ch = 0; ch < 3; ch++) {
+                        UINT32 lv = std::clamp(e.u((UINT32)ch), 2u, 16u);
+                        p[ch] = floorf(std::clamp(p[ch], 0.f, 1.f) * (float)(lv - 1) + 0.5f) / (float)(lv - 1);
+                    }
+                    pre(p);
+                    memcpy(dst, p, 16);
+                } else if (ext == FX_EXT_HDR_TONE_MAP) {
+                    unpre(p);
+                    float imax = fmaxf(e.f(0)[0], 1.f), omax = fmaxf(e.f(1)[0], 1.f);
+                    float ratio = omax / imax;
+                    for (int ch = 0; ch < 3; ch++) {
+                        float v = fmaxf(p[ch], 0.f);
+                        p[ch] = (v * (1.f + v * ratio)) / (1.f + v);
+                    }
+                    pre(p);
+                    memcpy(dst, p, 16);
+                } else if (ext == FX_EXT_VIGNETTE) {
+                    const float *vc = e.f(0);
+                    float trans = fmaxf(e.f(1)[0], 1e-4f), str = e.f(2)[0];
+                    float nx = ow > 1 ? ((float)x / (float)(ow - 1) * 2.f - 1.f) : 0.f;
+                    float ny = oh > 1 ? ((float)y / (float)(oh - 1) * 2.f - 1.f) : 0.f;
+                    float r = sqrtf(nx * nx + ny * ny);
+                    float f = std::clamp((r - (1.f - str)) / trans, 0.f, 1.f);
+                    float vr[4] = { vc[0] * vc[3], vc[1] * vc[3], vc[2] * vc[3], vc[3] };
+                    for (int ch = 0; ch < 4; ch++) dst[ch] = p[ch] * (1.f - f) + vr[ch] * f;
+                } else if (ext == FX_EXT_DISPLACEMENT_MAP) {
+                    float dpx[4];
+                    sample_buf(in1, *b, px, py, dpx);
+                    float sc = e.f(0)[0];
+                    UINT32 xc = std::min(e.u(1), 3u), yc = std::min(e.u(2), 3u);
+                    float sp[4];
+                    sample_buf(in0, a, px + (dpx[xc] - 0.5f) * sc, py + (dpx[yc] - 0.5f) * sc, sp);
+                    memcpy(dst, sp, 16);
+                } else if (ext == FX_EXT_CONVOLVE_MATRIX) {
+                    UINT32 kw = std::max(e.u(2), 1u), kh = std::max(e.u(3), 1u);
+                    const std::string &km = e.entries[4].str;
+                    const float *kv = reinterpret_cast<const float *>(km.data());
+                    size_t kn = km.size() / 4;
+                    float div = fabsf(e.f(5)[0]) > 1e-6f ? e.f(5)[0] : 1.f, bias = e.f(6)[0];
+                    bool keep_a = e.u(8) != 0, cl = e.u(10) != 0;
+                    float acc[4] = {};
+                    int cx = (int)(kw / 2), cy = (int)(kh / 2);
+                    for (UINT32 ky = 0; ky < kh; ky++) {
+                        size_t row_off = 0;
+                        if (!tt::checked_mul((size_t)ky, (size_t)kw, &row_off) || row_off >= kn) break;
+                        for (UINT32 kx = 0; kx < kw; kx++) {
+                            size_t ki = row_off + kx;
+                            if (ki >= kn) break;
+                            float w0 = kv[ki];
+                            if (w0 == 0.f) continue;
+                            float sp[4];
+                            sample_buf(in0, a, px + ((int)kx - cx), py + ((int)ky - cy), sp);
+                            for (int ch = 0; ch < 4; ch++) acc[ch] += sp[ch] * w0;
+                        }
+                    }
+                    for (int ch = 0; ch < 4; ch++) dst[ch] = acc[ch] / div + bias;
+                    if (keep_a) dst[3] = p[3];
+                    if (cl) for (int ch = 0; ch < 4; ch++) dst[ch] = std::clamp(dst[ch], 0.f, 1.f);
+                } else if (ext == FX_EXT_SHARPEN) {
+                    float sh = e.f(0)[0], th = e.f(1)[0];
+                    float n0[4], n1[4], n2[4], n3[4];
+                    sample_buf(in0, a, px - 1, py, n0); sample_buf(in0, a, px + 1, py, n1);
+                    sample_buf(in0, a, px, py - 1, n2); sample_buf(in0, a, px, py + 1, n3);
+                    for (int ch = 0; ch < 3; ch++) {
+                        float diff = p[ch] - 0.25f * (n0[ch] + n1[ch] + n2[ch] + n3[ch]);
+                        dst[ch] = std::clamp(p[ch] + (fabsf(diff) > th ? diff * sh : 0.f), 0.f, 1.f);
+                    }
+                    dst[3] = p[3];
+                } else if (ext == FX_EXT_EDGE_DETECTION || ext == FX_EXT_EMBOSS) {
+                    float lum3[9];
+                    for (int dy = -1; dy <= 1; dy++)
+                        for (int dx = -1; dx <= 1; dx++) {
+                            float sp[4];
+                            sample_buf(in0, a, px + dx, py + dy, sp);
+                            lum3[(dy + 1) * 3 + (dx + 1)] = 0.299f * sp[0] + 0.587f * sp[1] + 0.114f * sp[2];
+                        }
+                    if (ext == FX_EXT_EDGE_DETECTION) {
+                        float s = e.f(0)[0], k = e.u(2) ? 1.f : 2.f;
+                        float gx = (lum3[2] + k * lum3[5] + lum3[8]) - (lum3[0] + k * lum3[3] + lum3[6]);
+                        float gy = (lum3[6] + k * lum3[7] + lum3[8]) - (lum3[0] + k * lum3[1] + lum3[2]);
+                        float mag = std::clamp(sqrtf(gx * gx + gy * gy) * s, 0.f, 1.f);
+                        dst[0] = dst[1] = dst[2] = mag; dst[3] = e.u(3) ? p[3] : 1.f;
+                    } else {
+                        float ht = e.f(0)[0], rad = e.f(1)[0] * 3.14159265f / 180.f;
+                        float gx = lum3[5] - lum3[3], gy = lum3[7] - lum3[1];
+                        float val = std::clamp(0.5f + (gx * cosf(rad) + gy * sinf(rad)) * ht, 0.f, 1.f);
+                        dst[0] = dst[1] = dst[2] = val * p[3]; dst[3] = p[3];
+                    }
+                } else {
+                    memcpy(dst, p, 16);
+                }
+            }
+        }
+        if (lut_pin) lut_pin->Release();
+        cpu_write(o, out_buf);
     }
     void draw(Node &n)
     {
@@ -780,7 +1428,12 @@ struct Renderer {
             return;
         }
         case FX_OPACITY: for (float &v : fx.c[0]) v = e.f(0)[0]; simple(o, fx, OP_SCALE, a); return;
-        case FX_POINT_SPECULAR: simple(o, fx, OP_COPY, a); return;
+        case FX_POINT_SPECULAR: {
+            int ext = ext_effect_kind(e);
+            if (ext >= 30) { draw_ext(ext, n, o, a, b); return; }
+            simple(o, fx, OP_COPY, a);
+            return;
+        }
         case FX_TINT: premultiplied(e.f(0), fx.c[0]); clamp_if(1); simple(o, fx, OP_SCALE, a); return;
         case FX_PREMULTIPLY: simple(o, fx, OP_PREMULTIPLY, a); return;
         case FX_UNPREMULTIPLY: simple(o, fx, OP_UNPREMULTIPLY, a); return;
@@ -818,7 +1471,91 @@ struct Renderer {
             return;
         }
         case FX_COLOR_MANAGEMENT: {
+            ColorContext *sc = e.entries[0].color, *dc = e.entries[2].color;
             UINT32 from = color_space(e, 0), to = color_space(e, 2);
+            if (from == D2D1_COLOR_SPACE_CUSTOM || to == D2D1_COLOR_SPACE_CUSTOM) {
+                IccRgbModel sm = (from == D2D1_COLOR_SPACE_CUSTOM && sc && sc->profile && sc->profile_size >= 128)
+                    ? IccRgbModel::parse(sc->profile.get(), sc->profile_size)
+                    : IccRgbModel::make_srgb(from == D2D1_COLOR_SPACE_SCRGB);
+                IccRgbModel dm = (to == D2D1_COLOR_SPACE_CUSTOM && dc && dc->profile && dc->profile_size >= 128)
+                    ? IccRgbModel::parse(dc->profile.get(), dc->profile_size)
+                    : IccRgbModel::make_srgb(to == D2D1_COLOR_SPACE_SCRGB);
+                std::vector<float> in0;
+                if (cpu_read(a, in0)) {
+                    UINT32 ow = o.b->w, oh = o.b->h;
+                    size_t npix = 0, nfloats = 0;
+                    if (!tt::checked_mul((size_t)ow, (size_t)oh, &npix) || !tt::checked_mul(npix, (size_t)4, &nfloats)) {
+                        hr = E_OUTOFMEMORY; return;
+                    }
+                    std::vector<float> out_buf;
+                    if (!tt::try_vec_grow(out_buf, nfloats)) { hr = E_OUTOFMEMORY; return; }
+                    out_buf.assign(nfloats, 0.f);
+                    bool straight = (e.u(4) == 2);
+                    if (!sm.valid || !dm.valid) {
+                        UINT32 srgb_sz = 0;
+                        const BYTE *srgb_p = srgb_icc_v2_profile(&srgb_sz);
+                        const BYTE *sp_ptr = (from == D2D1_COLOR_SPACE_CUSTOM && sc && sc->profile) ? sc->profile.get() : srgb_p;
+                        UINT32 sp_sz = (from == D2D1_COLOR_SPACE_CUSTOM && sc && sc->profile) ? sc->profile_size : srgb_sz;
+                        const BYTE *dp_ptr = (to == D2D1_COLOR_SPACE_CUSTOM && dc && dc->profile) ? dc->profile.get() : srgb_p;
+                        UINT32 dp_sz = (to == D2D1_COLOR_SPACE_CUSTOM && dc && dc->profile) ? dc->profile_size : srgb_sz;
+                        size_t nrgb = 0;
+                        std::vector<BYTE> rgb;
+                        std::vector<float> alpha;
+                        if (sp_ptr && dp_ptr && tt::checked_mul(npix, (size_t)3, &nrgb) &&
+                            tt::try_vec_grow(rgb, nrgb) && tt::try_vec_grow(alpha, npix)) {
+                            rgb.resize(nrgb);
+                            alpha.resize(npix);
+                            for (UINT32 y = 0; y < oh; y++) {
+                                double py = o.y + (y + 0.5) / o.ky;
+                                for (UINT32 x = 0; x < ow; x++) {
+                                    double px = o.x + (x + 0.5) / o.kx;
+                                    float p[4]; sample_buf(in0, a, px, py, p);
+                                    if (!straight) {
+                                        if (p[3] > 1e-6f) { p[0] /= p[3]; p[1] /= p[3]; p[2] /= p[3]; }
+                                        else { p[0] = p[1] = p[2] = 0.f; }
+                                    }
+                                    size_t idx = (size_t)y * ow + x;
+                                    alpha[idx] = p[3];
+                                    rgb[idx * 3 + 0] = (BYTE)std::clamp((int)lrintf(p[0] * 255.f), 0, 255);
+                                    rgb[idx * 3 + 1] = (BYTE)std::clamp((int)lrintf(p[1] * 255.f), 0, 255);
+                                    rgb[idx * 3 + 2] = (BYTE)std::clamp((int)lrintf(p[2] * 255.f), 0, 255);
+                                }
+                            }
+                            if (mscms_transform_rgb(sp_ptr, sp_sz, dp_ptr, dp_sz, e.u(1), rgb, ow, oh)) {
+                                for (size_t i = 0; i < npix; i++) {
+                                    float a0 = alpha[i], k = straight ? 1.f : a0;
+                                    out_buf[i * 4 + 0] = (rgb[i * 3 + 0] / 255.f) * k;
+                                    out_buf[i * 4 + 1] = (rgb[i * 3 + 1] / 255.f) * k;
+                                    out_buf[i * 4 + 2] = (rgb[i * 3 + 2] / 255.f) * k;
+                                    out_buf[i * 4 + 3] = a0;
+                                }
+                                cpu_write(o, out_buf);
+                                return;
+                            }
+                        }
+                    }
+                    if (!sm.valid) sm = IccRgbModel::make_srgb(false);
+                    if (!dm.valid) dm = IccRgbModel::make_srgb(false);
+                    for (UINT32 y = 0; y < oh; y++) {
+                        double py = o.y + (y + 0.5) / o.ky;
+                        for (UINT32 x = 0; x < ow; x++) {
+                            double px = o.x + (x + 0.5) / o.kx;
+                            float p[4];
+                            sample_buf(in0, a, px, py, p);
+                            if (!straight && p[3] > 1e-6f) { p[0] /= p[3]; p[1] /= p[3]; p[2] /= p[3]; }
+                            else if (!straight) { p[0] = p[1] = p[2] = 0.f; }
+                            float xyz[3], rgb[3];
+                            sm.to_xyz(p, xyz);
+                            dm.from_xyz(xyz, rgb);
+                            for (int ch = 0; ch < 3; ch++) p[ch] = std::clamp(rgb[ch], 0.f, 1.f);
+                            if (!straight) { p[0] *= p[3]; p[1] *= p[3]; p[2] *= p[3]; }
+                            memcpy(&out_buf[((size_t)y * ow + x) * 4u], p, 16);
+                        }
+                    }
+                    cpu_write(o, out_buf);
+                    return;
+                }
+            }
             fx.mode = to == D2D1_COLOR_SPACE_SRGB;
             if (e.u(4) == 2) fx.flags |= F_STRAIGHT;
             simple(o, fx, from == to ? OP_COPY : OP_GAMMA, a);
@@ -878,6 +1615,20 @@ Box to_pixels(const EffectHost &h, const D2D1_RECT_F &r)
 /* where the output changes when r of one input does */
 Box changed(const EffectHost &h, const Effect &e, const Box &r)
 {
+    int ext = ext_effect_kind(e);
+    if (ext >= 30) {
+        if (ext == FX_EXT_BITMAP_SOURCE || ext == FX_EXT_TURBULENCE) return NOTHING;
+        if (ext == FX_EXT_CONVOLVE_MATRIX) {
+            UINT32 kw = std::max(e.u(2), 1u), kh = std::max(e.u(3), 1u);
+            return grow(r, kw / 2 + 1, kh / 2 + 1);
+        }
+        if (ext == FX_EXT_SHARPEN || ext == FX_EXT_EDGE_DETECTION || ext == FX_EXT_EMBOSS) return grow(r, 1, 1);
+        if (ext == FX_EXT_DISPLACEMENT_MAP) {
+            double pad = ceil(fabs((double)e.f(0)[0]) * 0.5) + 1.0;
+            return grow(r, pad, pad);
+        }
+        if (ext == FX_EXT_CROSS_FADE) return r;
+    }
     switch (e.desc.kind) {
     case FX_BORDER: case FX_TILE: return r.empty() ? NOTHING : EVERYTHING;
     case FX_ALPHA_MASK: case FX_BLEND: case FX_ARITHMETIC: case FX_COMPOSITE: return r;

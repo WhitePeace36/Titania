@@ -590,18 +590,45 @@ struct ColorRuns final : tt::Com<ColorRuns, IDWriteColorGlyphRunEnumerator1> {
     }
 };
 
-/* Paint tree reader for COLR v0 (and v1 root fallback via v0 layers when present). */
+/* Paint tree reader for COLR v0 and COLR v1 (including PaintLinearGradient/PaintRadialGradient/PaintSweepGradient). */
 struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
+    struct RawStop { float pos; UINT16 pal_idx; float alpha; };
+    struct V1Frame {
+        uint32_t offset = 0;            /* byte offset of this Paint table in colr_tbl */
+        DWRITE_PAINT_TYPE_ type = DWRITE_PAINT_TYPE_NONE_;
+        uint32_t layer_start = 0;       /* PaintColrLayers firstLayerIndex */
+        uint32_t child_count = 0;       /* number of children */
+        uint32_t child_index = 0;       /* current child index when descending */
+        uint32_t child_off[2] = {};     /* direct child Paint offsets (Glyph/Transform/Composite/ColrGlyph) */
+        std::vector<RawStop> stops;     /* ColorLine stops for gradient nodes */
+    };
+
     std::shared_ptr<FaceData> data;
     DWRITE_PAINT_FEATURE_LEVEL_ level = DWRITE_PAINT_FEATURE_LEVEL_COLR_V0_;
     DWRITE_COLOR_F_ text_color = { 0, 0, 0, 1 };
     UINT32 palette_index = 0;
     TryVec<DWRITE_COLOR_F_> palette;
     bool custom_palette = false;
+    /* COLR v0 state */
     TryVec<Layer> cur_layers;
     bool has_glyph = false;
-    int depth = 0;       /* 0 = at root LAYERS, 1 = at child SOLID_GLYPH */
+    bool is_v1 = false;
+    int depth = 0;       /* v0: 0 = at root LAYERS, 1 = at child SOLID_GLYPH */
     size_t child_idx = 0;
+    /* COLR v1 parsed table cache + active tree stack */
+    bool colr_loaded = false;
+    TryVec<uint8_t> colr_tbl;
+    uint16_t colr_ver = 0;
+    uint32_t base_list_off = 0, layer_list_off = 0;
+    float inv_upem = 1.0f / 1000.0f;
+    std::vector<V1Frame> stack;
+
+    static uint16_t rd16(const uint8_t *p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
+    static int16_t rds16(const uint8_t *p) { return (int16_t)rd16(p); }
+    static uint32_t rd24(const uint8_t *p) { return ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2]; }
+    static uint32_t rd32(const uint8_t *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
+    static float f2dot14(const uint8_t *p) { return (float)rds16(p) / 16384.0f; }
+    static float fixed16(const uint8_t *p) { return (float)(int32_t)rd32(p) / 65536.0f; }
 
     void load_palette()
     {
@@ -614,21 +641,330 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
                 palette.clear();
         }
     }
+    DWRITE_PAINT_COLOR_ resolve_color(UINT16 pal_idx, float alpha) const
+    {
+        DWRITE_PAINT_COLOR_ c = {};
+        c.paletteEntryIndex = pal_idx;
+        c.alphaMultiplier = alpha;
+        if (pal_idx == 0xFFFF) {
+            c.value = text_color;
+            c.colorAttributes = DWRITE_PAINT_ATTRIBUTES_USES_TEXT_COLOR_;
+        } else {
+            c.value = pal_idx < palette.size() ? palette[pal_idx] : DWRITE_COLOR_F_{ 0, 0, 0, 1 };
+            c.colorAttributes = DWRITE_PAINT_ATTRIBUTES_USES_PALETTE_;
+        }
+        c.value.a *= alpha;
+        return c;
+    }
+    void ensure_colr_locked()
+    {
+        if (colr_loaded) return;
+        colr_loaded = true;
+        if (data->face->units_per_EM) inv_upem = 1.0f / (float)data->face->units_per_EM;
+        FT_ULong len = 0;
+        if (FT_Load_Sfnt_Table(data->face, 0x434F4C52 /* COLR */, 0, nullptr, &len) || len < 14) return;
+        if (!colr_tbl.try_resize((size_t)len)) return;
+        if (FT_Load_Sfnt_Table(data->face, 0x434F4C52, 0, colr_tbl.data(), &len)) { colr_tbl.clear(); return; }
+        colr_ver = rd16(colr_tbl.data());
+        if (colr_ver >= 1 && colr_tbl.size() >= 34) {
+            base_list_off = rd32(colr_tbl.data() + 14);
+            layer_list_off = rd32(colr_tbl.data() + 18);
+        }
+    }
+    bool find_v1_root(UINT32 glyph_index, uint32_t *out_off) const
+    {
+        if (colr_ver < 1 || !base_list_off || base_list_off + 4 > colr_tbl.size()) return false;
+        const uint8_t *t = colr_tbl.data();
+        size_t n = colr_tbl.size();
+        uint32_t cnt = rd32(t + base_list_off);
+        size_t max_cnt = (n - base_list_off - 4) / 6;
+        if ((size_t)cnt > max_cnt) return false;
+        uint32_t lo = 0, hi = cnt;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            size_t roff = (size_t)base_list_off + 4 + (size_t)mid * 6;
+            uint16_t g = rd16(t + roff);
+            if (g < glyph_index) lo = mid + 1;
+            else if (g > glyph_index) hi = mid;
+            else {
+                uint32_t rel = rd32(t + roff + 2);
+                if (rel > n - base_list_off) return false;
+                *out_off = base_list_off + rel;
+                return true;
+            }
+        }
+        return false;
+    }
+    bool parse_color_line(uint32_t off, bool is_var, UINT32 *extend_out, std::vector<RawStop> &stops_out, int *attrs_out) const
+    {
+        const uint8_t *t = colr_tbl.data();
+        size_t n = colr_tbl.size();
+        if (off + 3 > n) return false;
+        uint8_t ext = t[off];
+        uint16_t cnt = rd16(t + off + 1);
+        size_t stride = is_var ? 10 : 6;
+        if ((size_t)cnt > (n - (off + 3)) / stride) return false;
+        stops_out.clear();
+        if (!tt::try_vec_grow(stops_out, cnt)) return false;
+        for (uint16_t i = 0; i < cnt; i++) {
+            const uint8_t *sp = t + off + 3 + (size_t)i * stride;
+            float pos = f2dot14(sp);
+            UINT16 pal = rd16(sp + 2);
+            float alpha = f2dot14(sp + 4);
+            stops_out.push_back({ pos, pal, alpha });
+            if (attrs_out) *attrs_out |= (pal == 0xFFFF) ? (int)DWRITE_PAINT_ATTRIBUTES_USES_TEXT_COLOR_ : (int)DWRITE_PAINT_ATTRIBUTES_USES_PALETTE_;
+        }
+        *extend_out = ext <= 2 ? (UINT32)ext : 0u;
+        return true;
+    }
+    bool decode_v1_paint(uint32_t off, V1Frame &fr, DWRITE_PAINT_ELEMENT_ *el, int *attrs_out) const
+    {
+        memset(el, 0, sizeof *el);
+        fr = V1Frame{};
+        fr.offset = off;
+        const uint8_t *t = colr_tbl.data();
+        size_t n = colr_tbl.size();
+        if (off >= n) return false;
+        uint8_t fmt = t[off];
+        auto need = [&](size_t sz) { return sz <= n - off; };
+        auto emx = [&](const uint8_t *p) { return (float)rds16(p) * inv_upem; };
+        auto emy = [&](const uint8_t *p) { return -(float)rds16(p) * inv_upem; };
+        auto emu = [&](const uint8_t *p) { return (float)rd16(p) * inv_upem; };
+        switch (fmt) {
+        case 1: { /* PaintColrLayers */
+            if (!need(6)) return false;
+            fr.type = DWRITE_PAINT_TYPE_LAYERS_;
+            fr.child_count = t[off + 1];
+            fr.layer_start = rd32(t + off + 2);
+            el->paintType = DWRITE_PAINT_TYPE_LAYERS_;
+            el->paint.layers.childCount = fr.child_count;
+            return true;
+        }
+        case 2: case 3: { /* PaintSolid / PaintVarSolid */
+            if (!need(fmt == 3 ? 9 : 5)) return false;
+            UINT16 pal = rd16(t + off + 1);
+            float alpha = f2dot14(t + off + 3);
+            fr.type = DWRITE_PAINT_TYPE_SOLID_;
+            el->paintType = DWRITE_PAINT_TYPE_SOLID_;
+            el->paint.solid = resolve_color(pal, alpha);
+            if (attrs_out) *attrs_out |= (int)el->paint.solid.colorAttributes;
+            return true;
+        }
+        case 4: case 5: { /* PaintLinearGradient / PaintVarLinearGradient */
+            if (!need(fmt == 5 ? 20 : 16)) return false;
+            uint32_t cl_rel = rd24(t + off + 1);
+            if (cl_rel > n - off) return false;
+            UINT32 ext = 0;
+            if (!parse_color_line(off + cl_rel, fmt == 5, &ext, fr.stops, attrs_out)) return false;
+            fr.type = DWRITE_PAINT_TYPE_LINEAR_GRADIENT_;
+            el->paintType = DWRITE_PAINT_TYPE_LINEAR_GRADIENT_;
+            el->paint.linearGradient.extendMode = ext;
+            el->paint.linearGradient.gradientStopCount = (UINT32)fr.stops.size();
+            el->paint.linearGradient.x0 = emx(t + off + 4);  el->paint.linearGradient.y0 = emy(t + off + 6);
+            el->paint.linearGradient.x1 = emx(t + off + 8);  el->paint.linearGradient.y1 = emy(t + off + 10);
+            el->paint.linearGradient.x2 = emx(t + off + 12); el->paint.linearGradient.y2 = emy(t + off + 14);
+            return true;
+        }
+        case 6: case 7: { /* PaintRadialGradient / PaintVarRadialGradient */
+            if (!need(fmt == 7 ? 20 : 16)) return false;
+            uint32_t cl_rel = rd24(t + off + 1);
+            if (cl_rel > n - off) return false;
+            UINT32 ext = 0;
+            if (!parse_color_line(off + cl_rel, fmt == 7, &ext, fr.stops, attrs_out)) return false;
+            fr.type = DWRITE_PAINT_TYPE_RADIAL_GRADIENT_;
+            el->paintType = DWRITE_PAINT_TYPE_RADIAL_GRADIENT_;
+            el->paint.radialGradient.extendMode = ext;
+            el->paint.radialGradient.gradientStopCount = (UINT32)fr.stops.size();
+            el->paint.radialGradient.x0 = emx(t + off + 4);  el->paint.radialGradient.y0 = emy(t + off + 6);
+            el->paint.radialGradient.radius0 = emu(t + off + 8);
+            el->paint.radialGradient.x1 = emx(t + off + 10); el->paint.radialGradient.y1 = emy(t + off + 12);
+            el->paint.radialGradient.radius1 = emu(t + off + 14);
+            return true;
+        }
+        case 8: case 9: { /* PaintSweepGradient / PaintVarSweepGradient */
+            if (!need(fmt == 9 ? 16 : 12)) return false;
+            uint32_t cl_rel = rd24(t + off + 1);
+            if (cl_rel > n - off) return false;
+            UINT32 ext = 0;
+            if (!parse_color_line(off + cl_rel, fmt == 9, &ext, fr.stops, attrs_out)) return false;
+            fr.type = DWRITE_PAINT_TYPE_SWEEP_GRADIENT_;
+            el->paintType = DWRITE_PAINT_TYPE_SWEEP_GRADIENT_;
+            el->paint.sweepGradient.extendMode = ext;
+            el->paint.sweepGradient.gradientStopCount = (UINT32)fr.stops.size();
+            el->paint.sweepGradient.centerX = emx(t + off + 4);
+            el->paint.sweepGradient.centerY = emy(t + off + 6);
+            el->paint.sweepGradient.startAngle = f2dot14(t + off + 8) * 180.0f;
+            el->paint.sweepGradient.endAngle = f2dot14(t + off + 10) * 180.0f;
+            return true;
+        }
+        case 10: { /* PaintGlyph */
+            if (!need(6)) return false;
+            uint32_t rel = rd24(t + off + 1);
+            if (rel > n - off) return false;
+            fr.type = DWRITE_PAINT_TYPE_GLYPH_;
+            fr.child_count = 1;
+            fr.child_off[0] = off + rel;
+            el->paintType = DWRITE_PAINT_TYPE_GLYPH_;
+            el->paint.glyph.glyphIndex = rd16(t + off + 4);
+            return true;
+        }
+        case 11: { /* PaintColrGlyph */
+            if (!need(3)) return false;
+            UINT16 g = rd16(t + off + 1);
+            uint32_t sub = 0;
+            if (!find_v1_root(g, &sub)) return false;
+            fr.type = DWRITE_PAINT_TYPE_COLOR_GLYPH_;
+            fr.child_count = 1;
+            fr.child_off[0] = sub;
+            el->paintType = DWRITE_PAINT_TYPE_COLOR_GLYPH_;
+            el->paint.colorGlyph.glyphIndex = g;
+            return true;
+        }
+        case 12: case 13: { /* PaintTransform / PaintVarTransform */
+            if (!need(7)) return false;
+            uint32_t rel = rd24(t + off + 1), trel = rd24(t + off + 4);
+            if (rel > n - off || trel > n - off || (size_t)off + trel + 24 > n) return false;
+            const uint8_t *m = t + off + trel;
+            fr.type = DWRITE_PAINT_TYPE_TRANSFORM_;
+            fr.child_count = 1;
+            fr.child_off[0] = off + rel;
+            el->paintType = DWRITE_PAINT_TYPE_TRANSFORM_;
+            el->paint.transform = { fixed16(m), -fixed16(m + 4), -fixed16(m + 8), fixed16(m + 12), fixed16(m + 16) * inv_upem, -fixed16(m + 20) * inv_upem };
+            return true;
+        }
+        case 14: case 15: { /* PaintTranslate / PaintVarTranslate */
+            if (!need(8)) return false;
+            uint32_t rel = rd24(t + off + 1);
+            if (rel > n - off) return false;
+            fr.type = DWRITE_PAINT_TYPE_TRANSFORM_;
+            fr.child_count = 1;
+            fr.child_off[0] = off + rel;
+            el->paintType = DWRITE_PAINT_TYPE_TRANSFORM_;
+            el->paint.transform = { 1, 0, 0, 1, emx(t + off + 4), emy(t + off + 6) };
+            return true;
+        }
+        case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: { /* PaintScale* */
+            if (!need(6)) return false;
+            uint32_t rel = rd24(t + off + 1);
+            if (rel > n - off) return false;
+            bool uniform = (fmt >= 20), centered = (fmt == 18 || fmt == 19 || fmt == 22 || fmt == 23);
+            size_t req = 4 + (uniform ? 2 : 4) + (centered ? 4 : 0);
+            if (!need(req)) return false;
+            float sx = f2dot14(t + off + 4);
+            float sy = uniform ? sx : f2dot14(t + off + 6);
+            float cx = 0, cy = 0;
+            if (centered) { size_t co = uniform ? 6 : 8; cx = emx(t + off + co); cy = emy(t + off + co + 2); }
+            fr.type = DWRITE_PAINT_TYPE_TRANSFORM_;
+            fr.child_count = 1;
+            fr.child_off[0] = off + rel;
+            el->paintType = DWRITE_PAINT_TYPE_TRANSFORM_;
+            el->paint.transform = { sx, 0, 0, sy, cx - cx * sx, cy - cy * sy };
+            return true;
+        }
+        case 24: case 25: case 26: case 27: { /* PaintRotate* */
+            bool centered = (fmt >= 26);
+            if (!need(centered ? 10 : 6)) return false;
+            uint32_t rel = rd24(t + off + 1);
+            if (rel > n - off) return false;
+            double rad = -(double)f2dot14(t + off + 4) * 3.14159265358979323846;
+            float cs = (float)cos(rad), sn = (float)sin(rad);
+            float cx = centered ? emx(t + off + 6) : 0.0f, cy = centered ? emy(t + off + 8) : 0.0f;
+            fr.type = DWRITE_PAINT_TYPE_TRANSFORM_;
+            fr.child_count = 1;
+            fr.child_off[0] = off + rel;
+            el->paintType = DWRITE_PAINT_TYPE_TRANSFORM_;
+            el->paint.transform = { cs, sn, -sn, cs, cx - cx * cs + cy * sn, cy - cx * sn - cy * cs };
+            return true;
+        }
+        case 28: case 29: case 30: case 31: { /* PaintSkew* */
+            bool centered = (fmt >= 30);
+            if (!need(centered ? 12 : 8)) return false;
+            uint32_t rel = rd24(t + off + 1);
+            if (rel > n - off) return false;
+            float tx = (float)tan((double)f2dot14(t + off + 4) * 3.14159265358979323846);
+            float ty = (float)tan((double)f2dot14(t + off + 6) * 3.14159265358979323846);
+            float cx = centered ? emx(t + off + 8) : 0.0f, cy = centered ? emy(t + off + 10) : 0.0f;
+            fr.type = DWRITE_PAINT_TYPE_TRANSFORM_;
+            fr.child_count = 1;
+            fr.child_off[0] = off + rel;
+            el->paintType = DWRITE_PAINT_TYPE_TRANSFORM_;
+            el->paint.transform = { 1, -ty, -tx, 1, cy * tx, cx * ty };
+            return true;
+        }
+        case 32: { /* PaintComposite */
+            if (!need(8)) return false;
+            uint32_t src_rel = rd24(t + off + 1), dst_rel = rd24(t + off + 5);
+            if (src_rel > n - off || dst_rel > n - off) return false;
+            fr.type = DWRITE_PAINT_TYPE_COMPOSITE_;
+            fr.child_count = 2;
+            fr.child_off[0] = off + src_rel;
+            fr.child_off[1] = off + dst_rel;
+            el->paintType = DWRITE_PAINT_TYPE_COMPOSITE_;
+            el->paint.composite.mode = t[off + 4];
+            return true;
+        }
+        default: return false;
+        }
+    }
+    bool child_offset_of(const V1Frame &parent, uint32_t idx, uint32_t *out_off) const
+    {
+        if (idx >= parent.child_count) return false;
+        if (parent.type == DWRITE_PAINT_TYPE_LAYERS_) {
+            if (!layer_list_off || layer_list_off + 4 > colr_tbl.size()) return false;
+            size_t n = colr_tbl.size();
+            uint32_t nl = rd32(colr_tbl.data() + layer_list_off);
+            size_t max_nl = (n - layer_list_off - 4) / 4;
+            if ((size_t)nl > max_nl) return false;
+            uint64_t li = (uint64_t)parent.layer_start + idx;
+            if (li >= nl) return false;
+            size_t pos = (size_t)layer_list_off + 4 + (size_t)li * 4;
+            uint32_t rel = rd32(colr_tbl.data() + pos);
+            if (rel > n - layer_list_off) return false;
+            *out_off = layer_list_off + rel;
+            return true;
+        }
+        if (idx < 2) { *out_off = parent.child_off[idx]; return true; }
+        return false;
+    }
+    bool on_stack(uint32_t off, size_t limit) const
+    {
+        for (size_t i = 0; i < limit; i++) if (stack[i].offset == off) return true;
+        return false;
+    }
+    int collect_v1_attrs(uint32_t root_off) const
+    {
+        int attrs = DWRITE_PAINT_ATTRIBUTES_NONE_;
+        constexpr int ALL_ATTRS = (int)DWRITE_PAINT_ATTRIBUTES_USES_PALETTE_ | (int)DWRITE_PAINT_ATTRIBUTES_USES_TEXT_COLOR_;
+        std::vector<uint32_t> work, visited;
+        if (!tt::try_vec_grow(work, 1) || !tt::try_vec_grow(visited, 1)) return attrs;
+        work.push_back(root_off);
+        visited.push_back(root_off);
+        while (!work.empty() && attrs != ALL_ATTRS) {
+            uint32_t off = work.back();
+            work.pop_back();
+            V1Frame fr;
+            DWRITE_PAINT_ELEMENT_ tmp;
+            if (!decode_v1_paint(off, fr, &tmp, &attrs)) continue;
+            for (uint32_t i = 0; i < fr.child_count; i++) {
+                uint32_t coff = 0;
+                if (!child_offset_of(fr, i, &coff)) continue;
+                auto it = std::lower_bound(visited.begin(), visited.end(), coff);
+                if (it != visited.end() && *it == coff) continue;
+                size_t pos = (size_t)(it - visited.begin());
+                if (!tt::try_vec_grow(visited, visited.size() + 1) || !tt::try_vec_grow(work, work.size() + 1)) return attrs;
+                visited.insert(visited.begin() + pos, coff);
+                work.push_back(coff);
+            }
+        }
+        return attrs;
+    }
     void fill_child(size_t idx, DWRITE_PAINT_ELEMENT_ *el)
     {
         memset(el, 0, sizeof *el);
         el->paintType = DWRITE_PAINT_TYPE_SOLID_GLYPH_;
         const Layer &ly = cur_layers[idx];
         el->paint.solidGlyph.glyphIndex = ly.glyph;
-        el->paint.solidGlyph.color.paletteEntryIndex = ly.color;
-        el->paint.solidGlyph.color.alphaMultiplier = 1.0f;
-        if (ly.color == 0xFFFF) {
-            el->paint.solidGlyph.color.value = text_color;
-            el->paint.solidGlyph.color.colorAttributes = DWRITE_PAINT_ATTRIBUTES_USES_TEXT_COLOR_;
-        } else {
-            el->paint.solidGlyph.color.value = ly.color < palette.size() ? palette[ly.color] : DWRITE_COLOR_F_{ 0, 0, 0, 1 };
-            el->paint.solidGlyph.color.colorAttributes = DWRITE_PAINT_ATTRIBUTES_USES_PALETTE_;
-        }
+        el->paint.solidGlyph.color = resolve_color(ly.color, 1.0f);
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWritePaintReader }); }
@@ -640,25 +976,49 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
         if (!paint_element || struct_size < sizeof(DWRITE_PAINT_ELEMENT_)) return E_INVALIDARG;
         memset(paint_element, 0, sizeof *paint_element);
         cur_layers.clear();
+        stack.clear();
         has_glyph = false;
+        is_v1 = false;
         depth = 0;
         child_idx = 0;
         UINT32 nglyphs = 0;
+        uint32_t v1_root = 0;
+        bool found_v1 = false;
         {
             tt::ScopedLock l(data->lock);
             nglyphs = (UINT32)data->face->num_glyphs;
             if (glyph_index >= nglyphs) return E_INVALIDARG;
-            FT_LayerIterator it = {};
-            FT_UInt lg = 0, ci = 0;
-            while (FT_Get_Color_Glyph_Layer(data->face, glyph_index, &lg, &ci, &it)) {
-                if (!cur_layers.try_push_back({ (UINT16)lg, (UINT16)ci })) return E_OUTOFMEMORY;
+            if (level >= DWRITE_PAINT_FEATURE_LEVEL_COLR_V1_) {
+                ensure_colr_locked();
+                found_v1 = find_v1_root(glyph_index, &v1_root);
             }
+            if (!found_v1) {
+                FT_LayerIterator it = {};
+                FT_UInt lg = 0, ci = 0;
+                while (FT_Get_Color_Glyph_Layer(data->face, glyph_index, &lg, &ci, &it)) {
+                    if (!cur_layers.try_push_back({ (UINT16)lg, (UINT16)ci })) return E_OUTOFMEMORY;
+                }
+            }
+        }
+        load_palette();
+        if (found_v1) {
+            V1Frame root;
+            int attrs = DWRITE_PAINT_ATTRIBUTES_NONE_;
+            if (!decode_v1_paint(v1_root, root, paint_element, &attrs)) {
+                paint_element->paintType = DWRITE_PAINT_TYPE_NONE_;
+                return S_OK;
+            }
+            if (!tt::try_vec_grow(stack, stack.size() + 1)) return E_OUTOFMEMORY;
+            stack.push_back(std::move(root));
+            has_glyph = true;
+            is_v1 = true;
+            if (glyph_attributes) *glyph_attributes = (DWRITE_PAINT_ATTRIBUTES_)(attrs | collect_v1_attrs(v1_root));
+            return S_OK;
         }
         if (cur_layers.empty()) {
             paint_element->paintType = DWRITE_PAINT_TYPE_NONE_;
             return S_OK;
         }
-        load_palette();
         has_glyph = true;
         paint_element->paintType = DWRITE_PAINT_TYPE_LAYERS_;
         paint_element->paint.layers.childCount = (UINT32)cur_layers.size();
@@ -696,7 +1056,20 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
     {
         if (!el || struct_size < sizeof(DWRITE_PAINT_ELEMENT_)) return E_INVALIDARG;
         memset(el, 0, sizeof *el);
-        if (!has_glyph || depth != 0 || cur_layers.empty()) return DWRITE_E_NOFONT;
+        if (!has_glyph) return DWRITE_E_NOFONT;
+        if (is_v1) {
+            if (stack.empty()) return DWRITE_E_NOFONT;
+            V1Frame &parent = stack[stack.size() - 1];
+            uint32_t coff = 0;
+            if (!child_offset_of(parent, 0, &coff) || on_stack(coff, stack.size())) return DWRITE_E_NOFONT;
+            V1Frame child;
+            if (!decode_v1_paint(coff, child, el, nullptr)) return DWRITE_E_NOFONT;
+            parent.child_index = 0;
+            if (!tt::try_vec_grow(stack, stack.size() + 1)) return E_OUTOFMEMORY;
+            stack.push_back(std::move(child));
+            return S_OK;
+        }
+        if (depth != 0 || cur_layers.empty()) return DWRITE_E_NOFONT;
         depth = 1;
         child_idx = 0;
         fill_child(0, el);
@@ -706,28 +1079,67 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
     {
         if (!el || struct_size < sizeof(DWRITE_PAINT_ELEMENT_)) return E_INVALIDARG;
         memset(el, 0, sizeof *el);
-        if (!has_glyph || depth != 1 || child_idx + 1 >= cur_layers.size()) return DWRITE_E_NOFONT;
+        if (!has_glyph) return DWRITE_E_NOFONT;
+        if (is_v1) {
+            if (stack.size() < 2) return DWRITE_E_NOFONT;
+            V1Frame &parent = stack[stack.size() - 2];
+            uint32_t next_i = parent.child_index + 1;
+            uint32_t coff = 0;
+            if (!child_offset_of(parent, next_i, &coff) || on_stack(coff, stack.size() - 1)) return DWRITE_E_NOFONT;
+            V1Frame sib;
+            if (!decode_v1_paint(coff, sib, el, nullptr)) return DWRITE_E_NOFONT;
+            parent.child_index = next_i;
+            stack[stack.size() - 1] = std::move(sib);
+            return S_OK;
+        }
+        if (depth != 1 || child_idx + 1 >= cur_layers.size()) return DWRITE_E_NOFONT;
         child_idx++;
         fill_child(child_idx, el);
         return S_OK;
     }
     HRESULT WINAPI MoveToParent() override
     {
-        if (!has_glyph || depth == 0) return S_OK;
+        if (!has_glyph) return S_OK;
+        if (is_v1) {
+            if (stack.size() > 1) stack.pop_back();
+            return S_OK;
+        }
+        if (depth == 0) return S_OK;
         depth--;
         return S_OK;
     }
     HRESULT WINAPI GetGradientStops(UINT32 first, UINT32 count, DWRITE_GRADIENT_STOP_ *stops) override
     {
-        (void)first;
-        if (count && !stops) return E_INVALIDARG;
-        return count ? E_INVALIDARG : S_OK;
+        if (count == 0) return S_OK;
+        size_t cb = 0;
+        if (!stops || !tt::checked_mul((size_t)count, sizeof(*stops), &cb) || !tt_mem_writable(stops, cb))
+            return E_INVALIDARG;
+        if (!has_glyph || !is_v1 || stack.empty()) return E_INVALIDARG;
+        const V1Frame &cur = stack[stack.size() - 1];
+        size_t end = 0;
+        if (!tt::checked_add((size_t)first, (size_t)count, &end) || end > cur.stops.size()) return E_INVALIDARG;
+        for (UINT32 i = 0; i < count; i++) {
+            const RawStop &rs = cur.stops[first + i];
+            stops[i].position = rs.pos;
+            stops[i].color = resolve_color(rs.pal_idx, rs.alpha).value;
+        }
+        return S_OK;
     }
     HRESULT WINAPI GetGradientStopColors(UINT32 first, UINT32 count, DWRITE_PAINT_COLOR_ *colors) override
     {
-        (void)first;
-        if (count && !colors) return E_INVALIDARG;
-        return count ? E_INVALIDARG : S_OK;
+        if (count == 0) return S_OK;
+        size_t cb = 0;
+        if (!colors || !tt::checked_mul((size_t)count, sizeof(*colors), &cb) || !tt_mem_writable(colors, cb))
+            return E_INVALIDARG;
+        if (!has_glyph || !is_v1 || stack.empty()) return E_INVALIDARG;
+        const V1Frame &cur = stack[stack.size() - 1];
+        size_t end = 0;
+        if (!tt::checked_add((size_t)first, (size_t)count, &end) || end > cur.stops.size()) return E_INVALIDARG;
+        for (UINT32 i = 0; i < count; i++) {
+            const RawStop &rs = cur.stops[first + i];
+            colors[i] = resolve_color(rs.pal_idx, rs.alpha);
+        }
+        return S_OK;
     }
 };
 } // namespace tt_dwrite_tables

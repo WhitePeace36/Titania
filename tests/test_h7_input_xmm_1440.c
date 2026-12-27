@@ -735,7 +735,7 @@ static void test_hpp5_hot_exports(void)
     CHECK(ClientToScreen(rtl, &pt) && pt.x == 180 && pt.y == 95, "hpp5: ClientToScreen rtl (%ld,%ld)", pt.x, pt.y);
     CHECK(ScreenToClient(rtl, &pt) && pt.x == 10 && pt.y == 5, "hpp5: ScreenToClient rtl (%ld,%ld)", pt.x, pt.y);
     CHECK(!GetWindowRect((HWND)(ULONG_PTR)0xDEAD, &rc) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "hpp5: bad hwnd");
-    CHECK(!GetWindowRect(top, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "hpp5: NULL rect");
+    CHECK(!GetWindowRect(top, NULL) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "hpp5: NULL rect");
 
     /* GetInputState: empty -> FALSE, posted WM_USER/WM_KEYDOWN -> FALSE, hardware key/mouse button -> TRUE */
     ShowWindow(top, SW_SHOW);

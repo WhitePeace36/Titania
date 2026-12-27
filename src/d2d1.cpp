@@ -944,7 +944,48 @@ HRESULT color_context_from_wic(Factory *f, IWICColorContext_ *wic, ID2D1ColorCon
     tt_heap_free(wb);
     if (FAILED(hr)) return hr;
     if (exif == 1) return color_context_adopt(f, D2D1_COLOR_SPACE_SRGB, {}, 0, out);
-    TT_FIXME("d2d1: no colour context for EXIF colour space %u\n", exif);   /* 2, Adobe RGB, needs a profile of it */
+    if (exif == 2) {
+        /* Standard Adobe RGB (1998) ICC v2.1 profile (D50-adapted primaries, D65 wtpt, gamma 563/256) */
+        constexpr UINT32 kSize = 468;
+        std::unique_ptr<BYTE[]> p(new (std::nothrow) BYTE[kSize]());
+        if (!p) return E_OUTOFMEMORY;
+        BYTE *b = p.get();
+        auto be32 = [&](UINT32 off, uint32_t v) {
+            b[off] = (BYTE)(v >> 24); b[off + 1] = (BYTE)(v >> 16); b[off + 2] = (BYTE)(v >> 8); b[off + 3] = (BYTE)v;
+        };
+        auto be16 = [&](UINT32 off, uint16_t v) { b[off] = (BYTE)(v >> 8); b[off + 1] = (BYTE)v; };
+        be32(0, kSize);
+        be32(8, 0x02100000u);
+        memcpy(b + 12, "mntrRGB XYZ ", 12);
+        memcpy(b + 36, "acsp", 4);
+        be32(68, 0x0000F6D6u); be32(72, 0x00010000u); be32(76, 0x0000D32Du); /* D50 PCS illuminant */
+        /* 9 tags: desc, cprt, wtpt, rXYZ, gXYZ, bXYZ, rTRC, gTRC, bTRC */
+        be32(128, 9);
+        struct Tag { const char *id; UINT32 off, sz; };
+        static const Tag tags[9] = {
+            { "desc", 240, 107 }, { "cprt", 348, 22 }, { "wtpt", 372, 20 },
+            { "rXYZ", 392, 20 },  { "gXYZ", 412, 20 }, { "bXYZ", 432, 20 },
+            { "rTRC", 452, 14 },  { "gTRC", 452, 14 }, { "bTRC", 452, 14 },
+        };
+        for (int i = 0; i < 9; i++) {
+            UINT32 to = 132u + (UINT32)i * 12u;
+            memcpy(b + to, tags[i].id, 4);
+            be32(to + 4, tags[i].off);
+            be32(to + 8, tags[i].sz);
+        }
+        memcpy(b + 240, "desc", 4); be32(248, 17); memcpy(b + 252, "Adobe RGB (1998)", 17);
+        memcpy(b + 348, "text", 4); memcpy(b + 356, "Public Domain", 14);
+        auto xyz = [&](UINT32 off, uint32_t x, uint32_t y, uint32_t z) {
+            memcpy(b + off, "XYZ ", 4); be32(off + 8, x); be32(off + 12, y); be32(off + 16, z);
+        };
+        xyz(372, 0x0000F351u, 0x00010000u, 0x000116CCu); /* wtpt D65 */
+        xyz(392, 0x00009C18u, 0x00004FA5u, 0x000004FCu); /* rXYZ Adobe RGB D50 */
+        xyz(412, 0x0000348Du, 0x0000A02Cu, 0x00000F95u); /* gXYZ Adobe RGB D50 */
+        xyz(432, 0x00002631u, 0x0000102Fu, 0x0000BE9Cu); /* bXYZ Adobe RGB D50 */
+        memcpy(b + 452, "curv", 4); be32(460, 1); be16(464, 0x0233u); /* gamma 2.19921875 */
+        return color_context_adopt(f, D2D1_COLOR_SPACE_CUSTOM, std::move(p), kSize, out);
+    }
+    TT_FIXME("d2d1: no colour context for EXIF colour space %u\n", exif);
     return E_INVALIDARG;
 }
 HRESULT bitmap_color(HRESULT hr, const D2D1_BITMAP_PROPERTIES1 *props, ID2D1Bitmap1 **b)

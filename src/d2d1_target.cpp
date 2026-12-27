@@ -10,9 +10,177 @@
 #include <float.h>
 #include <new>
 #include <type_traits>
+#include <unordered_set>
 
 namespace d2d {
 TT_GUID(CLSID_D2D1Blend_, 0x81c5b77b, 0x13f8, 0x4cdd, 0xad, 0x20, 0xc8, 0x90, 0x54, 0x7a, 0xc6, 0x5d);
+TT_GUID(CLSID_D2D13DTransform_, 0xe8467b04, 0xec61, 0x4b8a, 0xb5, 0xde, 0xd4, 0xd7, 0x3d, 0xeb, 0xea, 0x5a);
+TT_GUID(CLSID_D2D1Crop_, 0xe23f7110, 0x0e9a, 0x4324, 0xaf, 0x47, 0x6a, 0x2c, 0x0c, 0x46, 0xf3, 0x5b);
+TT_GUID(CLSID_D2D1Opacity_, 0x811d79a4, 0xde28, 0x4454, 0x80, 0x94, 0xc6, 0x46, 0x85, 0xf8, 0xbd, 0x4c);
+TT_GUID(IID_ID2D1LookupTable3D_, 0x53dd9855, 0xa3b0, 0x4d5b, 0x82, 0xe1, 0x26, 0xe2, 0x5c, 0x5e, 0x57, 0x97);
+TT_GUID(IID_IDWriteFontFace4_, 0x27f2a904, 0x4eb8, 0x441d, 0x96, 0x78, 0x05, 0x63, 0xf5, 0x3e, 0x3e, 0x2f);
+
+extern HRESULT effect_create_dpi(Device *d, const GUID &clsid, tt::IUnknown **out, std::shared_ptr<VertexBufferCache> vb_cache, float dpix, float dpiy);
+
+/* ---- ID2D1LookupTable3D ---- */
+struct ID2D1LookupTable3D_ : ID2D1Resource {};
+static pthread_mutex_t g_lut3d_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<const void *> g_lut3d_live;
+
+struct LookupTable3D final : Com<LookupTable3D, ID2D1LookupTable3D_> {
+    Factory *factory;
+    UINT32 ext[3];
+    std::vector<float> rgba; /* ext[0] * ext[1] * ext[2] * 4 normalized [0,1] RGBA */
+    LookupTable3D(Factory *f, const UINT32 e[3], std::vector<float> data) : factory(f), rgba(std::move(data))
+    {
+        ext[0] = e[0]; ext[1] = e[1]; ext[2] = e[2];
+        f->AddRef();
+        tt::ScopedLock l(g_lut3d_lock);
+        g_lut3d_live.insert(static_cast<const void *>(this));
+    }
+    ~LookupTable3D()
+    {
+        { tt::ScopedLock l(g_lut3d_lock); g_lut3d_live.erase(static_cast<const void *>(this)); }
+        factory->Release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1LookupTable3D_ });
+    }
+    void WINAPI GetFactory(ID2D1Factory **f) override
+    {
+        if (!f || !tt_mem_writable(f, sizeof(*f))) return;
+        *f = factory;
+        factory->AddRef();
+    }
+};
+
+static float f16_to_f32(uint16_t h)
+{
+    uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t e = (h >> 10) & 0x1Fu, m = h & 0x3FFu;
+    uint32_t f;
+    if (e == 0) {
+        if (m == 0) f = s;
+        else {
+            e = 1;
+            while (!(m & 0x400u)) { m <<= 1; e--; }
+            f = s | ((e + 112u) << 23) | ((m & 0x3FFu) << 13);
+        }
+    } else if (e == 31) f = s | 0x7F800000u | (m << 13);
+    else f = s | ((e + 112u) << 23) | (m << 13);
+    float out;
+    memcpy(&out, &f, 4);
+    return out;
+}
+
+bool lut3d_check_and_addref(tt::IUnknown *u, Factory *f, tt::IUnknown **out)
+{
+    if (!u || !out) return false;
+    LookupTable3D *lut = nullptr;
+    {
+        tt::ScopedLock l(g_lut3d_lock);
+        if (!g_lut3d_live.count(static_cast<const void *>(u))) return false;
+        auto *cand = static_cast<LookupTable3D *>(u);
+        if (f && cand->factory != f) return false;
+        if (!cand->try_addref()) return false;
+        lut = cand;
+    }
+    *out = lut;
+    return true;
+}
+
+bool lut3d_sample_pinned(const tt::IUnknown *u, float r, float g, float b, float out_rgb[3])
+{
+    if (!u) return false;
+    auto *lut = static_cast<const LookupTable3D *>(u);
+    UINT32 ex = lut->ext[0], ey = lut->ext[1], ez = lut->ext[2];
+    if (ex < 2 || ey < 2 || ez < 2) return false;
+    float fx = std::clamp(r, 0.f, 1.f) * (float)(ex - 1);
+    float fy = std::clamp(g, 0.f, 1.f) * (float)(ey - 1);
+    float fz = std::clamp(b, 0.f, 1.f) * (float)(ez - 1);
+    UINT32 x0 = std::min((UINT32)fx, ex - 1), x1 = std::min(x0 + 1, ex - 1);
+    UINT32 y0 = std::min((UINT32)fy, ey - 1), y1 = std::min(y0 + 1, ey - 1);
+    UINT32 z0 = std::min((UINT32)fz, ez - 1), z1 = std::min(z0 + 1, ez - 1);
+    float tx = fx - (float)x0, ty = fy - (float)y0, tz = fz - (float)z0;
+    auto at = [&](UINT32 x, UINT32 y, UINT32 z, int c) -> float {
+        return lut->rgba[((size_t)(z * ey + y) * ex + x) * 4u + (size_t)c];
+    };
+    for (int c = 0; c < 3; c++) {
+        float c00 = at(x0, y0, z0, c) * (1 - tx) + at(x1, y0, z0, c) * tx;
+        float c10 = at(x0, y1, z0, c) * (1 - tx) + at(x1, y1, z0, c) * tx;
+        float c01 = at(x0, y0, z1, c) * (1 - tx) + at(x1, y0, z1, c) * tx;
+        float c11 = at(x0, y1, z1, c) * (1 - tx) + at(x1, y1, z1, c) * tx;
+        float c0 = c00 * (1 - ty) + c10 * ty;
+        float c1 = c01 * (1 - ty) + c11 * ty;
+        out_rgb[c] = c0 * (1 - tz) + c1 * tz;
+    }
+    return true;
+}
+
+/* External-linkage COM helpers for GetColorBitmapGlyphImage / GetSvgGlyphImage (matches src/dwrite.h:280) */
+struct GlyphImageData_ {
+    const void *imageData;
+    UINT32 imageDataSize;
+    UINT32 uniqueDataId;
+    UINT32 pixelsPerEm;
+    D2D1_SIZE_U pixelSize;
+    POINT horizontalLeftOrigin;
+    POINT horizontalRightOrigin;
+    POINT verticalTopOrigin;
+    POINT verticalBottomOrigin;
+};
+static_assert(sizeof(GlyphImageData_) == (sizeof(void *) == 8 ? 64 : 56));
+struct TargetWicStream_ : tt::IUnknown {
+    virtual HRESULT WINAPI Read(void *, ULONG, ULONG *) = 0;
+    virtual HRESULT WINAPI Write(const void *, ULONG, ULONG *) = 0;
+    virtual HRESULT WINAPI Seek(int64_t, DWORD, uint64_t *) = 0;
+    virtual HRESULT WINAPI SetSize(uint64_t) = 0;
+    virtual HRESULT WINAPI CopyTo(void *, uint64_t, uint64_t *, uint64_t *) = 0;
+    virtual HRESULT WINAPI Commit(DWORD) = 0;
+    virtual HRESULT WINAPI Revert() = 0;
+    virtual HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) = 0;
+    virtual HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) = 0;
+    virtual HRESULT WINAPI Stat(void *, DWORD) = 0;
+    virtual HRESULT WINAPI Clone(void **) = 0;
+    virtual HRESULT WINAPI InitializeFromIStream(void *) = 0;
+    virtual HRESULT WINAPI InitializeFromFilename(const WCHAR *, DWORD) = 0;
+    virtual HRESULT WINAPI InitializeFromMemory(BYTE *, DWORD) = 0;
+};
+struct TargetWicDecoder_ : tt::IUnknown {
+    virtual HRESULT WINAPI QueryCapability(void *, DWORD *) = 0;
+    virtual HRESULT WINAPI Initialize(void *, DWORD) = 0;
+    virtual HRESULT WINAPI GetContainerFormat(GUID *) = 0;
+    virtual HRESULT WINAPI GetDecoderInfo(void **) = 0;
+    virtual HRESULT WINAPI CopyPalette(void *) = 0;
+    virtual HRESULT WINAPI GetMetadataQueryReader(void **) = 0;
+    virtual HRESULT WINAPI GetPreview(void **) = 0;
+    virtual HRESULT WINAPI GetColorContexts(UINT, void **, UINT *) = 0;
+    virtual HRESULT WINAPI GetThumbnail(void **) = 0;
+    virtual HRESULT WINAPI GetFrameCount(UINT *) = 0;
+    virtual HRESULT WINAPI GetFrame(UINT, IWICBitmapSource_ **) = 0;
+};
+struct TargetWicConverter_ : IWICBitmapSource_ {
+    virtual HRESULT WINAPI Initialize(IWICBitmapSource_ *, const GUID &, DWORD, void *, double, DWORD) = 0;
+};
+struct TargetWicFactory_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreateDecoderFromFilename(const WCHAR *, const GUID *, DWORD, DWORD, TargetWicDecoder_ **) = 0;
+    virtual HRESULT WINAPI CreateDecoderFromStream(void *, const GUID *, DWORD, TargetWicDecoder_ **) = 0;
+    virtual HRESULT WINAPI CreateDecoderFromFileHandle(ULONG_PTR, const GUID *, DWORD, TargetWicDecoder_ **) = 0;
+    virtual HRESULT WINAPI CreateComponentInfo(const GUID &, void **) = 0;
+    virtual HRESULT WINAPI CreateDecoder(const GUID &, const GUID *, TargetWicDecoder_ **) = 0;
+    virtual HRESULT WINAPI CreateEncoder(const GUID &, const GUID *, void **) = 0;
+    virtual HRESULT WINAPI CreatePalette(void **) = 0;
+    virtual HRESULT WINAPI CreateFormatConverter(TargetWicConverter_ **) = 0;
+    virtual HRESULT WINAPI CreateBitmapScaler(void **) = 0;
+    virtual HRESULT WINAPI CreateBitmapClipper(void **) = 0;
+    virtual HRESULT WINAPI CreateBitmapFlipRotator(void **) = 0;
+    virtual HRESULT WINAPI CreateStream(TargetWicStream_ **) = 0;
+};
 
 /* ---- render targets ---- */
 enum RTKind { RT_DXGI, RT_HWND, RT_DC, RT_WIC, RT_BITMAP, RT_CONTEXT };
@@ -2507,7 +2675,12 @@ template <class I> struct DCFront : RTFront<I> {
         }
         return hr;
     }
-    HRESULT WINAPI CreateEffect(const GUID &clsid, tt::IUnknown **out) override { return effect_create(r->dev, clsid, out, r->vb_cache); }
+    HRESULT WINAPI CreateEffect(const GUID &clsid, tt::IUnknown **out) override
+    {
+        float dx, dy;
+        { RTL; dx = r->dpix; dy = r->dpiy; }
+        return effect_create_dpi(r->dev, clsid, out, r->vb_cache, dx, dy);
+    }
     HRESULT WINAPI CreateGradientStopCollection1(const D2D1_GRADIENT_STOP *s, UINT32 n, UINT32 pre, UINT32 post, UINT32 precision, UINT32 extend, UINT32 interp, ID2D1GradientStopCollection1 **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -3037,8 +3210,72 @@ template <class I> struct DCFront : RTFront<I> {
         RTL;
         if (interp > 5) { r->set_error(E_INVALIDARG); return; }
         RECORD(bitmap(bmp, dst, opacity, interp, src, persp));
-        if (persp) TT_FIXME("d2d1: DrawBitmap perspective transforms are not implemented\n");
-        r->draw_bitmap(bmp, dst, opacity, interp != 0, src);
+        if (!persp) {
+            r->draw_bitmap(bmp, dst, opacity, interp != 0, src);
+            return;
+        }
+        if (!r->can_draw()) return;
+        auto bm = bitmap_of(bmp);
+        if (!bm) { r->set_error(E_INVALIDARG); return; }
+        if (bm->dev->factory != r->factory) { r->set_error(D2DERR_WRONG_FACTORY); return; }
+        if (bm->dev->dev != r->dev->dev) { r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return; }
+        if (!bm->w || !bm->h) return;
+        if (r->bound_as_target(bm.get(), false)) { r->set_error(D2DERR_BITMAP_BOUND_AS_TARGET); return; }
+        if (!bm->srv) { r->set_error(D2DERR_INVALID_CALL); return; }
+        float W = bm->w * 96.f / bm->dpix, H = bm->h * 96.f / bm->dpiy;
+        D2D1_RECT_F d = dst ? *dst : D2D1_RECT_F{ 0, 0, W, H };
+        D2D1_RECT_F s = src ? *src : D2D1_RECT_F{ 0, 0, W, H };
+        if (d.left > d.right) std::swap(d.left, d.right);
+        if (d.top > d.bottom) std::swap(d.top, d.bottom);
+        if (s.left > s.right) std::swap(s.left, s.right);
+        if (s.top > s.bottom) std::swap(s.top, s.bottom);
+        if (!(d.left < d.right && d.top < d.bottom && s.left < s.right && s.top < s.bottom)) return;
+        float sx = (d.right - d.left) / (s.right - s.left), sy = (d.bottom - d.top) / (s.bottom - s.top);
+        float tx = d.left - s.left * sx, ty = d.top - s.top * sy;
+        /* M_sd (row-vector): maps source DIPs -> dst DIPs, then multiplied by *persp */
+        float sd[4][4] = { { sx, 0, 0, 0 }, { 0, sy, 0, 0 }, { 0, 0, 1, 0 }, { tx, ty, 0, 1 } };
+        float pm[4][4];
+        memcpy(pm, persp, sizeof pm);
+        float tot[4][4] = {};
+        for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 4; j++)
+                for (int k = 0; k < 4; k++) tot[i][j] += sd[i][k] * pm[k][j];
+        tt::IUnknown *crop_u = nullptr, *xf_u = nullptr, *op_u = nullptr;
+        ID2D1Image *in_img = bmp;
+        HRESULT hr = S_OK;
+        if (src) {
+            hr = effect_create(r->dev, CLSID_D2D1Crop_, &crop_u);
+            if (SUCCEEDED(hr)) {
+                auto ce = effect_of(crop_u);
+                ce->SetInput(0, bmp, FALSE);
+                float cr[4] = { s.left, s.top, s.right, s.bottom };
+                UINT32 hard = 1;
+                ce->SetValue(0, 0, (const BYTE *)cr, sizeof cr);
+                ce->SetValue(1, 0, (const BYTE *)&hard, sizeof hard);
+                in_img = &ce->output;
+            }
+        }
+        if (SUCCEEDED(hr)) hr = effect_create(r->dev, CLSID_D2D13DTransform_, &xf_u);
+        if (SUCCEEDED(hr)) {
+            auto xe = effect_of(xf_u);
+            xe->SetInput(0, in_img, FALSE);
+            UINT32 im = std::min(interp, 4u), hard = 1;
+            xe->SetValue(0, 0, (const BYTE *)&im, sizeof im);
+            xe->SetValue(1, 0, (const BYTE *)&hard, sizeof hard);
+            xe->SetValue(2, 0, (const BYTE *)tot, sizeof tot);
+            Effect *top = xe.get();
+            float a = std::clamp(opacity, 0.f, 1.f);
+            if (a < 1.f && SUCCEEDED(effect_create(r->dev, CLSID_D2D1Opacity_, &op_u))) {
+                auto oe = effect_of(op_u);
+                oe->SetInput(0, &xe->output, FALSE);
+                oe->SetValue(0, 0, (const BYTE *)&a, sizeof a);
+                top = oe.get();
+            }
+            draw_effect(top, { 0, 0 }, nullptr, interp, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        } else r->set_error(hr);
+        if (op_u) op_u->Release();
+        if (xf_u) xf_u->Release();
+        if (crop_u) crop_u->Release();
     }
     void WINAPI PushLayer1(const D2D1_LAYER_PARAMETERS *p, ID2D1Layer *layer) override
     {
@@ -3163,8 +3400,57 @@ template <class I> struct DCFront : RTFront<I> {
     { return gradient_mesh_create(r->dev, (const D2D1_GRADIENT_MESH_PATCH *)patches, n, out); }
     HRESULT WINAPI CreateImageSourceFromWic(IWICBitmapSource_ *src, UINT32 options, UINT32 alpha, tt::IUnknown **out) override
     { ComPin pin(r->self); return image_source_create(r->dev, src, options, alpha, out); }
-    HRESULT WINAPI CreateLookupTable3D(UINT32, const UINT32 *, const BYTE *, UINT32, const UINT32 *, tt::IUnknown **out) override
-    { return not_made(out, "3D lookup tables"); }
+    HRESULT WINAPI CreateLookupTable3D(UINT32 precision, const UINT32 *extents, const BYTE *data, UINT32 data_count, const UINT32 *strides, tt::IUnknown **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        if (precision < 1u || precision > 5u) return E_INVALIDARG;
+        if (!extents || !tt_mem_readable(extents, 3 * sizeof(UINT32))) return E_INVALIDARG;
+        if (!strides || !tt_mem_readable(strides, 2 * sizeof(UINT32))) return E_INVALIDARG;
+        UINT32 ext[3], str[2];
+        memcpy(ext, extents, sizeof ext);
+        memcpy(str, strides, sizeof str);
+        for (int i = 0; i < 3; i++) if (ext[i] < 2u || ext[i] > 256u) return E_INVALIDARG;
+        UINT32 bpp = (precision <= 2u) ? 4u : (precision <= 4u ? 8u : 16u);
+        uint64_t row_bytes = (uint64_t)ext[0] * bpp;
+        if (str[0] < row_bytes || (uint64_t)str[1] < (uint64_t)str[0] * ext[1]) return E_INVALIDARG;
+        uint64_t need = (uint64_t)str[1] * (ext[2] - 1) + (uint64_t)str[0] * (ext[1] - 1) + row_bytes;
+        if (!data || (uint64_t)data_count < need || need > SIZE_MAX || !tt_mem_readable(data, (size_t)need))
+            return E_INVALIDARG;
+        size_t n_texels = (size_t)ext[0] * ext[1] * ext[2];
+        std::vector<float> rgba;
+        if (!tt::try_vec_grow(rgba, n_texels * 4u)) return E_OUTOFMEMORY;
+        rgba.resize(n_texels * 4u);
+        for (UINT32 z = 0; z < ext[2]; z++) {
+            for (UINT32 y = 0; y < ext[1]; y++) {
+                const BYTE *row = data + (size_t)z * str[1] + (size_t)y * str[0];
+                for (UINT32 x = 0; x < ext[0]; x++) {
+                    const BYTE *px = row + (size_t)x * bpp;
+                    float *dst = &rgba[((size_t)(z * ext[1] + y) * ext[0] + x) * 4u];
+                    if (precision == 1u || precision == 2u) {
+                        for (int c = 0; c < 4; c++) {
+                            float v = px[c] / 255.0f;
+                            dst[c] = (precision == 2u && c < 3) ? srgb_to_linear(v) : v;
+                        }
+                    } else if (precision == 3u) {
+                        uint16_t u[4];
+                        memcpy(u, px, 8);
+                        for (int c = 0; c < 4; c++) dst[c] = u[c] / 65535.0f;
+                    } else if (precision == 4u) {
+                        uint16_t h[4];
+                        memcpy(h, px, 8);
+                        for (int c = 0; c < 4; c++) dst[c] = f16_to_f32(h[c]);
+                    } else {
+                        memcpy(dst, px, 16);
+                    }
+                }
+            }
+        }
+        auto *lut = new (std::nothrow) LookupTable3D(r->factory, ext, std::move(rgba));
+        if (!lut) return E_OUTOFMEMORY;
+        *out = lut;
+        return S_OK;
+    }
     HRESULT WINAPI CreateImageSourceFromDxgi(tt::IUnknown **surfaces, UINT32 n, UINT32 space, UINT32 options, tt::IUnknown **out) override
     { ComPin pin(r->self); return image_source_from_dxgi(r->dev, surfaces, n, space, options, out); }
     HRESULT WINAPI GetGradientMeshWorldBounds(tt::IUnknown *mesh, D2D1_RECT_F *bounds) override
@@ -3277,6 +3563,24 @@ template <class I> struct DCFront : RTFront<I> {
             D2D1_RECT_F src = { sp.src.left * kx, sp.src.top * ky, sp.src.right * kx, sp.src.bottom * ky };
             bool whole = !memcmp(&sp.src, &SPRITE_WHOLE, sizeof sp.src);
             r->xf = mul(sp.xf, xf);
+            if ((options & 1u) && !whole && interp != 0) {
+                UINT32 sl = std::min(sp.src.left, bm->w), sr = std::min(sp.src.right, bm->w);
+                UINT32 st = std::min(sp.src.top, bm->h), sb = std::min(sp.src.bottom, bm->h);
+                if (sl > sr) std::swap(sl, sr);
+                if (st > sb) std::swap(st, sb);
+                if (sl < sr && st < sb && (sl > 0 || st > 0 || sr < bm->w || sb < bm->h)) {
+                    Bitmap *sub = nullptr;
+                    if (SUCCEEDED(bitmap_create(r->dev, { sr - sl, sb - st }, nullptr, 0, bm->pf, bm->dpix, bm->dpiy, 0, &sub)) && sub) {
+                        d3d::BOX bx = { sl, st, 0, sr, sb, 1 };
+                        r->dev->submit();
+                        { OwnCtxLock cl(r->dev); d3d::copy_region(r->dev->ctx, sub->tex, 0, 0, bm->tex, &bx); }
+                        r->draw_bitmap(sub, &sp.dst, 1, true, nullptr, &sp.color);
+                        r->dev->submit();
+                        sub->Release();
+                        continue;
+                    }
+                }
+            }
             r->draw_bitmap(bmp, &sp.dst, 1, interp != 0, whole ? nullptr : &src, &sp.color);
         }
         r->xf = xf;
@@ -3295,21 +3599,257 @@ template <class I> struct DCFront : RTFront<I> {
         if (FAILED(hr)) { RTL; r->set_error(hr); return; }
         this->DrawTextLayout(origin, layout, b, options);
     }
-    /* shortcut: DirectWrite has no glyph images (IDWriteFontFace4::GetGlyphImageData) yet, so no glyph has one to draw */
-    void WINAPI DrawColorBitmapGlyphRun(UINT32, D2D1_POINT_2F, const DWRITE_GLYPH_RUN *run, UINT32, UINT32) override
-    { if (!run) not_ours(); else TT_FIXME("d2d1: colour bitmap glyphs are not drawn\n"); }
-    void WINAPI DrawSvgGlyphRun(D2D1_POINT_2F, const DWRITE_GLYPH_RUN *run, ID2D1Brush *, tt::IUnknown *svg_style, UINT32, UINT32) override
+    static HRESULT query_glyph_image_data(IDWriteFontFace *face, UINT16 glyph, UINT32 ppem, UINT32 format,
+                                          GlyphImageData_ *out_data, void **out_ctx, tt::IUnknown **out_ff4)
     {
+        *out_ctx = nullptr;
+        *out_ff4 = nullptr;
+        memset(out_data, 0, sizeof *out_data);
+        if (!face || !tt_probe_com_iface(face, 3, true)) return E_INVALIDARG;
+        struct QiBuf { GUID iid; void *p; };
+        auto *qb = (QiBuf *)tt_heap_alloc(sizeof(QiBuf), true);
+        if (!qb) return E_OUTOFMEMORY;
+        qb->iid = IID_IDWriteFontFace4_;
+        tt::UnwindUndo qbu(qb, tt_heap_free);
+        HRESULT hr;
+        { tt::AppCall ac; hr = ((tt::IUnknown *)face)->QueryInterface(qb->iid, &qb->p); }
+        tt::IUnknown *ff4 = (tt::IUnknown *)qb->p;
+        qbu.end();
+        tt_heap_free(qb);
+        if (FAILED(hr) || !ff4 || !tt_probe_com_slots(ff4, { 51, 52 })) {
+            if (ff4 && tt_probe_com_iface(ff4, 3, true)) { tt::AppCall ac; ff4->Release(); }
+            return FAILED(hr) ? hr : E_NOINTERFACE;
+        }
+        struct DataStage { GlyphImageData_ d; void *ctx; };
+        auto *ds = (DataStage *)tt_heap_alloc(sizeof(DataStage), true);
+        if (!ds) { tt::AppCall ac; ff4->Release(); return E_OUTOFMEMORY; }
+        tt::UnwindUndo dsu(ds, tt_heap_free);
+        typedef HRESULT (WINAPI *get_gid_t)(tt::IUnknown *, UINT16, UINT32, UINT32, GlyphImageData_ *, void **);
+        auto fn = (get_gid_t)((*(void ***)ff4)[51]);
+        { tt::AppCall ac; hr = fn(ff4, glyph, ppem, format, &ds->d, &ds->ctx); }
+        *out_data = ds->d;
+        *out_ctx = ds->ctx;
+        dsu.end();
+        tt_heap_free(ds);
+        if (FAILED(hr)) {
+            tt::AppCall ac;
+            ff4->Release();
+            return hr;
+        }
+        *out_ff4 = ff4;
+        return S_OK;
+    }
+    static void release_glyph_image_data(tt::IUnknown *ff4, void *ctx)
+    {
+        if (!ff4) return;
+        if (ctx && tt_probe_com_slots(ff4, { 52 })) {
+            typedef void (WINAPI *rel_gid_t)(tt::IUnknown *, void *);
+            auto fn = (rel_gid_t)((*(void ***)ff4)[52]);
+            tt::AppCall ac;
+            fn(ff4, ctx);
+        }
+        if (tt_probe_com_iface(ff4, 3, true)) { tt::AppCall ac; ff4->Release(); }
+    }
+    void WINAPI DrawColorBitmapGlyphRun(UINT32 format, D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, UINT32 measuring, UINT32 snap) override
+    {
+        (void)measuring; (void)snap;
+        DWRITE_GLYPH_RUN rv;
+        if (!run || !tt_peek_copy(&rv, run, sizeof rv) || !rv.fontFace) { not_ours(); return; }
+        if (!rv.glyphCount) return;
+        size_t ib = 0, ab = 0, ob = 0;
+        if (!rv.glyphIndices || !tt::checked_mul((size_t)rv.glyphCount, sizeof(UINT16), &ib) || !tt_mem_readable(rv.glyphIndices, ib)) { not_ours(); return; }
+        if (rv.glyphAdvances && (!tt::checked_mul((size_t)rv.glyphCount, sizeof(FLOAT), &ab) || !tt_mem_readable(rv.glyphAdvances, ab))) { not_ours(); return; }
+        if (rv.glyphOffsets && (!tt::checked_mul((size_t)rv.glyphCount, sizeof(DWRITE_GLYPH_OFFSET), &ob) || !tt_mem_readable(rv.glyphOffsets, ob))) { not_ours(); return; }
+        tt::guest_array<UINT16, 16> indices(rv.glyphCount);
+        tt::guest_array<FLOAT, 16> advances(rv.glyphAdvances ? rv.glyphCount : 0);
+        tt::guest_array<DWRITE_GLYPH_OFFSET, 16> offsets(rv.glyphOffsets ? rv.glyphCount : 0);
+        if (!indices.p || !indices.read(rv.glyphIndices, rv.glyphCount)) { not_ours(); return; }
+        if (rv.glyphAdvances && (!advances.p || !advances.read(rv.glyphAdvances, rv.glyphCount))) { not_ours(); return; }
+        if (rv.glyphOffsets && (!offsets.p || !offsets.read(rv.glyphOffsets, rv.glyphCount))) { not_ours(); return; }
+        float dx, dy; Mat saved_xf;
+        { RTL; dx = r->dpix; dy = r->dpiy; saved_xf = r->xf; }
+        D2D1_POINT_2F pen = origin;
+        for (UINT32 i = 0; i < rv.glyphCount; i++) {
+            D2D1_POINT_2F pos = pen;
+            if (rv.glyphOffsets) { pos.x += offsets.p[i].advanceOffset; pos.y -= offsets.p[i].ascenderOffset; }
+            D2D1_MATRIX_3X2_F gxf = IDENTITY;
+            ID2D1Image *img = nullptr;
+            if (SUCCEEDED(this->GetColorBitmapGlyphImage(format, pos, rv.fontFace, rv.fontEmSize, indices.p[i], rv.isSideways, nullptr, dx, dy, &gxf, &img)) && img) {
+                D2D1_MATRIX_3X2_F nxf = mul(gxf, saved_xf);
+                this->SetTransform(&nxf);
+                this->DrawImage(img, nullptr, nullptr, 1, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                this->SetTransform(&saved_xf);
+                img->Release();
+            }
+            if (rv.glyphAdvances) pen.x += advances.p[i];
+        }
+    }
+    void WINAPI DrawSvgGlyphRun(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, ID2D1Brush *b, tt::IUnknown *svg_style, UINT32 palette, UINT32 measuring) override
+    {
+        (void)measuring;
         HRESULT hr = svg_glyph_style_check(svg_style, r->factory);
         if (FAILED(hr)) { RTL; r->set_error(hr); return; }
-        if (!run) not_ours(); else TT_FIXME("d2d1: SVG glyphs are not drawn\n");
+        DWRITE_GLYPH_RUN rv;
+        if (!run || !tt_peek_copy(&rv, run, sizeof rv) || !rv.fontFace) { not_ours(); return; }
+        if (!rv.glyphCount) return;
+        size_t ib = 0, ab = 0, ob = 0;
+        if (!rv.glyphIndices || !tt::checked_mul((size_t)rv.glyphCount, sizeof(UINT16), &ib) || !tt_mem_readable(rv.glyphIndices, ib)) { not_ours(); return; }
+        if (rv.glyphAdvances && (!tt::checked_mul((size_t)rv.glyphCount, sizeof(FLOAT), &ab) || !tt_mem_readable(rv.glyphAdvances, ab))) { not_ours(); return; }
+        if (rv.glyphOffsets && (!tt::checked_mul((size_t)rv.glyphCount, sizeof(DWRITE_GLYPH_OFFSET), &ob) || !tt_mem_readable(rv.glyphOffsets, ob))) { not_ours(); return; }
+        tt::guest_array<UINT16, 16> indices(rv.glyphCount);
+        tt::guest_array<FLOAT, 16> advances(rv.glyphAdvances ? rv.glyphCount : 0);
+        tt::guest_array<DWRITE_GLYPH_OFFSET, 16> offsets(rv.glyphOffsets ? rv.glyphCount : 0);
+        if (!indices.p || !indices.read(rv.glyphIndices, rv.glyphCount)) { not_ours(); return; }
+        if (rv.glyphAdvances && (!advances.p || !advances.read(rv.glyphAdvances, rv.glyphCount))) { not_ours(); return; }
+        if (rv.glyphOffsets && (!offsets.p || !offsets.read(rv.glyphOffsets, rv.glyphCount))) { not_ours(); return; }
+        Mat saved_xf;
+        { RTL; saved_xf = r->xf; }
+        D2D1_POINT_2F pen = origin;
+        for (UINT32 i = 0; i < rv.glyphCount; i++) {
+            D2D1_POINT_2F pos = pen;
+            if (rv.glyphOffsets) { pos.x += offsets.p[i].advanceOffset; pos.y -= offsets.p[i].ascenderOffset; }
+            D2D1_MATRIX_3X2_F gxf = IDENTITY;
+            ID2D1CommandList *cl = nullptr;
+            if (SUCCEEDED(this->GetSvgGlyphImage(pos, rv.fontFace, rv.fontEmSize, indices.p[i], rv.isSideways, nullptr, b, svg_style, palette, &gxf, &cl)) && cl) {
+                D2D1_MATRIX_3X2_F nxf = mul(gxf, saved_xf);
+                this->SetTransform(&nxf);
+                this->DrawImage(cl, nullptr, nullptr, 1, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                this->SetTransform(&saved_xf);
+                cl->Release();
+            }
+            if (rv.glyphAdvances) pen.x += advances.p[i];
+        }
     }
-    HRESULT WINAPI GetColorBitmapGlyphImage(UINT32, D2D1_POINT_2F, IDWriteFontFace *, FLOAT, UINT16, BOOL, const D2D1_MATRIX_3X2_F *, FLOAT, FLOAT,
-                                            D2D1_MATRIX_3X2_F *, ID2D1Image **out) override
-    { return not_made((tt::IUnknown **)out, "colour bitmap glyph images"); }
-    HRESULT WINAPI GetSvgGlyphImage(D2D1_POINT_2F, IDWriteFontFace *, FLOAT, UINT16, BOOL, const D2D1_MATRIX_3X2_F *, ID2D1Brush *, tt::IUnknown *, UINT32,
-                                    D2D1_MATRIX_3X2_F *, ID2D1CommandList **out) override
-    { return not_made((tt::IUnknown **)out, "SVG glyph images"); }
+    HRESULT WINAPI GetColorBitmapGlyphImage(UINT32 format, D2D1_POINT_2F origin, IDWriteFontFace *face, FLOAT em, UINT16 glyph, BOOL sideways,
+                                            const D2D1_MATRIX_3X2_F *world, FLOAT dpix, FLOAT dpiy, D2D1_MATRIX_3X2_F *glyph_xf, ID2D1Image **out) override
+    {
+        (void)sideways;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        if (!glyph_xf || !tt_mem_writable(glyph_xf, sizeof(*glyph_xf)) || !face || !(em > 0.0f)) return E_INVALIDARG;
+        D2D1_MATRIX_3X2_F wm = IDENTITY;
+        if (world && !tt_peek_copy(&wm, world, sizeof wm)) return E_INVALIDARG;
+        constexpr UINT32 BMP_FORMATS = 0x08u | 0x10u | 0x20u | 0x80u; /* PNG|JPEG|TIFF|PREMULTIPLIED_B8G8R8A8 */
+        if (!format || (format & ~BMP_FORMATS) || (format & (format - 1u))) return E_INVALIDARG;
+        UINT32 ppem = (UINT32)fmaxf(1.0f, roundf(em * fmaxf(dpix, dpiy) / 96.0f));
+        GlyphImageData_ gdata; void *ctx = nullptr; tt::IUnknown *ff4 = nullptr;
+        HRESULT hr = query_glyph_image_data(face, glyph, ppem, format, &gdata, &ctx, &ff4);
+        if (FAILED(hr)) return hr;
+        if (!gdata.imageData || !gdata.imageDataSize || !tt_mem_readable(gdata.imageData, gdata.imageDataSize)) {
+            release_glyph_image_data(ff4, ctx);
+            return (HRESULT)0x8898500Eu; /* DWRITE_E_NOCOLOR */
+        }
+        Bitmap *bm = nullptr;
+        if (format == 0x80u /* PREMULTIPLIED_B8G8R8A8 */) {
+            uint64_t pitch = (uint64_t)gdata.pixelSize.width * 4u;
+            if (!gdata.pixelSize.width || !gdata.pixelSize.height || pitch > UINT32_MAX ||
+                (uint64_t)gdata.pixelSize.height > (uint64_t)gdata.imageDataSize / pitch) {
+                release_glyph_image_data(ff4, ctx);
+                return E_INVALIDARG;
+            }
+            D2D1_PIXEL_FORMAT pf = { DXGI_FORMAT_B8G8R8A8_UNORM_, D2D1_ALPHA_MODE_PREMULTIPLIED };
+            hr = bitmap_create(r->dev, gdata.pixelSize, gdata.imageData, (UINT32)pitch, pf, 96.f, 96.f, 0, &bm);
+        } else {
+            typedef HRESULT (WINAPI *wic_fac_fn)(UINT, TargetWicFactory_ **);
+            auto create_wic = (wic_fac_fn)tt_builtin_lookup("windowscodecs", "WICCreateImagingFactory_Proxy");
+            hr = E_FAIL;
+            if (create_wic) {
+                TargetWicFactory_ *wf = nullptr;
+                if (SUCCEEDED(create_wic(0x236u, &wf)) && wf) {
+                    TargetWicStream_ *ws = nullptr;
+                    if (SUCCEEDED(wf->CreateStream(&ws)) && ws) {
+                        std::vector<BYTE> copy;
+                        if (!tt::try_vec_grow(copy, gdata.imageDataSize)) {
+                            hr = E_OUTOFMEMORY;
+                        } else {
+                            copy.resize(gdata.imageDataSize);
+                            memcpy(copy.data(), gdata.imageData, gdata.imageDataSize);
+                            if (SUCCEEDED(ws->InitializeFromMemory(copy.data(), gdata.imageDataSize))) {
+                                TargetWicDecoder_ *dec = nullptr;
+                                if (SUCCEEDED(wf->CreateDecoderFromStream(ws, nullptr, 0, &dec)) && dec) {
+                                    IWICBitmapSource_ *fr = nullptr;
+                                    if (SUCCEEDED(dec->GetFrame(0, &fr)) && fr) {
+                                        TargetWicConverter_ *conv = nullptr;
+                                        if (SUCCEEDED(wf->CreateFormatConverter(&conv)) && conv) {
+                                            if (SUCCEEDED(conv->Initialize(fr, GUID_WICPixelFormat32bppPBGRA, 0, nullptr, 0.0, 0)))
+                                                hr = bitmap_from_wic(r->dev, conv, nullptr, 96.f, 96.f, 0, &bm);
+                                            conv->Release();
+                                        }
+                                        fr->Release();
+                                    }
+                                    dec->Release();
+                                }
+                            }
+                        }
+                        ws->Release();
+                    }
+                    wf->Release();
+                }
+            }
+        }
+        float scale = gdata.pixelsPerEm ? (em / (float)gdata.pixelsPerEm) : 1.0f;
+        Mat m = { scale, 0, 0, scale, origin.x - gdata.horizontalLeftOrigin.x * scale, origin.y - gdata.horizontalLeftOrigin.y * scale };
+        if (world) m = mul(m, wm);
+        release_glyph_image_data(ff4, ctx);
+        if (FAILED(hr) || !bm) return FAILED(hr) ? hr : E_FAIL;
+        *glyph_xf = m;
+        *out = bm;
+        return S_OK;
+    }
+    HRESULT WINAPI GetSvgGlyphImage(D2D1_POINT_2F origin, IDWriteFontFace *face, FLOAT em, UINT16 glyph, BOOL sideways, const D2D1_MATRIX_3X2_F *world,
+                                    ID2D1Brush *b, tt::IUnknown *svg_style, UINT32 palette, D2D1_MATRIX_3X2_F *glyph_xf, ID2D1CommandList **out) override
+    {
+        (void)sideways; (void)b; (void)palette;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        HRESULT shr = svg_glyph_style_check(svg_style, r->factory);
+        if (FAILED(shr)) return shr;
+        if (!glyph_xf || !tt_mem_writable(glyph_xf, sizeof(*glyph_xf)) || !face || !(em > 0.0f)) return E_INVALIDARG;
+        D2D1_MATRIX_3X2_F wm = IDENTITY;
+        if (world && !tt_peek_copy(&wm, world, sizeof wm)) return E_INVALIDARG;
+        GlyphImageData_ gdata; void *ctx = nullptr; tt::IUnknown *ff4 = nullptr;
+        HRESULT hr = query_glyph_image_data(face, glyph, (UINT32)fmaxf(1.0f, roundf(em)), 0x04u /* SVG */, &gdata, &ctx, &ff4);
+        if (FAILED(hr)) return hr;
+        if (!gdata.imageData || !gdata.imageDataSize || !tt_mem_readable(gdata.imageData, gdata.imageDataSize)) {
+            release_glyph_image_data(ff4, ctx);
+            return (HRESULT)0x8898500Eu; /* DWRITE_E_NOCOLOR */
+        }
+        typedef tt::IUnknown *(WINAPI *mem_stream_fn)(const BYTE *, UINT);
+        auto make_stream = (mem_stream_fn)tt_builtin_lookup("shlwapi", "SHCreateMemStream");
+        if (!make_stream) { release_glyph_image_data(ff4, ctx); return E_FAIL; }
+        tt::IUnknown *st = make_stream((const BYTE *)gdata.imageData, gdata.imageDataSize);
+        float scale = gdata.pixelsPerEm ? (em / (float)gdata.pixelsPerEm) : 1.0f;
+        release_glyph_image_data(ff4, ctx);
+        if (!st) return E_OUTOFMEMORY;
+        tt::IUnknown *doc = nullptr;
+        hr = svg_create_document(r->factory, st, { em, em }, &doc);
+        st->Release();
+        if (FAILED(hr) || !doc) return FAILED(hr) ? hr : E_FAIL;
+        ID2D1CommandList *cl = nullptr;
+        ID2D1DeviceContext *tmp_dc = nullptr;
+        hr = r->dev->CreateDeviceContext(0, &tmp_dc);
+        if (SUCCEEDED(hr) && tmp_dc) {
+            hr = tmp_dc->CreateCommandList(&cl);
+            if (SUCCEEDED(hr) && cl) {
+                tmp_dc->SetTarget(cl);
+                tmp_dc->BeginDraw();
+                hr = svg_draw_document(tmp_dc, r->factory, doc);
+                HRESULT ehr = tmp_dc->EndDraw(nullptr, nullptr);
+                if (SUCCEEDED(hr)) hr = ehr;
+                tmp_dc->SetTarget(nullptr);
+                if (SUCCEEDED(hr)) hr = cl->Close();
+                if (FAILED(hr)) { cl->Release(); cl = nullptr; }
+            }
+            tmp_dc->Release();
+        }
+        doc->Release();
+        if (FAILED(hr) || !cl) return FAILED(hr) ? hr : E_FAIL;
+        Mat m = { scale, 0, 0, scale, origin.x, origin.y };
+        if (world) m = mul(m, wm);
+        *glyph_xf = m;
+        *out = cl;
+        return S_OK;
+    }
     HRESULT WINAPI CreateSvgDocument(tt::IUnknown *xml, D2D1_SIZE_F viewport, tt::IUnknown **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;

@@ -618,7 +618,7 @@ static void test_h9g6(void)
         REL(dc3);
     }
 
-    /* 2d. SVG > 64 MiB stream returns E_OUTOFMEMORY cleanly + 64 KiB thread stack safety (Finding #3) */
+    /* 2d. SVG > 64 MiB whitespace stream reads cleanly (no artificial 64 MiB cap) and rejects empty/invalid XML with E_INVALIDARG + 64 KiB thread stack safety (Finding #3) */
     void *dc5 = NULL;
     IUnknown_QueryInterface((IUnknown *)dc, &IID_ID2D1DeviceContext5_L, &dc5);
     if (dc5) {
@@ -627,7 +627,7 @@ static void test_h9g6(void)
         D2D1_SIZE_F vp = { 16, 16 };
         void *doc = NULL;
         hr = ((pCreateSvg)SLOT(dc5, SLOT_CREATE_SVG_DOC))(dc5, (IStream *)&es2, vp, &doc);
-        CHECK(hr == E_OUTOFMEMORY && !doc, "H9G-6 CreateSvgDocument >64MiB hr=%#lx", (unsigned long)hr);
+        CHECK(hr == E_INVALIDARG && !doc, "H9G-6 CreateSvgDocument >64MiB invalid XML hr=%#lx", (unsigned long)hr);
 
         /* 64 KiB stack thread: 64 KiB stack chunk would trigger STATUS_STACK_OVERFLOW */
         SmallStackArg sa = { fac, dc5, E_FAIL, E_FAIL };

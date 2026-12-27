@@ -8,14 +8,19 @@
  * hold the shared DocLife (factory reference, weak document pointer), so an element the program keeps outlives its
  * document safely (GetDocument then gives NULL). Everything runs under the factory lock. */
 #include "d2d1_internal.h"
+#include "util/base64.h"
+#include "util/file_url.h"
 #include "util/peek_len.h"
+#include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/url_pct.h"
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 #include <new>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace d2d {
 
@@ -928,7 +933,7 @@ static bool text_tag(const std::string &t) { return t == "title" || t == "desc";
 static const struct { const char *attr, *tags; } attr_elems[] = {
     {"d"," path "},{"points"," polyline polygon "},{"offset"," stop "},{"clipPathUnits"," clipPath "},
     {"transform"," g defs use image path rect circle ellipse line polyline polygon clipPath "},
-    {"x"," svg rect use image "},{"y"," svg rect use image "},{"width"," svg rect use image "},{"height"," svg rect use image "},
+    {"x"," svg rect use image "},{"y"," svg rect use image "},{"width"," svg symbol rect use image "},{"height"," svg symbol rect use image "},
     {"rx"," rect ellipse "},{"ry"," rect ellipse "},{"cx"," circle ellipse radialGradient "},{"cy"," circle ellipse radialGradient "},
     {"r"," circle radialGradient "},{"fx"," radialGradient "},{"fy"," radialGradient "},
     {"x1"," line linearGradient "},{"y1"," line linearGradient "},{"x2"," line linearGradient "},{"y2"," line linearGradient "},
@@ -1830,29 +1835,55 @@ static const Elem *by_href(const Draw &d, const Elem *e)
     if (!a || a->val.size() < 2 || a->val[0] != '#') return nullptr;
     return by_id(d, std::string_view(a->val).substr(1));
 }
-/* a gradient paint server; NULL: none to draw with */
+/* a gradient paint server; follows href/xlink:href chains with cycle guard; NULL: none to draw with */
 static ID2D1Brush *gradient(Draw &d, const Elem *g, float op, ID2D1Geometry *geom)
 {
-    std::vector<D2D1_GRADIENT_STOP> stops;
-    float last = 0;
-    for (const Elem *k : g->kids) {
-        if (!d.budget) return nullptr;   /* every shape filled with it walks the kids again */
-        d.budget--;
-        if (k->tag != "stop") continue;
-        D2D1_GRADIENT_STOP s = { fmaxf(last, fminf(fmaxf(num(d, k, "offset", 0, 1), 0), 1)), { 0, 0, 0, 1 } };
-        Pod p;
-        if (const Attr *a = k->get("stop-color"); a && pod_parse(K_COLOR, a->val, 0, p)) s.color = p.c;
-        s.color.a = fminf(fmaxf(num(d, k, "stop-opacity", 1, 1), 0), 1);
-        stops.push_back(s);
-        last = s.position;
+    std::vector<const Elem *> chain;
+    std::unordered_set<const Elem *> seen;
+    for (const Elem *cur = g; cur && (cur->tag == "linearGradient" || cur->tag == "radialGradient"); cur = by_href(d, cur)) {
+        if (!seen.insert(cur).second) break;
+        chain.push_back(cur);
     }
-    if (stops.empty()) return nullptr;   /* shortcut: stops and attributes inherited through a gradient's href are not followed */
+    std::vector<D2D1_GRADIENT_STOP> stops;
+    for (const Elem *src : chain) {
+        float last = 0;
+        for (const Elem *k : src->kids) {
+            if (!d.budget) return nullptr;
+            d.budget--;
+            if (k->tag != "stop") continue;
+            D2D1_GRADIENT_STOP s = { fmaxf(last, fminf(fmaxf(num(d, k, "offset", 0, 1), 0), 1)), { 0, 0, 0, 1 } };
+            Pod p;
+            if (const Attr *a = k->get("stop-color"); a && pod_parse(K_COLOR, a->val, 0, p)) s.color = p.c;
+            s.color.a = fminf(fmaxf(num(d, k, "stop-opacity", 1, 1), 0), 1);
+            stops.push_back(s);
+            last = s.position;
+        }
+        if (!stops.empty()) break;
+    }
+    if (stops.empty()) return nullptr;
+    auto chain_attr = [&](const char *name) -> const Attr * {
+        for (const Elem *src : chain) if (const Attr *a = src->get(name)) return a;
+        return nullptr;
+    };
+    auto chain_kw = [&](const char *name, Kind k, UINT32 &out) {
+        for (const Elem *src : chain) if (kw(src, name, k, out)) return;
+    };
+    auto chain_num = [&](const char *name, float def, float base) -> float {
+        for (const Elem *src : chain) {
+            if (const Attr *a = src->get(name)) {
+                Pod p;
+                if (pod_parse(K_NUM, a->val, POD_LENGTH, p))
+                    return p.len.units ? p.len.value / 100 * (isnan(base) ? pct_base(d, name) : base) : p.len.value;
+            }
+        }
+        return def;
+    };
     UINT32 units = 1, spread = D2D1_EXTEND_MODE_CLAMP;
-    kw(g, "gradientUnits", K_UNITS, units);
-    kw(g, "spreadMethod", K_SPREAD, spread);
+    chain_kw("gradientUnits", K_UNITS, units);
+    chain_kw("spreadMethod", K_SPREAD, spread);
     Mat xf = IDENTITY;
     Pod p;
-    if (const Attr *a = g->get("gradientTransform"); a && pod_parse(K_MATRIX, a->val, 0, p)) xf = p.m;
+    if (const Attr *a = chain_attr("gradientTransform"); a && pod_parse(K_MATRIX, a->val, 0, p)) xf = p.m;
     D2D1_RECT_F bb;
     if (units) {   /* objectBoundingBox: fractions of the shape's bounds */
         if (FAILED(geom->GetBounds(nullptr, &bb)) || bb.right <= bb.left || bb.bottom <= bb.top) return nullptr;
@@ -1864,13 +1895,13 @@ static ID2D1Brush *gradient(Draw &d, const Elem *g, float op, ID2D1Geometry *geo
     D2D1_BRUSH_PROPERTIES bp = { op, xf };
     ID2D1Brush *b = nullptr;
     if (g->tag == "linearGradient") {
-        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES lp = { { num(d, g, "x1", 0, one), num(d, g, "y1", 0, one) },
-                                                    { num(d, g, "x2", units ? 1 : d.vp.width, one), num(d, g, "y2", 0, one) } };
+        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES lp = { { chain_num("x1", 0, one), chain_num("y1", 0, one) },
+                                                    { chain_num("x2", units ? 1 : d.vp.width, one), chain_num("y2", 0, one) } };
         d.dc->CreateLinearGradientBrush(&lp, &bp, sc, (ID2D1LinearGradientBrush **)&b);
     } else {
-        float cx = num(d, g, "cx", units ? .5f : d.vp.width / 2, one), cy = num(d, g, "cy", units ? .5f : d.vp.height / 2, one);
-        float r = num(d, g, "r", units ? .5f : pct_base(d, "r") / 2, one);
-        D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES rp = { { cx, cy }, { num(d, g, "fx", cx, one) - cx, num(d, g, "fy", cy, one) - cy }, r, r };
+        float cx = chain_num("cx", units ? .5f : d.vp.width / 2, one), cy = chain_num("cy", units ? .5f : d.vp.height / 2, one);
+        float r = chain_num("r", units ? .5f : pct_base(d, "r") / 2, one);
+        D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES rp = { { cx, cy }, { chain_num("fx", cx, one) - cx, chain_num("fy", cy, one) - cy }, r, r };
         if (r > 0) d.dc->CreateRadialGradientBrush(&rp, &bp, sc, (ID2D1RadialGradientBrush **)&b);
     }
     sc->Release();
@@ -1987,13 +2018,176 @@ static bool viewport(const Elem *e, float x, float y, float w, float h, Mat &out
     out = { sx, 0, 0, sy, tx, ty };
     return true;
 }
-static void draw_elem(Draw &d, const Elem *e, Style s, Mat xf, bool referenced);
-static void draw_body(Draw &d, const Elem *e, Style &s, Mat xf, bool referenced);
+/* Minimal WIC COM interfaces (external linkage in namespace d2d) for SVG <image> decoding */
+struct SvgWicStream : tt::IUnknown {
+    virtual HRESULT WINAPI Read(void *, ULONG, ULONG *) = 0;
+    virtual HRESULT WINAPI Write(const void *, ULONG, ULONG *) = 0;
+    virtual HRESULT WINAPI Seek(int64_t, DWORD, uint64_t *) = 0;
+    virtual HRESULT WINAPI SetSize(uint64_t) = 0;
+    virtual HRESULT WINAPI CopyTo(void *, uint64_t, uint64_t *, uint64_t *) = 0;
+    virtual HRESULT WINAPI Commit(DWORD) = 0;
+    virtual HRESULT WINAPI Revert() = 0;
+    virtual HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) = 0;
+    virtual HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) = 0;
+    virtual HRESULT WINAPI Stat(void *, DWORD) = 0;
+    virtual HRESULT WINAPI Clone(void **) = 0;
+    virtual HRESULT WINAPI InitializeFromIStream(void *) = 0;
+    virtual HRESULT WINAPI InitializeFromFilename(const WCHAR *, DWORD) = 0;
+    virtual HRESULT WINAPI InitializeFromMemory(BYTE *, DWORD) = 0;
+};
+struct SvgWicFrameDecode : IWICBitmapSource_ {};
+struct SvgWicDecoder : tt::IUnknown {
+    virtual HRESULT WINAPI QueryCapability(void *, DWORD *) = 0;
+    virtual HRESULT WINAPI Initialize(void *, DWORD) = 0;
+    virtual HRESULT WINAPI GetContainerFormat(GUID *) = 0;
+    virtual HRESULT WINAPI GetDecoderInfo(void **) = 0;
+    virtual HRESULT WINAPI CopyPalette(void *) = 0;
+    virtual HRESULT WINAPI GetMetadataQueryReader(void **) = 0;
+    virtual HRESULT WINAPI GetPreview(void **) = 0;
+    virtual HRESULT WINAPI GetColorContexts(UINT, void **, UINT *) = 0;
+    virtual HRESULT WINAPI GetThumbnail(void **) = 0;
+    virtual HRESULT WINAPI GetFrameCount(UINT *) = 0;
+    virtual HRESULT WINAPI GetFrame(UINT, SvgWicFrameDecode **) = 0;
+};
+struct SvgWicFormatConverter : IWICBitmapSource_ {
+    virtual HRESULT WINAPI Initialize(IWICBitmapSource_ *, const GUID &, DWORD, void *, double, DWORD) = 0;
+};
+struct SvgWicFactory : tt::IUnknown {
+    virtual HRESULT WINAPI CreateDecoderFromFilename(const WCHAR *, const GUID *, DWORD, DWORD, SvgWicDecoder **) = 0;
+    virtual HRESULT WINAPI CreateDecoderFromStream(void *, const GUID *, DWORD, SvgWicDecoder **) = 0;
+    virtual HRESULT WINAPI CreateDecoderFromFileHandle(ULONG_PTR, const GUID *, DWORD, SvgWicDecoder **) = 0;
+    virtual HRESULT WINAPI CreateComponentInfo(const GUID &, void **) = 0;
+    virtual HRESULT WINAPI CreateDecoder(const GUID &, const GUID *, SvgWicDecoder **) = 0;
+    virtual HRESULT WINAPI CreateEncoder(const GUID &, const GUID *, void **) = 0;
+    virtual HRESULT WINAPI CreatePalette(void **) = 0;
+    virtual HRESULT WINAPI CreateFormatConverter(SvgWicFormatConverter **) = 0;
+    virtual HRESULT WINAPI CreateBitmapScaler(void **) = 0;
+    virtual HRESULT WINAPI CreateBitmapClipper(void **) = 0;
+    virtual HRESULT WINAPI CreateBitmapFlipRotator(void **) = 0;
+    virtual HRESULT WINAPI CreateStream(SvgWicStream **) = 0;
+};
+static ID2D1Bitmap *decode_svg_image(Draw &d, std::string_view href)
+{
+    if (href.empty()) return nullptr;
+    typedef HRESULT (WINAPI *wic_fac_fn)(UINT, SvgWicFactory **);
+    auto create_wic = (wic_fac_fn)tt_builtin_lookup("windowscodecs", "WICCreateImagingFactory_Proxy");
+    if (!create_wic) return nullptr;
+    SvgWicFactory *wf = nullptr;
+    if (FAILED(create_wic(0x236u, &wf)) || !wf) return nullptr;
+    SvgWicDecoder *dec = nullptr;
+    SvgWicStream *ws = nullptr;
+    std::vector<uint8_t> decoded;
+    if (href.size() > 5 && !strncasecmp(href.data(), "data:", 5)) {
+        size_t comma = href.find(',', 5);
+        if (comma != std::string_view::npos) {
+            std::string_view meta = href.substr(5, comma - 5);
+            std::string_view payload = href.substr(comma + 1);
+            bool is_b64 = false;
+            for (size_t i = 0; i + 7 <= meta.size(); i++)
+                if (!strncasecmp(meta.data() + i, ";base64", 7)) { is_b64 = true; break; }
+            if (is_b64) {
+                if (!tt_base64_decode(payload.data(), payload.size(), decoded, TT_B64_SKIP_WS)) decoded.clear();
+            } else if (tt::try_vec_grow(decoded, payload.size())) {
+                for (size_t i = 0; i < payload.size(); i++) {
+                    uint8_t b = 0;
+                    if (payload[i] == '%' && tt_pct_decode_byte(payload.data(), payload.size(), i, &b)) {
+                        decoded.push_back(b); i += 2;
+                    } else decoded.push_back((uint8_t)payload[i]);
+                }
+            }
+            if (!decoded.empty() && decoded.size() <= UINT32_MAX && SUCCEEDED(wf->CreateStream(&ws)) && ws) {
+                if (SUCCEEDED(ws->InitializeFromMemory(decoded.data(), (DWORD)decoded.size())))
+                    wf->CreateDecoderFromStream(ws, nullptr, 0, &dec);
+            }
+        }
+    } else {
+        std::u16string wpath;
+        if (href.size() > 5 && !strncasecmp(href.data(), "file:", 5)) {
+            std::u16string u16 = tt_utf8_to_u16(std::string(href));
+            tt_file_url_to_win_path(u16, &wpath);
+        } else {
+            wpath = tt_utf8_to_u16(std::string(href));
+        }
+        if (!wpath.empty()) wf->CreateDecoderFromFilename((const WCHAR *)wpath.c_str(), nullptr, 0x80000000u /* GENERIC_READ */, 0, &dec);
+    }
+    ID2D1Bitmap *bmp = nullptr;
+    if (dec) {
+        SvgWicFrameDecode *fr = nullptr;
+        if (SUCCEEDED(dec->GetFrame(0, &fr)) && fr) {
+            SvgWicFormatConverter *conv = nullptr;
+            if (SUCCEEDED(wf->CreateFormatConverter(&conv)) && conv) {
+                if (SUCCEEDED(conv->Initialize(fr, GUID_WICPixelFormat32bppPBGRA, 0, nullptr, 0.0, 0)))
+                    d.dc->CreateBitmapFromWicBitmap(conv, nullptr, &bmp);
+                conv->Release();
+            }
+            fr->Release();
+        }
+        dec->Release();
+    }
+    if (ws) ws->Release();
+    wf->Release();
+    return bmp;
+}
+static std::string_view parse_url_ref(std::string_view v)
+{
+    auto trim = [](std::string_view s) {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) s.remove_prefix(1);
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.remove_suffix(1);
+        return s;
+    };
+    v = trim(v);
+    if (v.size() < 6 || strncasecmp(v.data(), "url(", 4) != 0 || v.back() != ')') return {};
+    v = trim(v.substr(4, v.size() - 5));
+    if (v.size() >= 2 && ((v.front() == '\'' && v.back() == '\'') || (v.front() == '"' && v.back() == '"')))
+        v = v.substr(1, v.size() - 2);
+    if (v.size() < 2 || v.front() != '#') return {};
+    return v.substr(1);
+}
+static ID2D1Geometry *build_clip_geometry(Draw &d, const Elem *cp, const Style &s, const Elem *target)
+{
+    UINT32 units = 0; /* userSpaceOnUse = 0, objectBoundingBox = 1 */
+    kw(cp, "clipPathUnits", K_UNITS, units);
+    Mat base = IDENTITY;
+    Pod p;
+    if (const Attr *a = cp->get("transform"); a && pod_parse(K_MATRIX, a->val, 0, p)) base = p.m;
+    if (units == 1 && target) {
+        if (ID2D1Geometry *tg = shape(d, target, s)) {
+            D2D1_RECT_F bb;
+            if (SUCCEEDED(tg->GetBounds(nullptr, &bb)) && bb.right > bb.left && bb.bottom > bb.top)
+                base = mul(base, Mat{ bb.right - bb.left, 0, 0, bb.bottom - bb.top, bb.left, bb.top });
+            tg->Release();
+        }
+    }
+    std::vector<ID2D1Geometry *> parts;
+    for (const Elem *k : cp->kids) {
+        UINT32 dv = 0;
+        if (kw(k, "display", K_DISPLAY, dv) && dv) continue;
+        Style ks = s;
+        apply_style(d, k, ks);
+        ID2D1Geometry *g = shape(d, k, ks);
+        if (!g) continue;
+        Mat km = base;
+        if (const Attr *a = k->get("transform"); a && pod_parse(K_MATRIX, a->val, 0, p)) km = mul(p.m, km);
+        if (memcmp(&km, &IDENTITY, sizeof km) != 0) {
+            ID2D1TransformedGeometry *tg = nullptr;
+            if (SUCCEEDED(create_transformed_geometry(d.f, g, km, &tg))) { g->Release(); g = tg; }
+        }
+        parts.push_back(g);
+    }
+    if (parts.empty()) return nullptr;
+    if (parts.size() == 1) return parts[0];
+    ID2D1GeometryGroup *grp = nullptr;
+    HRESULT hr = create_geometry_group(d.f, D2D1_FILL_MODE_WINDING, parts.data(), (UINT32)parts.size(), &grp);
+    for (ID2D1Geometry *g : parts) g->Release();
+    return SUCCEEDED(hr) ? grp : nullptr;
+}
+static void draw_elem(Draw &d, const Elem *e, Style s, Mat xf, bool referenced, const D2D1_SIZE_F *use_size = nullptr);
+static void draw_body(Draw &d, const Elem *e, Style &s, Mat xf, bool referenced, const D2D1_SIZE_F *use_size = nullptr);
 static void draw_kids(Draw &d, const Elem *e, const Style &s, const Mat &xf)
 {
     for (const Elem *k : e->kids) draw_elem(d, k, s, xf, false);
 }
-static void draw_elem(Draw &d, const Elem *e, Style s, Mat xf, bool referenced)
+static void draw_elem(Draw &d, const Elem *e, Style s, Mat xf, bool referenced, const D2D1_SIZE_F *use_size)
 {
     if (!d.uses.empty()) {
         if (!d.budget) { TT_FIXME("d2d1: SVG <use> expansion exceeded fan-out guard, stopping\n"); return; }
@@ -2002,14 +2196,14 @@ static void draw_elem(Draw &d, const Elem *e, Style s, Mat xf, bool referenced)
     const std::string &t = e->tag;
     UINT32 v;
     if ((kw(e, "display", K_DISPLAY, v) && v) || t == "defs" || t == "title" || t == "desc" || t == "stop" || t == "clipPath"
-        || t == "linearGradient" || t == "radialGradient" || t == "image" || (t == "symbol" && !referenced))
-        return;   /* shortcut: clip paths, images and a symbol's viewBox are not drawn */
+        || t == "linearGradient" || t == "radialGradient" || (t == "symbol" && !referenced))
+        return;
     if (d.depth >= 2 * MAX_DEPTH) return;
     d.depth++;
-    draw_body(d, e, s, xf, referenced);
+    draw_body(d, e, s, xf, referenced, use_size);
     d.depth--;
 }
-static void draw_body(Draw &d, const Elem *e, Style &s, Mat xf, bool referenced)
+static void draw_body(Draw &d, const Elem *e, Style &s, Mat xf, bool referenced, const D2D1_SIZE_F *use_size)
 {
     const std::string &t = e->tag;
     UINT32 v;
@@ -2018,16 +2212,45 @@ static void draw_body(Draw &d, const Elem *e, Style &s, Mat xf, bool referenced)
     if (const Attr *a = e->get("transform"); a && pod_parse(K_MATRIX, a->val, 0, p)) xf = mul(p.m, xf);
     float op = fminf(fmaxf(num(d, e, "opacity", 1, 1), 0), 1);
     if (op <= 0) return;
-    bool layer = op < 1;
+    ID2D1Geometry *clip_g = nullptr;
+    if (const Attr *cpa = e->get("clip-path")) {
+        std::string_view cid = parse_url_ref(cpa->val);
+        if (!cid.empty()) {
+            const Elem *cp = by_id(d, cid);
+            if (cp && cp->tag == "clipPath") clip_g = build_clip_geometry(d, cp, s, e);
+        }
+    }
+    bool layer = (op < 1) || (clip_g != nullptr);
     if (layer) {
-        D2D1_LAYER_PARAMETERS lp = { { -INFINITY, -INFINITY, INFINITY, INFINITY }, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, IDENTITY, op, nullptr, 0 };
+        D2D1_LAYER_PARAMETERS lp = { { -INFINITY, -INFINITY, INFINITY, INFINITY }, clip_g, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, IDENTITY, op, nullptr, 0 };
         d.dc->SetTransform(&xf);
         d.dc->PushLayer(&lp, nullptr);
+        if (clip_g) clip_g->Release();
     }
-    if (t == "g" || t == "symbol") draw_kids(d, e, s, xf);
-    else if (t == "svg") {
+    if (t == "g") draw_kids(d, e, s, xf);
+    else if (t == "symbol") {
+        float w = (use_size && !isnan(use_size->width)) ? use_size->width : num(d, e, "width", d.vp.width);
+        float h = (use_size && !isnan(use_size->height)) ? use_size->height : num(d, e, "height", d.vp.height);
+        Mat vx;
+        if (w > 0 && h > 0 && viewport(e, 0, 0, w, h, vx)) {
+            bool clip = !(kw(e, "overflow", K_OVERFLOW, v) && !v);
+            D2D1_SIZE_F outer = d.vp;
+            const Attr *vb = e->get("viewBox");
+            if (vb && pod_parse(K_VIEWBOX, vb->val, 0, p)) d.vp = { p.vb.width, p.vb.height };
+            else d.vp = { w, h };
+            if (clip) {
+                D2D1_RECT_F r = { 0, 0, w, h };
+                d.dc->SetTransform(&xf);
+                d.dc->PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+            draw_kids(d, e, s, mul(vx, xf));
+            if (clip) d.dc->PopAxisAlignedClip();
+            d.vp = outer;
+        }
+    } else if (t == "svg") {
         bool top = d.doc->root == e && !referenced;
-        float w = num(d, e, "width", d.vp.width), h = num(d, e, "height", d.vp.height);
+        float w = (referenced && use_size && !isnan(use_size->width)) ? use_size->width : num(d, e, "width", d.vp.width);
+        float h = (referenced && use_size && !isnan(use_size->height)) ? use_size->height : num(d, e, "height", d.vp.height);
         float x = top ? 0 : num(d, e, "x", 0), y = top ? 0 : num(d, e, "y", 0);
         Mat vx;
         if (w > 0 && h > 0 && viewport(e, x, y, w, h, vx)) {
@@ -2050,9 +2273,28 @@ static void draw_body(Draw &d, const Elem *e, Style &s, Mat xf, bool referenced)
         bool cycle = std::find(d.uses.begin(), d.uses.end(), r) != d.uses.end();
         for (const Elem *a = e; a && !cycle; a = a->parent) cycle = a == r;
         if (r && !cycle && d.uses.size() < MAX_USE_DEPTH) {
+            bool has_w = e->get("width") != nullptr, has_h = e->get("height") != nullptr;
+            D2D1_SIZE_F usz = { has_w ? num(d, e, "width", d.vp.width) : NAN, has_h ? num(d, e, "height", d.vp.height) : NAN };
             d.uses.push_back(r);
-            draw_elem(d, r, s, mul(Mat{ 1, 0, 0, 1, num(d, e, "x", 0), num(d, e, "y", 0) }, xf), true);
+            draw_elem(d, r, s, mul(Mat{ 1, 0, 0, 1, num(d, e, "x", 0), num(d, e, "y", 0) }, xf), true,
+                      (has_w || has_h) ? &usz : nullptr);
             d.uses.pop_back();
+        }
+    } else if (t == "image") {
+        if (s.visible) {
+            float w = num(d, e, "width", 0), h = num(d, e, "height", 0);
+            const Attr *ha = e->get("href");
+            if (!ha) ha = e->get("xlink:href");
+            if (w > 0 && h > 0 && ha && !ha->val.empty()) {
+                if (ID2D1Bitmap *bmp = decode_svg_image(d, ha->val)) {
+                    D2D1_RECT_F dst = { num(d, e, "x", 0), num(d, e, "y", 0), 0, 0 };
+                    dst.right = dst.left + w;
+                    dst.bottom = dst.top + h;
+                    d.dc->SetTransform(&xf);
+                    d.dc->DrawBitmap(bmp, &dst, 1.0f, 1, nullptr);
+                    bmp->Release();
+                }
+            }
         }
     } else if (ID2D1Geometry *g = shape(d, e, s)) {
         paint_geometry(d, g, s, xf);
