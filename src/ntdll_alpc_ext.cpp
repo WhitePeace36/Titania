@@ -26,6 +26,8 @@
 
 extern void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base, uint8_t flags);
 extern void tt_memory_unregister_unmap(void *base, size_t size);
+extern NTSTATUS tt_alpc_cl_register_channel(void *chan, HANDLE port, void *buf, ULONG size, ULONG concurrency, ULONG attr_flags);
+extern NTSTATUS tt_alpc_cl_unregister_channel(void *chan, HANDLE port);
 
 struct SD_;
 namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
@@ -63,6 +65,20 @@ constexpr ULONG ALPC_PORT_SERVER_SESSION_INFO        = 11;
 constexpr ULONG ALPC_MSG_SID_INFO             = 1;
 constexpr ULONG ALPC_MSG_TOKEN_MODIFIED_INFO  = 2;
 constexpr ULONG ALPC_MSG_DIRECT_STATUS_INFO   = 3;
+
+struct ALPC_PORT_MESSAGE_ZONE_INFO_ {
+    void *Buffer;
+    ULONG Size;
+};
+struct ALPC_PORT_COMPLETION_LIST_INFO_ {
+    void *Buffer;
+    ULONG Size;
+    ULONG ConcurrencyCount;
+    ULONG AttributeFlags;
+};
+
+pthread_mutex_t g_alpc_zone_mu = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<void *, ALPC_PORT_MESSAGE_ZONE_INFO_> g_alpc_msg_zones;
 constexpr ULONG ALPC_MSG_HANDLE_INFO          = 4;
 
 using namespace tt_alpc;
@@ -729,13 +745,28 @@ static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, 
         if (old_iocp) tt_object_release(old_iocp);
         return ST_OK;
     }
-    case ALPC_PORT_MESSAGE_ZONE_INFO:
-        return ST_NOT_SUPPORTED;
+    case ALPC_PORT_MESSAGE_ZONE_INFO: {
+        if (len != sizeof(ALPC_PORT_MESSAGE_ZONE_INFO_)) return ST_INFO_LENGTH_MISMATCH;
+        ALPC_PORT_MESSAGE_ZONE_INFO_ zi{};
+        memcpy(&zi, info, sizeof zi);
+        if (!zi.Buffer || !zi.Size) return ST_INVALID_PARAMETER;
+        if (!probe_wr(zi.Buffer, zi.Size, &st)) return st;
+        tt::ScopedLock l(g_alpc_zone_mu);
+        g_alpc_msg_zones[ch.get()] = zi;
+        return ST_OK;
+    }
     case ALPC_PORT_REGISTER_COMPLETION_LIST: {
-        if (len < sizeof(void *)) return ST_INFO_LENGTH_MISMATCH;
+        if (len != sizeof(ALPC_PORT_COMPLETION_LIST_INFO_)) return ST_INFO_LENGTH_MISMATCH;
+        ALPC_PORT_COMPLETION_LIST_INFO_ cli{};
+        memcpy(&cli, info, sizeof cli);
+        if (!cli.Buffer || cli.Size < 64u) return ST_INVALID_PARAMETER;
+        if (!probe_wr(cli.Buffer, cli.Size, &st)) return st;
         tt::ScopedLock l(ch->mu);
         if (ch->has_completion_list) return ST_INVALID_PARAMETER;
+        st = tt_alpc_cl_register_channel(ch.get(), port_h, cli.Buffer, cli.Size, cli.ConcurrencyCount, cli.AttributeFlags);
+        if (st != ST_OK) return st;
         ch->has_completion_list = true;
+        ch->concurrency_count = cli.ConcurrencyCount;
         return ST_OK;
     }
     case ALPC_PORT_UNREGISTER_COMPLETION_LIST: {
@@ -743,6 +774,7 @@ static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, 
         tt::ScopedLock l(ch->mu);
         if (!ch->has_completion_list) return ST_INVALID_PARAMETER;
         ch->has_completion_list = false;
+        tt_alpc_cl_unregister_channel(ch.get(), port_h);
         return ST_OK;
     }
     case ALPC_PORT_ADJUST_CONCURRENCY: {
@@ -756,6 +788,39 @@ static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, 
     default:
         return ST_INVALID_INFO_CLASS;
     }
+}
+
+NTSTATUS tt_alpc_cl_register_port(HANDLE port_h, void *buf, ULONG size, ULONG concurrency, ULONG attr_flags)
+{
+    std::shared_ptr<PortChannel> ch;
+    if (get_port_chan(port_h, true, true, ch) == ST_OK && ch) {
+        tt::ScopedLock l(ch->mu);
+        NTSTATUS st = tt_alpc_cl_register_channel(ch.get(), port_h, buf, size, concurrency, attr_flags);
+        if (st == ST_OK) {
+            ch->has_completion_list = true;
+            ch->concurrency_count = concurrency;
+        }
+        return st;
+    }
+    return tt_alpc_cl_register_channel(nullptr, port_h, buf, size, concurrency, attr_flags);
+}
+
+NTSTATUS tt_alpc_cl_unregister_port(HANDLE port_h)
+{
+    std::shared_ptr<PortChannel> ch;
+    if (get_port_chan(port_h, true, true, ch) == ST_OK && ch) {
+        tt::ScopedLock l(ch->mu);
+        ch->has_completion_list = false;
+        return tt_alpc_cl_unregister_channel(ch.get(), port_h);
+    }
+    return tt_alpc_cl_unregister_channel(nullptr, port_h);
+}
+
+void tt_alpc_zone_detach_channel(void *chan)
+{
+    if (!chan) return;
+    tt::ScopedLock l(g_alpc_zone_mu);
+    g_alpc_msg_zones.erase(chan);
 }
 
 static WINAPI NTSTATUS tt_NtAlpcQueryInformationMessage(HANDLE port_h, PORT_MESSAGE_ *msg,

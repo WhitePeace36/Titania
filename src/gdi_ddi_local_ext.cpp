@@ -31,6 +31,7 @@
 #include "user.h"
 
 #include <limits.h>
+#include <math.h>
 #include <memory>
 #include <new>
 #include <pthread.h>
@@ -3448,28 +3449,591 @@ static WINAPI BOOL tt_EngEraseSurface(void *pso, const RECT *prcl, ULONG iColor)
         memset(s->pvBits, (int)(iColor & 0xFFu), s->cjBits);
     return TRUE;
 }
+namespace {
+
+struct EngSurfView {
+    BYTE *scan0 = nullptr;
+    int64_t delta = 0;
+    LONG cx = 0, cy = 0;
+    ULONG bpp = 0;
+    ULONG fmt = 0;
+};
+
+struct EngXlateObj_ {
+    ULONG iUniq;
+    ULONG flXlate;
+    USHORT iSrcType;
+    USHORT iDstType;
+    ULONG cEntries;
+    ULONG *pulXlate;
+};
+
+struct EngTriVertex_ {
+    LONG x, y;
+    USHORT Red, Green, Blue, Alpha;
+};
+struct EngGradRect_ { ULONG UpperLeft, LowerRight; };
+struct EngGradTri_  { ULONG Vertex1, Vertex2, Vertex3; };
+
+ULONG eng_fmt_bpp(ULONG fmt)
+{
+    switch (fmt) {
+    case 1: return 1; case 2: return 4; case 3: return 8;
+    case 4: return 16; case 5: return 24; case 6: return 32;
+    default: return 0;
+    }
+}
+
+bool eng_validate_surf(void *pso, bool write, EngSurfView &v)
+{
+    if (!pso || !tt_mem_readable(pso, sizeof(EngSurfObj))) return false;
+    EngSurfObj s{};
+    memcpy(&s, pso, sizeof s);
+    ULONG bpp = eng_fmt_bpp(s.iBitmapFormat);
+    if (!bpp || s.cx <= 0 || s.cy <= 0 || !s.pvScan0 || s.lDelta == INT32_MIN) return false;
+    uint64_t row_bits = 0, row_bytes = 0;
+    if (!tt::checked_mul((uint64_t)s.cx, (uint64_t)bpp, &row_bits)) return false;
+    row_bytes = (row_bits + 7ull) / 8ull;
+    if (!row_bytes || row_bytes > (uint64_t)SIZE_MAX) return false;
+    int64_t span_off = 0;
+    if (__builtin_mul_overflow((int64_t)(s.cy - 1), (int64_t)s.lDelta, &span_off)) return false;
+    uintptr_t p0 = (uintptr_t)s.pvScan0;
+    uintptr_t p_last = 0;
+    if (span_off >= 0) {
+        if ((uint64_t)span_off > (uint64_t)UINTPTR_MAX - (uint64_t)p0) return false;
+        p_last = p0 + (uintptr_t)span_off;
+    } else {
+        uint64_t back = (uint64_t)(-span_off);
+        if (back > (uint64_t)p0) return false;
+        p_last = p0 - (uintptr_t)back;
+    }
+    uintptr_t lo = p0 < p_last ? p0 : p_last;
+    uintptr_t hi = p0 > p_last ? p0 : p_last;
+    uintptr_t hi_end = 0;
+    if (__builtin_add_overflow(hi, (uintptr_t)row_bytes, &hi_end) || hi_end < lo) return false;
+    size_t span = (size_t)(hi_end - lo);
+    if (write ? !tt_mem_writable((void *)lo, span) : !tt_mem_readable((const void *)lo, span)) return false;
+    v = { (BYTE *)s.pvScan0, (int64_t)s.lDelta, s.cx, s.cy, bpp, s.iBitmapFormat };
+    return true;
+}
+
+bool eng_clip_rect(const EngSurfView &dst, void *pco, const RECT *in_rc, RECT &out)
+{
+    if (!in_rc || !tt_mem_readable(in_rc, sizeof(RECT))) return false;
+    memcpy(&out, in_rc, sizeof out);
+    if (out.left < 0) out.left = 0;
+    if (out.top < 0) out.top = 0;
+    if (out.right > dst.cx) out.right = dst.cx;
+    if (out.bottom > dst.cy) out.bottom = dst.cy;
+    if (pco && tt_mem_readable(pco, sizeof(EngClipObj))) {
+        EngClipObj co{};
+        memcpy(&co, pco, sizeof co);
+        if (co.iDComplexity != 0 /* DC_TRIVIAL */) {
+            if (out.left < co.rclBounds.left) out.left = co.rclBounds.left;
+            if (out.top < co.rclBounds.top) out.top = co.rclBounds.top;
+            if (out.right > co.rclBounds.right) out.right = co.rclBounds.right;
+            if (out.bottom > co.rclBounds.bottom) out.bottom = co.rclBounds.bottom;
+        }
+    }
+    return true;
+}
+
+uint32_t eng_read_px(const EngSurfView &s, LONG x, LONG y)
+{
+    const BYTE *row = s.scan0 + (int64_t)y * s.delta;
+    switch (s.bpp) {
+    case 32: { uint32_t v; memcpy(&v, row + (size_t)x * 4u, 4); return v; }
+    case 24: { const BYTE *p = row + (size_t)x * 3u; return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16); }
+    case 16: { uint16_t v; memcpy(&v, row + (size_t)x * 2u, 2); return v; }
+    case 8:  return row[x];
+    case 4:  return (x & 1) ? (row[x >> 1] & 0x0Fu) : ((row[x >> 1] >> 4) & 0x0Fu);
+    case 1:  return (row[x >> 3] >> (7 - (x & 7))) & 1u;
+    default: return 0;
+    }
+}
+
+void eng_write_px(const EngSurfView &d, LONG x, LONG y, uint32_t c)
+{
+    BYTE *row = d.scan0 + (int64_t)y * d.delta;
+    switch (d.bpp) {
+    case 32: memcpy(row + (size_t)x * 4u, &c, 4); break;
+    case 24: { BYTE *p = row + (size_t)x * 3u; p[0] = (BYTE)c; p[1] = (BYTE)(c >> 8); p[2] = (BYTE)(c >> 16); break; }
+    case 16: { uint16_t v = (uint16_t)c; memcpy(row + (size_t)x * 2u, &v, 2); break; }
+    case 8:  row[x] = (BYTE)c; break;
+    case 4: {
+        BYTE &b = row[x >> 1];
+        if (x & 1) b = (BYTE)((b & 0xF0u) | (c & 0x0Fu));
+        else b = (BYTE)((b & 0x0Fu) | ((c & 0x0Fu) << 4));
+        break;
+    }
+    case 1: {
+        BYTE mask = (BYTE)(1u << (7 - (x & 7)));
+        if (c & 1u) row[x >> 3] |= mask; else row[x >> 3] &= (BYTE)~mask;
+        break;
+    }
+    default: break;
+    }
+}
+
+struct EngXlateSnap {
+    const ULONG *table = nullptr;
+    ULONG count = 0;
+};
+
+EngXlateSnap eng_snap_xlate(void *pxlo)
+{
+    EngXlateSnap snap{};
+    if (!pxlo || !tt_mem_readable(pxlo, sizeof(EngXlateObj_))) return snap;
+    EngXlateObj_ x{};
+    memcpy(&x, pxlo, sizeof x);
+    size_t bytes = 0;
+    if (x.cEntries && x.pulXlate && tt::checked_mul((size_t)x.cEntries, sizeof(ULONG), &bytes) &&
+        tt_mem_readable(x.pulXlate, bytes)) {
+        snap.table = x.pulXlate;
+        snap.count = x.cEntries;
+    }
+    return snap;
+}
+
+uint32_t eng_px_to_bgra(const EngSurfView &s, uint32_t c)
+{
+    if (s.bpp == 32) return c;
+    if (s.bpp == 24) return c | 0xFF000000u;
+    if (s.bpp == 16) {
+        uint32_t r = ((c >> 11) & 0x1Fu) * 255u / 31u;
+        uint32_t g = ((c >> 5) & 0x3Fu) * 255u / 63u;
+        uint32_t b = (c & 0x1Fu) * 255u / 31u;
+        return 0xFF000000u | (r << 16) | (g << 8) | b;
+    }
+    return c;
+}
+
+uint32_t eng_bgra_to_px(const EngSurfView &d, uint32_t bgra)
+{
+    if (d.bpp == 32) return bgra;
+    if (d.bpp == 24) return bgra & 0x00FFFFFFu;
+    if (d.bpp == 16) {
+        uint32_t r = (bgra >> 16) & 0xFFu, g = (bgra >> 8) & 0xFFu, b = bgra & 0xFFu;
+        return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+    }
+    return bgra;
+}
+
+uint32_t eng_convert_px(const EngSurfView &src, const EngSurfView &dst, const EngXlateSnap &xlate, uint32_t raw)
+{
+    if (xlate.table && raw < xlate.count) return xlate.table[raw];
+    if (src.bpp != dst.bpp) return eng_bgra_to_px(dst, eng_px_to_bgra(src, raw));
+    return raw;
+}
+
+uint32_t eng_eval_rop3(uint8_t rop3, uint32_t p, uint32_t s, uint32_t d)
+{
+    uint32_t out = 0;
+    if (rop3 & 0x01u) out |= (~p & ~s & ~d);
+    if (rop3 & 0x02u) out |= (~p & ~s &  d);
+    if (rop3 & 0x04u) out |= (~p &  s & ~d);
+    if (rop3 & 0x08u) out |= (~p &  s &  d);
+    if (rop3 & 0x10u) out |= ( p & ~s & ~d);
+    if (rop3 & 0x20u) out |= ( p & ~s &  d);
+    if (rop3 & 0x40u) out |= ( p &  s & ~d);
+    if (rop3 & 0x80u) out |= ( p &  s &  d);
+    return out;
+}
+
+uint32_t eng_eval_rop2(uint32_t mix, uint32_t p, uint32_t d)
+{
+    switch (mix & 0xFFu) {
+    case 1: return 0u;
+    case 2: return ~(d | p);
+    case 3: return d & ~p;
+    case 4: return ~p;
+    case 5: return p & ~d;
+    case 6: return ~d;
+    case 7: return d ^ p;
+    case 8: return ~(d & p);
+    case 9: return d & p;
+    case 10: return ~(d ^ p);
+    case 11: return d;
+    case 12: return d | ~p;
+    case 13: return p;
+    case 14: return ~d | p;
+    case 15: return d | p;
+    case 16: return 0xFFFFFFFFu;
+    default: return p;
+    }
+}
+
+bool eng_stretch_impl(void *d_p, void *s_p, void *co, void *xlo, const RECT *rd_p, const RECT *rs_p, void *bo, DWORD rop4, bool use_rop)
+{
+    EngSurfView dst{}, src{};
+    if (!eng_validate_surf(d_p, true, dst) || !eng_validate_surf(s_p, false, src)) return false;
+    if (!rd_p || !rs_p || !tt_mem_readable(rd_p, sizeof(RECT)) || !tt_mem_readable(rs_p, sizeof(RECT))) return false;
+    RECT rd{}, rs{};
+    memcpy(&rd, rd_p, sizeof rd);
+    memcpy(&rs, rs_p, sizeof rs);
+    int64_t dw = (int64_t)rd.right - (int64_t)rd.left;
+    int64_t dh = (int64_t)rd.bottom - (int64_t)rd.top;
+    int64_t sw = (int64_t)rs.right - (int64_t)rs.left;
+    int64_t sh = (int64_t)rs.bottom - (int64_t)rs.top;
+    if (dw == 0 || dh == 0 || sw == 0 || sh == 0) return true;
+    RECT norm_d{ std::min(rd.left, rd.right), std::min(rd.top, rd.bottom),
+                 std::max(rd.left, rd.right), std::max(rd.top, rd.bottom) };
+    RECT clip{};
+    if (!eng_clip_rect(dst, co, &norm_d, clip)) return false;
+    if (clip.left >= clip.right || clip.top >= clip.bottom) return true;
+    uint32_t pat = (bo && tt_mem_readable(bo, sizeof(ULONG))) ? *(const ULONG *)bo : 0u;
+    uint8_t rop3 = (uint8_t)(rop4 & 0xFFu);
+    EngXlateSnap xlate = eng_snap_xlate(xlo);
+    int64_t adw = dw < 0 ? -dw : dw;
+    int64_t adh = dh < 0 ? -dh : dh;
+    int64_t asw = sw < 0 ? -sw : sw;
+    int64_t ash = sh < 0 ? -sh : sh;
+    for (LONG y = clip.top; y < clip.bottom; y++) {
+        int64_t dy_idx = (dh > 0) ? ((int64_t)y - (int64_t)rd.top) : ((int64_t)rd.top - 1 - (int64_t)y);
+        int64_t sy_off = dy_idx * ash / adh;
+        int64_t sy = (sh > 0) ? ((int64_t)rs.top + sy_off) : ((int64_t)rs.top - 1 - sy_off);
+        if (sy < 0 || sy >= src.cy) continue;
+        for (LONG x = clip.left; x < clip.right; x++) {
+            int64_t dx_idx = (dw > 0) ? ((int64_t)x - (int64_t)rd.left) : ((int64_t)rd.left - 1 - (int64_t)x);
+            int64_t sx_off = dx_idx * asw / adw;
+            int64_t sx = (sw > 0) ? ((int64_t)rs.left + sx_off) : ((int64_t)rs.left - 1 - sx_off);
+            if (sx < 0 || sx >= src.cx) continue;
+            uint32_t sp = eng_convert_px(src, dst, xlate, eng_read_px(src, (LONG)sx, (LONG)sy));
+            if (use_rop) sp = eng_eval_rop3(rop3, pat, sp, eng_read_px(dst, x, y));
+            eng_write_px(dst, x, y, sp);
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 static WINAPI BOOL tt_EngCopyBits(void *psoDest, void *psoSrc, void *pco, void *pxlo, const RECT *prclDest, const POINT *pptlSrc)
 {
-    (void)pco; (void)pxlo; (void)prclDest; (void)pptlSrc;
-    if (!psoDest || !psoSrc) return FALSE;
+    EngSurfView dst{}, src{};
+    if (!eng_validate_surf(psoDest, true, dst) || !eng_validate_surf(psoSrc, false, src)) return FALSE;
+    if (!prclDest || !pptlSrc || !tt_mem_readable(prclDest, sizeof(RECT)) || !tt_mem_readable(pptlSrc, sizeof(POINT)))
+        return FALSE;
+    RECT rd{};
+    POINT ps{};
+    memcpy(&rd, prclDest, sizeof rd);
+    memcpy(&ps, pptlSrc, sizeof ps);
+    RECT clip{};
+    if (!eng_clip_rect(dst, pco, &rd, clip)) return FALSE;
+    if (clip.left >= clip.right || clip.top >= clip.bottom) return TRUE;
+    EngXlateSnap xlate = eng_snap_xlate(pxlo);
+    int64_t ox = (int64_t)ps.x - (int64_t)rd.left;
+    int64_t oy = (int64_t)ps.y - (int64_t)rd.top;
+    bool rev_y = (psoDest == psoSrc && oy < 0);
+    bool rev_x = (psoDest == psoSrc && oy == 0 && ox < 0);
+    LONG y0 = rev_y ? (clip.bottom - 1) : clip.top;
+    LONG y1 = rev_y ? (clip.top - 1) : clip.bottom;
+    LONG dy = rev_y ? -1 : 1;
+    LONG x0 = rev_x ? (clip.right - 1) : clip.left;
+    LONG x1 = rev_x ? (clip.left - 1) : clip.right;
+    LONG dx = rev_x ? -1 : 1;
+    for (LONG y = y0; y != y1; y += dy) {
+        int64_t sy = (int64_t)y + oy;
+        if (sy < 0 || sy >= src.cy) continue;
+        for (LONG x = x0; x != x1; x += dx) {
+            int64_t sx = (int64_t)x + ox;
+            if (sx < 0 || sx >= src.cx) continue;
+            uint32_t c = eng_convert_px(src, dst, xlate, eng_read_px(src, (LONG)sx, (LONG)sy));
+            eng_write_px(dst, x, y, c);
+        }
+    }
     return TRUE;
 }
-static WINAPI BOOL tt_EngBitBlt(void *d, void *s, void *m, void *co, void *xlo, const RECT *rd, const POINT *ps, const POINT *pm, void *bo, const POINT *pbo, DWORD rop4)
-{ (void)s; (void)m; (void)co; (void)xlo; (void)rd; (void)ps; (void)pm; (void)bo; (void)pbo; (void)rop4; return d ? TRUE : FALSE; }
+
+static WINAPI BOOL tt_EngBitBlt(void *d, void *s, void *m, void *co, void *xlo, const RECT *rd_p, const POINT *ps_p, const POINT *pm_p, void *bo, const POINT *pbo, DWORD rop4)
+{
+    (void)pbo;
+    EngSurfView dst{}, src{}, mask{};
+    if (!eng_validate_surf(d, true, dst)) return FALSE;
+    if (!rd_p || !tt_mem_readable(rd_p, sizeof(RECT))) return FALSE;
+    RECT rd{}, clip{};
+    memcpy(&rd, rd_p, sizeof rd);
+    if (!eng_clip_rect(dst, co, &rd, clip)) return FALSE;
+    if (clip.left >= clip.right || clip.top >= clip.bottom) return TRUE;
+
+    uint8_t fg_rop = (uint8_t)(rop4 & 0xFFu);
+    uint8_t bg_rop = (uint8_t)((rop4 >> 8) & 0xFFu);
+    bool has_src = false;
+    if (s) {
+        if (!eng_validate_surf(s, false, src)) return FALSE;
+        has_src = true;
+    }
+    bool has_mask = false;
+    if (fg_rop != bg_rop && m) {
+        if (!eng_validate_surf(m, false, mask)) return FALSE;
+        has_mask = true;
+    }
+    EngXlateSnap xlate = eng_snap_xlate(xlo);
+    POINT ps{ 0, 0 }, pm{ 0, 0 };
+    if (ps_p && tt_mem_readable(ps_p, sizeof(POINT))) memcpy(&ps, ps_p, sizeof ps);
+    if (pm_p && tt_mem_readable(pm_p, sizeof(POINT))) memcpy(&pm, pm_p, sizeof pm);
+    uint32_t pat = (bo && tt_mem_readable(bo, sizeof(ULONG))) ? *(const ULONG *)bo : 0u;
+    int64_t ox = (int64_t)ps.x - (int64_t)rd.left;
+    int64_t oy = (int64_t)ps.y - (int64_t)rd.top;
+    int64_t mx = (int64_t)pm.x - (int64_t)rd.left;
+    int64_t my = (int64_t)pm.y - (int64_t)rd.top;
+    bool rev_y = (has_src && d == s && oy < 0);
+    bool rev_x = (has_src && d == s && oy == 0 && ox < 0);
+    LONG y0 = rev_y ? (clip.bottom - 1) : clip.top;
+    LONG y1 = rev_y ? (clip.top - 1) : clip.bottom;
+    LONG dy = rev_y ? -1 : 1;
+    LONG x0 = rev_x ? (clip.right - 1) : clip.left;
+    LONG x1 = rev_x ? (clip.left - 1) : clip.right;
+    LONG dx = rev_x ? -1 : 1;
+    for (LONG y = y0; y != y1; y += dy) {
+        int64_t sy = (int64_t)y + oy;
+        int64_t msy = (int64_t)y + my;
+        for (LONG x = x0; x != x1; x += dx) {
+            uint8_t rop3 = fg_rop;
+            if (has_mask) {
+                int64_t msx = (int64_t)x + mx;
+                if (msx >= 0 && msx < mask.cx && msy >= 0 && msy < mask.cy && !eng_read_px(mask, (LONG)msx, (LONG)msy))
+                    rop3 = bg_rop;
+            }
+            uint32_t sp = 0;
+            if (has_src) {
+                int64_t sx = (int64_t)x + ox;
+                if (sx >= 0 && sx < src.cx && sy >= 0 && sy < src.cy)
+                    sp = eng_convert_px(src, dst, xlate, eng_read_px(src, (LONG)sx, (LONG)sy));
+            }
+            uint32_t dp = eng_read_px(dst, x, y);
+            eng_write_px(dst, x, y, eng_eval_rop3(rop3, pat, sp, dp));
+        }
+    }
+    return TRUE;
+}
+
 static WINAPI BOOL tt_EngStretchBlt(void *d, void *s, void *m, void *co, void *xlo, void *pca, const POINT *pbo, const RECT *rd, const RECT *rs, const POINT *pm, ULONG mode)
-{ (void)m; (void)co; (void)xlo; (void)pca; (void)pbo; (void)rd; (void)rs; (void)pm; (void)mode; return (d && s) ? TRUE : FALSE; }
+{
+    (void)m; (void)pca; (void)pbo; (void)pm; (void)mode;
+    return eng_stretch_impl(d, s, co, xlo, rd, rs, nullptr, 0xCCCCu, false) ? TRUE : FALSE;
+}
+
 static WINAPI BOOL tt_EngStretchBltROP(void *d, void *s, void *m, void *co, void *xlo, void *pca, const POINT *pbo, const RECT *rd, const RECT *rs, const POINT *pm, ULONG mode, void *bo, DWORD rop4)
-{ (void)m; (void)co; (void)xlo; (void)pca; (void)pbo; (void)rd; (void)rs; (void)pm; (void)mode; (void)bo; (void)rop4; return (d && s) ? TRUE : FALSE; }
-static WINAPI BOOL tt_EngAlphaBlend(void *d, void *s, void *co, void *xlo, const RECT *rd, const RECT *rs, void *ba)
-{ (void)co; (void)xlo; (void)rd; (void)rs; (void)ba; return (d && s) ? TRUE : FALSE; }
-static WINAPI BOOL tt_EngTransparentBlt(void *d, void *s, void *co, void *xlo, const RECT *rd, const RECT *rs, ULONG trans, ULONG res)
-{ (void)co; (void)xlo; (void)rd; (void)rs; (void)trans; (void)res; return (d && s) ? TRUE : FALSE; }
+{
+    (void)m; (void)pca; (void)pbo; (void)pm; (void)mode;
+    return eng_stretch_impl(d, s, co, xlo, rd, rs, bo, rop4, true) ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_EngAlphaBlend(void *d, void *s, void *co, void *xlo, const RECT *rd_p, const RECT *rs_p, void *ba)
+{
+    EngSurfView dst{}, src{};
+    if (!eng_validate_surf(d, true, dst) || !eng_validate_surf(s, false, src)) return FALSE;
+    if (!rd_p || !rs_p || !ba || !tt_mem_readable(rd_p, sizeof(RECT)) ||
+        !tt_mem_readable(rs_p, sizeof(RECT)) || !tt_mem_readable(ba, 4u))
+        return FALSE;
+    BYTE bf[4]{};
+    memcpy(bf, ba, 4);
+    uint32_t sca = bf[2];
+    bool src_alpha = (bf[3] & 1u /* AC_SRC_ALPHA */) != 0;
+    RECT rd{}, rs{}, clip{};
+    memcpy(&rd, rd_p, sizeof rd);
+    memcpy(&rs, rs_p, sizeof rs);
+    int64_t dw = (int64_t)rd.right - (int64_t)rd.left;
+    int64_t dh = (int64_t)rd.bottom - (int64_t)rd.top;
+    int64_t sw = (int64_t)rs.right - (int64_t)rs.left;
+    int64_t sh = (int64_t)rs.bottom - (int64_t)rs.top;
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return TRUE;
+    if (!eng_clip_rect(dst, co, &rd, clip)) return FALSE;
+    EngXlateSnap xlate = eng_snap_xlate(xlo);
+    for (LONG y = clip.top; y < clip.bottom; y++) {
+        int64_t sy = (int64_t)rs.top + ((int64_t)y - (int64_t)rd.top) * sh / dh;
+        if (sy < 0 || sy >= src.cy) continue;
+        for (LONG x = clip.left; x < clip.right; x++) {
+            int64_t sx = (int64_t)rs.left + ((int64_t)x - (int64_t)rd.left) * sw / dw;
+            if (sx < 0 || sx >= src.cx) continue;
+            uint32_t raw = eng_read_px(src, (LONG)sx, (LONG)sy);
+            uint32_t sbgra = (xlate.table && raw < xlate.count)
+                ? eng_px_to_bgra(dst, xlate.table[raw]) : eng_px_to_bgra(src, raw);
+            uint32_t dbgra = eng_px_to_bgra(dst, eng_read_px(dst, x, y));
+            uint32_t sr = (sbgra >> 16) & 0xFFu, sg = (sbgra >> 8) & 0xFFu, sb = sbgra & 0xFFu, sa = (sbgra >> 24) & 0xFFu;
+            uint32_t dr = (dbgra >> 16) & 0xFFu, dg = (dbgra >> 8) & 0xFFu, db = dbgra & 0xFFu, da = (dbgra >> 24) & 0xFFu;
+            uint32_t eff_a = src_alpha ? (sa * sca + 127u) / 255u : sca;
+            uint32_t inv_a = 255u - eff_a;
+            uint32_t out_r = (sr * sca + dr * inv_a + 127u) / 255u;
+            uint32_t out_g = (sg * sca + dg * inv_a + 127u) / 255u;
+            uint32_t out_b = (sb * sca + db * inv_a + 127u) / 255u;
+            uint32_t out_a = (eff_a + (da * inv_a + 127u) / 255u);
+            if (out_r > 255u) out_r = 255u;
+            if (out_g > 255u) out_g = 255u;
+            if (out_b > 255u) out_b = 255u;
+            if (out_a > 255u) out_a = 255u;
+            eng_write_px(dst, x, y, eng_bgra_to_px(dst, (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b));
+        }
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_EngTransparentBlt(void *d, void *s, void *co, void *xlo, const RECT *rd_p, const RECT *rs_p, ULONG trans, ULONG res)
+{
+    (void)res;
+    EngSurfView dst{}, src{};
+    if (!eng_validate_surf(d, true, dst) || !eng_validate_surf(s, false, src)) return FALSE;
+    if (!rd_p || !rs_p || !tt_mem_readable(rd_p, sizeof(RECT)) || !tt_mem_readable(rs_p, sizeof(RECT))) return FALSE;
+    RECT rd{}, rs{}, clip{};
+    memcpy(&rd, rd_p, sizeof rd);
+    memcpy(&rs, rs_p, sizeof rs);
+    int64_t dw = (int64_t)rd.right - (int64_t)rd.left;
+    int64_t dh = (int64_t)rd.bottom - (int64_t)rd.top;
+    int64_t sw = (int64_t)rs.right - (int64_t)rs.left;
+    int64_t sh = (int64_t)rs.bottom - (int64_t)rs.top;
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return TRUE;
+    if (!eng_clip_rect(dst, co, &rd, clip)) return FALSE;
+    EngXlateSnap xlate = eng_snap_xlate(xlo);
+    uint32_t key_mask = (src.bpp >= 24) ? 0x00FFFFFFu : 0xFFFFFFFFu;
+    uint32_t key = trans & key_mask;
+    for (LONG y = clip.top; y < clip.bottom; y++) {
+        int64_t sy = (int64_t)rs.top + ((int64_t)y - (int64_t)rd.top) * sh / dh;
+        if (sy < 0 || sy >= src.cy) continue;
+        for (LONG x = clip.left; x < clip.right; x++) {
+            int64_t sx = (int64_t)rs.left + ((int64_t)x - (int64_t)rd.left) * sw / dw;
+            if (sx < 0 || sx >= src.cx) continue;
+            uint32_t raw = eng_read_px(src, (LONG)sx, (LONG)sy);
+            if ((raw & key_mask) == key) continue;
+            uint32_t sp = eng_convert_px(src, dst, xlate, raw);
+            eng_write_px(dst, x, y, sp);
+        }
+    }
+    return TRUE;
+}
+
 static WINAPI BOOL tt_EngPlgBlt(void *d, void *s, void *m, void *co, void *xlo, void *pca, const POINT *pbo, const void *pptfx, const RECT *rs, const POINT *pm, ULONG mode)
 { (void)m; (void)co; (void)xlo; (void)pca; (void)pbo; (void)pptfx; (void)rs; (void)pm; (void)mode; return (d && s) ? TRUE : FALSE; }
+
 static WINAPI BOOL tt_EngGradientFill(void *d, void *co, void *xlo, void *pv, ULONG nv, void *pm, ULONG nm, const RECT *re, const POINT *pdt, ULONG mode)
-{ (void)co; (void)xlo; (void)pv; (void)nv; (void)pm; (void)nm; (void)re; (void)pdt; (void)mode; return d ? TRUE : FALSE; }
+{
+    (void)xlo; (void)pdt;
+    EngSurfView dst{};
+    if (!eng_validate_surf(d, true, dst)) return FALSE;
+    if (!nv || !nm) return TRUE;
+    size_t vbytes = 0, mbytes = 0;
+    size_t msz = (mode == 2u /* GRADIENT_FILL_TRIANGLE */) ? sizeof(EngGradTri_) : sizeof(EngGradRect_);
+    if (!pv || !pm || !tt::checked_mul((size_t)nv, sizeof(EngTriVertex_), &vbytes) ||
+        !tt::checked_mul((size_t)nm, msz, &mbytes) ||
+        !tt_mem_readable(pv, vbytes) || !tt_mem_readable(pm, mbytes))
+        return FALSE;
+    RECT full{ 0, 0, dst.cx, dst.cy }, clip{};
+    if (!eng_clip_rect(dst, co, (re && tt_mem_readable(re, sizeof(RECT))) ? re : &full, clip)) return FALSE;
+    if (clip.left >= clip.right || clip.top >= clip.bottom) return TRUE;
+    const auto *verts = (const EngTriVertex_ *)pv;
+    if (mode == 0u || mode == 1u) {
+        const auto *rects = (const EngGradRect_ *)pm;
+        for (ULONG i = 0; i < nm; i++) {
+            if (rects[i].UpperLeft >= nv || rects[i].LowerRight >= nv) return FALSE;
+            EngTriVertex_ v0 = verts[rects[i].UpperLeft];
+            EngTriVertex_ v1 = verts[rects[i].LowerRight];
+            LONG x0 = std::min(v0.x, v1.x), x1 = std::max(v0.x, v1.x);
+            LONG y0 = std::min(v0.y, v1.y), y1 = std::max(v0.y, v1.y);
+            if (x0 >= x1 || y0 >= y1) continue;
+            if (mode == 0u && v0.x > v1.x) std::swap(v0, v1);
+            if (mode == 1u && v0.y > v1.y) std::swap(v0, v1);
+            LONG cx0 = std::max(x0, clip.left), cx1 = std::min(x1, clip.right);
+            LONG cy0 = std::max(y0, clip.top),  cy1 = std::min(y1, clip.bottom);
+            int64_t denom = (mode == 0u) ? ((int64_t)x1 - x0) : ((int64_t)y1 - y0);
+            for (LONG y = cy0; y < cy1; y++) {
+                for (LONG x = cx0; x < cx1; x++) {
+                    int64_t t = (mode == 0u) ? ((int64_t)x - x0) : ((int64_t)y - y0);
+                    uint32_t r = (uint32_t)(((int64_t)v0.Red   * (denom - t) + (int64_t)v1.Red   * t) / denom) >> 8;
+                    uint32_t g = (uint32_t)(((int64_t)v0.Green * (denom - t) + (int64_t)v1.Green * t) / denom) >> 8;
+                    uint32_t b = (uint32_t)(((int64_t)v0.Blue  * (denom - t) + (int64_t)v1.Blue  * t) / denom) >> 8;
+                    uint32_t a = (uint32_t)(((int64_t)v0.Alpha * (denom - t) + (int64_t)v1.Alpha * t) / denom) >> 8;
+                    eng_write_px(dst, x, y, eng_bgra_to_px(dst, (a << 24) | (r << 16) | (g << 8) | b));
+                }
+            }
+        }
+        return TRUE;
+    }
+    if (mode == 2u) {
+        const auto *tris = (const EngGradTri_ *)pm;
+        for (ULONG i = 0; i < nm; i++) {
+            if (tris[i].Vertex1 >= nv || tris[i].Vertex2 >= nv || tris[i].Vertex3 >= nv) return FALSE;
+            EngTriVertex_ a = verts[tris[i].Vertex1], b = verts[tris[i].Vertex2], c = verts[tris[i].Vertex3];
+            double ax = (double)a.x, ay = (double)a.y, bx = (double)b.x, by = (double)b.y, cx = (double)c.x, cy = (double)c.y;
+            double area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+            if (area == 0.0) continue;
+            double inv_area = 1.0 / area;
+            LONG minx = std::max(clip.left, std::min({ a.x, b.x, c.x }));
+            LONG maxx = std::min(clip.right - 1, std::max({ a.x, b.x, c.x }));
+            LONG miny = std::max(clip.top, std::min({ a.y, b.y, c.y }));
+            LONG maxy = std::min(clip.bottom - 1, std::max({ a.y, b.y, c.y }));
+            for (LONG y = miny; y <= maxy; y++) {
+                double fy = (double)y;
+                for (LONG x = minx; x <= maxx; x++) {
+                    double fx = (double)x;
+                    double u0 = ((bx - fx) * (cy - fy) - (by - fy) * (cx - fx)) * inv_area;
+                    double u1 = ((cx - fx) * (ay - fy) - (cy - fy) * (ax - fx)) * inv_area;
+                    double u2 = 1.0 - u0 - u1;
+                    if (u0 < 0.0 || u1 < 0.0 || u2 < 0.0) continue;
+                    auto mix_ch = [&](USHORT ca, USHORT cb, USHORT cc) -> uint32_t {
+                        double v = u0 * ca + u1 * cb + u2 * cc;
+                        if (v < 0.0) v = 0.0;
+                        if (v > 65535.0) v = 65535.0;
+                        return (uint32_t)v >> 8;
+                    };
+                    uint32_t rr = mix_ch(a.Red, b.Red, c.Red);
+                    uint32_t gg = mix_ch(a.Green, b.Green, c.Green);
+                    uint32_t bb = mix_ch(a.Blue, b.Blue, c.Blue);
+                    uint32_t aa = mix_ch(a.Alpha, b.Alpha, c.Alpha);
+                    eng_write_px(dst, x, y, eng_bgra_to_px(dst, (aa << 24) | (rr << 16) | (gg << 8) | bb));
+                }
+            }
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static WINAPI BOOL tt_EngLineTo(void *d, void *co, void *bo, LONG x1, LONG y1, LONG x2, LONG y2, const RECT *rb, DWORD mix)
-{ (void)co; (void)bo; (void)x1; (void)y1; (void)x2; (void)y2; (void)rb; (void)mix; return d ? TRUE : FALSE; }
+{
+    EngSurfView dst{};
+    if (!eng_validate_surf(d, true, dst)) return FALSE;
+    RECT full{ 0, 0, dst.cx, dst.cy }, clip{};
+    if (!eng_clip_rect(dst, co, (rb && tt_mem_readable(rb, sizeof(RECT))) ? rb : &full, clip)) return FALSE;
+    if (clip.left >= clip.right || clip.top >= clip.bottom) return TRUE;
+    if (x1 == x2 && y1 == y2) return TRUE;
+    /* Liang-Barsky clip to [clip.left, clip.right-1] x [clip.top, clip.bottom-1] so huge coords never hang */
+    double fdx = (double)x2 - (double)x1, fdy = (double)y2 - (double)y1;
+    double t0 = 0.0, t1 = 1.0;
+    auto lb = [&](double p, double q) -> bool {
+        if (p == 0.0) return q >= 0.0;
+        double r = q / p;
+        if (p < 0.0) { if (r > t1) return false; if (r > t0) t0 = r; }
+        else         { if (r < t0) return false; if (r < t1) t1 = r; }
+        return true;
+    };
+    if (!lb(-fdx, (double)x1 - (double)clip.left) ||
+        !lb( fdx, (double)(clip.right - 1) - (double)x1) ||
+        !lb(-fdy, (double)y1 - (double)clip.top) ||
+        !lb( fdy, (double)(clip.bottom - 1) - (double)y1))
+        return TRUE;
+    int64_t cx1 = (int64_t)llround((double)x1 + t0 * fdx);
+    int64_t cy1 = (int64_t)llround((double)y1 + t0 * fdy);
+    int64_t cx2 = (int64_t)llround((double)x1 + t1 * fdx);
+    int64_t cy2 = (int64_t)llround((double)y1 + t1 * fdy);
+    uint32_t color = (bo && tt_mem_readable(bo, sizeof(ULONG))) ? *(const ULONG *)bo : 0u;
+    int64_t dx = cx2 - cx1, dy = cy2 - cy1;
+    int64_t adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+    int64_t sx = dx >= 0 ? 1 : -1, sy = dy >= 0 ? 1 : -1;
+    int64_t err = adx - ady;
+    int64_t x = cx1, y = cy1;
+    int64_t steps = std::max(adx, ady);
+    for (int64_t i = 0; i <= steps; i++) {
+        if (x == x2 && y == y2) break; /* last-pel exclusive */
+        if (x >= clip.left && x < clip.right && y >= clip.top && y < clip.bottom) {
+            uint32_t dp = eng_read_px(dst, (LONG)x, (LONG)y);
+            eng_write_px(dst, (LONG)x, (LONG)y, eng_eval_rop2(mix, color, dp));
+        }
+        int64_t e2 = err * 2;
+        if (e2 > -ady) { err -= ady; x += sx; }
+        if (e2 <  adx) { err += adx; y += sy; }
+    }
+    return TRUE;
+}
 static WINAPI BOOL tt_EngPaint(void *d, void *co, void *bo, const POINT *pbo, DWORD mix)
 { (void)co; (void)bo; (void)pbo; (void)mix; return d ? TRUE : FALSE; }
 static WINAPI BOOL tt_EngFillPath(void *d, void *ppo, void *co, void *bo, const POINT *pbo, DWORD mix, DWORD opt)

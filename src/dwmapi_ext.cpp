@@ -312,16 +312,22 @@ struct dwm_tether_entry {
     POINT pt;
     int   state;
 };
+struct dwm_shared_surf {
+    HANDLE hbmp = nullptr;
+    int w = 0, h = 0;
+};
 std::unordered_map<DWORD, dwm_tether_entry> g_dwm_tethers;
 std::unordered_map<HWND, void *> g_dwm_swapchains;
 std::unordered_map<HWND, uint64_t> g_dwm_surface_updates;
+std::unordered_map<HWND, dwm_shared_surf> g_dwm_shared_surfaces;
 DWORD g_dwm_last_flick_action = 0;
 
 namespace {
 void dwm_sync_hwnd_live_locked()
 {
     uint32_t live = (!thumbs.empty() || !iconics.empty() || !mil_attached.empty() ||
-                     !g_dwm_swapchains.empty() || !g_dwm_surface_updates.empty()) ? 1u : 0u;
+                     !g_dwm_swapchains.empty() || !g_dwm_surface_updates.empty() ||
+                     !g_dwm_shared_surfaces.empty()) ? 1u : 0u;
     __atomic_store_n(&g_dwm_hwnd_live, live, __ATOMIC_RELEASE);
 }
 } // namespace
@@ -329,14 +335,26 @@ void dwm_sync_hwnd_live_locked()
 extern "C" void tt_dwmapi_ext_window_destroyed(HWND h)
 {
     if (!h || !__atomic_load_n(&g_dwm_hwnd_live, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(dwm_lock);
-    for (auto it = thumbs.begin(); it != thumbs.end(); )
-        it = (it->second.dest == h || it->second.src == h) ? thumbs.erase(it) : std::next(it);
-    iconics.erase(h);
-    mil_attached.erase(h);
-    g_dwm_swapchains.erase(h);
-    g_dwm_surface_updates.erase(h);
-    dwm_sync_hwnd_live_locked();
+    HANDLE old_bmp = nullptr;
+    {
+        tt::ScopedLock l(dwm_lock);
+        for (auto it = thumbs.begin(); it != thumbs.end(); )
+            it = (it->second.dest == h || it->second.src == h) ? thumbs.erase(it) : std::next(it);
+        iconics.erase(h);
+        mil_attached.erase(h);
+        g_dwm_swapchains.erase(h);
+        g_dwm_surface_updates.erase(h);
+        auto sit = g_dwm_shared_surfaces.find(h);
+        if (sit != g_dwm_shared_surfaces.end()) {
+            old_bmp = sit->second.hbmp;
+            g_dwm_shared_surfaces.erase(sit);
+        }
+        dwm_sync_hwnd_live_locked();
+    }
+    if (old_bmp) {
+        auto pDel = TT_BUILTIN_FN("gdi32", DeleteObject, BOOL, HANDLE);
+        if (pDel) pDel(old_bmp);
+    }
 }
 
 bool dwm_is_window(HWND h)
@@ -413,12 +431,112 @@ static WINAPI LONG tt_DwmpDxgiIsThreadDesktopComposited(BOOL *pfIsComposited)
 
 static WINAPI LONG tt_DwmpEnableDDASupport(void) { return DWM_S_OK; }
 struct LUID_dwm_ { DWORD LowPart; LONG HighPart; };
+static HANDLE dwm_create_window_dib(HWND hwnd, int *out_w, int *out_h)
+{
+    RECT rc{ 0, 0, 1, 1 };
+    auto pGetRect = TT_BUILTIN_FN("user32", GetWindowRect, BOOL, HWND, RECT *);
+    if (pGetRect) pGetRect(hwnd, &rc);
+    int64_t dw = (int64_t)rc.right - (int64_t)rc.left;
+    int64_t dh = (int64_t)rc.bottom - (int64_t)rc.top;
+    int w = (dw > 0) ? (int)(dw > INT32_MAX ? INT32_MAX : dw) : 1;
+    int h = (dh > 0) ? (int)(dh > INT32_MAX ? INT32_MAX : dh) : 1;
+    auto pCreateDib = TT_BUILTIN_FN("gdi32", CreateDIBSection, HANDLE, HDC, const void *, UINT, void **, HANDLE, DWORD);
+    if (!pCreateDib) return nullptr;
+    struct { DWORD biSize; LONG biWidth, biHeight; WORD biPlanes, biBitCount; DWORD biComp, biSzImg; LONG xppm, yppm; DWORD clrUsed, clrImp; } bmi{};
+    bmi.biSize = sizeof(bmi);
+    bmi.biWidth = w;
+    bmi.biHeight = -h;
+    bmi.biPlanes = 1;
+    bmi.biBitCount = 32;
+    void *bits = nullptr;
+    HANDLE hbmp = pCreateDib(nullptr, &bmi, 0 /* DIB_RGB_COLORS */, &bits, nullptr, 0);
+    if (hbmp) {
+        if (out_w) *out_w = w;
+        if (out_h) *out_h = h;
+    }
+    return hbmp;
+}
+static void dwm_blit_window_to_dib(HWND hwnd, HANDLE hbmp, int w, int h)
+{
+    if (!hwnd || !hbmp || w <= 0 || h <= 0) return;
+    auto pGetWDC = TT_BUILTIN_FN("user32", GetWindowDC, HDC, HWND);
+    auto pRelDC  = TT_BUILTIN_FN("user32", ReleaseDC, int, HWND, HDC);
+    auto pCdc    = TT_BUILTIN_FN("gdi32", CreateCompatibleDC, HDC, HDC);
+    auto pDelDC  = TT_BUILTIN_FN("gdi32", DeleteDC, BOOL, HDC);
+    auto pSel    = TT_BUILTIN_FN("gdi32", SelectObject, HANDLE, HDC, HANDLE);
+    auto pBlt    = TT_BUILTIN_FN("gdi32", BitBlt, BOOL, HDC, int, int, int, int, HDC, int, int, DWORD);
+    if (!pGetWDC || !pRelDC || !pCdc || !pDelDC || !pSel || !pBlt) return;
+    HDC src = pGetWDC(hwnd);
+    if (!src) return;
+    HDC dst = pCdc(src);
+    if (dst) {
+        HANDLE old = pSel(dst, hbmp);
+        pBlt(dst, 0, 0, w, h, src, 0, 0, 0x00CC0020u /* SRCCOPY */);
+        if (old) pSel(dst, old);
+        pDelDC(dst);
+    }
+    pRelDC(hwnd, src);
+}
 static WINAPI LONG tt_DwmpDxGetWindowSharedSurface(HWND hwnd, LUID_dwm_ adapterLuid, HANDLE hMonitor, DWORD dwFlags, DWORD *pFmt, HANDLE *phSurface, ULONGLONG *pUpdateId)
 {
-    (void)hwnd; (void)adapterLuid; (void)hMonitor; (void)dwFlags; (void)pFmt;
+    (void)adapterLuid; (void)hMonitor; (void)dwFlags;
+    if (pFmt && !tt_mem_writable(pFmt, sizeof(DWORD))) return DWM_E_INVALIDARG;
     if (phSurface && tt_mem_writable(phSurface, sizeof(HANDLE))) *phSurface = nullptr;
-    if (pUpdateId && tt_mem_writable(pUpdateId, sizeof(ULONGLONG))) *pUpdateId = 0;
-    return (LONG)E_NOTIMPL;
+    else return DWM_E_INVALIDARG;
+    if (pUpdateId && !tt_mem_writable(pUpdateId, sizeof(ULONGLONG))) return DWM_E_INVALIDARG;
+    if (pUpdateId) *pUpdateId = 0;
+    if (pFmt) *pFmt = 0;
+    if (!hwnd || !dwm_is_window(hwnd)) return DWM_E_INVALIDARG;
+
+    HANDLE hbmp = nullptr;
+    int w = 0, h = 0;
+    uint64_t upd = 0;
+    {
+        tt::ScopedLock l(dwm_lock);
+        auto it = g_dwm_shared_surfaces.find(hwnd);
+        if (it != g_dwm_shared_surfaces.end() && it->second.hbmp) {
+            hbmp = it->second.hbmp;
+            w = it->second.w;
+            h = it->second.h;
+        }
+        auto uit = g_dwm_surface_updates.find(hwnd);
+        if (uit != g_dwm_surface_updates.end()) upd = uit->second;
+    }
+    if (!hbmp) {
+        HANDLE fresh = dwm_create_window_dib(hwnd, &w, &h);
+        if (!fresh) return (LONG)E_OUTOFMEMORY;
+        dwm_blit_window_to_dib(hwnd, fresh, w, h);
+        HANDLE discard = nullptr;
+        {
+            tt::ScopedLock l(dwm_lock);
+            if (!dwm_is_window(hwnd)) {
+                discard = fresh;
+            } else {
+                auto &slot = g_dwm_shared_surfaces[hwnd];
+                if (slot.hbmp) {
+                    discard = fresh;
+                    hbmp = slot.hbmp;
+                    auto uit2 = g_dwm_surface_updates.find(hwnd);
+                    upd = (uit2 != g_dwm_surface_updates.end()) ? uit2->second : 1u;
+                } else {
+                    slot = { fresh, w, h };
+                    hbmp = fresh;
+                    if (!g_dwm_surface_updates.count(hwnd)) g_dwm_surface_updates[hwnd] = 1u;
+                    upd = g_dwm_surface_updates[hwnd];
+                    dwm_sync_hwnd_live_locked();
+                }
+            }
+        }
+        if (discard) {
+            auto pDel = TT_BUILTIN_FN("gdi32", DeleteObject, BOOL, HANDLE);
+            if (pDel) pDel(discard);
+            if (!hbmp) return DWM_E_INVALIDARG;
+        }
+    }
+    if (pFmt) *pFmt = 87u; /* DXGI_FORMAT_B8G8R8A8_UNORM */
+    *phSurface = hbmp;
+    if (pUpdateId) *pUpdateId = upd ? upd : 1u;
+    return DWM_S_OK;
 }
 static WINAPI LONG tt_DwmpDxUpdateWindowSharedSurface(HWND hwnd, ULONGLONG updateId, DWORD flags, HMONITOR hMonitor, const RECT *pDirtyRect)
 {
@@ -452,7 +570,25 @@ static WINAPI LONG tt_DwmpDxUnbindSwapChain(HWND hwnd, void *swapChain)
     return DWM_S_OK;
 }
 static WINAPI LONG tt_DwmpDxUpdateWindowRedirectionBltSurface(HWND hwnd, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7, void *a8, void *a9)
-{ (void)hwnd; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; return (LONG)E_NOTIMPL; }
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9;
+    if (!hwnd || !dwm_is_window(hwnd)) return DWM_E_INVALIDARG;
+    HANDLE hbmp = nullptr;
+    int w = 0, h = 0;
+    {
+        tt::ScopedLock l(dwm_lock);
+        auto it = g_dwm_shared_surfaces.find(hwnd);
+        if (it != g_dwm_shared_surfaces.end()) {
+            hbmp = it->second.hbmp;
+            w = it->second.w;
+            h = it->second.h;
+        }
+        g_dwm_surface_updates[hwnd]++;
+        dwm_sync_hwnd_live_locked();
+    }
+    if (hbmp) dwm_blit_window_to_dib(hwnd, hbmp, w, h);
+    return DWM_S_OK;
+}
 static WINAPI LONG tt_DwmpRenderFlick(DWORD dwFlickAction, DWORD dwFlags, DWORD dwPtPacked)
 {
     (void)dwPtPacked;

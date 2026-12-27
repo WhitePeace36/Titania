@@ -47,8 +47,14 @@
 #include "util/code_ptr.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
+#include "util/crc32.h"
+#include "util/endian.h"
+#include "util/guid.h"
 #include "util/io_threads.h"
+#include "util/peek_len.h"
 #include "util/sa_copy.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include "util/unwind_lock.h"
@@ -445,6 +451,11 @@ struct IDXGISwapChain4_ : tt::IUnknown {
     virtual HRESULT WINAPI SetColorSpace1(UINT cs) = 0;
     virtual HRESULT WINAPI ResizeBuffers1(UINT count, UINT w, UINT h, UINT fmt, UINT flags, const UINT *masks, tt::IUnknown *const *queues) = 0;
     virtual HRESULT WINAPI SetHDRMetaData(UINT type, UINT size, void *data) = 0;
+};
+
+struct IDCompEffectBlob : tt::IUnknown {
+    virtual void *WINAPI GetBufferPointer() = 0;
+    virtual SIZE_T WINAPI GetBufferSize() = 0;
 };
 
 } // namespace tt_dcomp_com
@@ -4557,7 +4568,8 @@ HRESULT create(tt::IUnknown *dev, const GUID *iid, void **out, bool is_v2_or_3 =
     if (!(req == IID_IUnknown || req == IID_IDCompositionDesktopDevice || req == IID_IDCompositionDevice2 ||
           req == IID_IDCompositionDevice3 || req == IID_IDCompositionDevice))
         return E_NOINTERFACE;
-    if (is_v2_or_3 && !dev && (req == IID_IDCompositionDevice2 || req == IID_IDCompositionDevice3)) return E_NOINTERFACE;
+    if (is_v2_or_3 && !dev && (req == IID_IUnknown || req == IID_IDCompositionDevice2 || req == IID_IDCompositionDevice3))
+        return E_NOINTERFACE;
     factory_hook();   /* composition swapchains (made before the program needs one) */
     void *d3d = NULL;
     if (dev) {
@@ -4705,29 +4717,273 @@ static WINAPI HRESULT tt_dcomp_DllGetActivationFactory(void *activatableClassId,
     return (HRESULT)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */;
 }
 
+namespace {
+
+constexpr uint32_t DCOMP_EFF_MAGIC = 0x44434544u; /* 'DCED' */
+constexpr GUID IID_ID3D10Blob_dc = { 0x8ba5fb08, 0x5195, 0x40e2, { 0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02 } };
+constexpr GUID IID_IDCompEffectDesc_dc = { 0x64636564, 0x7469, 0x4100, { 0x80, 0x01, 0x65, 0x66, 0x66, 0x65, 0x63, 0x74 } };
+
+pthread_mutex_t g_dcomp_eff_mu = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<void *> g_dcomp_eff_objs;
+
+struct DCompEffectObj final : IDCompEffectBlob {
+    LONG refs_ = 1;
+    const std::vector<uint8_t> hlsl_;
+    const std::vector<uint8_t> dxbc_;
+    const uint32_t flags_ = 0; /* bit 0: compiled */
+
+    DCompEffectObj(std::vector<uint8_t> &&h, std::vector<uint8_t> &&d, uint32_t fl)
+        : hlsl_(std::move(h)), dxbc_(std::move(d)), flags_(fl)
+    {
+        tt::ScopedLock l(g_dcomp_eff_mu);
+        g_dcomp_eff_objs.insert(static_cast<IDCompEffectBlob *>(this));
+    }
+    ~DCompEffectObj()
+    {
+        tt::ScopedLock l(g_dcomp_eff_mu);
+        g_dcomp_eff_objs.erase(static_cast<IDCompEffectBlob *>(this));
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *g = dcomp_ref_ptr(iid);
+        if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_INVALIDARG;
+        if (tt_guid_eq(*g, IID_IUnknown) || tt_guid_eq(*g, IID_ID3D10Blob_dc) || tt_guid_eq(*g, IID_IDCompEffectDesc_dc)) {
+            AddRef();
+            *out = static_cast<IDCompEffectBlob *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    bool try_grab()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    void drop()
+    {
+        if (__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL) == 0) delete this;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_RELAXED); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    void *WINAPI GetBufferPointer() override
+    {
+        if (!dxbc_.empty()) return const_cast<uint8_t *>(dxbc_.data());
+        return hlsl_.empty() ? nullptr : const_cast<uint8_t *>(hlsl_.data());
+    }
+    SIZE_T WINAPI GetBufferSize() override
+    {
+        return !dxbc_.empty() ? dxbc_.size() : hlsl_.size();
+    }
+};
+
+struct DCompSerBlob final : IDCompEffectBlob {
+    LONG refs_ = 1;
+    std::vector<uint8_t> data_;
+
+    explicit DCompSerBlob(std::vector<uint8_t> &&d) : data_(std::move(d)) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *g = dcomp_ref_ptr(iid);
+        if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_INVALIDARG;
+        if (tt_guid_eq(*g, IID_IUnknown) || tt_guid_eq(*g, IID_ID3D10Blob_dc)) {
+            AddRef();
+            *out = static_cast<IDCompEffectBlob *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_RELAXED); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    void *WINAPI GetBufferPointer() override { return data_.empty() ? nullptr : data_.data(); }
+    SIZE_T WINAPI GetBufferSize() override { return data_.size(); }
+};
+
+DCompEffectObj *dcomp_pin_effect(void *p)
+{
+    if (!p) return nullptr;
+    tt::ScopedLock l(g_dcomp_eff_mu);
+    if (!g_dcomp_eff_objs.count(p)) return nullptr;
+    auto *obj = static_cast<DCompEffectObj *>(static_cast<IDCompEffectBlob *>(p));
+    return obj->try_grab() ? obj : nullptr;
+}
+
+} // namespace
+
 static WINAPI HRESULT tt_CreateEffectDescription(void *a1, void **ppOut)
 {
-    (void)a1;
-    if (ppOut && tt_mem_writable(ppOut, sizeof(*ppOut))) *ppOut = nullptr;
-    return E_NOTIMPL;
+    if (!ppOut || !tt_mem_writable(ppOut, sizeof(*ppOut))) return E_POINTER;
+    *ppOut = nullptr;
+    static const char kDefaultHlsl[] = "float4 main(float4 pos : SV_POSITION) : SV_TARGET { return float4(1,1,1,1); }";
+    std::vector<uint8_t> src;
+    if (!a1) {
+        if (!tt::try_vec_grow(src, sizeof(kDefaultHlsl) - 1)) return E_OUTOFMEMORY;
+        src.assign((const uint8_t *)kDefaultHlsl, (const uint8_t *)kDefaultHlsl + sizeof(kDefaultHlsl) - 1);
+    } else {
+        size_t len = 0;
+        if (!tt_peek_len((const char *)a1, &len) || len == 0) return E_INVALIDARG;
+        if (!tt::try_vec_grow(src, len)) return E_OUTOFMEMORY;
+        src.resize(len);
+        if (!tt_peek_copy(src.data(), a1, len)) return E_INVALIDARG;
+    }
+    auto *obj = new (std::nothrow) DCompEffectObj(std::move(src), {}, 0u);
+    if (!obj) return E_OUTOFMEMORY;
+    *ppOut = static_cast<IDCompEffectBlob *>(obj);
+    return S_OK;
 }
+
 static WINAPI HRESULT tt_CompileEffectDescription(void *a1, void **ppOut)
 {
-    (void)a1;
-    if (ppOut && tt_mem_writable(ppOut, sizeof(*ppOut))) *ppOut = nullptr;
-    return E_NOTIMPL;
+    if (!ppOut || !tt_mem_writable(ppOut, sizeof(*ppOut))) return E_POINTER;
+    *ppOut = nullptr;
+    DCompEffectObj *src_obj = dcomp_pin_effect(a1);
+    if (!src_obj) return E_INVALIDARG;
+    std::vector<uint8_t> hlsl;
+    bool oom = !tt::try_vec_grow(hlsl, src_obj->hlsl_.size());
+    if (!oom) hlsl = src_obj->hlsl_;
+    src_obj->drop();
+    if (oom) return E_OUTOFMEMORY;
+    if (hlsl.empty()) return E_INVALIDARG;
+
+    typedef HRESULT (WINAPI *d3dc_t)(const void *, SIZE_T, const char *, const void *, void *,
+                                     const char *, const char *, UINT, UINT, void **, void **);
+    auto pCompile = (d3dc_t)tt_builtin_lookup("d3dcompiler_47", "D3DCompile");
+    if (!pCompile) return E_FAIL;
+    void *code_blob = nullptr, *err_blob = nullptr;
+    HRESULT hr = pCompile(hlsl.data(), hlsl.size(), "dcomp_effect.hlsl", nullptr, nullptr,
+                          "main", "ps_4_0", 0, 0, &code_blob, &err_blob);
+    if (err_blob) {
+        if (tt_probe_com_slots(err_blob, { 2 }, false)) {
+            tt::AppCall app;
+            static_cast<tt::IUnknown *>(err_blob)->Release();
+        }
+    }
+    if (hr < 0 || !code_blob) return hr < 0 ? hr : E_FAIL;
+
+    tt::CallRefs refs;
+    refs.hold(code_blob, [](void *p) {
+        if (tt_probe_com_slots(p, { 2 }, false)) {
+            tt::AppCall app;
+            static_cast<tt::IUnknown *>(p)->Release();
+        }
+    });
+    if (!tt_probe_com_slots(code_blob, { 3, 4 }, false)) return E_FAIL;
+    void *bp = nullptr;
+    SIZE_T bsz = 0;
+    {
+        tt::AppCall app;
+        auto *b = static_cast<IDCompEffectBlob *>(code_blob);
+        bp = b->GetBufferPointer();
+        bsz = b->GetBufferSize();
+    }
+    if (!bp || !bsz || !tt_mem_readable(bp, bsz)) return E_FAIL;
+    std::vector<uint8_t> dxbc;
+    if (!tt::try_vec_grow(dxbc, bsz)) return E_OUTOFMEMORY;
+    dxbc.resize(bsz);
+    memcpy(dxbc.data(), bp, bsz);
+
+    auto *out_obj = new (std::nothrow) DCompEffectObj(std::move(hlsl), std::move(dxbc), 1u);
+    if (!out_obj) return E_OUTOFMEMORY;
+    *ppOut = static_cast<IDCompEffectBlob *>(out_obj);
+    return S_OK;
 }
+
 static WINAPI HRESULT tt_SerializeEffectDescription(void *a1, void **ppOut)
 {
-    (void)a1;
-    if (ppOut && tt_mem_writable(ppOut, sizeof(*ppOut))) *ppOut = nullptr;
-    return E_NOTIMPL;
+    if (!ppOut || !tt_mem_writable(ppOut, sizeof(*ppOut))) return E_POINTER;
+    *ppOut = nullptr;
+    DCompEffectObj *obj = dcomp_pin_effect(a1);
+    if (!obj) return E_INVALIDARG;
+    std::vector<uint8_t> hlsl, dxbc;
+    uint32_t flags = obj->flags_;
+    bool oom = !tt::try_vec_grow(hlsl, obj->hlsl_.size()) || !tt::try_vec_grow(dxbc, obj->dxbc_.size());
+    if (!oom) { hlsl = obj->hlsl_; dxbc = obj->dxbc_; }
+    obj->drop();
+    if (oom || hlsl.size() > UINT32_MAX || dxbc.size() > UINT32_MAX) return E_OUTOFMEMORY;
+
+    size_t total = 0;
+    if (!tt::checked_add((size_t)24u, hlsl.size(), &total) || !tt::checked_add(total, dxbc.size(), &total))
+        return E_OUTOFMEMORY;
+    std::vector<uint8_t> wire;
+    if (!tt::try_vec_grow(wire, total)) return E_OUTOFMEMORY;
+    wire.resize(total);
+    tt_wr32_le(wire.data() + 0, DCOMP_EFF_MAGIC);
+    tt_wr32_le(wire.data() + 4, 1u);
+    tt_wr32_le(wire.data() + 8, flags);
+    tt_wr32_le(wire.data() + 12, (uint32_t)hlsl.size());
+    tt_wr32_le(wire.data() + 16, (uint32_t)dxbc.size());
+    tt_wr32_le(wire.data() + 20, 0u);
+    if (!hlsl.empty()) memcpy(wire.data() + 24u, hlsl.data(), hlsl.size());
+    if (!dxbc.empty()) memcpy(wire.data() + 24u + hlsl.size(), dxbc.data(), dxbc.size());
+    uint32_t crc = tt_crc32(wire.data(), wire.size());
+    tt_wr32_le(wire.data() + 20, crc);
+
+    auto *blob = new (std::nothrow) DCompSerBlob(std::move(wire));
+    if (!blob) return E_OUTOFMEMORY;
+    *ppOut = static_cast<IDCompEffectBlob *>(blob);
+    return S_OK;
 }
+
 static WINAPI HRESULT tt_DeserializeEffectDescription(void *a1, void **ppOut)
 {
-    (void)a1;
-    if (ppOut && tt_mem_writable(ppOut, sizeof(*ppOut))) *ppOut = nullptr;
-    return E_NOTIMPL;
+    if (!ppOut || !tt_mem_writable(ppOut, sizeof(*ppOut))) return E_POINTER;
+    *ppOut = nullptr;
+    if (!a1 || !tt_probe_com_slots(a1, { 3, 4 }, false)) return E_INVALIDARG;
+    void *bp = nullptr;
+    SIZE_T bsz = 0;
+    {
+        tt::AppCall app;
+        auto *b = static_cast<IDCompEffectBlob *>(a1);
+        bp = b->GetBufferPointer();
+        bsz = b->GetBufferSize();
+    }
+    if (!bp || bsz < 24u || !tt_mem_readable(bp, bsz)) return E_INVALIDARG;
+    std::vector<uint8_t> wire;
+    if (!tt::try_vec_grow(wire, bsz)) return E_OUTOFMEMORY;
+    wire.resize(bsz);
+    memcpy(wire.data(), bp, bsz);
+
+    uint32_t magic = tt_rd32_le(wire.data() + 0);
+    uint32_t ver   = tt_rd32_le(wire.data() + 4);
+    uint32_t flags = tt_rd32_le(wire.data() + 8);
+    uint32_t hlen  = tt_rd32_le(wire.data() + 12);
+    uint32_t dlen  = tt_rd32_le(wire.data() + 16);
+    uint32_t want_crc = tt_rd32_le(wire.data() + 20);
+    size_t expect_sz = 0;
+    if (magic != DCOMP_EFF_MAGIC || ver != 1u ||
+        !tt::checked_add((size_t)24u, (size_t)hlen, &expect_sz) ||
+        !tt::checked_add(expect_sz, (size_t)dlen, &expect_sz) ||
+        expect_sz != wire.size())
+        return E_INVALIDARG;
+    tt_wr32_le(wire.data() + 20, 0u);
+    if (tt_crc32(wire.data(), wire.size()) != want_crc) return E_INVALIDARG;
+
+    std::vector<uint8_t> hlsl, dxbc;
+    if ((hlen && !tt::try_vec_grow(hlsl, hlen)) || (dlen && !tt::try_vec_grow(dxbc, dlen)))
+        return E_OUTOFMEMORY;
+    if (hlen) hlsl.assign(wire.data() + 24u, wire.data() + 24u + hlen);
+    if (dlen) dxbc.assign(wire.data() + 24u + hlen, wire.data() + 24u + hlen + dlen);
+    auto *obj = new (std::nothrow) DCompEffectObj(std::move(hlsl), std::move(dxbc), flags);
+    if (!obj) return E_OUTOFMEMORY;
+    *ppOut = static_cast<IDCompEffectBlob *>(obj);
+    return S_OK;
 }
 
 TT_EXPORTS("dcomp", dcomp,

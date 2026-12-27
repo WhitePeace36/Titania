@@ -1119,7 +1119,7 @@ public:
         BOOL WINAPI GetDecalTransparency() override { tt::ScopedLock l(t->st_.mu); return t->decal_trans_; }
         D3DCOLOR WINAPI GetDecalTransparentColor() override { tt::ScopedLock l(t->st_.mu); return t->decal_tcolor_; }
         HRESULT WINAPI InitFromImage(D3DRMIMAGE_ *img) override { return t->init_image(img); }
-        HRESULT WINAPI InitFromResource2(HANDLE m, const char *n, const char *ty) override { (void)m; (void)n; (void)ty; return D3DRM_OK_; }
+        HRESULT WINAPI InitFromResource2(HANDLE m, const char *n, const char *ty) override { return t->init_from_resource2(m, n, ty); }
         HRESULT WINAPI GenerateMIPMap(DWORD) override { return D3DRM_OK_; }
     } i2;
 
@@ -1227,61 +1227,39 @@ public:
         owner_ref_ = rm_i1;
         return D3DRM_OK_;
     }
-    HRESULT init_file(const char *fn, bool from_load_tex)
+    HRESULT init_from_bmp_bytes(const BYTE *raw_p, size_t raw_sz, bool is_dib_only, tt::IUnknown *rm_i1)
     {
-        size_t slen = 0;
-        if (!fn || !tt_peek_len(fn, &slen) || slen == 0)
-            return from_load_tex ? D3DRMERR_FILENOTFOUND_ : D3DRMERR_BADOBJECT_;
-        tt::IUnknown *rm_i1 = grab_creator_i1();
-        {
-            tt::ScopedLock l(st_.mu);
-            if (inited_) {
-                /* Windows leaks the AddRef on IDirect3DRM when InitFromFile is called on an
-                 * already-initialized texture (tested by Wine d3drm.c:6441-6500). */
-                return D3DRMERR_BADOBJECT_;
-            }
-        }
-        tt::TryBuf pbuf;
-        if (!pbuf.append(fn, slen) || !pbuf.append("", 1)) { if (rm_i1) rm_i1->Release(); return E_OUTOFMEMORY; }
-        char *upath = tt_win_to_unix(pbuf.data());
-        if (!upath) { if (rm_i1) rm_i1->Release(); return from_load_tex ? D3DRMERR_FILENOTFOUND_ : D3DRMERR_BADOBJECT_; }
-        int fd = tt_open_regular_ro(upath);
-        int open_err = errno;
-        free(upath);
-        if (fd < 0) {
-            if (rm_i1) rm_i1->Release();
-            if (open_err == EISDIR || open_err == EINVAL) return D3DRMERR_BADFILE_;
-            return from_load_tex ? D3DRMERR_FILENOTFOUND_ : D3DRMERR_BADOBJECT_;
-        }
-        tt::TryBuf raw_buf;
-        {
-            BYTE chunk[2048];
-            for (;;) {
-                ssize_t got = tt_read_some_fd(fd, chunk, sizeof(chunk));
-                if (got < 0) { close(fd); if (rm_i1) rm_i1->Release(); return D3DRMERR_BADFILE_; }
-                if (got == 0) break;
-                if (!raw_buf.append(chunk, (size_t)got)) { close(fd); if (rm_i1) rm_i1->Release(); return E_OUTOFMEMORY; }
-            }
-        }
-        close(fd);
-        const BYTE *raw_p = (const BYTE *)raw_buf.data();
-        size_t raw_sz = raw_buf.size();
-        if (raw_sz < 54 || raw_p[0] != 'B' || raw_p[1] != 'M') {
-            if (rm_i1) rm_i1->Release();
-            return D3DRMERR_BADFILE_;
-        }
         auto rd32 = [&](size_t off) -> uint32_t { uint32_t v = 0; memcpy(&v, raw_p + off, 4); return v; };
         auto rd16 = [&](size_t off) -> uint16_t { uint16_t v = 0; memcpy(&v, raw_p + off, 2); return v; };
-        uint32_t pix_off = rd32(10);
-        uint32_t hdr_sz = rd32(14);
-        int32_t bw = (int32_t)rd32(18);
-        int32_t bh_signed = (int32_t)rd32(22);
-        uint16_t bpp = rd16(28);
-        uint32_t clr_used = rd32(46);
-        uint64_t ah = bh_signed < 0 ? (uint64_t)(-(int64_t)bh_signed) : (uint64_t)bh_signed;
-        if (hdr_sz < 40 || bw <= 0 || ah == 0 || ah > (uint64_t)INT32_MAX || (bpp != 8 && bpp != 24)) {
+        size_t hdr_base = 0;
+        uint32_t pix_off = 0, hdr_sz = 0;
+        if (!is_dib_only && raw_sz >= 54 && raw_p[0] == 'B' && raw_p[1] == 'M') {
+            hdr_base = 14u;
+            pix_off = rd32(10);
+            hdr_sz = rd32(14);
+        } else if (is_dib_only && raw_sz >= 40) {
+            hdr_base = 0u;
+            hdr_sz = rd32(0);
+        } else {
             if (rm_i1) rm_i1->Release();
             return D3DRMERR_BADFILE_;
+        }
+        if (hdr_sz < 40 || hdr_sz > raw_sz - hdr_base) {
+            if (rm_i1) rm_i1->Release();
+            return D3DRMERR_BADFILE_;
+        }
+        int32_t bw = (int32_t)rd32(hdr_base + 4);
+        int32_t bh_signed = (int32_t)rd32(hdr_base + 8);
+        uint16_t bpp = rd16(hdr_base + 14);
+        uint32_t clr_used = rd32(hdr_base + 32);
+        uint64_t ah = bh_signed < 0 ? (uint64_t)(-(int64_t)bh_signed) : (uint64_t)bh_signed;
+        if (bw <= 0 || ah == 0 || ah > (uint64_t)INT32_MAX || (bpp != 8 && bpp != 24 && bpp != 32)) {
+            if (rm_i1) rm_i1->Release();
+            return D3DRMERR_BADFILE_;
+        }
+        if (is_dib_only) {
+            uint32_t ncolors = (bpp == 8) ? (clr_used ? std::min(clr_used, 256u) : 256u) : 0u;
+            pix_off = hdr_sz + ncolors * 4u;
         }
         uint32_t w = (uint32_t)bw;
         uint32_t h = (uint32_t)ah;
@@ -1310,7 +1288,7 @@ public:
         TryVec<BYTE> pixels;
         TryVec<D3DRMPALETTEENTRY_> pal;
         if (bpp == 8) {
-            uint64_t pal_off = 14ull + (uint64_t)hdr_sz;
+            uint64_t pal_off = (uint64_t)hdr_base + (uint64_t)hdr_sz;
             uint32_t ncolors = clr_used ? clr_used : 256u;
             if (ncolors > 256u) ncolors = 256u;
             if (pal_off > raw_sz || (uint64_t)ncolors * 4u > raw_sz - pal_off) {
@@ -1336,6 +1314,22 @@ public:
             img.bytes_per_line = (int)dst_stride;
             img.red_mask = 0xff; img.green_mask = 0xff; img.blue_mask = 0xff; img.alpha_mask = 0;
             img.palette_size = (int)ncolors;
+        } else if (bpp == 32) {
+            size_t dst_stride = 0, pix_bytes = 0;
+            if (!tt::checked_mul((size_t)w, (size_t)4u, &dst_stride) || dst_stride > (size_t)INT32_MAX ||
+                !tt::checked_mul(dst_stride, (size_t)h, &pix_bytes) || !pixels.try_resize(pix_bytes, 0)) {
+                if (rm_i1) rm_i1->Release();
+                return E_OUTOFMEMORY;
+            }
+            for (uint32_t y = 0; y < h; y++) {
+                uint32_t sy = want_flip ? (h - 1u - y) : y;
+                memcpy(pixels.data() + (size_t)y * dst_stride, raw_p + pix_off + (size_t)sy * src_stride, dst_stride);
+            }
+            img.depth = 32;
+            img.rgb = 1;
+            img.bytes_per_line = (int)dst_stride;
+            img.red_mask = 0xff0000; img.green_mask = 0x00ff00; img.blue_mask = 0x0000ff; img.alpha_mask = 0xff000000u;
+            img.palette_size = 0;
         } else {
             /* 24bpp: palettize if pixel count <= 256 (matching Windows d3drm), else 32bpp BGRX */
             if ((uint64_t)w * h <= 256u) {
@@ -1400,6 +1394,73 @@ public:
         image_ = &owned_img_;
         owner_ref_ = rm_i1;
         return D3DRM_OK_;
+    }
+    HRESULT init_from_resource2(HANDLE mod, const char *name, const char *type)
+    {
+        if (!name || !type) return D3DRMERR_BADVALUE_;
+        if ((uintptr_t)name >= 0x10000u) {
+            size_t n = 0;
+            if (!tt_peek_len(name, &n) || n == 0) return D3DRMERR_BADVALUE_;
+        }
+        if ((uintptr_t)type >= 0x10000u) {
+            size_t n = 0;
+            if (!tt_peek_len(type, &n) || n == 0) return D3DRMERR_BADVALUE_;
+        }
+        static void *s_fr = nullptr, *s_lr = nullptr, *s_lk = nullptr, *s_sz = nullptr;
+        auto pFr = (HANDLE (WINAPI *)(HANDLE, const char *, const char *))tt_cached_builtin(&s_fr, "kernel32", "FindResourceA");
+        auto pLr = (HANDLE (WINAPI *)(HANDLE, HANDLE))tt_cached_builtin(&s_lr, "kernel32", "LoadResource");
+        auto pLk = (void *(WINAPI *)(HANDLE))tt_cached_builtin(&s_lk, "kernel32", "LockResource");
+        auto pSz = (DWORD (WINAPI *)(HANDLE, HANDLE))tt_cached_builtin(&s_sz, "kernel32", "SizeofResource");
+        if (!pFr || !pLr || !pLk || !pSz) return D3DRMERR_NOTFOUND_;
+        HANDLE hr = pFr(mod, name, type);
+        if (!hr) return D3DRMERR_NOTFOUND_;
+        HANDLE hg = pLr(mod, hr);
+        if (!hg) return D3DRMERR_NOTFOUND_;
+        DWORD rsz = pSz(mod, hr);
+        const void *rp = pLk(hg);
+        if (!rp || !rsz || !tt_mem_readable(rp, rsz)) return D3DRMERR_BADFILE_;
+        tt::IUnknown *rm_i1 = grab_creator_i1();
+        bool is_dib = ((uintptr_t)type == 2u /* RT_BITMAP */) || !(rsz >= 2 && ((const BYTE *)rp)[0] == 'B' && ((const BYTE *)rp)[1] == 'M');
+        return init_from_bmp_bytes((const BYTE *)rp, rsz, is_dib, rm_i1);
+    }
+    HRESULT init_file(const char *fn, bool from_load_tex)
+    {
+        size_t slen = 0;
+        if (!fn || !tt_peek_len(fn, &slen) || slen == 0)
+            return from_load_tex ? D3DRMERR_FILENOTFOUND_ : D3DRMERR_BADOBJECT_;
+        tt::IUnknown *rm_i1 = grab_creator_i1();
+        {
+            tt::ScopedLock l(st_.mu);
+            if (inited_) {
+                /* Windows leaks the AddRef on IDirect3DRM when InitFromFile is called on an
+                 * already-initialized texture (tested by Wine d3drm.c:6441-6500). */
+                return D3DRMERR_BADOBJECT_;
+            }
+        }
+        tt::TryBuf pbuf;
+        if (!pbuf.append(fn, slen) || !pbuf.append("", 1)) { if (rm_i1) rm_i1->Release(); return E_OUTOFMEMORY; }
+        char *upath = tt_win_to_unix(pbuf.data());
+        if (!upath) { if (rm_i1) rm_i1->Release(); return from_load_tex ? D3DRMERR_FILENOTFOUND_ : D3DRMERR_BADOBJECT_; }
+        int fd = tt_open_regular_ro(upath);
+        int open_err = errno;
+        free(upath);
+        if (fd < 0) {
+            if (rm_i1) rm_i1->Release();
+            if (open_err == EISDIR || open_err == EINVAL) return D3DRMERR_BADFILE_;
+            return from_load_tex ? D3DRMERR_FILENOTFOUND_ : D3DRMERR_BADOBJECT_;
+        }
+        tt::TryBuf raw_buf;
+        {
+            BYTE chunk[2048];
+            for (;;) {
+                ssize_t got = tt_read_some_fd(fd, chunk, sizeof(chunk));
+                if (got < 0) { close(fd); if (rm_i1) rm_i1->Release(); return D3DRMERR_BADFILE_; }
+                if (got == 0) break;
+                if (!raw_buf.append(chunk, (size_t)got)) { close(fd); if (rm_i1) rm_i1->Release(); return E_OUTOFMEMORY; }
+            }
+        }
+        close(fd);
+        return init_from_bmp_bytes((const BYTE *)raw_buf.data(), raw_buf.size(), false, rm_i1);
     }
     HRESULT init_surface(tt::IUnknown *s)
     {
@@ -2671,6 +2732,10 @@ public:
     DWORD enabled_ = 1;
     RefBox *tex_ = nullptr, *mat_ = nullptr;
 
+    static void track_builder(D3DRMMeshBuilder *b);
+    static void untrack_builder(D3DRMMeshBuilder *b);
+    static D3DRMMeshBuilder *from_unknown(tt::IUnknown *u);
+
     ~D3DRMMeshBuilder()
     {
         faces_.clear();
@@ -2682,7 +2747,11 @@ public:
     ULONG release()
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) { st_.fire_destroy_cbs(&i2); delete this; }
+        if (r == 0) {
+            { tt::ScopedLock l(g_d3drm_lock); untrack_builder(this); }
+            st_.fire_destroy_cbs(&i2);
+            delete this;
+        }
         return (ULONG)r;
     }
     HRESULT qi(const GUID &iid, void **out)
@@ -2710,6 +2779,143 @@ public:
         for (auto &v : verts_) { v.x += tx; v.y += ty; v.z += tz; }
         return D3DRM_OK_;
     }
+    HRESULT generate_normals_impl(D3DVALUE crease, DWORD flags)
+    {
+        tt::ScopedLock l(st_.mu);
+        if (verts_.empty()) return D3DRM_OK_;
+        std::vector<std::vector<DWORD>> polys;
+        if (!loaded_faces_.empty()) {
+            polys.reserve(loaded_faces_.size());
+            for (const auto &lf : loaded_faces_) polys.push_back(lf.vidx);
+        } else if (!face_data_.empty()) {
+            bool had_norms = !norms_.empty();
+            size_t pos = 0;
+            while (pos < face_data_.size()) {
+                DWORD nv = face_data_[pos++];
+                if (nv == 0) break;
+                size_t step = had_norms ? 2u : 1u;
+                if ((size_t)nv > (face_data_.size() - pos) / step) break;
+                std::vector<DWORD> poly;
+                poly.reserve(nv);
+                for (DWORD k = 0; k < nv; k++) poly.push_back(face_data_[pos + (size_t)k * step]);
+                polys.push_back(std::move(poly));
+                pos += (size_t)nv * step;
+            }
+        }
+        if (polys.empty()) return D3DRM_OK_;
+        std::vector<D3DVECTOR_> fnorms(polys.size(), { 0.0f, 0.0f, 1.0f });
+        for (size_t fi = 0; fi < polys.size(); fi++) {
+            const auto &p = polys[fi];
+            if (p.size() < 3) continue;
+            D3DVECTOR_ n{ 0.0f, 0.0f, 0.0f };
+            for (size_t k = 0; k < p.size(); k++) {
+                DWORD ia = p[k], ib = p[(k + 1) % p.size()];
+                if (ia >= verts_.size() || ib >= verts_.size()) continue;
+                const D3DVECTOR_ &a = verts_[ia], &b = verts_[ib];
+                n.x += (a.y - b.y) * (a.z + b.z);
+                n.y += (a.z - b.z) * (a.x + b.x);
+                n.z += (a.x - b.x) * (a.y + b.y);
+            }
+            float len = sqrtf(n.x * n.x + n.y * n.y + n.z * n.z);
+            if (len > 1e-8f) fnorms[fi] = { n.x / len, n.y / len, n.z / len };
+        }
+        bool use_crease = (flags & 2u /* D3DRMGENERATENORMALS_USECREASE */) != 0;
+        float cos_c = use_crease ? cosf(crease) : -2.0f;
+        std::vector<std::vector<size_t>> v_faces(verts_.size());
+        for (size_t fi = 0; fi < polys.size(); fi++) {
+            for (DWORD vi : polys[fi]) if (vi < verts_.size()) v_faces[vi].push_back(fi);
+        }
+        TryVec<D3DVECTOR_> new_norms;
+        TryVec<DWORD> new_fd;
+        std::vector<std::vector<DWORD>> new_loaded_nidx(loaded_faces_.size());
+        if (!use_crease) {
+            if (!new_norms.try_resize(verts_.size(), { 0.0f, 0.0f, 1.0f })) return E_OUTOFMEMORY;
+            for (size_t vi = 0; vi < verts_.size(); vi++) {
+                D3DVECTOR_ acc{ 0.0f, 0.0f, 0.0f };
+                for (size_t fi : v_faces[vi]) {
+                    acc.x += fnorms[fi].x; acc.y += fnorms[fi].y; acc.z += fnorms[fi].z;
+                }
+                float len = sqrtf(acc.x * acc.x + acc.y * acc.y + acc.z * acc.z);
+                if (len > 1e-8f) new_norms[vi] = { acc.x / len, acc.y / len, acc.z / len };
+            }
+            for (size_t fi = 0; fi < polys.size(); fi++) {
+                if (!new_fd.try_push_back((DWORD)polys[fi].size())) return E_OUTOFMEMORY;
+                for (DWORD vi : polys[fi]) {
+                    if (!new_fd.try_push_back(vi) || !new_fd.try_push_back(vi)) return E_OUTOFMEMORY;
+                }
+                if (fi < loaded_faces_.size()) new_loaded_nidx[fi] = loaded_faces_[fi].vidx;
+            }
+        } else {
+            for (size_t fi = 0; fi < polys.size(); fi++) {
+                if (!new_fd.try_push_back((DWORD)polys[fi].size())) return E_OUTOFMEMORY;
+                for (DWORD vi : polys[fi]) {
+                    D3DVECTOR_ acc = fnorms[fi];
+                    if (vi < verts_.size()) {
+                        for (size_t ofi : v_faces[vi]) {
+                            if (ofi == fi) continue;
+                            float d = fnorms[fi].x * fnorms[ofi].x + fnorms[fi].y * fnorms[ofi].y + fnorms[fi].z * fnorms[ofi].z;
+                            if (d >= cos_c) {
+                                acc.x += fnorms[ofi].x; acc.y += fnorms[ofi].y; acc.z += fnorms[ofi].z;
+                            }
+                        }
+                    }
+                    float len = sqrtf(acc.x * acc.x + acc.y * acc.y + acc.z * acc.z);
+                    D3DVECTOR_ nn = (len > 1e-8f) ? D3DVECTOR_{ acc.x / len, acc.y / len, acc.z / len } : fnorms[fi];
+                    DWORD ni = (DWORD)new_norms.size();
+                    if (!new_norms.try_push_back(nn)) return E_OUTOFMEMORY;
+                    if (!new_fd.try_push_back(vi) || !new_fd.try_push_back(ni)) return E_OUTOFMEMORY;
+                    if (fi < loaded_faces_.size()) new_loaded_nidx[fi].push_back(ni);
+                }
+            }
+        }
+        if (!new_fd.try_push_back(0)) return E_OUTOFMEMORY;
+        norms_.swap(new_norms);
+        face_data_.swap(new_fd);
+        for (size_t fi = 0; fi < loaded_faces_.size(); fi++)
+            loaded_faces_[fi].nidx.swap(new_loaded_nidx[fi]);
+        return D3DRM_OK_;
+    }
+
+    struct RawTri { D3DVECTOR_ v0, v1, v2; D3DCOLOR color; ULONG face_idx; };
+    void collect_triangles(std::vector<RawTri> &out)
+    {
+        tt::ScopedLock l(st_.mu);
+        if (verts_.empty()) return;
+        auto emit_poly = [&](const std::vector<DWORD> &poly, ULONG fidx, D3DCOLOR col) {
+            if (poly.size() < 3) return;
+            DWORD i0 = poly[0];
+            if (i0 >= verts_.size()) return;
+            for (size_t k = 1; k + 1 < poly.size(); k++) {
+                DWORD i1 = poly[k], i2 = poly[k + 1];
+                if (i1 < verts_.size() && i2 < verts_.size())
+                    out.push_back({ verts_[i0], verts_[i1], verts_[i2], col, fidx });
+            }
+        };
+        if (!loaded_faces_.empty()) {
+            for (size_t fi = 0; fi < loaded_faces_.size(); fi++) {
+                D3DCOLOR c = color_;
+                int mi = loaded_faces_[fi].mat_idx;
+                if (mi >= 0 && (size_t)mi < loaded_mats_.size()) c = loaded_mats_[(size_t)mi].color;
+                emit_poly(loaded_faces_[fi].vidx, (ULONG)fi, c);
+            }
+            return;
+        }
+        bool had_norms = !norms_.empty();
+        size_t pos = 0;
+        ULONG fidx = 0;
+        while (pos < face_data_.size()) {
+            DWORD nv = face_data_[pos++];
+            if (nv == 0) break;
+            size_t step = had_norms ? 2u : 1u;
+            if ((size_t)nv > (face_data_.size() - pos) / step) break;
+            std::vector<DWORD> poly;
+            poly.reserve(nv);
+            for (DWORD k = 0; k < nv; k++) poly.push_back(face_data_[pos + (size_t)k * step]);
+            emit_poly(poly, fidx++, color_);
+            pos += (size_t)nv * step;
+        }
+    }
+
     HRESULT get_box_impl(D3DRMBOX_ *box)
     {
         if (!box || !tt_mem_writable(box, sizeof *box)) return E_INVALIDARG;
@@ -3430,7 +3636,7 @@ public:
         HRESULT WINAPI Translate(D3DVALUE x, D3DVALUE y, D3DVALUE z) override { return b->translate_impl(x, y, z); }
         HRESULT WINAPI SetColorSource(DWORD s) override { tt::ScopedLock l(b->st_.mu); b->color_source_ = s; return D3DRM_OK_; }
         HRESULT WINAPI GetBox(D3DRMBOX_ *box) override { return b->get_box_impl(box); }
-        HRESULT WINAPI GenerateNormals() override { return D3DRM_OK_; }
+        HRESULT WINAPI GenerateNormals() override { return b->generate_normals_impl(0.0f, 0u); }
         DWORD WINAPI GetColorSource() override { tt::ScopedLock l(b->st_.mu); return b->color_source_; }
         HRESULT WINAPI AddMesh(ID3DRMMesh *m) override { return m ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
         HRESULT WINAPI AddMeshBuilder(ID3DRMMeshBuilder2 *m) override { return m ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
@@ -3564,7 +3770,7 @@ public:
         int WINAPI GetVertexCount() override { tt::ScopedLock l(b->st_.mu); return (int)b->verts_.size(); }
         D3DCOLOR WINAPI GetVertexColor(DWORD idx) override { tt::ScopedLock l(b->st_.mu); return idx < b->vcolors_.size() ? b->vcolors_[idx] : 0; }
         HRESULT WINAPI CreateMesh(ID3DRMMesh **out) override { return b->create_mesh_impl(out); }
-        HRESULT WINAPI GenerateNormals2(D3DVALUE, DWORD) override { return D3DRM_OK_; }
+        HRESULT WINAPI GenerateNormals2(D3DVALUE cr, DWORD fl) override { return b->generate_normals_impl(cr, fl); }
         HRESULT WINAPI GetFace(DWORD idx, ID3DRMFace2 **out) override
         {
             if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
@@ -3594,7 +3800,7 @@ public:
         HRESULT WINAPI Translate(D3DVALUE x, D3DVALUE y, D3DVALUE z) override { return b->translate_impl(x, y, z); }
         HRESULT WINAPI SetColorSource(DWORD s) override { return b->i2.SetColorSource(s); }
         HRESULT WINAPI GetBox(D3DRMBOX_ *box) override { return b->get_box_impl(box); }
-        HRESULT WINAPI GenerateNormals(D3DVALUE, DWORD) override { return D3DRM_OK_; }
+        HRESULT WINAPI GenerateNormals(D3DVALUE cr, DWORD fl) override { return b->generate_normals_impl(cr, fl); }
         DWORD WINAPI GetColorSource() override { return b->i2.GetColorSource(); }
         HRESULT WINAPI AddMesh(ID3DRMMesh *m) override { return b->i2.AddMesh(m); }
         HRESULT WINAPI AddMeshBuilder(ID3DRMMeshBuilder3 *m, DWORD) override { return m ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
@@ -3894,8 +4100,25 @@ public:
         int WINAPI GetNormalCount() override { tt::ScopedLock l(b->st_.mu); return (int)b->norms_.size(); }
     } i3;
 
-    D3DRMMeshBuilder() { i2.b = this; i3.b = this; }
+    D3DRMMeshBuilder() { i2.b = this; i3.b = this; track_builder(this); }
 };
+
+static std::vector<D3DRMMeshBuilder *> g_live_builders;
+void D3DRMMeshBuilder::track_builder(D3DRMMeshBuilder *b) { tt::ScopedLock l(g_d3drm_lock); g_live_builders.push_back(b); }
+void D3DRMMeshBuilder::untrack_builder(D3DRMMeshBuilder *b)
+{
+    g_live_builders.erase(std::remove(g_live_builders.begin(), g_live_builders.end(), b), g_live_builders.end());
+}
+D3DRMMeshBuilder *D3DRMMeshBuilder::from_unknown(tt::IUnknown *u)
+{
+    if (!u) return nullptr;
+    tt::ScopedLock l(g_d3drm_lock);
+    for (auto *b : g_live_builders) {
+        if (((void *)u == (void *)&b->i2 || (void *)u == (void *)&b->i3) && b->st_.try_addref())
+            return b;
+    }
+    return nullptr;
+}
 
 /* ------------------------------------------------------------------ Frame */
 
@@ -4295,6 +4518,66 @@ public:
         *out = res;
         return res ? D3DRM_OK_ : D3DRMERR_BADOBJECT_;
     }
+    void world_matrix(D3DRMMATRIX4D_ out)
+    {
+        std::vector<D3DRMFrame *> chain;
+        {
+            tt::ScopedLock l(g_d3drm_lock);
+            for (D3DRMFrame *cur = this; cur; cur = cur->parent_) {
+                if (cur->st_.try_addref()) chain.push_back(cur);
+                else break;
+                if (chain.size() > 1024) break;
+            }
+        }
+        mat_identity(out);
+        for (size_t i = chain.size(); i > 0; i--) {
+            D3DRMMATRIX4D_ local;
+            { tt::ScopedLock l(chain[i - 1]->st_.mu); memcpy(local, chain[i - 1]->xform_, sizeof local); }
+            mat_mul(out, local, out);
+            chain[i - 1]->release();
+        }
+    }
+    D3DRMFrame *grab_root_scene()
+    {
+        tt::ScopedLock l(g_d3drm_lock);
+        D3DRMFrame *cur = this;
+        int guard = 0;
+        while (cur->parent_ && guard++ < 1024) cur = cur->parent_;
+        return cur->st_.try_addref() ? cur : nullptr;
+    }
+    HRESULT look_at_impl(tt::IUnknown *target_u, tt::IUnknown *ref_u, DWORD constraint)
+    {
+        (void)ref_u;
+        if (!target_u) return D3DRMERR_BADOBJECT_;
+        D3DRMFrame *tgt = from_unknown(target_u);
+        if (!tgt) return D3DRMERR_BADOBJECT_;
+        D3DRMMATRIX4D_ self_w, tgt_w;
+        world_matrix(self_w);
+        tgt->world_matrix(tgt_w);
+        tgt->release();
+        D3DVECTOR_ dir = { tgt_w[3][0] - self_w[3][0], tgt_w[3][1] - self_w[3][1], tgt_w[3][2] - self_w[3][2] };
+        if (constraint == 1u /* D3DRMCONSTRAIN_Y */) dir.y = 0.0f;
+        else if (constraint == 2u /* D3DRMCONSTRAIN_X */) dir.x = 0.0f;
+        float dlen = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+        if (dlen < 1e-8f) return D3DRM_OK_;
+        dir.x /= dlen; dir.y /= dlen; dir.z /= dlen;
+        D3DVECTOR_ up = { 0.0f, 1.0f, 0.0f };
+        if (fabsf(dir.y) > 0.999f) up = { 0.0f, 0.0f, -1.0f };
+        float rx = up.y * dir.z - up.z * dir.y;
+        float ry = up.z * dir.x - up.x * dir.z;
+        float rz = up.x * dir.y - up.y * dir.x;
+        float rlen = sqrtf(rx * rx + ry * ry + rz * rz);
+        if (rlen > 1e-8f) { rx /= rlen; ry /= rlen; rz /= rlen; }
+        else { rx = 1.0f; ry = 0.0f; rz = 0.0f; }
+        float ux = dir.y * rz - dir.z * ry;
+        float uy = dir.z * rx - dir.x * rz;
+        float uz = dir.x * ry - dir.y * rx;
+        tt::ScopedLock l(st_.mu);
+        xform_[0][0] = rx;    xform_[0][1] = ry;    xform_[0][2] = rz;
+        xform_[1][0] = ux;    xform_[1][1] = uy;    xform_[1][2] = uz;
+        xform_[2][0] = dir.x; xform_[2][1] = dir.y; xform_[2][2] = dir.z;
+        return D3DRM_OK_;
+    }
     HRESULT move_impl(D3DVALUE delta)
     {
         tt::UnwindUndo self_undo(this, [](void *p) { static_cast<D3DRMFrame *>(p)->release(); });
@@ -4307,6 +4590,23 @@ public:
             xform_[3][0] += vel_.x * delta;
             xform_[3][1] += vel_.y * delta;
             xform_[3][2] += vel_.z * delta;
+            float angle = rot_theta_ * delta;
+            float alen = sqrtf(rot_axis_.x * rot_axis_.x + rot_axis_.y * rot_axis_.y + rot_axis_.z * rot_axis_.z);
+            if (fabsf(angle) > 1e-8f && alen > 1e-8f) {
+                float ax = rot_axis_.x / alen, ay = rot_axis_.y / alen, az = rot_axis_.z / alen;
+                float s = sinf(angle * 0.5f), w = cosf(angle * 0.5f);
+                float qx = ax * s, qy = ay * s, qz = az * s;
+                D3DRMMATRIX4D_ rm;
+                mat_identity(rm);
+                rm[0][0] = 1.0f - 2.0f * (qy * qy + qz * qz); rm[0][1] = 2.0f * (qx * qy - qz * w); rm[0][2] = 2.0f * (qx * qz + qy * w);
+                rm[1][0] = 2.0f * (qx * qy + qz * w); rm[1][1] = 1.0f - 2.0f * (qx * qx + qz * qz); rm[1][2] = 2.0f * (qy * qz - qx * w);
+                rm[2][0] = 2.0f * (qx * qz - qy * w); rm[2][1] = 2.0f * (qy * qz + qx * w); rm[2][2] = 1.0f - 2.0f * (qx * qx + qy * qy);
+                D3DRMMATRIX4D_ cur;
+                memcpy(cur, xform_, sizeof cur);
+                for (int r = 0; r < 3; r++)
+                    for (int c = 0; c < 3; c++)
+                        xform_[r][c] = cur[r][0] * rm[0][c] + cur[r][1] * rm[1][c] + cur[r][2] * rm[2][c];
+            }
             *cbs = move_cbs_;
         }
         tt::UnwindUndo cbs_undo(cbs, [](void *p) { delete static_cast<std::vector<MoveCb> *>(p); }, true);
@@ -4560,7 +4860,7 @@ public:
             return D3DRM_OK_;
         }
         HRESULT WINAPI Load(void *src, void *oid, D3DRMLOADOPTIONS fl, void *cb, void *ctx) override { return f->load_impl(src, oid, fl, cb, ctx); }
-        HRESULT WINAPI LookAt(tt::IUnknown *, tt::IUnknown *, DWORD) override { return D3DRM_OK_; }
+        HRESULT WINAPI LookAt(tt::IUnknown *tgt, tt::IUnknown *ref, DWORD c) override { return f->look_at_impl(tgt, ref, c); }
         HRESULT WINAPI Move(D3DVALUE d) override { return f->move_impl(d); }
         HRESULT WINAPI DeleteChild(tt::IUnknown *c) override { return f->del_child(c); }
         HRESULT WINAPI DeleteLight(ID3DRMLight *lt) override { return f->del_light(lt); }
@@ -5721,8 +6021,9 @@ public:
     tt::IUnknown *clipper_ = nullptr;
     tt::IUnknown *ddraw_ = nullptr;
     tt::IUnknown *primary_ = nullptr;
-    tt::IUnknown *target_ = nullptr;
+    ComBox<tt::IUnknown> target_;
     D3DRM_D3DDevice1 *d3d_dev_ = nullptr;
+    std::atomic<DWORD> triangles_drawn_{0};
 
     static D3DRMDevice *from_unknown_locked(tt::IUnknown *u);
     static void track_device(D3DRMDevice *d);
@@ -5822,7 +6123,14 @@ public:
             if (dev1) refs.hold(dev1, [](void *p) { static_cast<D3DRM_D3DDevice1 *>(p)->release(); });
             if (!tt::com_addref_safe(clip)) return D3DRMERR_BADVALUE_;
             refs.hold(clip, d3drm_rel_unk);
-            tt::IUnknown *old_clip = nullptr, *old_dd = nullptr, *old_prim = nullptr, *old_rt = nullptr;
+            ComBox<tt::IUnknown> rt_box;
+            if (rt) {
+                refs.give(rt);
+                rt_box = adopt_com(rt);
+                if (!rt_box) return E_OUTOFMEMORY;
+            }
+            tt::IUnknown *old_clip = nullptr, *old_dd = nullptr, *old_prim = nullptr;
+            ComBox<tt::IUnknown> old_rt;
             D3DRM_D3DDevice1 *old_dev = nullptr;
             {
                 tt::ScopedLock l(d->st_.mu);
@@ -5830,18 +6138,16 @@ public:
                 old_clip = d->clipper_; d->clipper_ = clip;
                 old_dd = d->ddraw_; d->ddraw_ = dd;
                 old_prim = d->primary_; d->primary_ = prim;
-                old_rt = d->target_; d->target_ = rt;
+                old_rt = std::move(d->target_); d->target_ = std::move(rt_box);
                 old_dev = d->d3d_dev_; d->d3d_dev_ = dev1;
             }
             refs.give(clip);
             if (dev1) refs.give(dev1);
-            if (rt) refs.give(rt);
             if (prim) refs.give(prim);
             if (dd) refs.give(dd);
             if (old_clip) refs.hold(old_clip, d3drm_rel_unk);
             if (old_dd) refs.hold(old_dd, d3drm_rel_unk);
             if (old_prim) refs.hold(old_prim, d3drm_rel_unk);
-            if (old_rt) refs.hold(old_rt, d3drm_rel_unk);
             if (old_dev) refs.hold(old_dev, [](void *p) { static_cast<D3DRM_D3DDevice1 *>(p)->release(); });
             return D3DRM_OK_;
         }
@@ -5859,7 +6165,7 @@ public:
         DWORD WINAPI GetShades() override { tt::ScopedLock l(d->st_.mu); return d->shades_; }
         DWORD WINAPI GetHeight() override { tt::ScopedLock l(d->st_.mu); return d->height_; }
         DWORD WINAPI GetWidth() override { tt::ScopedLock l(d->st_.mu); return d->width_; }
-        DWORD WINAPI GetTrianglesDrawn() override { return 0; }
+        DWORD WINAPI GetTrianglesDrawn() override { return d->triangles_drawn_.load(std::memory_order_relaxed); }
         DWORD WINAPI GetWireframeOptions() override { return 0; }
         D3DRMRENDERQUALITY WINAPI GetQuality() override { tt::ScopedLock l(d->st_.mu); return d->quality_; }
         D3DCOLORMODEL WINAPI GetColorModel() override { return 2 /* D3DCOLOR_RGB */; }
@@ -5938,7 +6244,11 @@ public:
             refs.hold(dd, d3drm_rel_unk);
             if (!tt::com_addref_safe(surf)) return D3DRMERR_BADDEVICE_;
             refs.hold(surf, d3drm_rel_unk);
-            tt::IUnknown *old_clip = nullptr, *old_prim = nullptr, *old_dd = nullptr, *old_rt = nullptr;
+            refs.give(surf);
+            ComBox<tt::IUnknown> surf_box = adopt_com(surf);
+            if (!surf_box) return E_OUTOFMEMORY;
+            tt::IUnknown *old_clip = nullptr, *old_prim = nullptr, *old_dd = nullptr;
+            ComBox<tt::IUnknown> old_rt;
             D3DRM_D3DDevice1 *old_dev = nullptr;
             {
                 tt::ScopedLock l(d->st_.mu);
@@ -5947,16 +6257,14 @@ public:
                 old_clip = d->clipper_; d->clipper_ = nullptr;
                 old_prim = d->primary_; d->primary_ = nullptr;
                 old_dd = d->ddraw_; d->ddraw_ = dd;
-                old_rt = d->target_; d->target_ = surf;
+                old_rt = std::move(d->target_); d->target_ = std::move(surf_box);
                 old_dev = d->d3d_dev_; d->d3d_dev_ = dev1;
             }
-            refs.give(surf);
             refs.give(dd);
             refs.give(dev1);
             if (old_clip) refs.hold(old_clip, d3drm_rel_unk);
             if (old_dd) refs.hold(old_dd, d3drm_rel_unk);
             if (old_prim) refs.hold(old_prim, d3drm_rel_unk);
-            if (old_rt) refs.hold(old_rt, d3drm_rel_unk);
             if (old_dev) refs.hold(old_dev, [](void *p) { static_cast<D3DRM_D3DDevice1 *>(p)->release(); });
             return D3DRM_OK_;
         }
@@ -6035,7 +6343,7 @@ public:
             }
             st_.fire_destroy_cbs(&i3);
             if (d3d_dev_) { d3d_dev_->release(); d3d_dev_ = nullptr; }
-            if (target_) { tt::com_release_safe(target_); target_ = nullptr; }
+            target_.reset();
             if (primary_) { tt::com_release_safe(primary_); primary_ = nullptr; }
             if (ddraw_) { tt::com_release_safe(ddraw_); ddraw_ = nullptr; }
             if (clipper_) { tt::com_release_safe(clipper_); clipper_ = nullptr; }
@@ -6308,6 +6616,441 @@ public:
     D3DVALUE front_ = 1.0f, back_ = 100.0f, left_ = -0.5f, right_ = 0.5f, bottom_ = -0.5f, top_ = 0.5f;
     BOOL uniform_ = TRUE;
     DWORD proj_ = 0;
+    std::vector<float> zbuf_;
+    DWORD zbuf_w_ = 0, zbuf_h_ = 0;
+
+    struct VpParams {
+        LONG x, y;
+        DWORD w, h;
+        float front, back, left, right, bottom, top;
+        DWORD proj;
+        D3DRMMATRIX4D_ view;
+        D3DRMMATRIX4D_ cam_world;
+    };
+    void snapshot_vp(VpParams &vp, D3DRMFrame **cam_out = nullptr)
+    {
+        ComBoxPin<tt::IUnknown> cam_com;
+        {
+            tt::ScopedLock l(st_.mu);
+            vp.x = x_; vp.y = y_; vp.w = w_; vp.h = h_;
+            vp.front = front_; vp.back = back_;
+            vp.left = left_; vp.right = right_; vp.bottom = bottom_; vp.top = top_;
+            vp.proj = proj_;
+            cam_com.set(camera_.share());
+        }
+        mat_identity(vp.cam_world);
+        mat_identity(vp.view);
+        D3DRMFrame *cf = cam_com ? D3DRMFrame::from_unknown(cam_com->ptr) : nullptr;
+        if (cf) {
+            cf->world_matrix(vp.cam_world);
+            if (!mat_invert(vp.view, vp.cam_world)) mat_identity(vp.view);
+            if (cam_out) *cam_out = cf; else cf->release();
+        } else if (cam_out) {
+            *cam_out = nullptr;
+        }
+    }
+    static void vp_transform_pt(const VpParams &vp, const D3DVECTOR_ &s, D3DRMVECTOR4D_ &d)
+    {
+        D3DVECTOR_ c = vec_transform(vp.view, s);
+        float rw = vp.right - vp.left; if (fabsf(rw) < 1e-8f) rw = 1.0f;
+        float rh = vp.top - vp.bottom; if (fabsf(rh) < 1e-8f) rh = 1.0f;
+        float depth = vp.back - vp.front; if (fabsf(depth) < 1e-8f) depth = 1.0f;
+        float fw = (float)vp.w, fh = (float)vp.h;
+        if (vp.proj == 1u /* D3DRMPROJECT_ORTHOGRAPHIC */) {
+            d.x = (float)vp.x + fw * (c.x - vp.left) / rw;
+            d.y = (float)vp.y + fh * (vp.top - c.y) / rh;
+            d.z = (c.z - vp.front) / depth;
+            d.w = 1.0f;
+        } else {
+            float nx = (c.x * vp.front - vp.left * c.z) / rw;
+            float ny = (vp.top * c.z - c.y * vp.front) / rh;
+            d.x = (float)vp.x * c.z + fw * nx;
+            d.y = (float)vp.y * c.z + fh * ny;
+            d.z = vp.back * (c.z - vp.front) / depth;
+            d.w = c.z;
+        }
+    }
+    static void vp_inverse_transform_pt(const VpParams &vp, const D3DRMVECTOR4D_ &s, D3DVECTOR_ &d)
+    {
+        float w = fabsf(s.w) > 1e-8f ? s.w : 1.0f;
+        float sx = s.x / w, sy = s.y / w, sz = s.z / w;
+        float fw = vp.w ? (float)vp.w : 1.0f;
+        float fh = vp.h ? (float)vp.h : 1.0f;
+        float rw = vp.right - vp.left;
+        float rh = vp.top - vp.bottom;
+        float u = (sx - (float)vp.x) / fw;
+        float v = (sy - (float)vp.y) / fh;
+        D3DVECTOR_ c{};
+        if (vp.proj == 1u) {
+            c.x = vp.left + u * rw;
+            c.y = vp.top - v * rh;
+            c.z = vp.front + sz * (vp.back - vp.front);
+        } else {
+            float denom = vp.back - sz * (vp.back - vp.front);
+            c.z = fabsf(denom) > 1e-8f ? (vp.front * vp.back) / denom : vp.front;
+            float inv_f = fabsf(vp.front) > 1e-8f ? (c.z / vp.front) : 1.0f;
+            c.x = (vp.left + u * rw) * inv_f;
+            c.y = (vp.top - v * rh) * inv_f;
+        }
+        d = vec_transform(vp.cam_world, c);
+    }
+    static uint32_t d3drm_pack_ddpf(D3DCOLOR argb, DWORD bpp, DWORD rm, DWORD gm, DWORD bm)
+    {
+        uint32_t r = (argb >> 16) & 0xFFu, g = (argb >> 8) & 0xFFu, b = argb & 0xFFu, a = (argb >> 24) & 0xFFu;
+        if (bpp == 32) {
+            if (rm == 0x000000FFu) return (a << 24) | (b << 16) | (g << 8) | r;
+            return (a << 24) | (r << 16) | (g << 8) | b;
+        }
+        if (bpp == 24) return (r << 16) | (g << 8) | b;
+        if (bpp == 16) {
+            if (gm == 0x07E0u) return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+            return ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+        }
+        return argb;
+    }
+    static void d3drm_put_pixel(BYTE *base, LONG pitch, DWORD bpp, LONG px, LONG py, uint32_t packed)
+    {
+        BYTE *row = base + (int64_t)py * (int64_t)pitch;
+        if (bpp == 32) memcpy(row + (size_t)px * 4u, &packed, 4);
+        else if (bpp == 24) { BYTE *q = row + (size_t)px * 3u; q[0] = (BYTE)packed; q[1] = (BYTE)(packed >> 8); q[2] = (BYTE)(packed >> 16); }
+        else if (bpp == 16) { uint16_t v = (uint16_t)packed; memcpy(row + (size_t)px * 2u, &v, 2); }
+    }
+    static bool d3drm_validate_locked_surface(const D3DRM_DDSD1_ &sd, LONG vx, LONG vy, DWORD vw, DWORD vh,
+                                              LONG &x0, LONG &y0, LONG &x1, LONG &y1,
+                                              DWORD &bpp, DWORD &rm, DWORD &gm, DWORD &bm)
+    {
+        if (!sd.lpSurface || !sd.dwWidth || !sd.dwHeight || sd.lPitch <= 0) return false;
+        bpp = sd.pf[3] ? sd.pf[3] : 32u;
+        if (bpp != 16u && bpp != 24u && bpp != 32u) return false;
+        rm = sd.pf[4] ? sd.pf[4] : (bpp == 16u ? 0xF800u : 0x00FF0000u);
+        gm = sd.pf[5] ? sd.pf[5] : (bpp == 16u ? 0x07E0u : 0x0000FF00u);
+        bm = sd.pf[6] ? sd.pf[6] : (bpp == 16u ? 0x001Fu : 0x000000FFu);
+        int64_t ex = (int64_t)vx + (int64_t)vw;
+        int64_t ey = (int64_t)vy + (int64_t)vh;
+        int64_t sw = (int64_t)sd.dwWidth, sh = (int64_t)sd.dwHeight;
+        int64_t cx0 = std::max<int64_t>(0, vx);
+        int64_t cy0 = std::max<int64_t>(0, vy);
+        int64_t cx1 = std::min<int64_t>(sw, ex);
+        int64_t cy1 = std::min<int64_t>(sh, ey);
+        if (cx0 >= cx1 || cy0 >= cy1 || cx1 > INT32_MAX || cy1 > INT32_MAX) return false;
+        size_t row_bytes = 0, last_off = 0, total = 0;
+        if (!tt::checked_mul((size_t)cx1, (size_t)(bpp / 8u), &row_bytes) ||
+            !tt::checked_mul((size_t)(cy1 - 1), (size_t)sd.lPitch, &last_off) ||
+            !tt::checked_add(last_off, row_bytes, &total) ||
+            !tt_mem_writable(sd.lpSurface, total))
+            return false;
+        x0 = (LONG)cx0; y0 = (LONG)cy0; x1 = (LONG)cx1; y1 = (LONG)cy1;
+        return true;
+    }
+    D3DRMDevice *grab_dev_obj()
+    {
+        tt::ScopedLock l(g_d3drm_lock);
+        if (dev_obj_ && dev_obj_->st_.try_addref()) return dev_obj_;
+        return nullptr;
+    }
+    tt::IUnknown *grab_target_surface(D3DRMDevice **dev_out = nullptr)
+    {
+        D3DRMDevice *d = grab_dev_obj();
+        if (dev_out) *dev_out = d;
+        if (!d) return nullptr;
+        ComBoxPin<tt::IUnknown> cur;
+        {
+            tt::ScopedLock l(d->st_.mu);
+            cur.set(d->target_.share());
+        }
+        tt::IUnknown *rt = nullptr;
+        if (cur && tt::com_addref_safe(cur->ptr)) rt = cur->ptr;
+        if (!dev_out) d->release();
+        return rt;
+    }
+    struct SceneTri {
+        D3DVECTOR_ w0, w1, w2;
+        D3DCOLOR color;
+        ULONG face_idx;
+        D3DRMMeshBuilder *builder;
+        D3DRMFrame *frame;
+    };
+    static void release_scene_tris(std::vector<SceneTri> *v)
+    {
+        if (!v) return;
+        for (auto &t : *v) {
+            if (t.builder) t.builder->release();
+            if (t.frame) t.frame->release();
+        }
+        delete v;
+    }
+    static void collect_scene_tris(D3DRMFrame *f, const D3DRMMATRIX4D_ parent_m, std::vector<SceneTri> &out)
+    {
+        if (!f || tt_stack_ends(16384u)) return;
+        D3DRMMATRIX4D_ local, world;
+        std::vector<ComBox<tt::IUnknown>> vis_snap;
+        {
+            tt::ScopedLock l(f->st_.mu);
+            memcpy(local, f->xform_, sizeof local);
+            vis_snap = f->visuals_;
+        }
+        mat_mul(world, local, parent_m);
+        for (const auto &v : vis_snap) {
+            if (!v || !v->ptr) continue;
+            D3DRMMeshBuilder *mb = D3DRMMeshBuilder::from_unknown(v->ptr);
+            if (!mb) continue;
+            std::vector<D3DRMMeshBuilder::RawTri> rts;
+            mb->collect_triangles(rts);
+            for (const auto &t : rts) {
+                mb->addref();
+                f->addref();
+                out.push_back({ vec_transform(world, t.v0), vec_transform(world, t.v1), vec_transform(world, t.v2),
+                                t.color, t.face_idx, mb, f });
+            }
+            mb->release();
+        }
+        std::vector<D3DRMFrame *> kids;
+        {
+            tt::ScopedLock l(g_d3drm_lock);
+            for (auto *c : f->children_) if (c->st_.try_addref()) kids.push_back(c);
+        }
+        for (auto *c : kids) {
+            collect_scene_tris(c, world, out);
+            c->release();
+        }
+    }
+    HRESULT clear_impl(DWORD flags)
+    {
+        bool clear_target = (flags & 1u /* D3DRMCLEAR_TARGET */) != 0;
+        bool clear_zbuf   = (flags & 2u /* D3DRMCLEAR_ZBUFFER */) != 0;
+        if (!clear_target && !clear_zbuf) return D3DRM_OK_;
+        VpParams vp{};
+        D3DRMFrame *cam = nullptr;
+        snapshot_vp(vp, &cam);
+        D3DCOLOR bg = 0xFF000000u;
+        if (cam) {
+            if (clear_target) {
+                D3DRMFrame *scene = cam->grab_root_scene();
+                if (scene) {
+                    { tt::ScopedLock l(scene->st_.mu); bg = scene->bg_color_; }
+                    scene->release();
+                }
+            }
+            cam->release();
+        }
+        if (clear_zbuf && vp.w && vp.h) {
+            size_t npix = 0;
+            if (tt::checked_mul((size_t)vp.w, (size_t)vp.h, &npix)) {
+                std::vector<float> fresh;
+                if (tt::try_vec_grow(fresh, npix)) {
+                    fresh.assign(npix, 1.0f);
+                    tt::ScopedLock l(st_.mu);
+                    zbuf_.swap(fresh);
+                    zbuf_w_ = vp.w; zbuf_h_ = vp.h;
+                }
+            }
+        }
+        if (!clear_target) return D3DRM_OK_;
+        tt::IUnknown *rt = grab_target_surface();
+        if (!rt) return D3DRM_OK_;
+        tt::CallRefs refs;
+        refs.hold(rt, d3drm_rel_unk);
+        if (tt_probe_com_slots(rt, { 25, 32 })) {
+            void **svt = *(void ***)rt;
+            auto pLock = (HRESULT (WINAPI *)(void *, void *, D3DRM_DDSD1_ *, DWORD, HANDLE))svt[25];
+            auto pUnlock = (HRESULT (WINAPI *)(void *, void *))svt[32];
+            D3DRM_DDSD1_ sd{};
+            sd.dwSize = D3DRM_SD1_SIZE;
+            HRESULT lhr;
+            { tt::AppCall app; lhr = pLock(rt, nullptr, &sd, 1u /* DDLOCK_WAIT */, nullptr); }
+            if (SUCCEEDED(lhr)) {
+                LONG x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+                DWORD bpp = 0, rm = 0, gm = 0, bm = 0;
+                if (d3drm_validate_locked_surface(sd, vp.x, vp.y, vp.w, vp.h, x0, y0, x1, y1, bpp, rm, gm, bm)) {
+                    uint32_t packed = d3drm_pack_ddpf(bg, bpp, rm, gm, bm);
+                    for (LONG py = y0; py < y1; py++)
+                        for (LONG px = x0; px < x1; px++)
+                            d3drm_put_pixel((BYTE *)sd.lpSurface, sd.lPitch, bpp, px, py, packed);
+                }
+                { tt::AppCall app; pUnlock(rt, nullptr); }
+            }
+        }
+        return D3DRM_OK_;
+    }
+    HRESULT render_impl(tt::IUnknown *frame_u)
+    {
+        if (!frame_u) return D3DRMERR_BADVALUE_;
+        D3DRMFrame *root = D3DRMFrame::from_unknown(frame_u);
+        if (!root) return D3DRM_OK_;
+        VpParams vp{};
+        snapshot_vp(vp);
+        auto *tris = new (std::nothrow) std::vector<SceneTri>();
+        if (!tris) { root->release(); return E_OUTOFMEMORY; }
+        tt::UnwindUndo tris_undo(tris, [](void *p) { release_scene_tris(static_cast<std::vector<SceneTri> *>(p)); });
+        D3DRMMATRIX4D_ ident;
+        mat_identity(ident);
+        collect_scene_tris(root, ident, *tris);
+        root->release();
+
+        D3DRMDevice *dev = nullptr;
+        tt::IUnknown *rt = grab_target_surface(&dev);
+        tt::CallRefs refs;
+        if (dev) refs.hold(dev, [](void *p) { static_cast<D3DRMDevice *>(p)->release(); });
+        if (rt) refs.hold(rt, d3drm_rel_unk);
+
+        DWORD drawn = 0;
+        bool locked = false, valid_surf = false;
+        D3DRM_DDSD1_ sd{};
+        sd.dwSize = D3DRM_SD1_SIZE;
+        HRESULT (WINAPI *pUnlock)(void *, void *) = nullptr;
+        LONG vx0 = 0, vy0 = 0, vx1 = 0, vy1 = 0;
+        DWORD bpp = 32u, rm = 0x00FF0000u, gm = 0x0000FF00u, bm = 0x000000FFu;
+        if (rt && tt_probe_com_slots(rt, { 25, 32 })) {
+            void **svt = *(void ***)rt;
+            auto pLock = (HRESULT (WINAPI *)(void *, void *, D3DRM_DDSD1_ *, DWORD, HANDLE))svt[25];
+            pUnlock = (HRESULT (WINAPI *)(void *, void *))svt[32];
+            HRESULT lhr;
+            { tt::AppCall app; lhr = pLock(rt, nullptr, &sd, 1u /* DDLOCK_WAIT */, nullptr); }
+            if (SUCCEEDED(lhr)) {
+                locked = true;
+                valid_surf = d3drm_validate_locked_surface(sd, vp.x, vp.y, vp.w, vp.h, vx0, vy0, vx1, vy1, bpp, rm, gm, bm);
+            }
+        }
+        /* Swap zbuf out once under st_.mu (zero per-pixel locking). */
+        std::vector<float> local_z;
+        DWORD zw = 0, zh = 0;
+        if (valid_surf) {
+            tt::ScopedLock l(st_.mu);
+            local_z.swap(zbuf_);
+            zw = zbuf_w_; zh = zbuf_h_;
+        }
+
+        for (const auto &t : *tris) {
+            D3DRMVECTOR4D_ p0, p1, p2;
+            vp_transform_pt(vp, t.w0, p0);
+            vp_transform_pt(vp, t.w1, p1);
+            vp_transform_pt(vp, t.w2, p2);
+            if (p0.w <= 1e-5f || p1.w <= 1e-5f || p2.w <= 1e-5f) continue;
+            float x0 = p0.x / p0.w, y0 = p0.y / p0.w, z0 = p0.z / p0.w;
+            float x1 = p1.x / p1.w, y1 = p1.y / p1.w, z1 = p1.z / p1.w;
+            float x2 = p2.x / p2.w, y2 = p2.y / p2.w, z2 = p2.z / p2.w;
+            if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1) || !isfinite(x2) || !isfinite(y2)) continue;
+            float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+            if (fabsf(area) < 1e-5f) continue;
+            drawn++;
+            if (!valid_surf) continue;
+            float fminx = std::max((float)vx0, std::min({ x0, x1, x2 }));
+            float fmaxx = std::min((float)(vx1 - 1), std::max({ x0, x1, x2 }));
+            float fminy = std::max((float)vy0, std::min({ y0, y1, y2 }));
+            float fmaxy = std::min((float)(vy1 - 1), std::max({ y0, y1, y2 }));
+            if (fminx > fmaxx || fminy > fmaxy) continue;
+            LONG minx = std::max(vx0, (LONG)floorf(fminx));
+            LONG maxx = std::min(vx1 - 1, (LONG)ceilf(fmaxx));
+            LONG miny = std::max(vy0, (LONG)floorf(fminy));
+            LONG maxy = std::min(vy1 - 1, (LONG)ceilf(fmaxy));
+            uint32_t packed = d3drm_pack_ddpf(t.color, bpp, rm, gm, bm);
+            float inv_a = 1.0f / area;
+            for (LONG py = miny; py <= maxy; py++) {
+                float fy = (float)py + 0.5f;
+                for (LONG px = minx; px <= maxx; px++) {
+                    float fx = (float)px + 0.5f;
+                    float w0 = ((x1 - fx) * (y2 - fy) - (y1 - fy) * (x2 - fx)) * inv_a;
+                    float w1 = ((x2 - fx) * (y0 - fy) - (y2 - fy) * (x0 - fx)) * inv_a;
+                    float w2 = 1.0f - w0 - w1;
+                    if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
+                    float z = w0 * z0 + w1 * z1 + w2 * z2;
+                    if (z < 0.0f || z > 1.0f) continue;
+                    if (!local_z.empty()) {
+                        LONG lx = px - vp.x, ly = py - vp.y;
+                        if (lx >= 0 && ly >= 0 && (DWORD)lx < zw && (DWORD)ly < zh) {
+                            size_t zi = (size_t)ly * zw + (size_t)lx;
+                            if (zi < local_z.size()) {
+                                if (z > local_z[zi]) continue;
+                                local_z[zi] = z;
+                            }
+                        }
+                    }
+                    d3drm_put_pixel((BYTE *)sd.lpSurface, sd.lPitch, bpp, px, py, packed);
+                }
+            }
+        }
+        if (valid_surf && !local_z.empty()) {
+            tt::ScopedLock l(st_.mu);
+            if (zbuf_.empty()) zbuf_.swap(local_z);
+        }
+        if (locked && pUnlock) { tt::AppCall app; pUnlock(rt, nullptr); }
+        if (dev && drawn) dev->triangles_drawn_.fetch_add(drawn, std::memory_order_relaxed);
+        tris_undo.end();
+        release_scene_tris(tris);
+        return D3DRM_OK_;
+    }
+    HRESULT pick_impl(LONG x, LONG y, ID3DRMPickedArray **out)
+    {
+        if (!tt_probe_out_ptr((void **)out)) return D3DRMERR_BADVALUE_;
+        *out = nullptr;
+        VpParams vp{};
+        D3DRMFrame *cam = nullptr;
+        snapshot_vp(vp, &cam);
+        std::vector<D3DRMPickEntry> entries;
+        if (cam) {
+            D3DRMFrame *scene = cam->grab_root_scene();
+            cam->release();
+            if (scene) {
+                D3DRMVECTOR4D_ s_near{ (float)x + 0.5f, (float)y + 0.5f, 0.0f, 1.0f };
+                D3DRMVECTOR4D_ s_far { (float)x + 0.5f, (float)y + 0.5f, 1.0f, 1.0f };
+                D3DVECTOR_ p_near{}, p_far{};
+                vp_inverse_transform_pt(vp, s_near, p_near);
+                vp_inverse_transform_pt(vp, s_far, p_far);
+                D3DVECTOR_ rdir{ p_far.x - p_near.x, p_far.y - p_near.y, p_far.z - p_near.z };
+                float rlen = sqrtf(rdir.x * rdir.x + rdir.y * rdir.y + rdir.z * rdir.z);
+                if (rlen > 1e-8f) {
+                    rdir.x /= rlen; rdir.y /= rlen; rdir.z /= rlen;
+                    std::vector<SceneTri> tris;
+                    D3DRMMATRIX4D_ ident;
+                    mat_identity(ident);
+                    collect_scene_tris(scene, ident, tris);
+                    struct HitRec { float dist; D3DRMPickEntry e; };
+                    std::vector<HitRec> hits;
+                    for (const auto &t : tris) {
+                        D3DVECTOR_ e1{ t.w1.x - t.w0.x, t.w1.y - t.w0.y, t.w1.z - t.w0.z };
+                        D3DVECTOR_ e2{ t.w2.x - t.w0.x, t.w2.y - t.w0.y, t.w2.z - t.w0.z };
+                        D3DVECTOR_ h{ rdir.y * e2.z - rdir.z * e2.y, rdir.z * e2.x - rdir.x * e2.z, rdir.x * e2.y - rdir.y * e2.x };
+                        float det = e1.x * h.x + e1.y * h.y + e1.z * h.z;
+                        if (fabsf(det) < 1e-7f) continue;
+                        float inv_det = 1.0f / det;
+                        D3DVECTOR_ s{ p_near.x - t.w0.x, p_near.y - t.w0.y, p_near.z - t.w0.z };
+                        float u = (s.x * h.x + s.y * h.y + s.z * h.z) * inv_det;
+                        if (u < -1e-4f || u > 1.0001f) continue;
+                        D3DVECTOR_ q{ s.y * e1.z - s.z * e1.y, s.z * e1.x - s.x * e1.z, s.x * e1.y - s.y * e1.x };
+                        float vv = (rdir.x * q.x + rdir.y * q.y + rdir.z * q.z) * inv_det;
+                        if (vv < -1e-4f || u + vv > 1.0001f) continue;
+                        float dist = (e2.x * q.x + e2.y * q.y + e2.z * q.z) * inv_det;
+                        if (dist < 0.0f || dist > rlen) continue;
+                        D3DRMPickEntry pe{};
+                        t.builder->addref();
+                        t.frame->addref();
+                        pe.visual = &t.builder->i2;
+                        pe.frame = &t.frame->i2;
+                        pe.desc.ulFaceIdx = t.face_idx;
+                        pe.desc.lGroupIdx = 0;
+                        pe.desc.vPosition = { p_near.x + rdir.x * dist, p_near.y + rdir.y * dist, p_near.z + rdir.z * dist };
+                        pe.desc.dcColor = t.color;
+                        hits.push_back({ dist, pe });
+                    }
+                    for (auto &t : tris) { t.builder->release(); t.frame->release(); }
+                    std::sort(hits.begin(), hits.end(), [](const HitRec &a, const HitRec &b) { return a.dist < b.dist; });
+                    entries.reserve(hits.size());
+                    for (auto &hr : hits) entries.push_back(hr.e);
+                }
+                scene->release();
+            }
+        }
+        auto *arr = new (std::nothrow) D3DRMPickedArray(IID_IDirect3DRMPickedArray_, false, std::move(entries));
+        if (!arr) {
+            for (auto &e : entries) {
+                if (e.visual) tt::com_release_safe(e.visual);
+                if (e.frame) tt::com_release_safe(e.frame);
+            }
+            return E_OUTOFMEMORY;
+        }
+        *out = arr;
+        return D3DRM_OK_;
+    }
 
     HRESULT init_impl(tt::IUnknown *dev, tt::IUnknown *cam, DWORD x, DWORD y, DWORD w, DWORD h)
     {
@@ -6432,8 +7175,8 @@ public:
         }
         D3DRM_OBJ_METHODS(v->st_, this)
         HRESULT WINAPI Init(tt::IUnknown *d, tt::IUnknown *c, DWORD x, DWORD y, DWORD w, DWORD h) override { return v->init_impl(d, c, x, y, w, h); }
-        HRESULT WINAPI Clear() override { return D3DRM_OK_; }
-        HRESULT WINAPI Render(tt::IUnknown *f) override { return f ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
+        HRESULT WINAPI Clear() override { return v->clear_impl(3u); }
+        HRESULT WINAPI Render(tt::IUnknown *f) override { return v->render_impl(f); }
         HRESULT WINAPI SetFront(D3DVALUE val) override { if (!(val > 0.0f)) return D3DRMERR_BADVALUE_; tt::ScopedLock l(v->st_.mu); v->front_ = val; return D3DRM_OK_; }
         HRESULT WINAPI SetBack(D3DVALUE val) override { if (!(val > 0.0f)) return D3DRMERR_BADVALUE_; tt::ScopedLock l(v->st_.mu); v->back_ = val; return D3DRM_OK_; }
         HRESULT WINAPI SetField(D3DVALUE val) override { if (!(val > 0.0f)) return D3DRMERR_BADVALUE_; tt::ScopedLock l(v->st_.mu); v->left_ = -val; v->right_ = val; v->bottom_ = -val; v->top_ = val; return D3DRM_OK_; }
@@ -6444,15 +7187,18 @@ public:
         {
             if (!d || !s || !tt_mem_writable(d, sizeof *d) || !tt_mem_readable(s, sizeof *s)) return E_INVALIDARG;
             D3DVECTOR_ sv = *s;
-            *d = { sv.x, sv.y, sv.z, 1.0f };
+            VpParams vp{};
+            v->snapshot_vp(vp);
+            vp_transform_pt(vp, sv, *d);
             return D3DRM_OK_;
         }
         HRESULT WINAPI InverseTransform(D3DVECTOR_ *d, D3DRMVECTOR4D_ *s) override
         {
             if (!d || !s || !tt_mem_writable(d, sizeof *d) || !tt_mem_readable(s, sizeof *s)) return E_INVALIDARG;
             D3DRMVECTOR4D_ sv = *s;
-            float w = sv.w != 0.0f ? sv.w : 1.0f;
-            *d = { sv.x / w, sv.y / w, sv.z / w };
+            VpParams vp{};
+            v->snapshot_vp(vp);
+            vp_inverse_transform_pt(vp, sv, *d);
             return D3DRM_OK_;
         }
         HRESULT WINAPI Configure(LONG x, LONG y, DWORD w, DWORD h) override
@@ -6475,15 +7221,7 @@ public:
             if (lf) *lf = ll; if (rt) *rt = lr; if (bt) *bt = lb; if (tp) *tp = lt;
             return D3DRM_OK_;
         }
-        HRESULT WINAPI Pick(LONG, LONG, ID3DRMPickedArray **out) override
-        {
-            if (!tt_probe_out_ptr((void **)out)) return D3DRMERR_BADVALUE_;
-            *out = nullptr;
-            auto *arr = new (std::nothrow) D3DRMPickedArray(IID_IDirect3DRMPickedArray_, false, {});
-            if (!arr) return E_OUTOFMEMORY;
-            *out = arr;
-            return D3DRM_OK_;
-        }
+        HRESULT WINAPI Pick(LONG x, LONG y, ID3DRMPickedArray **out) override { return v->pick_impl(x, y, out); }
         BOOL WINAPI GetUniformScaling() override { tt::ScopedLock l(v->st_.mu); return v->uniform_; }
         LONG WINAPI GetX() override { tt::ScopedLock l(v->st_.mu); return v->x_; }
         LONG WINAPI GetY() override { tt::ScopedLock l(v->st_.mu); return v->y_; }
@@ -6523,7 +7261,7 @@ public:
         HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override { return v->i1.Clone(o, iid, out); }
         D3DRM_OBJ_METHODS(v->st_, this)
         HRESULT WINAPI Init(tt::IUnknown *d, tt::IUnknown *c, DWORD x, DWORD y, DWORD w, DWORD h) override { return v->init_impl(d, c, x, y, w, h); }
-        HRESULT WINAPI Clear(DWORD) override { return D3DRM_OK_; }
+        HRESULT WINAPI Clear(DWORD flags) override { return v->clear_impl(flags); }
         HRESULT WINAPI Render(tt::IUnknown *f) override { return v->i1.Render(f); }
         HRESULT WINAPI SetFront(D3DVALUE val) override { return v->i1.SetFront(val); }
         HRESULT WINAPI SetBack(D3DVALUE val) override { return v->i1.SetBack(val); }
@@ -6554,16 +7292,23 @@ public:
         {
             if (cnt && (!tt_probe_write_array(dst, cnt, sizeof(D3DRMVECTOR4D_)) || !tt_probe_read_array(src, cnt, sizeof(D3DVECTOR_))))
                 return E_INVALIDARG;
-            for (DWORD i = 0; i < cnt; i++) dst[i] = { src[i].x, src[i].y, src[i].z, 1.0f };
+            VpParams vp{};
+            v->snapshot_vp(vp);
+            for (DWORD i = 0; i < cnt; i++) {
+                D3DVECTOR_ sv = src[i];
+                vp_transform_pt(vp, sv, dst[i]);
+            }
             return D3DRM_OK_;
         }
         HRESULT WINAPI InverseTransformVectors(DWORD cnt, D3DVECTOR_ *dst, D3DRMVECTOR4D_ *src) override
         {
             if (cnt && (!tt_probe_write_array(dst, cnt, sizeof(D3DVECTOR_)) || !tt_probe_read_array(src, cnt, sizeof(D3DRMVECTOR4D_))))
                 return E_INVALIDARG;
+            VpParams vp{};
+            v->snapshot_vp(vp);
             for (DWORD i = 0; i < cnt; i++) {
-                float w = src[i].w != 0.0f ? src[i].w : 1.0f;
-                dst[i] = { src[i].x / w, src[i].y / w, src[i].z / w };
+                D3DRMVECTOR4D_ sv = src[i];
+                vp_inverse_transform_pt(vp, sv, dst[i]);
             }
             return D3DRM_OK_;
         }
@@ -8072,7 +8817,31 @@ public:
         HRESULT WINAPI EnumerateObjects(D3DRMOBJECTCALLBACK_ cb, void *) override { return cb ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
         HRESULT WINAPI Load(void *src, void *oid, GUID **iids, DWORD niids, D3DRMLOADOPTIONS fl, void *lcb, void *larg, void *tcb, void *targ, tt::IUnknown *pf) override
         { return r->load_impl(src, oid, iids, niids, fl, lcb, larg, tcb, targ, pf); }
-        HRESULT WINAPI Tick(D3DVALUE) override { return D3DRM_OK_; }
+        HRESULT WINAPI Tick(D3DVALUE delta) override
+        {
+            auto *roots = new (std::nothrow) std::vector<D3DRMFrame *>();
+            if (!roots) return E_OUTOFMEMORY;
+            tt::UnwindUndo roots_undo(roots, [](void *p) {
+                auto *v = static_cast<std::vector<D3DRMFrame *> *>(p);
+                for (auto *f : *v) if (f) f->release();
+                delete v;
+            });
+            {
+                tt::ScopedLock l(g_d3drm_lock);
+                for (auto *f : g_live_frames) {
+                    if (!f->parent_ && f->st_.try_addref()) roots->push_back(f);
+                }
+            }
+            for (size_t i = 0; i < roots->size(); i++) {
+                D3DRMFrame *f = (*roots)[i];
+                f->move_impl(delta);
+                (*roots)[i] = nullptr;
+                f->release();
+            }
+            roots_undo.end();
+            delete roots;
+            return D3DRM_OK_;
+        }
     } i1;
 
     struct I2 final : ID3DRM2 {

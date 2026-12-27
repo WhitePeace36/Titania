@@ -18,6 +18,7 @@
 #include "util/guid.h"
 #include "util/io_threads.h"
 #include "util/peek_len.h"
+#include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <arpa/inet.h>
@@ -1526,9 +1527,19 @@ struct RpcLogEventRec {
     int ext;
     ULONG flags;
 };
+struct RpcSysHandleEntry {
+    HANDLE dup = nullptr;
+    BYTE type = 0;
+    ULONG access = 0;
+};
+struct RpcSysHandleTable {
+    ULONG next_idx = 1;
+    std::unordered_map<ULONG, RpcSysHandleEntry> items;
+};
 static std::unordered_map<void *, NdrPipeState> g_ndr_pipes;
 static std::unordered_set<void *> g_typegen_cookies;
 static std::unordered_set<void *> g_typegen_fmts;
+static std::unordered_map<void *, RpcSysHandleTable> g_sys_handles;
 static void *g_wmi_trace_fn = nullptr;
 static void *g_wmi_trace_arg = nullptr;
 static std::vector<RpcLogEventRec> g_rpc_event_log;
@@ -2528,6 +2539,78 @@ struct IPSF_ : tt::IUnknown {
     virtual HRESULT WINAPI CreateProxy(void *, const GUID &, void **, void **) = 0;
     virtual HRESULT WINAPI CreateStub(const GUID &, void *, void **) = 0;
 };
+struct TYPEDESC_rpc_ {
+    union {
+        TYPEDESC_rpc_ *lptdesc;
+        void *lpadesc;
+        DWORD hreftype;
+    };
+    WORD vt;
+};
+struct ARRAYDESC_rpc_ {
+    TYPEDESC_rpc_ tdescElem;
+    USHORT cDims;
+};
+struct TYPEATTR_rpc_ {
+    GUID guid;
+    DWORD lcid;
+    DWORD dwReserved;
+    LONG memidConstructor;
+    LONG memidDestructor;
+    WCHAR *lpstrSchema;
+    ULONG cbSizeInstance;
+    DWORD typekind;
+    WORD cFuncs;
+    WORD cVars;
+    WORD cImplTypes;
+    WORD cbSizeVft;
+    WORD cbAlignment;
+    WORD wTypeFlags;
+    WORD wMajorVerNum;
+    WORD wMinorVerNum;
+    TYPEDESC_rpc_ tdescAlias;
+};
+struct PARAMDESC_rpc_ {
+    void *pparamdescex;
+    USHORT wParamFlags;
+};
+struct ELEMDESC_rpc_ {
+    TYPEDESC_rpc_ tdesc;
+    PARAMDESC_rpc_ paramdesc;
+};
+struct FUNCDESC_rpc_ {
+    LONG memid;
+    LONG *lprgscode;
+    ELEMDESC_rpc_ *lprgelemdescParam;
+    DWORD funckind;
+    DWORD invkind;
+    DWORD callconv;
+    SHORT cParams;
+    SHORT cParamsOpt;
+    SHORT oVft;
+    SHORT cScodes;
+    ELEMDESC_rpc_ elemdescFunc;
+    WORD wFuncFlags;
+};
+struct ITypeInfo_rpc_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetTypeAttr(TYPEATTR_rpc_ **ppTypeAttr) = 0;
+    virtual HRESULT WINAPI GetTypeComp(void **) = 0;
+    virtual HRESULT WINAPI GetFuncDesc(UINT, void **) = 0;
+    virtual HRESULT WINAPI GetVarDesc(UINT, void **) = 0;
+    virtual HRESULT WINAPI GetNames(LONG, WCHAR **, UINT, UINT *) = 0;
+    virtual HRESULT WINAPI GetRefTypeOfImplType(UINT, DWORD *) = 0;
+    virtual HRESULT WINAPI GetImplTypeFlags(UINT, INT *) = 0;
+    virtual HRESULT WINAPI GetIDsOfNames(WCHAR **, UINT, LONG *) = 0;
+    virtual HRESULT WINAPI Invoke(void *, LONG, WORD, void *, void *, void *, UINT *) = 0;
+    virtual HRESULT WINAPI GetDocumentation(LONG, WCHAR **, WCHAR **, DWORD *, WCHAR **) = 0;
+    virtual HRESULT WINAPI GetDllEntry(LONG, DWORD, WCHAR **, WCHAR **, WORD *) = 0;
+    virtual HRESULT WINAPI GetRefTypeInfo(DWORD hRefType, ITypeInfo_rpc_ **ppTInfo) = 0;
+    virtual HRESULT WINAPI AddressOfMember(LONG, DWORD, void **) = 0;
+    virtual HRESULT WINAPI CreateInstance(void *, const GUID &, void **) = 0;
+    virtual HRESULT WINAPI GetMops(LONG, WCHAR **) = 0;
+    virtual HRESULT WINAPI GetContainingTypeLib(void **, UINT *) = 0;
+    virtual void    WINAPI ReleaseTypeAttr(TYPEATTR_rpc_ *pTypeAttr) = 0;
+};
 } // namespace ttrpc_ext_com
 
 static WINAPI HRESULT tt_NdrpCreateProxy(const GUID *riid, void *outer, void **proxy, void **pv)
@@ -2597,11 +2680,189 @@ static WINAPI HRESULT tt_rpc_ndr_create_sbuf(const GUID *riid, void *server, voi
     }
     return hr;
 }
-static WINAPI HRESULT tt_NdrpGetProcFormatString(void *cookie, void *ti, void *fd, USHORT m, void *p1, USHORT *p2)
+static HRESULT ndrp_resolve_typedesc(void *ti, const ttrpc_ext_com::TYPEDESC_rpc_ *td, WORD *vt_out, int depth = 0)
 {
-    (void)cookie; (void)ti; (void)fd; (void)m; (void)p1;
+    if (!td || !vt_out) return (HRESULT)0x80070057u;
+    if (tt_stack_ends(16384u) || depth > 64) return (HRESULT)0x80004005u;
+    if (!tt_mem_readable(td, sizeof(*td))) return (HRESULT)0x80070057u;
+    ttrpc_ext_com::TYPEDESC_rpc_ cur{};
+    memcpy(&cur, td, sizeof(cur));
+    switch (cur.vt) {
+    case 0 /* VT_EMPTY */: case 1 /* VT_NULL */: case 2 /* VT_I2 */: case 3 /* VT_I4 */:
+    case 4 /* VT_R4 */: case 5 /* VT_R8 */: case 6 /* VT_CY */: case 7 /* VT_DATE */:
+    case 8 /* VT_BSTR */: case 9 /* VT_DISPATCH */: case 10 /* VT_ERROR */: case 11 /* VT_BOOL */:
+    case 12 /* VT_VARIANT */: case 13 /* VT_UNKNOWN */: case 14 /* VT_DECIMAL */:
+    case 16 /* VT_I1 */: case 17 /* VT_UI1 */: case 18 /* VT_UI2 */: case 19 /* VT_UI4 */:
+    case 20 /* VT_I8 */: case 21 /* VT_UI8 */: case 24 /* VT_VOID */: case 25 /* VT_HRESULT */:
+    case 30 /* VT_LPSTR */: case 31 /* VT_LPWSTR */:
+        *vt_out = cur.vt;
+        return S_OK;
+    case 22 /* VT_INT */: *vt_out = 3 /* VT_I4 */; return S_OK;
+    case 23 /* VT_UINT */: *vt_out = 19 /* VT_UI4 */; return S_OK;
+    case 26 /* VT_PTR */: {
+        if (!cur.lptdesc || !tt_mem_readable(cur.lptdesc, sizeof(*cur.lptdesc)))
+            return (HRESULT)0x80070057u;
+        ttrpc_ext_com::TYPEDESC_rpc_ pt_copy{};
+        memcpy(&pt_copy, cur.lptdesc, sizeof(pt_copy));
+        WORD inner = 0;
+        HRESULT hr = ndrp_resolve_typedesc(ti, &pt_copy, &inner, depth + 1);
+        if (hr < 0) return hr;
+        if (pt_copy.vt == 29 /* VT_USERDEFINED */ && (inner == 9 /* VT_DISPATCH */ || inner == 13 /* VT_UNKNOWN */)) {
+            *vt_out = inner;
+            return S_OK;
+        }
+        *vt_out = (WORD)(inner | 0x4000u /* VT_BYREF */);
+        return S_OK;
+    }
+    case 27 /* VT_SAFEARRAY */: {
+        if (!cur.lptdesc || !tt_mem_readable(cur.lptdesc, sizeof(*cur.lptdesc)))
+            return (HRESULT)0x80070057u;
+        WORD inner = 0;
+        HRESULT hr = ndrp_resolve_typedesc(ti, cur.lptdesc, &inner, depth + 1);
+        if (hr < 0) return hr;
+        *vt_out = (WORD)((inner & 0x0FFFu) | 0x2000u /* VT_ARRAY */);
+        return S_OK;
+    }
+    case 28 /* VT_CARRAY */: {
+        if (!cur.lpadesc || !tt_mem_readable(cur.lpadesc, sizeof(ttrpc_ext_com::ARRAYDESC_rpc_)))
+            return (HRESULT)0x80070057u;
+        const auto *ad = (const ttrpc_ext_com::ARRAYDESC_rpc_ *)cur.lpadesc;
+        WORD inner = 0;
+        HRESULT hr = ndrp_resolve_typedesc(ti, &ad->tdescElem, &inner, depth + 1);
+        if (hr < 0) return hr;
+        *vt_out = (WORD)((inner & 0x0FFFu) | 0x2000u /* VT_ARRAY */);
+        return S_OK;
+    }
+    case 29 /* VT_USERDEFINED */: {
+        if (!ti || !tt_probe_com_slots(ti, { 14 }, false)) return (HRESULT)0x80070057u;
+        ttrpc_ext_com::ITypeInfo_rpc_ *ref_ti = nullptr;
+        HRESULT hr;
+        {
+            tt::AppCall app;
+            hr = ((ttrpc_ext_com::ITypeInfo_rpc_ *)ti)->GetRefTypeInfo(cur.hreftype, &ref_ti);
+        }
+        if (hr < 0 || !ref_ti) return hr < 0 ? hr : (HRESULT)0x80004005u;
+        tt::CallRefs refs;
+        refs.hold(ref_ti, [](void *p) {
+            if (tt_probe_com_slots(p, { 2 }, false)) {
+                tt::AppCall app;
+                ((ttrpc_ext_com::ITypeInfo_rpc_ *)p)->Release();
+            }
+        });
+        if (!tt_probe_com_slots(ref_ti, { 3, 19 }, false)) return (HRESULT)0x80004005u;
+        ttrpc_ext_com::TYPEATTR_rpc_ *ta = nullptr;
+        {
+            tt::AppCall app;
+            hr = ref_ti->GetTypeAttr(&ta);
+        }
+        if (hr < 0 || !ta || !tt_mem_readable(ta, sizeof(*ta))) return hr < 0 ? hr : (HRESULT)0x80004005u;
+        DWORD tk = ta->typekind;
+        ttrpc_ext_com::TYPEDESC_rpc_ alias = ta->tdescAlias;
+        {
+            tt::AppCall app;
+            ref_ti->ReleaseTypeAttr(ta);
+        }
+        if (tk == 0 /* TKIND_ENUM */) { *vt_out = 3 /* VT_I4 */; return S_OK; }
+        if (tk == 1 /* TKIND_RECORD */) { *vt_out = 36 /* VT_RECORD */; return S_OK; }
+        if (tk == 3 /* TKIND_INTERFACE */) { *vt_out = 13 /* VT_UNKNOWN */; return S_OK; }
+        if (tk == 4 /* TKIND_DISPATCH */) { *vt_out = 9 /* VT_DISPATCH */; return S_OK; }
+        if (tk == 6 /* TKIND_ALIAS */) return ndrp_resolve_typedesc(ref_ti, &alias, vt_out, depth + 1);
+        return (HRESULT)0x80028019u /* TYPE_E_BADMODULEKIND */;
+    }
+    default:
+        return (HRESULT)0x80020008u /* DISP_E_BADVARTYPE */;
+    }
+}
+
+static uint8_t ndrp_vt_to_fc(WORD vt)
+{
+    switch (vt & 0x0FFFu) {
+    case 16 /* VT_I1 */: case 17 /* VT_UI1 */: return 0x02u; /* FC_CHAR */
+    case 2  /* VT_I2 */: case 18 /* VT_UI2 */: case 11 /* VT_BOOL */: return 0x06u; /* FC_SHORT */
+    case 4  /* VT_R4 */: return 0x0Au; /* FC_FLOAT */
+    case 5  /* VT_R8 */: case 7 /* VT_DATE */: return 0x0Cu; /* FC_DOUBLE */
+    case 20 /* VT_I8 */: case 21 /* VT_UI8 */: case 6 /* VT_CY */: return 0x0Bu; /* FC_HYPER */
+    default: return 0x08u; /* FC_LONG */
+    }
+}
+
+static WINAPI HRESULT tt_NdrpGetProcFormatString(void *cookie, void *ti, void *fd_p, USHORT m, void *p1, USHORT *p2)
+{
     if (p2 && tt_mem_writable(p2, sizeof(USHORT))) *p2 = 0;
-    return (HRESULT)0x80004001u;
+    if (!cookie || !fd_p || !p1 || !p2 || !tt_mem_writable(p2, sizeof(USHORT)))
+        return (HRESULT)0x80070057u;
+    if (!tt_mem_readable(fd_p, sizeof(ttrpc_ext_com::FUNCDESC_rpc_)))
+        return (HRESULT)0x80070057u;
+    {
+        tt::ScopedLock l(g_rpc_ext_lock);
+        if (!g_typegen_cookies.count(cookie)) return (HRESULT)0x80070057u;
+    }
+    ttrpc_ext_com::FUNCDESC_rpc_ fd{};
+    memcpy(&fd, fd_p, sizeof(fd));
+    if (fd.cParams < 0) return (HRESULT)0x80070057u;
+    size_t nparams = (size_t)fd.cParams;
+    size_t elem_bytes = 0;
+    std::vector<ttrpc_ext_com::ELEMDESC_rpc_> param_snap;
+    if (nparams) {
+        if (!fd.lprgelemdescParam ||
+            !tt::checked_mul(nparams, sizeof(ttrpc_ext_com::ELEMDESC_rpc_), &elem_bytes) ||
+            !tt_mem_readable(fd.lprgelemdescParam, elem_bytes))
+            return (HRESULT)0x80070057u;
+        if (!tt::try_vec_grow(param_snap, nparams)) return (HRESULT)0x8007000Eu;
+        param_snap.resize(nparams);
+        memcpy(param_snap.data(), fd.lprgelemdescParam, elem_bytes);
+    }
+
+    /* Compact /Oicf object proc format: 16B header + 8B ext + 6B*(nparams+1) */
+    std::vector<uint8_t> out;
+    size_t est = 0;
+    if (!tt::checked_mul(nparams + 1u, (size_t)6u, &est) || !tt::checked_add(est, (size_t)24u, &est) ||
+        est > 0xFFFFu || !tt::try_vec_grow(out, est))
+        return (HRESULT)0x8007000Eu;
+    auto push8  = [&](uint8_t v)  { out.push_back(v); };
+    auto push16 = [&](uint16_t v) { out.push_back((uint8_t)(v & 0xFFu)); out.push_back((uint8_t)(v >> 8)); };
+    auto push32 = [&](uint32_t v) { push16((uint16_t)(v & 0xFFFFu)); push16((uint16_t)(v >> 16)); };
+
+    size_t slot_sz = sizeof(void *);
+    uint16_t stack_sz = (uint16_t)((1u + nparams + 1u) * slot_sz);
+    push8(0x33u /* FC_AUTO_HANDLE */);
+    push8(0x6Cu /* Oi_OBJECT_PROC | Oi_OBJ_USE_V2_INTERPRETER | Oi_HAS_RPCFLAGS */);
+    push32(0u /* RpcFlags */);
+    push16(m /* ProcNum */);
+    push16(stack_sz);
+    push16(0u /* ClientBuf */);
+    push16(0u /* ServerBuf */);
+    push8(0x47u /* ServerMustSize | ClientMustSize | HasReturn | HasExtensions */);
+    push8((uint8_t)(nparams + 1u > 255u ? 255u : nparams + 1u));
+    /* Win32/64 extension header (8 bytes) */
+    push8(8u); push8(0u); push16(0u); push16(0u); push16(0u);
+
+    uint16_t cur_off = (uint16_t)slot_sz; /* offset 0 is 'this' */
+    for (size_t i = 0; i < nparams; i++) {
+        const auto &el = param_snap[i];
+        WORD vt = 3 /* VT_I4 */;
+        ndrp_resolve_typedesc(ti, &el.tdesc, &vt);
+        USHORT pf = el.paramdesc.wParamFlags;
+        uint16_t attr = 0x0040u /* IsBasetype */;
+        if ((pf & 0x01u /* PARAMFLAG_FIN */) || !(pf & 0x02u)) attr |= 0x0008u /* IsIn */;
+        if (pf & 0x02u /* PARAMFLAG_FOUT */) attr |= 0x0010u /* IsOut */;
+        if (vt & 0x4000u /* VT_BYREF */) attr |= 0x0100u /* IsSimpleRef */;
+        push16(attr);
+        push16(cur_off);
+        push16((uint16_t)ndrp_vt_to_fc(vt));
+        cur_off = (uint16_t)(cur_off + slot_sz);
+    }
+    /* Return value descriptor */
+    WORD ret_vt = 25 /* VT_HRESULT */;
+    ndrp_resolve_typedesc(ti, &fd.elemdescFunc.tdesc, &ret_vt);
+    push16(0x0070u /* IsOut | IsReturn | IsBasetype */);
+    push16(cur_off);
+    push16((uint16_t)ndrp_vt_to_fc(ret_vt));
+
+    if (!tt_mem_writable(p1, out.size())) return (HRESULT)0x80070057u;
+    memcpy(p1, out.data(), out.size());
+    *p2 = (USHORT)out.size();
+    return S_OK;
 }
 static WINAPI HRESULT tt_NdrpGetTypeFormatString(void *cookie, void **fmt, USHORT *len)
 {
@@ -2669,9 +2930,10 @@ static WINAPI HRESULT tt_NdrpReleaseTypeGenCookie(void *cookie)
 }
 static WINAPI HRESULT tt_NdrpVarVtOfTypeDesc(void *ti, void *td, WORD *vt)
 {
-    (void)ti; (void)td;
-    if (vt && tt_mem_writable(vt, sizeof(WORD))) *vt = 0;
-    return (HRESULT)0x80004001u;
+    if (!vt || !tt_mem_writable(vt, sizeof(WORD))) return (HRESULT)0x80004003u /* E_POINTER */;
+    *vt = 0;
+    if (!td) return (HRESULT)0x80070057u;
+    return ndrp_resolve_typedesc(ti, (const ttrpc_ext_com::TYPEDESC_rpc_ *)td, vt);
 }
 
 /* ---- Remaining 54 I_Rpc* internal exports (exact librpcrt4.a @N) ---- */
@@ -3339,6 +3601,45 @@ static WINAPI void tt_Ndr64AsyncServerCall64(RPC_MESSAGE_ *msg)
 }
 static WINAPI void tt_Ndr64AsyncServerCallAll(RPC_MESSAGE_ *msg) { tt_Ndr64AsyncServerCall64(msg); }
 static WINAPI void tt_NdrServerCallNdr64(RPC_MESSAGE_ *msg) { tt_Ndr64AsyncServerCall64(msg); }
+struct MIDL_STUBLESS_PROXY_INFO_mes3_ {
+    const void *pStubDesc;
+    const uint8_t *ProcFormatString;
+    const uint16_t *FormatStringOffset;
+};
+static LONG_PTR ndr_mes_proc3_dispatch(void *h, const void *proxy_info_p, ULONG proc_num, uint8_t *args_after_proc)
+{
+    if (!h || !proxy_info_p || !tt_mem_readable(proxy_info_p, sizeof(MIDL_STUBLESS_PROXY_INFO_mes3_)))
+        return 0;
+    MIDL_STUBLESS_PROXY_INFO_mes3_ pi{};
+    memcpy(&pi, proxy_info_p, sizeof(pi));
+    if (!pi.pStubDesc || !pi.ProcFormatString || !pi.FormatStringOffset) return 0;
+    size_t idx_cnt = 0, idx_bytes = 0;
+    if (!tt::checked_add((size_t)proc_num, (size_t)1u, &idx_cnt) ||
+        !tt::checked_mul(idx_cnt, sizeof(uint16_t), &idx_bytes) ||
+        !tt_mem_readable(pi.FormatStringOffset, idx_bytes))
+        return 0;
+    uint16_t off = pi.FormatStringOffset[proc_num];
+    const uint8_t *fmt = pi.ProcFormatString + off;
+    if (!tt_mem_readable(fmt, 2u)) return 0;
+    /* args_after_proc[0] is pReturnValue; actual procedure args start at +sizeof(void*) */
+    uint8_t *frame = args_after_proc + sizeof(void *);
+    if (!tt_mem_readable(frame, sizeof(void *))) return 0;
+    void *a0 = nullptr;
+    memcpy(&a0, frame, sizeof(a0));
+#if TT_64
+    auto fn2 = api<LONG_PTR (WINAPI *)(void *, const void *, const void *, ...)>("rpcrt4", "NdrMesProcEncodeDecode2");
+#else
+    auto fn2 = api<LONG_PTR (__attribute__((cdecl)) *)(void *, const void *, const void *, ...)>("rpcrt4", "NdrMesProcEncodeDecode2");
+#endif
+    if (!fn2) return 0;
+    void *a1 = nullptr, *a2 = nullptr, *a3 = nullptr, *a4 = nullptr, *a5 = nullptr;
+    if (tt_mem_readable(frame + 1 * sizeof(void *), sizeof(void *))) memcpy(&a1, frame + 1 * sizeof(void *), sizeof(void *));
+    if (tt_mem_readable(frame + 2 * sizeof(void *), sizeof(void *))) memcpy(&a2, frame + 2 * sizeof(void *), sizeof(void *));
+    if (tt_mem_readable(frame + 3 * sizeof(void *), sizeof(void *))) memcpy(&a3, frame + 3 * sizeof(void *), sizeof(void *));
+    if (tt_mem_readable(frame + 4 * sizeof(void *), sizeof(void *))) memcpy(&a4, frame + 4 * sizeof(void *), sizeof(void *));
+    if (tt_mem_readable(frame + 5 * sizeof(void *), sizeof(void *))) memcpy(&a5, frame + 5 * sizeof(void *), sizeof(void *));
+    return fn2(h, pi.pStubDesc, fmt, a0, a1, a2, a3, a4, a5);
+}
 #if TT_64
 static WINAPI LONG_PTR tt_Ndr64DcomAsyncClientCall(const void *stub_desc, const void *fmt, ...)
 {
@@ -3347,8 +3648,12 @@ static WINAPI LONG_PTR tt_Ndr64DcomAsyncClientCall(const void *stub_desc, const 
 }
 static WINAPI LONG_PTR tt_NdrMesProcEncodeDecode3(void *h, const void *stub_desc, ULONG proc_num, ...)
 {
-    (void)h; (void)stub_desc; (void)proc_num;
-    return 0;
+    __builtin_ms_va_list ap;
+    __builtin_ms_va_start(ap, proc_num);
+    uint8_t *frame = (uint8_t *)ap;
+    LONG_PTR r = ndr_mes_proc3_dispatch(h, stub_desc, proc_num, frame);
+    __builtin_ms_va_end(ap);
+    return r;
 }
 #else
 static __attribute__((cdecl)) LONG_PTR tt_Ndr64DcomAsyncClientCall(const void *stub_desc, const void *fmt, ...)
@@ -3358,8 +3663,12 @@ static __attribute__((cdecl)) LONG_PTR tt_Ndr64DcomAsyncClientCall(const void *s
 }
 static __attribute__((cdecl)) LONG_PTR tt_NdrMesProcEncodeDecode3(void *h, const void *stub_desc, ULONG proc_num, ...)
 {
-    (void)h; (void)stub_desc; (void)proc_num;
-    return 0;
+    __builtin_va_list ap;
+    __builtin_va_start(ap, proc_num);
+    uint8_t *frame = (uint8_t *)ap;
+    LONG_PTR r = ndr_mes_proc3_dispatch(h, stub_desc, proc_num, frame);
+    __builtin_va_end(ap);
+    return r;
 }
 #endif
 static WINAPI LONG tt_Ndr64DcomAsyncStubCall(void *pThis, void *chan, RPC_MESSAGE_ *msg, DWORD *phase)
@@ -3536,18 +3845,79 @@ static WINAPI LONG tt_I_RpcFixTransferSyntax(RPC_MESSAGE_ *msg)
 }
 static WINAPI LONG tt_I_RpcSetSystemHandle(void *handle, BYTE type, ULONG access_mask, void *call_obj, ULONG *index)
 {
-    (void)type; (void)access_mask; (void)call_obj;
     if (!index || !tt_mem_writable(index, sizeof(ULONG))) return RPC_S_INVALID_ARG;
     *index = 0;
-    return handle ? RPC_S_CANNOT_SUPPORT : RPC_S_INVALID_ARG;
+    if (!handle) return RPC_S_INVALID_ARG;
+    auto pDup = api<BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD)>("kernel32", "DuplicateHandle");
+    auto pCur = api<HANDLE (WINAPI *)(void)>("kernel32", "GetCurrentProcess");
+    if (!pDup || !pCur) return RPC_S_CANNOT_SUPPORT;
+    HANDLE me = pCur();
+    HANDLE dup = nullptr;
+    if (!pDup(me, (HANDLE)handle, me, &dup, access_mask, FALSE, access_mask ? 0u : 2u /* DUPLICATE_SAME_ACCESS */))
+        return RPC_S_INVALID_ARG;
+    ULONG idx = 0;
+    {
+        tt::ScopedLock l(g_rpc_ext_lock);
+        auto &tbl = g_sys_handles[call_obj];
+        idx = tbl.next_idx++;
+        if (idx == 0) idx = tbl.next_idx++;
+        tbl.items[idx] = { dup, type, access_mask };
+    }
+    *index = idx;
+    return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_I_RpcGetSystemHandle(BYTE *pMem, BYTE type, ULONG access_mask, ULONG index, void *call_obj)
 {
-    (void)pMem; (void)type; (void)access_mask; (void)index; (void)call_obj;
-    return RPC_S_CANNOT_SUPPORT;
+    if (!pMem || !tt_mem_writable(pMem, sizeof(HANDLE))) return RPC_S_INVALID_ARG;
+    HANDLE zero_h = nullptr;
+    memcpy(pMem, &zero_h, sizeof(HANDLE));
+    if (index == 0) return RPC_S_OK_LOCAL;
+    auto pDup = api<BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD)>("kernel32", "DuplicateHandle");
+    auto pCur = api<HANDLE (WINAPI *)(void)>("kernel32", "GetCurrentProcess");
+    if (!pDup || !pCur) return RPC_S_CANNOT_SUPPORT;
+    HANDLE me = pCur();
+    HANDLE dup = nullptr;
+    {
+        tt::ScopedLock l(g_rpc_ext_lock);
+        auto tit = g_sys_handles.find(call_obj);
+        if (tit == g_sys_handles.end()) return RPC_S_INVALID_ARG;
+        auto it = tit->second.items.find(index);
+        if (it == tit->second.items.end()) return RPC_S_INVALID_ARG;
+        if (type != 0 && it->second.type != 0 && it->second.type != type) return RPC_S_INVALID_ARG;
+        DWORD mask = access_mask ? access_mask : it->second.access;
+        if (!pDup(me, it->second.dup, me, &dup, mask, FALSE, mask ? 0u : 2u /* DUPLICATE_SAME_ACCESS */))
+            return RPC_S_INVALID_ARG;
+    }
+    memcpy(pMem, &dup, sizeof(HANDLE));
+    return RPC_S_OK_LOCAL;
 }
-static WINAPI void tt_I_RpcFreeSystemHandle(BYTE type, void *handle) { (void)type; (void)handle; }
-static WINAPI LONG tt_I_RpcFreeSystemHandleCollection(void *call_obj, ULONG flags) { (void)call_obj; (void)flags; return RPC_S_OK_LOCAL; }
+static WINAPI void tt_I_RpcFreeSystemHandle(BYTE type, void *handle)
+{
+    (void)type;
+    if (!handle) return;
+    auto pClose = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    if (pClose) pClose((HANDLE)handle);
+}
+static WINAPI LONG tt_I_RpcFreeSystemHandleCollection(void *call_obj, ULONG flags)
+{
+    (void)flags;
+    std::vector<HANDLE> to_close;
+    {
+        tt::ScopedLock l(g_rpc_ext_lock);
+        auto it = g_sys_handles.find(call_obj);
+        if (it != g_sys_handles.end()) {
+            to_close.reserve(it->second.items.size());
+            for (auto &kv : it->second.items)
+                if (kv.second.dup) to_close.push_back(kv.second.dup);
+            g_sys_handles.erase(it);
+        }
+    }
+    auto pClose = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    if (pClose) {
+        for (HANDLE h : to_close) pClose(h);
+    }
+    return RPC_S_OK_LOCAL;
+}
 static WINAPI LONG tt_I_RpcSystemHandleTypeSpecificWork(void *handle, BYTE actual_type, BYTE idl_type, DWORD op)
 {
     (void)handle; (void)actual_type; (void)idl_type; (void)op;
@@ -3558,7 +3928,78 @@ static WINAPI LONG tt_I_RpcGetDefaultSD(void **ppSD)
 {
     if (!ppSD || !tt_mem_writable(ppSD, sizeof(void *))) return RPC_S_INVALID_ARG;
     *ppSD = nullptr;
-    return RPC_S_CANNOT_SUPPORT;
+    auto pInitSD   = api<BOOL (WINAPI *)(void *, DWORD)>("advapi32", "InitializeSecurityDescriptor");
+    auto pInitAcl  = api<BOOL (WINAPI *)(void *, DWORD, DWORD)>("advapi32", "InitializeAcl");
+    auto pAddAce   = api<BOOL (WINAPI *)(void *, DWORD, DWORD, void *)>("advapi32", "AddAccessAllowedAce");
+    auto pSetOwner = api<BOOL (WINAPI *)(void *, void *, BOOL)>("advapi32", "SetSecurityDescriptorOwner");
+    auto pSetGroup = api<BOOL (WINAPI *)(void *, void *, BOOL)>("advapi32", "SetSecurityDescriptorGroup");
+    auto pSetDacl  = api<BOOL (WINAPI *)(void *, BOOL, void *, BOOL)>("advapi32", "SetSecurityDescriptorDacl");
+    auto pMakeSR   = api<BOOL (WINAPI *)(void *, void *, DWORD *)>("advapi32", "MakeSelfRelativeSD");
+    auto pAllocSid = api<BOOL (WINAPI *)(const void *, BYTE, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, void **)>("advapi32", "AllocateAndInitializeSid");
+    auto pFreeSid  = api<void *(WINAPI *)(void *)>("advapi32", "FreeSid");
+    if (!pInitSD || !pInitAcl || !pAddAce || !pSetOwner || !pSetGroup || !pSetDacl || !pMakeSR || !pAllocSid || !pFreeSid)
+        return RPC_S_CANNOT_SUPPORT;
+
+    const BYTE nt_auth[6] = { 0, 0, 0, 0, 0, 5 };
+    void *sid_sys = nullptr, *sid_adm = nullptr;
+    if (!pAllocSid(nt_auth, 1, 18u /* SECURITY_LOCAL_SYSTEM_RID */, 0, 0, 0, 0, 0, 0, 0, &sid_sys))
+        return (LONG)RPC_S_OUT_OF_MEMORY_;
+    if (!pAllocSid(nt_auth, 2, 32u /* SECURITY_BUILTIN_DOMAIN_RID */, 544u /* DOMAIN_ALIAS_RID_ADMINS */, 0, 0, 0, 0, 0, 0, &sid_adm)) {
+        pFreeSid(sid_sys);
+        return (LONG)RPC_S_OUT_OF_MEMORY_;
+    }
+
+    /* Try to also include current process token user SID as owner */
+    void *owner_sid = sid_sys;
+    std::vector<BYTE> tok_buf;
+    auto pOpenTok = api<BOOL (WINAPI *)(HANDLE, DWORD, HANDLE *)>("advapi32", "OpenProcessToken");
+    auto pGetTok  = api<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD, DWORD *)>("advapi32", "GetTokenInformation");
+    auto pCurProc = api<HANDLE (WINAPI *)(void)>("kernel32", "GetCurrentProcess");
+    auto pCloseH  = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    if (pOpenTok && pGetTok && pCurProc && pCloseH) {
+        HANDLE tok = nullptr;
+        if (pOpenTok(pCurProc(), 0x0008u /* TOKEN_QUERY */, &tok) && tok) {
+            DWORD need = 0;
+            pGetTok(tok, 1 /* TokenUser */, nullptr, 0, &need);
+            if (need >= sizeof(void *) && tt::try_vec_grow(tok_buf, need)) {
+                tok_buf.resize(need);
+                if (pGetTok(tok, 1, tok_buf.data(), need, &need)) {
+                    void *u = nullptr;
+                    memcpy(&u, tok_buf.data(), sizeof(u));
+                    if (u) owner_sid = u;
+                }
+            }
+            pCloseH(tok);
+        }
+    }
+
+    BYTE abs_sd[64] = {};
+    BYTE acl_buf[256] = {};
+    LONG rc = RPC_S_CANNOT_SUPPORT;
+    if (pInitSD(abs_sd, 1u) && pInitAcl(acl_buf, sizeof(acl_buf), 2u /* ACL_REVISION */) &&
+        pAddAce(acl_buf, 2u, 0x10000000u /* GENERIC_ALL */, sid_sys) &&
+        pAddAce(acl_buf, 2u, 0x10000000u, sid_adm) &&
+        (owner_sid == sid_sys || pAddAce(acl_buf, 2u, 0x10000000u, owner_sid)) &&
+        pSetOwner(abs_sd, owner_sid, FALSE) &&
+        pSetGroup(abs_sd, sid_sys, FALSE) &&
+        pSetDacl(abs_sd, TRUE, acl_buf, FALSE)) {
+        DWORD sr_len = 0;
+        pMakeSR(abs_sd, nullptr, &sr_len);
+        if (sr_len > 0) {
+            void *sr = tt_I_RpcAllocate(sr_len);
+            if (!sr) {
+                rc = (LONG)RPC_S_OUT_OF_MEMORY_;
+            } else if (pMakeSR(abs_sd, sr, &sr_len)) {
+                *ppSD = sr;
+                rc = RPC_S_OK_LOCAL;
+            } else {
+                tt_I_RpcFree(sr);
+            }
+        }
+    }
+    pFreeSid(sid_adm);
+    pFreeSid(sid_sys);
+    return rc;
 }
 static WINAPI LONG tt_I_RpcGetPortAllocationData(void **ppData)
 {

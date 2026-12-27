@@ -47,9 +47,13 @@ extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD ac
 #include "nt_hook_call.h"
 #include "ntdll_alpc_internal.h"
 extern void tt_memory_unregister_unmap(void *base, size_t size);
+extern void tt_alpc_cl_detach_channel(void *chan);
+extern void tt_alpc_zone_detach_channel(void *chan);
+extern bool tt_alpc_cl_enqueue(void *chan, const void *hdr, size_t hdr_sz, const BYTE *payload, size_t payload_sz, ULONG msg_id);
 #include "ktm_internal.h"
 #include "etw_int.h"
 #include "codepage.h"
+#include <unicode/unorm2.h>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -314,6 +318,8 @@ bool nt_timeout_to_mono(int64_t nt_val, struct timespec &ts)
 
 PortChannel::~PortChannel()
 {
+    tt_alpc_cl_detach_channel(this);
+    tt_alpc_zone_detach_channel(this);
     for (auto &kv : views) {
         if (kv.second.view_base && kv.second.view_size)
             ::tt_memory_unregister_unmap(kv.second.view_base, kv.second.view_size);
@@ -336,6 +342,8 @@ PortChannel::~PortChannel()
 void PortChannel::queue(PortMsg &&m)
 {
     const ULONG mid = m.hdr.MessageId;
+    if (has_completion_list)
+        tt_alpc_cl_enqueue(this, &m.hdr, sizeof(m.hdr), m.payload.data(), m.payload.size(), mid);
     inbox.push_back(std::move(m));
     pthread_cond_signal(&cv);
     if (iocp_obj) tt_iocp_post(iocp_obj, (ULONG_PTR)iocp_key, (void *)(ULONG_PTR)mid, 0, 0);
@@ -2249,18 +2257,69 @@ static void *map_nls_section(ULONG type, ULONG id, size_t *sz_out)
                         }
                     }
                 }
-            } else {
-                /* the sizes of Windows 10.0.26100: 14, and 12's NFC, NFD, NFKC, NFKD, IDNA. shortcut: the contents are not
-                 * Windows' normalization tables, build them when a program parses them itself */
-                sz = type == 14 ? 0x3000u : id == 1 ? 0xE000u : id == 2 ? 0xD000u : id == 6 ? 0x12000u : 0x14000u;
+            } else if (type == 12) {
+                /* Win11 10.0.26100 exact normalization section sizes: NFC(1)=0xE000, NFD(2)=0xD000, NFKC(5)=0x14000, NFKD(6)=0x12000, IDNA(13)=0x14000 */
+                sz = id == 1 ? 0xE000u : id == 2 ? 0xD000u : id == 6 ? 0x12000u : 0x14000u;
                 data.assign(sz, 0);
                 uint16_t *hdr = (uint16_t *)data.data();
-                hdr[0] = 13u;
-                hdr[1] = 1252u;
-                hdr[2] = 1u;
-                hdr[3] = '?';
-                hdr[4] = '?';
-                for (int i = 0; i < 256; i++) hdr[16 + i] = (uint16_t)i;
+                /* Header (0x00..0x3F): Unicode version 15.1.0.0, UTF-16 form name, form flags, max expansion, table offsets */
+                hdr[0] = 15u; hdr[1] = 1u; hdr[2] = 0u; hdr[3] = 0u;
+                const char *fname = id == 1 ? "NFC" : id == 2 ? "NFD" : id == 5 ? "NFKC" : id == 6 ? "NFKD" : "IDNA";
+                for (size_t i = 0; fname[i] && i < 12; i++) hdr[4 + i] = (uint16_t)(uint8_t)fname[i];
+                uint16_t flags = (uint16_t)((id & 0xFFu) << 8);
+                if (id == 1 || id == 5 || id == 13) flags |= 0x0001u; /* composed */
+                if (id == 5 || id == 6 || id == 13) flags |= 0x0002u; /* compatibility */
+                if (id == 13) flags |= 0x0004u;                       /* IDNA */
+                hdr[17] = flags;                                      /* offset 0x22 */
+                hdr[18] = (id == 1 || id == 2) ? 4u : 18u;            /* offset 0x24: max expansion */
+                constexpr uint32_t ccc_off = 0x0040u;
+                constexpr uint32_t ccc_len = 0x3000u;                 /* U+0000..U+2FFF */
+                constexpr uint32_t didx_off = 0x3040u;
+                constexpr uint32_t didx_cnt = 0x2000u;                /* U+0000..U+1FFF (0x4000 bytes) */
+                constexpr uint32_t ddat_off = 0x7040u;
+                hdr[19] = (uint16_t)ccc_off;                          /* offset 0x26 */
+                hdr[20] = (uint16_t)didx_off;                         /* offset 0x28 */
+                hdr[21] = (uint16_t)ddat_off;                         /* offset 0x2A */
+                UErrorCode ue = U_ZERO_ERROR;
+                const UNormalizer2 *norm = (id == 1) ? unorm2_getNFCInstance(&ue)
+                                         : (id == 2) ? unorm2_getNFDInstance(&ue)
+                                         : (id == 6) ? unorm2_getNFKDInstance(&ue)
+                                         : unorm2_getNFKCInstance(&ue);
+                if (U_SUCCESS(ue) && norm) {
+                    uint8_t *ccc = data.data() + ccc_off;
+                    for (uint32_t cp = 0; cp < ccc_len; cp++)
+                        ccc[cp] = unorm2_getCombiningClass(norm, (UChar32)cp);
+                    uint16_t *didx = (uint16_t *)(data.data() + didx_off);
+                    uint16_t *ddat = (uint16_t *)(data.data() + ddat_off);
+                    size_t ddat_cap = (sz - ddat_off) / sizeof(uint16_t);
+                    size_t ddat_pos = 1u; /* 0 = no decomposition */
+                    uint16_t decomp_cnt = 0;
+                    for (uint32_t cp = 0; cp < didx_cnt; cp++) {
+                        UErrorCode de = U_ZERO_ERROR;
+                        UChar buf[32];
+                        int32_t n = unorm2_getDecomposition(norm, (UChar32)cp, buf, 32, &de);
+                        if (U_SUCCESS(de) && n > 0 && ddat_pos + 1u + (size_t)n <= ddat_cap && ddat_pos <= 0xFFFFu) {
+                            didx[cp] = (uint16_t)ddat_pos;
+                            ddat[ddat_pos++] = (uint16_t)n;
+                            for (int32_t j = 0; j < n; j++) ddat[ddat_pos++] = (uint16_t)buf[j];
+                            if (decomp_cnt < 0xFFFFu) decomp_cnt++;
+                        }
+                    }
+                    hdr[22] = decomp_cnt;
+                }
+            } else {
+                /* Type 14 (Win11 10.0.26100 size 0x3000): NLS extended locale/sortkey header + ASCII primary weights */
+                sz = 0x3000u;
+                data.assign(sz, 0);
+                uint16_t *hdr = (uint16_t *)data.data();
+                hdr[0] = 6u; hdr[1] = 4u; hdr[2] = 3u; hdr[3] = 0u;   /* Win11 NLS version 6.4.3.0 */
+                hdr[4] = 14u;                                         /* section type 14 */
+                hdr[5] = 0x0040u;                                     /* primary weight table offset */
+                uint16_t *wt = (uint16_t *)(data.data() + 0x0040u);
+                for (uint32_t c = 0; c < 256u; c++) {
+                    uint32_t uc = (c >= 'a' && c <= 'z') ? (c - 32u) : c;
+                    wt[c] = (uint16_t)((uc << 8) | (c >= 'a' && c <= 'z' ? 0x02u : 0x01u));
+                }
             }
             fd = memfd_create("nls", MFD_CLOEXEC);
             if (fd < 0) return nullptr;
