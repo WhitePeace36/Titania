@@ -15,6 +15,43 @@ static inline bool try_alloc_probe(size_t bytes) noexcept {
     return true;
 }
 
+/* Reserve >= want chars on std::basic_string without libstdc++ _M_create doubling past the
+ * probed size (when want / 2 < s.capacity()) or aborting on max_size()/OOM (-fno-exceptions). */
+template <typename S>
+static inline bool try_str_reserve(S &s, size_t want) noexcept {
+    if (want <= s.capacity()) return true;
+    if (want > s.max_size()) return false;
+    S tmp;
+    const size_t sso = tmp.capacity();
+    const bool use_tmp = !s.empty() && want / 2 < s.capacity();
+    if (s.empty() && s.capacity() > sso) S().swap(s);
+    const size_t cap = (s.empty() || use_tmp) && want < 2 * sso ? 2 * sso : want;
+    size_t elems, bytes;
+    if (cap > s.max_size() ||
+        __builtin_add_overflow(cap, (size_t)1, &elems) ||
+        __builtin_mul_overflow(elems, sizeof(typename S::value_type), &bytes) ||
+        !try_alloc_probe(bytes))
+        return false;
+    if (use_tmp) {
+        tmp.reserve(want);
+        tmp.assign(s);
+        s.swap(tmp);
+    } else {
+        s.reserve(want);
+    }
+    return true;
+}
+
+/* Clear s and resize to n chars with overflow/max_size/OOM probing and retained-capacity drop. */
+template <typename S>
+static inline bool try_str_reset_resize(S &s, size_t n) noexcept {
+    s.clear();
+    if (!n) return true;
+    if (!try_str_reserve(s, n)) return false;
+    s.resize(n);
+    return true;
+}
+
 class TryBuf {
     char *p_ = nullptr;
     size_t n_ = 0, cap_ = 0;

@@ -17316,3 +17316,9 @@ src/gdi_font_emf_ext.cpp             ^test_s127_s129_w2_1440\b
 src/mf_video_classes.cpp             ^test_s127_s129_w2_1440\b
 src/p2_web_script_classes.cpp        ^test_s127_s129_w2_1440\b
 tests/test_s127_s129_w2_1440.c       ^test_s127_s129_w2_1440\b
+# SIB-STRCONV-OOM / SIB-STR-RESERVE-2X (try_alloc, str_conv, base64, fd_io)
+src/util/try_alloc.h                 ^test_sib_str_util_1440\b
+src/util/str_conv.h                  ^test_sib_str_util_1440\b
+src/util/base64.h                    ^test_sib_str_util_1440\b
+src/util/fd_io.h                     ^test_sib_str_util_1440\b
+tests/test_sib_str_util_1440.c       ^test_sib_str_util_1440\b

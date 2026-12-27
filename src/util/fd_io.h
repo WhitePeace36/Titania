@@ -1,5 +1,6 @@
 #pragma once
 /* EINTR-safe, short-I/O-safe, off_t-overflow-checked POSIX fd I/O helpers. */
+#include "try_alloc.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits>
@@ -127,6 +128,21 @@ static inline int tt_open_regular_ro(const char *path, struct stat *st_out = nul
     return fd;
 }
 
+static inline bool tt_fd_buf_reserve(std::string &out, size_t want) noexcept
+{
+    return tt::try_str_reserve(out, want);
+}
+
+static inline bool tt_fd_buf_reserve(std::vector<uint8_t> &out, size_t want) noexcept
+{
+    if (want <= out.capacity()) return true;
+    if (want > out.max_size()) return false;
+    if (out.empty() && out.capacity()) std::vector<uint8_t>().swap(out);
+    if (!tt::try_alloc_probe(want)) return false;
+    out.reserve(want);
+    return true;
+}
+
 template <class Buf>
 static inline bool tt_read_regular_file_buf(const char *path, Buf &out, size_t max_bytes, bool nofollow)
 {
@@ -139,7 +155,12 @@ static inline bool tt_read_regular_file_buf(const char *path, Buf &out, size_t m
         errno = EFBIG;
         return false;
     }
-    if (st.st_size > 0) out.reserve((size_t)st.st_size);
+    if (st.st_size > 0 && !tt_fd_buf_reserve(out, (size_t)st.st_size)) {
+        ::close(fd);
+        Buf().swap(out);
+        errno = ENOMEM;
+        return false;
+    }
     uint8_t buf[2048];
     size_t total = 0;
     using Elem = typename Buf::value_type;
@@ -159,8 +180,22 @@ static inline bool tt_read_regular_file_buf(const char *path, Buf &out, size_t m
         ssize_t r = tt_read_some_fd(fd, buf, want);
         if (r < 0) { int e = errno; ::close(fd); out.clear(); errno = e; return false; }
         if (r == 0) break;
+        size_t need = total + (size_t)r;
+        if (need > out.capacity()) {
+            if (need > out.max_size()) { ::close(fd); Buf().swap(out); errno = ENOMEM; return false; }
+            size_t cap = out.capacity();
+            size_t grow = cap ? (cap <= max_bytes / 2u ? cap * 2u : max_bytes) : need;
+            if (grow < need) grow = need;
+            if (grow > out.max_size()) grow = out.max_size();
+            if (!tt_fd_buf_reserve(out, grow) && (grow == need || !tt_fd_buf_reserve(out, need))) {
+                ::close(fd);
+                Buf().swap(out);
+                errno = ENOMEM;
+                return false;
+            }
+        }
         out.insert(out.end(), (const Elem *)buf, (const Elem *)buf + (size_t)r);
-        total += (size_t)r;
+        total = need;
     }
     ::close(fd);
     return true;
