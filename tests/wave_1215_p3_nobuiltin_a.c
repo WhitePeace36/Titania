@@ -165,8 +165,8 @@ static void test_wdscore(void)
     /* Standalone log & providers */
     void *hlog = (void *)(uintptr_t)0xdead;
     CHECK(pLogCreate(L"C:\\test.log", 0, &hlog) == S_OK && hlog != NULL, "WdsLogCreate");
-    CHECK(pLogDestroy(hlog) == E_NOTIMPL, "WdsLogDestroy -> E_NOTIMPL (Win11 26100)");
-    CHECK(pLogDestroy(hlog) == E_NOTIMPL, "WdsLogDestroy second call -> E_NOTIMPL");
+    CHECK(pLogDestroy(hlog) == S_OK, "WdsLogDestroy -> S_OK (Win11 26100 S145-OPEN-2)");
+    CHECK(pLogDestroy(hlog) == S_OK, "WdsLogDestroy second call -> S_OK (S145-OPEN-2)");
 
     GUID prov = { 0x12345678, 0x1234, 0x5678, {1,2,3,4,5,6,7,8} };
     CHECK(pRegProv(&prov, (void *)(uintptr_t)0x1111) == S_OK, "WdsLogRegisterProvider");

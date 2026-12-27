@@ -17941,3 +17941,14 @@ src/d3drm.cpp                        ^test_stubs_p2_w3_1440\b
 src/gdi_ddi_local_ext.cpp            ^test_stubs_p2_w3_1440\b
 src/dwmapi_ext.cpp                   ^test_stubs_p2_w3_1440\b
 tests/test_stubs_p2_w3_1440.c        ^test_stubs_p2_w3_1440\b
+src/snmp_net_ext.cpp                 ^test_stubs_p2_w4_1440\b
+src/p3_kernel_sat.cpp                ^test_stubs_p2_w4_1440\b
+src/media_mv2_dlls.cpp               ^test_stubs_p2_w4_1440\b
+src/mfplay.cpp                       ^test_stubs_p2_w4_1440\b
+src/p2_launcher_ui_classes.cpp       ^test_stubs_p2_w4_1440\b
+src/explorer.cpp                     ^test_stubs_p2_w4_1440\b
+src/shcore_ext.cpp                   ^test_stubs_p2_w4_1440\b
+src/p3_nobuiltin_a.cpp               ^test_stubs_p2_w4_1440\b
+src/rasapi32_pbk.cpp                 ^test_stubs_p2_w4_1440\b
+src/rasapi32.cpp                     ^test_stubs_p2_w4_1440\b
+tests/test_stubs_p2_w4_1440.c        ^test_stubs_p2_w4_1440\b

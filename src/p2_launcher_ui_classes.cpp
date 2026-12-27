@@ -34,6 +34,7 @@
  */
 #include "titania.h"
 #include "util/win_path.h"
+#include "util/dos_wild.h"
 #include "util/com_alloc.h"
 #include "util/fnv1a.h"
 #include "util/guid.h"
@@ -48,6 +49,7 @@
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "com.h"
 #include "orpc.h"
 #include "com_server.h"
@@ -3916,8 +3918,34 @@ public:
         return S_OK;
     }
     HRESULT WINAPI GetVirtualKey(HWND, UINT *vk) override { if (!tt_probe_write_obj(vk)) return E_POINTER; *vk = 0; return S_OK; }
-    HRESULT WINAPI InstallIMEA(char *, char *, HKL_ *h) override { if (h) { if (!tt_probe_write_obj(h)) return E_POINTER; *h = nullptr; } return E_NOTIMPL; }
-    HRESULT WINAPI InstallIMEW(WCHAR *, WCHAR *, HKL_ *h) override { if (h) { if (!tt_probe_write_obj(h)) return E_POINTER; *h = nullptr; } return E_NOTIMPL; }
+    HRESULT WINAPI InstallIMEA(char *szIMEFileName, char *szLayoutText, HKL_ *h) override
+    {
+        if (!tt_probe_write_obj(h)) return E_POINTER;
+        *h = nullptr;
+        std::string fn, lt;
+        if (!szIMEFileName || !tt_read_guest_astr(szIMEFileName, fn) || fn.empty()) return E_INVALIDARG;
+        if (!szLayoutText || !tt_read_guest_astr(szLayoutText, lt) || lt.empty()) return E_INVALIDARG;
+        auto pInst = (HKL_ (WINAPI *)(const char *, const char *))tt_builtin_lookup("imm32", "ImmInstallIMEA");
+        if (!pInst) return E_FAIL;
+        HKL_ res = pInst(fn.c_str(), lt.c_str());
+        if (!res) return E_FAIL;
+        *h = res;
+        return S_OK;
+    }
+    HRESULT WINAPI InstallIMEW(WCHAR *szIMEFileName, WCHAR *szLayoutText, HKL_ *h) override
+    {
+        if (!tt_probe_write_obj(h)) return E_POINTER;
+        *h = nullptr;
+        std::u16string fn, lt;
+        if (!szIMEFileName || !tt_read_guest_wstr(szIMEFileName, fn) || fn.empty()) return E_INVALIDARG;
+        if (!szLayoutText || !tt_read_guest_wstr(szLayoutText, lt) || lt.empty()) return E_INVALIDARG;
+        auto pInst = (HKL_ (WINAPI *)(const WCHAR *, const WCHAR *))tt_builtin_lookup("imm32", "ImmInstallIMEW");
+        if (!pInst) return E_FAIL;
+        HKL_ res = pInst((const WCHAR *)fn.c_str(), (const WCHAR *)lt.c_str());
+        if (!res) return E_FAIL;
+        *h = res;
+        return S_OK;
+    }
     HRESULT WINAPI IsIME(HKL_) override { return S_FALSE; }
     HRESULT WINAPI IsUIMessageA(HWND, UINT, WPARAM, LPARAM) override { return S_FALSE; }
     HRESULT WINAPI IsUIMessageW(HWND, UINT, WPARAM, LPARAM) override { return S_FALSE; }
@@ -5093,7 +5121,10 @@ public:
 
 class CompCatCacheDaemonImpl final : public IRunnableTask_ {
     LONG refs_ = 1;
-    ~CompCatCacheDaemonImpl() = default;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    LONG state_ = 0;    /* IRTIR_TASK_NOT_RUNNING (0), RUNNING (1), SUSPENDED (2), FINISHED (4) */
+    LONG susp_cnt_ = 0;
+    ~CompCatCacheDaemonImpl() { pthread_mutex_destroy(&mu_); }
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -5114,11 +5145,39 @@ public:
         if (!r) delete this;
         return (ULONG)r;
     }
-    HRESULT WINAPI Run() override { return S_OK; }
-    HRESULT WINAPI Kill(BOOL) override { return S_OK; }
-    HRESULT WINAPI Suspend() override { return E_NOTIMPL; }
-    HRESULT WINAPI Resume() override { return E_NOTIMPL; }
-    ULONG WINAPI IsRunning() override { return 0; }
+    HRESULT WINAPI Run() override
+    {
+        tt::ScopedLock lk(mu_);
+        if (susp_cnt_ > 0) return (HRESULT)0x8000000Au /* E_PENDING */;
+        state_ = 4 /* IRTIR_TASK_FINISHED */;
+        return S_OK;
+    }
+    HRESULT WINAPI Kill(BOOL) override
+    {
+        tt::ScopedLock lk(mu_);
+        susp_cnt_ = 0;
+        state_ = 4 /* IRTIR_TASK_FINISHED */;
+        return S_OK;
+    }
+    HRESULT WINAPI Suspend() override
+    {
+        tt::ScopedLock lk(mu_);
+        susp_cnt_++;
+        state_ = 2 /* IRTIR_TASK_SUSPENDED */;
+        return S_OK;
+    }
+    HRESULT WINAPI Resume() override
+    {
+        tt::ScopedLock lk(mu_);
+        if (susp_cnt_ <= 0) return S_FALSE;
+        if (--susp_cnt_ == 0) state_ = 0 /* IRTIR_TASK_NOT_RUNNING */;
+        return S_OK;
+    }
+    ULONG WINAPI IsRunning() override
+    {
+        tt::ScopedLock lk(mu_);
+        return (ULONG)state_;
+    }
 };
 
 class ProgressDialogImpl final : public IProgressDialog_ {
@@ -13425,9 +13484,13 @@ struct ShellVerb { std::u16string text, verb, path; };
 class ShellVerbImpl final : public FolderItemVerb_p2 {
     LONG refs_ = 1;
     ShellVerb v_;
-    ~ShellVerbImpl() = default;
+    IDispatch *parent_ = nullptr;
+    ~ShellVerbImpl() { if (parent_) parent_->Release(); }
 public:
-    explicit ShellVerbImpl(ShellVerb v) : v_(std::move(v)) {}
+    explicit ShellVerbImpl(ShellVerb v, IDispatch *parent = nullptr) : v_(std::move(v)), parent_(parent)
+    {
+        if (parent_) parent_->AddRef();
+    }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -13442,8 +13505,20 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     TT_DISPATCH_NO_TYPEINFO
     TT_DISPATCH_BY_NAME(FolderItemVerb_p2, kFolderItemVerbT)
-    HRESULT WINAPI get_Application(IDispatch **p) override { if (tt_probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI get_Parent(IDispatch **p) override { if (tt_probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_Application(IDispatch **p) override
+    {
+        if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
+        *p = create_shell_dispatch_p2();
+        return *p ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI get_Parent(IDispatch **p) override
+    {
+        if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
+        if (!parent_) return S_FALSE;
+        parent_->AddRef();
+        *p = parent_;
+        return S_OK;
+    }
     HRESULT WINAPI get_Name(BSTR *pbs) override
     {
         if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
@@ -13456,11 +13531,13 @@ public:
 
 class ShellVerbsImpl final : public FolderItemVerbs_p2 {
     LONG refs_ = 1;
+    IDispatch *parent_ = nullptr;
     std::vector<ShellVerb> verbs_;
-    ~ShellVerbsImpl() = default;
+    ~ShellVerbsImpl() { if (parent_) parent_->Release(); }
 public:
-    ShellVerbsImpl(const std::u16string &path, bool is_dir)
+    ShellVerbsImpl(const std::u16string &path, bool is_dir, IDispatch *parent = nullptr) : parent_(parent)
     {
+        if (parent_) parent_->AddRef();
         verbs_.push_back({ u"&Open", u"open", path });
         if (path.empty() || path[0] == u':') return;   /* a virtual folder */
         const size_t dot = path.rfind(u'.');
@@ -13492,15 +13569,27 @@ public:
         *plCount = (LONG)verbs_.size();
         return S_OK;
     }
-    HRESULT WINAPI get_Application(IDispatch **p) override { if (tt_probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI get_Parent(IDispatch **p) override { if (tt_probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_Application(IDispatch **p) override
+    {
+        if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
+        *p = create_shell_dispatch_p2();
+        return *p ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI get_Parent(IDispatch **p) override
+    {
+        if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
+        if (!parent_) return S_FALSE;
+        parent_->AddRef();
+        *p = parent_;
+        return S_OK;
+    }
     HRESULT WINAPI Item(VARIANT index, FolderItemVerb_p2 **ppid) override
     {
         if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
         LONG idx = -1;
         if (!var_to_long(&index, &idx) || idx < 0 || idx > (LONG)verbs_.size()) return S_OK; /* *ppid = nullptr */
-        if (idx == (LONG)verbs_.size()) *ppid = new (std::nothrow) ShellVerbImpl(ShellVerb());
-        else *ppid = new (std::nothrow) ShellVerbImpl(verbs_[(size_t)idx]);
+        if (idx == (LONG)verbs_.size()) *ppid = new (std::nothrow) ShellVerbImpl(ShellVerb(), static_cast<IDispatch *>(this));
+        else *ppid = new (std::nothrow) ShellVerbImpl(verbs_[(size_t)idx], static_cast<IDispatch *>(this));
         return *ppid ? S_OK : E_OUTOFMEMORY;
     }
     struct VerbEnumImpl final : tt::IUnknown {
@@ -13713,7 +13802,7 @@ public:
     HRESULT WINAPI Verbs(FolderItemVerbs_p2 **ppfic) override
     {
         if (!tt_probe_out_ptr((void **)ppfic)) return E_POINTER;
-        *ppfic = new (std::nothrow) ShellVerbsImpl(path_, is_dir_);
+        *ppfic = new (std::nothrow) ShellVerbsImpl(path_, is_dir_, static_cast<IDispatch *>(this));
         return *ppfic ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI InvokeVerb(VARIANT verb) override { return InvokeVerbEx(verb, VARIANT{}); }
@@ -13764,16 +13853,29 @@ class ShellFolderItemsImpl final : public FolderItems3_p2 {
                     return E_POINTER;
             }
             size_t start = 0, take = 0;
-            pthread_mutex_lock(&mu_);
-            start = pos_;
-            size_t avail = pos_ < owner_->entries_.size() ? owner_->entries_.size() - pos_ : 0;
-            take = (size_t)celt < avail ? (size_t)celt : avail;
-            pos_ += take;
-            pthread_mutex_unlock(&mu_);
+            std::vector<Entry> batch;
+            {
+                tt::ScopedLock elk(mu_);
+                tt::ScopedLock olk(owner_->mu_);
+                start = pos_;
+                size_t sz = owner_->entries_.size();
+                size_t avail = pos_ < sz ? sz - pos_ : 0;
+                take = (size_t)celt < avail ? (size_t)celt : avail;
+                if (take > 0) {
+                    if (!tt::try_vec_grow(batch, take)) return E_OUTOFMEMORY;
+                    batch.assign(owner_->entries_.begin() + (ptrdiff_t)start,
+                                 owner_->entries_.begin() + (ptrdiff_t)(start + take));
+                }
+                pos_ += take;
+            }
             std::vector<VARIANT> out;
-            out.reserve(take);
-            for (size_t i = 0; i < take; i++) {
-                const Entry &e = owner_->entries_[start + i];
+            if (take > 0 && !tt::try_vec_grow(out, take)) {
+                tt::ScopedLock elk(mu_);
+                if (pos_ == start + take) pos_ = start;
+                return E_OUTOFMEMORY;
+            }
+            for (size_t i = 0; i < batch.size(); i++) {
+                const Entry &e = batch[i];
                 auto *item = new (std::nothrow) ShellFolderItemImpl(owner_->parent_, e.path, e.name, e.is_dir);
                 if (!item) {
                     for (auto &v : out) if (v.pdispVal) v.pdispVal->Release();
@@ -13802,10 +13904,12 @@ class ShellFolderItemsImpl final : public FolderItems3_p2 {
         }
         HRESULT WINAPI Skip(ULONG celt) override
         {
-            pthread_mutex_lock(&mu_);
-            bool ok = (size_t)celt <= owner_->entries_.size() - pos_;
-            pos_ = ok ? pos_ + (size_t)celt : owner_->entries_.size();
-            pthread_mutex_unlock(&mu_);
+            tt::ScopedLock elk(mu_);
+            tt::ScopedLock olk(owner_->mu_);
+            size_t sz = owner_->entries_.size();
+            size_t avail = pos_ < sz ? sz - pos_ : 0;
+            bool ok = (size_t)celt <= avail;
+            pos_ = ok ? pos_ + (size_t)celt : sz;
             return ok ? S_OK : S_FALSE;
         }
         HRESULT WINAPI Reset() override { pthread_mutex_lock(&mu_); pos_ = 0; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -13824,10 +13928,12 @@ class ShellFolderItemsImpl final : public FolderItems3_p2 {
     };
 
     LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     Folder_p2 *parent_;
     std::u16string dir_path_;
+    std::vector<Entry> all_entries_;
     std::vector<Entry> entries_;
-    ~ShellFolderItemsImpl() { if (parent_) parent_->Release(); }
+    ~ShellFolderItemsImpl() { if (parent_) parent_->Release(); pthread_mutex_destroy(&mu_); }
 public:
     ShellFolderItemsImpl(Folder_p2 *parent, std::u16string dir_path) : parent_(parent), dir_path_(std::move(dir_path))
     {
@@ -13865,6 +13971,7 @@ public:
             }
             return a.name.size() < b.name.size();
         });
+        all_entries_ = entries_;
     }
     bool dir_still_exists() const
     {
@@ -13892,7 +13999,9 @@ public:
     HRESULT WINAPI get_Count(LONG *plCount) override
     {
         if (!tt_probe_write_obj(plCount)) return E_POINTER;
-        *plCount = dir_still_exists() ? (LONG)entries_.size() : 0;
+        if (!dir_still_exists()) { *plCount = 0; return S_OK; }
+        tt::ScopedLock lk(mu_);
+        *plCount = (LONG)entries_.size();
         return S_OK;
     }
     HRESULT WINAPI get_Application(IDispatch **ppid) override
@@ -13902,8 +14011,11 @@ public:
     }
     HRESULT WINAPI get_Parent(IDispatch **ppid) override
     {
-        if (tt_probe_out_ptr((void **)ppid)) *ppid = nullptr;
-        return E_NOTIMPL;
+        if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
+        if (!parent_) return S_FALSE;
+        parent_->AddRef();
+        *ppid = static_cast<IDispatch *>(parent_);
+        return S_OK;
     }
     HRESULT WINAPI Item(VARIANT index, FolderItem_p2 **ppid) override
     {
@@ -13922,8 +14034,12 @@ public:
         }
         LONG idx = -1;
         if (var_to_long(v, &idx)) {
-            if (idx < 0 || (size_t)idx >= entries_.size()) return S_FALSE;
-            const Entry &e = entries_[(size_t)idx];
+            Entry e;
+            {
+                tt::ScopedLock lk(mu_);
+                if (idx < 0 || (size_t)idx >= entries_.size()) return S_FALSE;
+                e = entries_[(size_t)idx];
+            }
             *ppid = new (std::nothrow) ShellFolderItemImpl(parent_, e.path, e.name, e.is_dir);
             return *ppid ? S_OK : E_OUTOFMEMORY;
         }
@@ -13954,8 +14070,45 @@ public:
         *ppunk = new (std::nothrow) EnumImpl(this);
         return *ppunk ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI InvokeVerbEx(VARIANT, VARIANT) override { return E_NOTIMPL; }   /* not on every item while Filter does nothing */
-    HRESULT WINAPI Filter(LONG, BSTR) override { return S_OK; }
+    HRESULT WINAPI InvokeVerbEx(VARIANT verb, VARIANT args) override
+    {
+        std::u16string sverb, sargs;
+        const VARIANT *v = unwrap_var(&verb), *a = unwrap_var(&args);
+        if (v && v->vt == VT_BSTR && v->bstrVal && !tt_read_guest_wstr(v->bstrVal, sverb)) return E_INVALIDARG;
+        if (a && a->vt == VT_BSTR && a->bstrVal && !tt_read_guest_wstr(a->bstrVal, sargs)) return E_INVALIDARG;
+        if (!dir_still_exists()) return S_OK;
+        std::vector<Entry> snap;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!tt::try_vec_grow(snap, entries_.size())) return E_OUTOFMEMORY;
+            snap = entries_;
+        }
+        for (const Entry &e : snap) {
+            HRESULT hr = shell_item_verb(e.path, sverb, sargs);
+            if (hr < 0) return hr;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI Filter(LONG grfFlags, BSTR bstrFileSpec) override
+    {
+        std::u16string spec;
+        if (bstrFileSpec && !tt_read_guest_wstr(bstrFileSpec, spec)) return E_INVALIDARG;
+        bool want_dirs = (grfFlags == 0) || ((grfFlags & 0x20 /* SHCONTF_FOLDERS */) != 0);
+        bool want_files = (grfFlags == 0) || ((grfFlags & 0x40 /* SHCONTF_NONFOLDERS */) != 0);
+        std::vector<Entry> kept;
+        if (!tt::try_vec_grow(kept, all_entries_.size())) return E_OUTOFMEMORY;
+        for (const Entry &e : all_entries_) {
+            if (e.is_dir && !want_dirs) continue;
+            if (!e.is_dir && !want_files) continue;
+            if (!spec.empty() && !tt_dos_wild_match((const WCHAR *)spec.c_str(), spec.size(),
+                                                    (const WCHAR *)e.name.c_str(), e.name.size(), true))
+                continue;
+            kept.push_back(e);
+        }
+        tt::ScopedLock lk(mu_);
+        entries_.swap(kept);
+        return S_OK;
+    }
     HRESULT WINAPI get_Verbs(FolderItemVerbs_p2 **ppfic) override
     {
         if (!tt_probe_out_ptr((void **)ppfic)) return E_POINTER;
@@ -14016,7 +14169,17 @@ public:
         *ppid = a;
         return S_OK;
     }
-    HRESULT WINAPI get_Parent(IDispatch **ppid) override { if (tt_probe_out_ptr((void **)ppid)) *ppid = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_Parent(IDispatch **ppid) override
+    {
+        if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
+        Folder_p2 *pf = nullptr;
+        HRESULT hr = get_ParentFolder(&pf);
+        if (hr == S_OK && pf) {
+            *ppid = static_cast<IDispatch *>(pf);
+            return S_OK;
+        }
+        return hr;
+    }
     HRESULT WINAPI get_ParentFolder(Folder_p2 **ppsf) override
     {
         if (!tt_probe_out_ptr((void **)ppsf)) return E_POINTER;

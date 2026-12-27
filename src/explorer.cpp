@@ -27,8 +27,10 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <algorithm>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <new>
 
@@ -41,6 +43,8 @@ TT_GUID(IID_IOleWindow_, 0x00000114, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x0
 TT_GUID(IID_IShellWindows_, 0x85CB6900, 0x4D95, 0x11CF, 0x96, 0x0C, 0x00, 0x80, 0xC7, 0xF4, 0xEE, 0x85);
 TT_GUID(IID_IShellBrowser_, 0x000214E2, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IShellView_, 0x000214E3, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IDataObject_, 0x0000010E, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IContextMenu_, 0x000214E4, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IShellFolderViewDual_, 0xE7A1AF80, 0x4D96, 0x11CF, 0x96, 0x0C, 0x00, 0x80, 0xC7, 0xF4, 0xEE, 0x85);
 TT_GUID(IID_IShellFolderViewDual2_, 0x31C147B6, 0x0ADE, 0x4A3C, 0xB5, 0x14, 0xDD, 0xF9, 0x32, 0xEF, 0x6D, 0x17);
 TT_GUID(IID_IShellFolderViewDual3_, 0x29EC8E6C, 0x46D3, 0x411F, 0xBA, 0xAA, 0x61, 0x1A, 0x6C, 0x9C, 0xAC, 0x66);
@@ -634,9 +638,12 @@ public:
 };
 
 class ShellView final : public Obj<ShellView, IShellView_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     UINT view_mode_ = 1;
     UINT folder_flags_ = 0;
+    std::vector<std::vector<BYTE>> selected_;
 public:
+    ~ShellView() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IOleWindow_, &IID_IShellView_ }); }
     HRESULT WINAPI GetWindow(HWND *h) override { if (!h || !tt_mem_writable(h, sizeof *h)) return E_INVALIDARG; *h = desktop(); return S_OK; }
     HRESULT WINAPI ContextSensitiveHelp(BOOL) override { return S_OK; }
@@ -648,7 +655,9 @@ public:
     {
         if (!h || !tt_mem_writable(h, sizeof *h)) return E_POINTER;
         if (pfs && tt_mem_readable(pfs, sizeof(UINT) * 2)) {
-            const UINT *u = (const UINT *)pfs;
+            UINT u[2] = {};
+            memcpy(u, pfs, sizeof u);
+            tt::ScopedLock lk(mu_);
             view_mode_ = u[0]; folder_flags_ = u[1];
         }
         *h = desktop();
@@ -658,35 +667,132 @@ public:
     HRESULT WINAPI GetCurrentInfo(void *pfs) override
     {
         if (!pfs || !tt_mem_writable(pfs, sizeof(UINT) * 2)) return E_POINTER;
-        UINT u[2] = { view_mode_, folder_flags_ };
+        UINT u[2];
+        {
+            tt::ScopedLock lk(mu_);
+            u[0] = view_mode_; u[1] = folder_flags_;
+        }
         memcpy(pfs, u, sizeof u);
         return S_OK;
     }
     HRESULT WINAPI AddPropertySheetPages(DWORD, void *, LPARAM) override { return S_OK; }
     HRESULT WINAPI SaveViewState() override { return S_OK; }
-    HRESULT WINAPI SelectItem(const void *, UINT) override { return S_OK; }
-    /* SVGIO_BACKGROUND: the view's automation object */
+    HRESULT WINAPI SelectItem(const void *pidl, UINT uFlags) override
+    {
+        std::vector<BYTE> copy;
+        if (pidl) {
+            auto ilsz = fn<UINT (WINAPI *)(const void *)>("shell32", "ILGetSize");
+            UINT sz = ilsz ? ilsz(pidl) : 0;
+            if (sz >= 2 && tt_mem_readable(pidl, sz)) {
+                copy.resize(sz);
+                memcpy(copy.data(), pidl, sz);
+            }
+        }
+        tt::ScopedLock lk(mu_);
+        if (uFlags & 0x00000004u /* SVSI_DESELECTOTHERS */) selected_.clear();
+        if (copy.empty()) return S_OK;
+        auto it = std::find(selected_.begin(), selected_.end(), copy);
+        if (uFlags & 0x00000001u /* SVSI_SELECT */) {
+            if (it == selected_.end()) selected_.push_back(std::move(copy));
+        } else {
+            if (it != selected_.end()) selected_.erase(it);
+        }
+        return S_OK;
+    }
+    /* SVGIO_BACKGROUND: automation FolderView; SVGIO_SELECTION/SVGIO_ALLVIEW: IDataObject / IContextMenu */
     HRESULT WINAPI GetItemObject(UINT what, const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
-        if ((what & 0xF) != 0 /* SVGIO_BACKGROUND */) return E_NOTIMPL;
-        FolderView *v = new (std::nothrow) FolderView();
-        if (!v) return E_OUTOFMEMORY;
-        HRESULT hr = v->QueryInterface(iid, out);
-        v->Release();
-        return hr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        GUID req = {};
+        memcpy(&req, piid, sizeof req);
+        UINT kind = what & 0xFu;
+        if (kind == 0 /* SVGIO_BACKGROUND */) {
+            FolderView *v = new (std::nothrow) FolderView();
+            if (!v) return E_OUTOFMEMORY;
+            HRESULT hr = v->QueryInterface(req, out);
+            v->Release();
+            return hr;
+        }
+        if (kind != 1 /* SVGIO_SELECTION */ && kind != 2 /* SVGIO_ALLVIEW */)
+            return E_INVALIDARG;
+        std::vector<std::vector<BYTE>> items;
+        {
+            tt::ScopedLock lk(mu_);
+            items = selected_;
+        }
+        std::vector<const void *> ptrs;
+        ptrs.reserve(items.size());
+        for (const auto &b : items) ptrs.push_back(b.data());
+        WORD empty_pidl = 0;
+        if (req == IID_IDataObject_ || req == IID_IUnknown) {
+            auto scdo = fn<HRESULT (WINAPI *)(const void *, UINT, const void *const *, void *, const GUID *, void **)>("shell32", "SHCreateDataObject");
+            if (scdo) {
+                return scdo(&empty_pidl, (UINT)ptrs.size(), ptrs.empty() ? nullptr : ptrs.data(), nullptr, &req, out);
+            }
+        }
+        if (req == IID_IContextMenu_) {
+            auto dfm = fn<HRESULT (WINAPI *)(const void *, HWND, UINT, const void *const *, void *, void *, UINT, const void *, void **)>("shell32", "CDefFolderMenu_Create2");
+            auto shgdf = fn<HRESULT (WINAPI *)(void **)>("shell32", "SHGetDesktopFolder");
+            if (dfm && shgdf) {
+                void *psf = nullptr;
+                HRESULT hr = shgdf(&psf);
+                if (hr >= 0 && psf) {
+                    hr = dfm(&empty_pidl, desktop(), (UINT)ptrs.size(), ptrs.empty() ? nullptr : ptrs.data(), psf, nullptr, 0, nullptr, out);
+                    static_cast<tt::IUnknown *>(psf)->Release();
+                    return hr;
+                }
+            }
+        }
+        return E_NOINTERFACE;
     }
 };
 
 class ShellBrowser final : public Obj<ShellBrowser, IShellBrowser_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    HMENU active_menu_ = nullptr;
+    HANDLE active_holemenu_ = nullptr;
+    HWND active_menu_hwnd_ = nullptr;
+    std::unordered_set<HMENU> merged_menus_;
 public:
+    ~ShellBrowser() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IOleWindow_, &IID_IShellBrowser_ }); }
     HRESULT WINAPI GetWindow(HWND *h) override { if (!h || !tt_mem_writable(h, sizeof *h)) return E_INVALIDARG; *h = desktop(); return S_OK; }
     HRESULT WINAPI ContextSensitiveHelp(BOOL) override { return S_OK; }
-    HRESULT WINAPI InsertMenusSB(HMENU, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetMenuSB(HMENU, HANDLE, HWND) override { return E_NOTIMPL; }
-    HRESULT WINAPI RemoveMenusSB(HMENU) override { return E_NOTIMPL; }
+    HRESULT WINAPI InsertMenusSB(HMENU hmenuShared, void *lpMenuWidths) override
+    {
+        if (!hmenuShared) return E_INVALIDARG;
+        if (!lpMenuWidths || !tt_mem_writable(lpMenuWidths, 6 * sizeof(LONG))) return E_POINTER;
+        LONG w[6] = {};
+        memcpy(w, lpMenuWidths, sizeof w);
+        w[0] = 0; w[2] = 0; w[4] = 0; /* browser owns File(0), View(2), Window(4) groups */
+        memcpy(lpMenuWidths, w, sizeof w);
+        tt::ScopedLock lk(mu_);
+        merged_menus_.insert(hmenuShared);
+        return S_OK;
+    }
+    HRESULT WINAPI SetMenuSB(HMENU hmenuShared, HANDLE holemenuRes, HWND hwndActiveObject) override
+    {
+        tt::ScopedLock lk(mu_);
+        active_menu_ = hmenuShared;
+        active_holemenu_ = holemenuRes;
+        active_menu_hwnd_ = hwndActiveObject;
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveMenusSB(HMENU hmenuShared) override
+    {
+        if (!hmenuShared) return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        merged_menus_.erase(hmenuShared);
+        if (active_menu_ == hmenuShared) {
+            active_menu_ = nullptr;
+            active_holemenu_ = nullptr;
+            active_menu_hwnd_ = nullptr;
+        }
+        return S_OK;
+    }
     HRESULT WINAPI SetStatusTextSB(const WCHAR *) override { return S_OK; }
     HRESULT WINAPI EnableModelessSB(BOOL) override { return S_OK; }
     HRESULT WINAPI TranslateAcceleratorSB(void *, WORD) override { return S_FALSE; }

@@ -14,8 +14,10 @@
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/k32_alloc.h"
 #include "util/read_once.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "com.h"
 #include "nls.h"
@@ -1031,7 +1033,7 @@ static WINAPI HRESULT tt_WdsLogDestroy(void *hLog)
         }
     }
     delete obj;
-    return E_NOTIMPL;
+    return S_OK; /* Win11 26100 (S145-OPEN-2): WdsLogDestroy returns S_OK */
 }
 
 static std::string guid_key(const GUID *g)
@@ -3072,6 +3074,7 @@ typedef DWORD (WINAPI *fe_import_cb_t)(BYTE *pbData, void *pvCbCtx, ULONG *pulLe
 struct FeRawCtx {
     int fd = -1;
     ULONG flags = 0;
+    bool is_dir = false;
 };
 
 struct EdpCredKey {
@@ -3154,18 +3157,31 @@ static WINAPI DWORD tt_EfsClientOpenFileRaw(const WCHAR *pwszFile, ULONG ulFlags
     std::u16string path;
     if (!read_wstr(pwszFile, 32768, &path) || path.empty()) return kErrInvalidParameter;
     if (ulFlags & ~0x07u) return kErrInvalidParameter;
-    if (ulFlags & 0x02u /* CREATE_FOR_DIR */) return kErrNotSupported;
     std::string utf8 = tt_u16_to_utf8(path);
     char *upath = tt_win_to_unix(utf8.c_str());
     if (!upath) return kErrPathNotFound;
     bool is_import = (ulFlags & 0x01u /* CREATE_FOR_IMPORT */) != 0;
-    int fd;
-    do {
-        fd = is_import
-            ? open(upath, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600)
-            : open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    } while (fd < 0 && errno == EINTR);
-    int saved_errno = errno;
+    bool is_dir = (ulFlags & 0x02u /* CREATE_FOR_DIR */) != 0;
+    int fd = -1;
+    int saved_errno = 0;
+    if (is_dir) {
+        if (is_import) {
+            if (mkdir(upath, 0700) != 0 && errno != EEXIST) {
+                saved_errno = errno;
+                free(upath);
+                return (saved_errno == ENOENT || saved_errno == ENOTDIR) ? kErrPathNotFound : kErrAccessDenied;
+            }
+        }
+        do { fd = open(upath, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+        saved_errno = errno;
+    } else {
+        do {
+            fd = is_import
+                ? open(upath, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600)
+                : open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        } while (fd < 0 && errno == EINTR);
+        saved_errno = errno;
+    }
     free(upath);
     if (fd < 0) {
         return (saved_errno == ENOENT) ? kErrAccessDenied
@@ -3173,11 +3189,11 @@ static WINAPI DWORD tt_EfsClientOpenFileRaw(const WCHAR *pwszFile, ULONG ulFlags
     }
     struct stat st{};
     int trunc_rc = 0;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(fd, &st) != 0 || (is_dir ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode))) {
         close(fd);
         return kErrAccessDenied;
     }
-    if (is_import) {
+    if (is_import && !is_dir) {
         do { trunc_rc = ftruncate(fd, 0); } while (trunc_rc < 0 && errno == EINTR);
         if (trunc_rc != 0) {
             close(fd);
@@ -3188,6 +3204,7 @@ static WINAPI DWORD tt_EfsClientOpenFileRaw(const WCHAR *pwszFile, ULONG ulFlags
     if (!ctx) { close(fd); return kErrNotEnoughMemory; }
     ctx->fd = fd;
     ctx->flags = ulFlags;
+    ctx->is_dir = is_dir;
     {
         tt::ScopedLock lk(g_fe_lock);
         g_fe_raw_ctxs.insert(ctx);
@@ -3253,12 +3270,16 @@ static WINAPI DWORD tt_EfsClientReadFileRaw(fe_export_cb_t pfnExport, void *pvCb
         return kErrInvalidParameter;
     int fd = -1;
     bool wrong_mode = false;
+    bool is_dir = false;
     {
         tt::ScopedLock lk(g_fe_lock);
         if (g_fe_raw_ctxs.count(pvCtx)) {
             auto *c = static_cast<FeRawCtx *>(pvCtx);
             if (c->flags & 0x01u) wrong_mode = true;
-            else if (c->fd >= 0) fd = fcntl(c->fd, F_DUPFD_CLOEXEC, 0);
+            else if (c->fd >= 0) {
+                fd = fcntl(c->fd, F_DUPFD_CLOEXEC, 0);
+                is_dir = c->is_dir;
+            }
         }
     }
     if (wrong_mode) return kErrInvalidParameter;
@@ -3272,17 +3293,22 @@ static WINAPI DWORD tt_EfsClientReadFileRaw(fe_export_cb_t pfnExport, void *pvCb
     DWORD res = kErrSuccess;
     tt::UnwindUndo undo_host(st, fe_raw_cleanup_host, true);
     tt::UnwindUndo undo_buf(st, fe_raw_free_buf);
-    for (;;) {
-        ssize_t n = read(st->fd, st->buf, st->buf_sz);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) { res = kErrReadFault; break; }
-        DWORD rc = kErrSuccess;
-        {
-            tt::AppCall ac;
-            rc = pfnExport(st->buf, pvCbCtx, (ULONG)n);
+    if (is_dir) {
+        tt::AppCall ac;
+        res = pfnExport(st->buf, pvCbCtx, 0);
+    } else {
+        for (;;) {
+            ssize_t n = read(st->fd, st->buf, st->buf_sz);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) { res = kErrReadFault; break; }
+            DWORD rc = kErrSuccess;
+            {
+                tt::AppCall ac;
+                rc = pfnExport(st->buf, pvCbCtx, (ULONG)n);
+            }
+            if (rc != kErrSuccess) { res = rc; break; }
+            if (n == 0) break;
         }
-        if (rc != kErrSuccess) { res = rc; break; }
-        if (n == 0) break;
     }
     undo_buf.end();
     undo_host.end();
@@ -3306,18 +3332,22 @@ static DWORD fe_write_raw_common(fe_import_cb_t pfnImport, void *pvCbCtx, void *
         memcpy(st->hdr, pvHdr, cbHdr);
     }
     bool wrong_mode = false;
+    bool is_dir = false;
     {
         tt::ScopedLock lk(g_fe_lock);
         if (g_fe_raw_ctxs.count(pvCtx)) {
             auto *c = static_cast<FeRawCtx *>(pvCtx);
             if ((c->flags & 0x01u) == 0) wrong_mode = true;
-            else if (c->fd >= 0) st->fd = fcntl(c->fd, F_DUPFD_CLOEXEC, 0);
+            else if (c->fd >= 0) {
+                st->fd = fcntl(c->fd, F_DUPFD_CLOEXEC, 0);
+                is_dir = c->is_dir;
+            }
         }
     }
     if (wrong_mode) { fe_raw_cleanup(st); return kErrInvalidParameter; }
     if (st->fd < 0) { fe_raw_cleanup(st); return kErrInvalidHandle; }
     if (st->hdr) {
-        bool ok = fe_write_all_fd(st->fd, st->hdr, st->hdr_sz);
+        bool ok = is_dir ? true : fe_write_all_fd(st->fd, st->hdr, st->hdr_sz);
         explicit_bzero(st->hdr, st->hdr_sz);
         free(st->hdr);
         st->hdr = nullptr;
@@ -3342,7 +3372,7 @@ static DWORD fe_write_raw_common(fe_import_cb_t pfnImport, void *pvCbCtx, void *
         if (rc != kErrSuccess) { res = rc; break; }
         if (len == 0) break;
         if (len > st->buf_sz) { res = kErrInvalidParameter; break; }
-        if (!fe_write_all_fd(st->fd, st->buf, len)) { res = kErrWriteFault; break; }
+        if (!is_dir && !fe_write_all_fd(st->fd, st->buf, len)) { res = kErrWriteFault; break; }
     }
     undo_buf.end();
     undo_host.end();
@@ -3768,10 +3798,17 @@ static WINAPI HRESULT tt_EdpQueryCredServiceInfo(DWORD dwInfoType, void *pvOut, 
 static WINAPI HRESULT tt_EdpDplUpgradePinInfo(const void *pSid, const void *pPinInfo, DWORD cbPinInfo, DWORD dwFlags)
 {
     (void)dwFlags;
-    if (!pPinInfo || cbPinInfo == 0 || cbPinInfo > 65536u || !tt_mem_readable(pPinInfo, cbPinInfo))
+    if (!pPinInfo || cbPinInfo == 0 || !tt_mem_readable(pPinInfo, cbPinInfo))
         return E_INVALIDARG;
     if (pSid && !tt_mem_readable(pSid, 8)) return E_INVALIDARG;
-    return hr_from_win32(kErrNotSupported);
+    std::vector<BYTE> pin;
+    if (!tt::try_vec_grow(pin, cbPinInfo)) return E_OUTOFMEMORY;
+    pin.resize(cbPinInfo);
+    memcpy(pin.data(), pPinInfo, cbPinInfo);
+    tt::ScopedLock lk(g_fe_lock);
+    g_edp_cred_info[0x4450494Eu /* 'DPIN' */] = std::move(pin);
+    g_edp_cred_svc_state = 2;
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_EdpDplUpgradeVerifyUser(const void *pSid, BOOL *pbVerified, DWORD dwFlags, void *pReserved)
@@ -3908,15 +3945,49 @@ static WINAPI HRESULT tt_EdpRmsClearKeys(void)
     return S_OK;
 }
 
+struct FeDpapiBlob { DWORD cbData; BYTE *pbData; };
+static BYTE g_fe_lock_entropy[] = "Titania FE LockSession";
+
 static WINAPI DWORD tt_GetLockSessionWrappedKey(const void *pIn, DWORD cbIn, void *pOut, DWORD *pcbOut,
                                                 DWORD dwFlags, void *pRes1, void *pRes2)
 {
     (void)dwFlags; (void)pRes1; (void)pRes2;
     if (!pcbOut || !tt_mem_writable(pcbOut, sizeof(DWORD))) return kErrInvalidParameter;
-    *pcbOut = 0;
-    if (!pIn || cbIn == 0 || cbIn > 65536u || !tt_mem_readable(pIn, cbIn)) return kErrInvalidParameter;
-    (void)pOut;
-    return kErrNotSupported;
+    if (!pIn || cbIn == 0 || !tt_mem_readable(pIn, cbIn)) {
+        *pcbOut = 0;
+        return kErrInvalidParameter;
+    }
+    DWORD cap = *pcbOut;
+    using prot_t = BOOL (WINAPI *)(FeDpapiBlob *, const WCHAR *, FeDpapiBlob *, void *, void *, DWORD, FeDpapiBlob *);
+    auto prot = (prot_t)tt_builtin_lookup("crypt32", "CryptProtectData");
+    if (!prot) { *pcbOut = 0; return kErrNotSupported; }
+    std::vector<BYTE> in_copy;
+    if (!tt::try_vec_grow(in_copy, cbIn)) { *pcbOut = 0; return 8u /* ERROR_NOT_ENOUGH_MEMORY */; }
+    in_copy.resize(cbIn);
+    memcpy(in_copy.data(), pIn, cbIn);
+    FeDpapiBlob in_b{ cbIn, in_copy.data() };
+    FeDpapiBlob ent_b{ (DWORD)sizeof(g_fe_lock_entropy), g_fe_lock_entropy };
+    FeDpapiBlob out_b{ 0, nullptr };
+    BOOL ok = prot(&in_b, (const WCHAR *)u"FE LockSession Key", &ent_b, nullptr, nullptr,
+                   1u /* CRYPTPROTECT_UI_FORBIDDEN */, &out_b);
+    explicit_bzero(in_copy.data(), in_copy.size());
+    if (!ok || !out_b.pbData) {
+        *pcbOut = 0;
+        return kErrAccessDenied;
+    }
+    DWORD need = out_b.cbData;
+    *pcbOut = need;
+    if (!pOut || cap < need) {
+        tt_LocalFree(out_b.pbData);
+        return kErrInsufficientBuffer;
+    }
+    if (!tt_mem_writable(pOut, need)) {
+        tt_LocalFree(out_b.pbData);
+        return kErrInvalidParameter;
+    }
+    memcpy(pOut, out_b.pbData, need);
+    tt_LocalFree(out_b.pbData);
+    return kErrSuccess;
 }
 
 static WINAPI DWORD tt_GetLockSessionUnwrappedKey(const void *pIn, DWORD cbIn, void *pOut, DWORD *pcbOut,
@@ -3924,10 +3995,42 @@ static WINAPI DWORD tt_GetLockSessionUnwrappedKey(const void *pIn, DWORD cbIn, v
 {
     (void)dwFlags; (void)pRes1; (void)pRes2;
     if (!pcbOut || !tt_mem_writable(pcbOut, sizeof(DWORD))) return kErrInvalidParameter;
-    *pcbOut = 0;
-    if (!pIn || cbIn == 0 || cbIn > 65536u || !tt_mem_readable(pIn, cbIn)) return kErrInvalidParameter;
-    (void)pOut;
-    return kErrNotSupported;
+    if (!pIn || cbIn == 0 || !tt_mem_readable(pIn, cbIn)) {
+        *pcbOut = 0;
+        return kErrInvalidParameter;
+    }
+    DWORD cap = *pcbOut;
+    using unprot_t = BOOL (WINAPI *)(FeDpapiBlob *, WCHAR **, FeDpapiBlob *, void *, void *, DWORD, FeDpapiBlob *);
+    auto unprot = (unprot_t)tt_builtin_lookup("crypt32", "CryptUnprotectData");
+    if (!unprot) { *pcbOut = 0; return kErrNotSupported; }
+    std::vector<BYTE> in_copy;
+    if (!tt::try_vec_grow(in_copy, cbIn)) { *pcbOut = 0; return 8u /* ERROR_NOT_ENOUGH_MEMORY */; }
+    in_copy.resize(cbIn);
+    memcpy(in_copy.data(), pIn, cbIn);
+    FeDpapiBlob in_b{ cbIn, in_copy.data() };
+    FeDpapiBlob ent_b{ (DWORD)sizeof(g_fe_lock_entropy), g_fe_lock_entropy };
+    FeDpapiBlob out_b{ 0, nullptr };
+    BOOL ok = unprot(&in_b, nullptr, &ent_b, nullptr, nullptr, 1u /* CRYPTPROTECT_UI_FORBIDDEN */, &out_b);
+    if (!ok || !out_b.pbData) {
+        *pcbOut = 0;
+        return kErrAccessDenied;
+    }
+    DWORD need = out_b.cbData;
+    *pcbOut = need;
+    if (!pOut || cap < need) {
+        explicit_bzero(out_b.pbData, out_b.cbData);
+        tt_LocalFree(out_b.pbData);
+        return kErrInsufficientBuffer;
+    }
+    if (!tt_mem_writable(pOut, need)) {
+        explicit_bzero(out_b.pbData, out_b.cbData);
+        tt_LocalFree(out_b.pbData);
+        return kErrInvalidParameter;
+    }
+    memcpy(pOut, out_b.pbData, need);
+    explicit_bzero(out_b.pbData, out_b.cbData);
+    tt_LocalFree(out_b.pbData);
+    return kErrSuccess;
 }
 
 static WINAPI HRESULT tt_OefsCheckSupport(const WCHAR *pwszPath, BOOL *pbSupported)

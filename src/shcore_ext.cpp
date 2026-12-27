@@ -1113,6 +1113,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
     ComSlot<IStream_> stm;
     bool can_read = true;
     bool can_write = true;
+    bool is_file = false;
     bool closed = false;
 
     struct InputTearOff final : IInputStream_ {
@@ -1165,11 +1166,12 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         }
     } closable{this};
 
-    RandomAccessStreamObj(tt::ComBoxNode<IStream_> *node, std::shared_ptr<SharedMutex> m, bool cr, bool cw)
-        : io_mu(std::move(m)), stm(node), can_read(cr), can_write(cw)
+    RandomAccessStreamObj(tt::ComBoxNode<IStream_> *node, std::shared_ptr<SharedMutex> m, bool cr, bool cw, bool file_ras)
+        : io_mu(std::move(m)), stm(node), can_read(cr), can_write(cw), is_file(file_ras)
     {
     }
-    static RandomAccessStreamObj *create(IStream_ *s, bool query_stat = true, bool init_cr = true, bool init_cw = true)
+    static RandomAccessStreamObj *create(IStream_ *s, bool query_stat = true, bool init_cr = true, bool init_cw = true,
+                                         bool file_ras = false)
     {
         tt::CallRefs refs;
         auto *node = tt::ComBoxNode<IStream_>::retain(s);
@@ -1188,7 +1190,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         }
         auto m = tt::try_make_shared<SharedMutex>();
         if (!m) return nullptr;
-        auto *obj = new (std::nothrow) RandomAccessStreamObj(node, std::move(m), cr, cw);
+        auto *obj = new (std::nothrow) RandomAccessStreamObj(node, std::move(m), cr, cw, file_ras);
         if (!obj) return nullptr;
         refs.give(node);
         return obj;
@@ -1867,6 +1869,12 @@ struct StreamOverRas final : tt::LiveCom<StreamOverRas, IStream_> {
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
+        if (tt_probe_com_slots(ras, { 14 }, false)) {
+            BYTE cw = 1;
+            HRESULT cwhr = S_OK;
+            { tt::AppCall app; cwhr = ras->get_CanWrite(&cw); }
+            if (cwhr >= 0 && !cw) return E_NOTIMPL;
+        }
         void *out_p = nullptr;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = ras->QueryInterface(StackGuid(IID_IOutputStream), &out_p); }
@@ -2014,6 +2022,12 @@ struct StreamOverRas final : tt::LiveCom<StreamOverRas, IStream_> {
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
+        if (tt_probe_com_slots(ras, { 14 }, false)) {
+            BYTE cw = 1;
+            HRESULT cwhr = S_OK;
+            { tt::AppCall app; cwhr = ras->get_CanWrite(&cw); }
+            if (cwhr >= 0 && !cw) return E_NOTIMPL;
+        }
         void *out_p = nullptr;
         HRESULT qhr = E_NOINTERFACE;
         { tt::AppCall app; qhr = ras->QueryInterface(StackGuid(IID_IOutputStream), &out_p); }
@@ -2297,7 +2311,7 @@ static WINAPI HRESULT tt_CreateRandomAccessStreamOnFile(const WCHAR *filePath, D
     if (hr < 0 || !stm) return hr < 0 ? hr : E_FAIL;
     tt::CallRefs refs;
     refs.hold(stm, sh_com_rel);
-    auto *obj = RandomAccessStreamObj::create(stm, false, true, accessMode == 1u);
+    auto *obj = RandomAccessStreamObj::create(stm, false, true, accessMode == 1u, true);
     if (obj) refs.hold(obj);
     refs.undo(stm);
     if (!obj) return E_OUTOFMEMORY;
@@ -2317,14 +2331,18 @@ static WINAPI HRESULT tt_CreateStreamOverRandomAccessStream(tt::IUnknown *ras, c
     RandomAccessStreamObj *own = find_own_ras(ras);
     if (own) {
         IStream_ *stm = own->acquire_stream();
+        bool is_file = own->is_file;
         own->Release();
         if (!stm) return RO_E_CLOSED_;
-        if (!tt_probe_com_slots(stm, {})) { tt::com_release_safe(stm); return (HRESULT)0x8000FFFF; }
-        tt::CallRefs refs;
-        refs.hold(stm, sh_com_rel);
-        HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = stm->QueryInterface(iid, ppv); }
-        return hr;
+        if (!is_file) {
+            if (!tt_probe_com_slots(stm, {})) { tt::com_release_safe(stm); return (HRESULT)0x8000FFFF; }
+            tt::CallRefs refs;
+            refs.hold(stm, sh_com_rel);
+            HRESULT hr = E_FAIL;
+            { tt::AppCall app; hr = stm->QueryInterface(iid, ppv); }
+            return hr;
+        }
+        tt::com_release_safe(stm);
     }
     /* Wrap any external/guest IRandomAccessStream in a real IStream adapter */
     if (!tt_probe_com_slots(ras, {})) return E_INVALIDARG;

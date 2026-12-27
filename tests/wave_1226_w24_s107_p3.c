@@ -245,11 +245,11 @@ static void test_wdscore_parity(void)
     CHECK(p_WdsFreeCollection(col) == TRUE && p_WdsFreeCollection(NULL) == FALSE, "WdsFreeCollection");
     EXPECT_AV(p_WdsUnpackCollection(NULL), "WdsUnpackCollection(NULL)");
 
-    /* Blackboard(NULL,0,0) -> NULL; WdsLogCreate(NULL,0,NULL) -> S_OK; WdsLogDestroy -> E_NOTIMPL */
+    /* Blackboard(NULL,0,0) -> NULL; WdsLogCreate(NULL,0,NULL) -> S_OK; WdsLogDestroy -> S_OK (S145-OPEN-2) */
     CHECK(p_WdsCreateBlackboard(NULL, 0, 0) == NULL, "WdsCreateBlackboard(NULL,0,0)->NULL");
     void *hlog = NULL;
     CHECK(p_WdsLogCreate(L"C:\\t.log", 0, &hlog) == S_OK, "WdsLogCreate");
-    CHECK(p_WdsLogDestroy(hlog) == E_NOTIMPL, "WdsLogDestroy->E_NOTIMPL");
+    CHECK(p_WdsLogDestroy(hlog) == S_OK, "WdsLogDestroy->S_OK (S145-OPEN-2)");
     CHECK(p_WdsLogCreate(NULL, 0, NULL) == S_OK, "WdsLogCreate(NULL,0,NULL)->S_OK");
 
     /* SeqAlloc(_,0)->NULL, SeqFree(NULL)->FALSE, ExecutionGroup uninit->FALSE */

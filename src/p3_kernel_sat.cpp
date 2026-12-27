@@ -19,18 +19,25 @@
 #include "util/guest_probe.h"
 #include "util/read_once.h"
 #include "util/fd_io.h"
+#include "util/endian.h"
+#include "util/poll_eintr.h"
+#include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/guid.h"
 #include "util/filetime.h"
 #include "util/random.h"
 #include "util/k32_alloc.h"
 #include "util/win_id.h"
 #include "proclist.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 #include <algorithm>
 #include <ctype.h>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -3278,11 +3285,35 @@ static WINAPI UINT32 tt_Tbsi_GetDeviceInfo(UINT32 Size, void *Info)
     return TBS_SUCCESS_;
 }
 
+static bool tbs_read_tcg_log(std::vector<BYTE> *out)
+{
+    out->clear();
+    int fd;
+    do { fd = open("/sys/kernel/security/tpm0/binary_bios_measurements", O_RDONLY | O_CLOEXEC | O_NONBLOCK); }
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) return false;
+    std::unique_ptr<BYTE[]> buf(new (std::nothrow) BYTE[65536]);
+    if (!buf) { close(fd); return false; }
+    for (;;) {
+        ssize_t n = read(fd, buf.get(), 65536);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { close(fd); out->clear(); return false; }
+        if (n == 0) break;
+        size_t need = 0;
+        if (!tt::checked_add(out->size(), (size_t)n, &need) || !tt::try_vec_grow(*out, need)) {
+            close(fd); out->clear(); return false;
+        }
+        out->insert(out->end(), buf.get(), buf.get() + n);
+    }
+    close(fd);
+    return !out->empty();
+}
+
 static WINAPI UINT32 tt_Tbsip_Submit_Command(void *hContext, UINT32 Locality, UINT32 Priority,
                                              const BYTE *pabCommand, UINT32 cbCommand,
                                              BYTE *pabResult, UINT32 *pcbResult)
 {
-    (void)hContext; (void)Locality; (void)Priority;
+    (void)Locality; (void)Priority;
     if (cbCommand > 0 && (!pabCommand || !tt_mem_readable(pabCommand, cbCommand)))
         return TBS_E_BAD_PARAMETER_;
     if (!pcbResult || !tt_mem_writable(pcbResult, sizeof(*pcbResult)))
@@ -3290,7 +3321,49 @@ static WINAPI UINT32 tt_Tbsip_Submit_Command(void *hContext, UINT32 Locality, UI
     UINT32 rlen = *pcbResult;
     if (rlen > 0 && (!pabResult || !tt_mem_writable(pabResult, rlen)))
         return TBS_E_BAD_PARAMETER_;
-    return tbs_valid_ctx(hContext) ? 0x80284001u /* TBS_E_INTERNAL_ERROR */ : TBS_E_INVALID_CONTEXT_;
+    if (!tbs_valid_ctx(hContext)) return TBS_E_INVALID_CONTEXT_;
+    if (cbCommand < 10) return TBS_E_BAD_PARAMETER_;
+    int fd;
+    do { fd = open("/dev/tpmrm0", O_RDWR | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        do { fd = open("/dev/tpm0", O_RDWR | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+    }
+    if (fd < 0) return TBS_E_TPM_NOT_FOUND_;
+    std::vector<BYTE> cmd;
+    if (!tt::try_vec_grow(cmd, cbCommand)) { close(fd); return 0x80284001u /* TBS_E_INTERNAL_ERROR */; }
+    cmd.resize(cbCommand);
+    memcpy(cmd.data(), pabCommand, cbCommand);
+    size_t woff = 0;
+    while (woff < cmd.size()) {
+        ssize_t wn = write(fd, cmd.data() + woff, cmd.size() - woff);
+        if (wn < 0 && errno == EINTR) continue;
+        if (wn < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (tt_poll_fd_eintr(fd, POLLOUT, 5000) <= 0) { close(fd); return 0x80284001u; }
+            continue;
+        }
+        if (wn <= 0) { close(fd); return 0x80284001u; }
+        woff += (size_t)wn;
+    }
+    size_t rbuf_sz = std::max<size_t>(4096u, (size_t)rlen);
+    std::vector<BYTE> resp;
+    if (!tt::try_vec_grow(resp, rbuf_sz)) { close(fd); return 0x80284001u; }
+    resp.resize(rbuf_sz);
+    ssize_t rn = -1;
+    for (;;) {
+        if (tt_poll_fd_eintr(fd, POLLIN, 5000) <= 0) { close(fd); return 0x80284001u; }
+        rn = read(fd, resp.data(), resp.size());
+        if (rn < 0 && errno == EINTR) continue;
+        if (rn < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        break;
+    }
+    close(fd);
+    if (rn < 10) return 0x80284001u;
+    UINT32 resp_sz = tt_rd32_be(resp.data() + 2);
+    if (resp_sz < 10 || resp_sz > (UINT32)rn) return 0x80284001u;
+    *pcbResult = resp_sz;
+    if (!pabResult || rlen < resp_sz) return TBS_E_BUFFER_TOO_SMALL_;
+    memcpy(pabResult, resp.data(), resp_sz);
+    return TBS_SUCCESS_;
 }
 
 static WINAPI UINT32 tt_Tbsip_Submit_Command_NonBlocking(void *hContext, UINT32 Locality, UINT32 Priority,
@@ -3316,27 +3389,33 @@ static WINAPI UINT32 tt_Tbsi_Get_TCG_Log(void *hContext, BYTE *pOutputBuf, UINT3
     UINT32 len = *pOutputBufLen;
     if (pOutputBuf && len > 0 && !tt_mem_writable(pOutputBuf, len))
         return TBS_E_BAD_PARAMETER_;
-    return TBS_E_TPM_NOT_FOUND_;
+    std::vector<BYTE> log;
+    if (!tbs_read_tcg_log(&log)) return TBS_E_TPM_NOT_FOUND_;
+    if (log.size() > UINT32_MAX) return 0x80284001u;
+    UINT32 need = (UINT32)log.size();
+    *pOutputBufLen = need;
+    if (!pOutputBuf || len < need) return TBS_E_BUFFER_TOO_SMALL_;
+    memcpy(pOutputBuf, log.data(), need);
+    return TBS_SUCCESS_;
 }
 
 static WINAPI UINT32 tt_Tbsi_Get_TCG_Log_Ex(UINT32 logType, BYTE *pbOutput, UINT32 *pcbOutput)
 {
     (void)logType;
-    if (!pcbOutput || !tt_mem_writable(pcbOutput, sizeof(*pcbOutput)))
-        return TBS_E_BAD_PARAMETER_;
-    UINT32 len = *pcbOutput;
-    if (pbOutput && len > 0 && !tt_mem_writable(pbOutput, len))
-        return TBS_E_BAD_PARAMETER_;
-    return TBS_E_TPM_NOT_FOUND_;
+    return tt_Tbsi_Get_TCG_Log(nullptr, pbOutput, pcbOutput);
 }
 
 static WINAPI UINT32 tt_Tbsi_Get_TCG_Logs(UINT32 firstLog, UINT32 lastLog, BYTE *pbOutput,
                                           UINT32 *pcbOutput, UINT32 *pCount, UINT32 flags)
 {
-    (void)firstLog; (void)lastLog; (void)pbOutput; (void)pCount; (void)flags;
-    if (pcbOutput && !tt_mem_writable(pcbOutput, sizeof(*pcbOutput)))
+    (void)firstLog; (void)lastLog; (void)flags;
+    if (!pcbOutput || !tt_mem_writable(pcbOutput, sizeof(*pcbOutput)))
         return TBS_E_BAD_PARAMETER_;
-    return TBS_E_TPM_NOT_FOUND_;
+    if (pCount && !tt_mem_writable(pCount, sizeof(*pCount)))
+        return TBS_E_BAD_PARAMETER_;
+    UINT32 r = tt_Tbsi_Get_TCG_Log(nullptr, pbOutput, pcbOutput);
+    if (pCount) *pCount = (r == TBS_SUCCESS_ || r == TBS_E_BUFFER_TOO_SMALL_) ? 1u : 0u;
+    return r;
 }
 
 static WINAPI UINT32 tt_Tbsi_Physical_Presence_Command(void *hContext, const BYTE *pabInput, UINT32 cbInput,
@@ -3509,6 +3588,49 @@ struct alignas(8) GET_VIRTUAL_DISK_INFO_HDR_ {
 static_assert(offsetof(GET_VIRTUAL_DISK_INFO_HDR_, VirtualStorageType) == 8);
 static_assert(sizeof(GET_VIRTUAL_DISK_INFO_HDR_) == 32);
 
+struct alignas(8) GET_VIRTUAL_DISK_INFO_SIZE_ {
+    DWORD Version;
+    DWORD Reserved;
+    alignas(8) ULONGLONG VirtualSize;
+    alignas(8) ULONGLONG PhysicalSize;
+    ULONG BlockSize;
+    ULONG SectorSize;
+};
+static_assert(offsetof(GET_VIRTUAL_DISK_INFO_SIZE_, VirtualSize) == 8);
+static_assert(sizeof(GET_VIRTUAL_DISK_INFO_SIZE_) == 32);
+
+struct alignas(8) CREATE_VIRTUAL_DISK_PARAMS_V1_ {
+    DWORD Version;
+    DWORD Reserved;
+    GUID UniqueId;
+    alignas(8) ULONGLONG MaximumSize;
+    ULONG BlockSizeInBytes;
+    ULONG SectorSizeInBytes;
+    const WCHAR *ParentPath;
+    const WCHAR *SourcePath;
+};
+static_assert(offsetof(CREATE_VIRTUAL_DISK_PARAMS_V1_, UniqueId) == 8);
+static_assert(offsetof(CREATE_VIRTUAL_DISK_PARAMS_V1_, MaximumSize) == 24);
+static_assert(offsetof(CREATE_VIRTUAL_DISK_PARAMS_V1_, ParentPath) == 40);
+
+struct alignas(8) EXPAND_RESIZE_VD_PARAMS_ {
+    DWORD Version;
+    DWORD Reserved;
+    alignas(8) ULONGLONG NewSize;
+};
+static_assert(offsetof(EXPAND_RESIZE_VD_PARAMS_, NewSize) == 8);
+static_assert(sizeof(EXPAND_RESIZE_VD_PARAMS_) == 16);
+
+struct MERGE_VD_PARAMS_ {
+    DWORD Version;
+    ULONG MergeDepth;
+};
+
+struct MIRROR_VD_PARAMS_ {
+    DWORD Version;
+    const WCHAR *MirrorVirtualDiskPath;
+};
+
 struct GuidLess_ {
     bool operator()(const GUID &a, const GUID &b) const {
         return memcmp(&a, &b, sizeof(GUID)) < 0;
@@ -3520,15 +3642,211 @@ constexpr uint32_t VIRTDISK_OBJ_KIND = 0x5644534Bu;
 struct VirtDiskObj {
     VIRTUAL_STORAGE_TYPE_ type = {};
     std::u16string win_path;
+    std::string unix_path;
+    std::u16string parent_path;
+    std::u16string mirror_path;
+    std::u16string physical_path;
+    GUID unique_id = {};
+    ULONGLONG virtual_size = 0;
+    ULONG block_size = 0;
+    ULONG sector_size = 512;
+    bool is_vhdx = false;
     bool attached = false;
+    bool mirrored = false;
     std::map<GUID, std::vector<BYTE>, GuidLess_> metadata;
 };
 
 pthread_mutex_t g_vd_lock = PTHREAD_MUTEX_INITIALIZER;
+std::set<VirtDiskObj *> g_vd_attached;
+ULONG g_vd_next_drive_num = 100;
+
+static uint32_t vd_crc32c(const BYTE *data, size_t len)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++)
+            crc = (crc >> 1) ^ (0x82F63B78u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
+static void vd_build_vhd_footer(BYTE ftr[512], ULONGLONG disk_size, const GUID &uid)
+{
+    memset(ftr, 0, 512);
+    memcpy(ftr, "conectix", 8);
+    tt_wr32_be(ftr + 8, 0x00000002u);             /* Features: Reserved */
+    tt_wr32_be(ftr + 12, 0x00010000u);            /* File Format Version 1.0 */
+    tt_wr64_be(ftr + 16, 0xFFFFFFFFFFFFFFFFull);  /* Data Offset: Fixed VHD */
+    uint64_t now_s = (uint64_t)time(nullptr);
+    uint32_t vhd_ts = now_s > 946684800ull ? (uint32_t)(now_s - 946684800ull) : 0u;
+    tt_wr32_be(ftr + 24, vhd_ts);
+    memcpy(ftr + 28, "tita", 4);                  /* Creator Application */
+    tt_wr32_be(ftr + 32, 0x00010000u);            /* Creator Version */
+    tt_wr32_be(ftr + 36, 0x5769326Bu);            /* Creator Host OS ("Wi2k") */
+    tt_wr64_be(ftr + 40, disk_size);              /* Original Size */
+    tt_wr64_be(ftr + 48, disk_size);              /* Current Size */
+    uint64_t total_sec = disk_size / 512ull;
+    if (total_sec > 65535ull * 16ull * 255ull) total_sec = 65535ull * 16ull * 255ull;
+    uint32_t spt = 17, heads = 4, cyls = 1;
+    if (total_sec >= 65535ull * 16ull * 63ull) {
+        spt = 255; heads = 16;
+        cyls = (uint32_t)(total_sec / (heads * spt));
+    } else {
+        spt = 17;
+        uint64_t cth = total_sec / spt;
+        heads = (uint32_t)((cth + 1023) / 1024);
+        if (heads < 4) heads = 4;
+        if (cth >= (uint64_t)heads * 1024ull || heads > 16) { spt = 31; heads = 16; cth = total_sec / spt; }
+        if (cth >= (uint64_t)heads * 1024ull) { spt = 63; heads = 16; cth = total_sec / spt; }
+        cyls = (uint32_t)(cth / heads);
+    }
+    if (cyls == 0) cyls = 1;
+    if (cyls > 65535u) cyls = 65535u;
+    tt_wr16_be(ftr + 56, (uint16_t)cyls);
+    ftr[58] = (BYTE)heads;
+    ftr[59] = (BYTE)spt;
+    tt_wr32_be(ftr + 60, 2u);                     /* Disk Type: Fixed hard disk */
+    memcpy(ftr + 68, &uid, 16);
+    uint32_t sum = 0;
+    for (int i = 0; i < 512; i++) sum += ftr[i];
+    tt_wr32_be(ftr + 64, ~sum);
+}
+
+static bool vd_write_vhdx_headers(int fd, ULONGLONG disk_size, ULONG block_size, ULONG sector_size, const GUID &uid)
+{
+    constexpr uint64_t kMetaOff = 1048576ull; /* 1 MiB */
+    constexpr uint32_t kMetaLen = 1048576u;
+    constexpr uint64_t kLogOff = 2097152ull;  /* 2 MiB */
+    constexpr uint32_t kLogLen = 1048576u;    /* 1 MiB */
+    constexpr uint64_t kMinFileLen = kLogOff + kLogLen; /* 3 MiB */
+    struct stat st{};
+    if (fstat(fd, &st) != 0) return false;
+    if ((uint64_t)st.st_size < kMinFileLen) {
+        int tr;
+        do { tr = ftruncate(fd, (off_t)kMinFileLen); } while (tr < 0 && errno == EINTR);
+        if (tr != 0) return false;
+    }
+    std::unique_ptr<BYTE[]> page(new (std::nothrow) BYTE[65536]);
+    if (!page) return false;
+    /* 1. File Type Identifier at offset 0 */
+    memset(page.get(), 0, 4096);
+    memcpy(page.get(), "vhdxfile", 8);
+    if (!tt_pwrite_all(fd, page.get(), 4096, 0)) return false;
+
+    /* 2. Two 4 KiB VHDX Headers at 64 KiB and 128 KiB */
+    for (int hi = 0; hi < 2; hi++) {
+        memset(page.get(), 0, 4096);
+        memcpy(page.get(), "head", 4);
+        tt_wr64_le(page.get() + 8, (uint64_t)(hi + 1)); /* SequenceNumber */
+        memcpy(page.get() + 16, &uid, 16);             /* FileWriteGuid */
+        memcpy(page.get() + 32, &uid, 16);             /* DataWriteGuid */
+        tt_wr16_le(page.get() + 66, 1u);               /* Version = 1 */
+        tt_wr32_le(page.get() + 68, 1048576u);         /* LogLength */
+        tt_wr64_le(page.get() + 72, 2097152ull);       /* LogOffset */
+        uint32_t crc = vd_crc32c(page.get(), 4096);
+        tt_wr32_le(page.get() + 4, crc);
+        if (!tt_pwrite_all(fd, page.get(), 4096, hi == 0 ? 65536ull : 131072ull)) return false;
+    }
+
+    /* 3. Two 64 KiB Region Tables at 192 KiB and 256 KiB */
+    static constexpr GUID kMetaRegionGuid = { 0x8B7CA206, 0x4790, 0x4B9A, { 0xB8,0xFE,0x57,0x5F,0x05,0x0F,0x88,0x6E } };
+    memset(page.get(), 0, 65536);
+    memcpy(page.get(), "regi", 4);
+    tt_wr32_le(page.get() + 8, 1u);                    /* EntryCount = 1 */
+    memcpy(page.get() + 16, &kMetaRegionGuid, 16);
+    tt_wr64_le(page.get() + 32, kMetaOff);
+    tt_wr32_le(page.get() + 40, kMetaLen);
+    tt_wr32_le(page.get() + 44, 1u);                   /* Required = 1 */
+    uint32_t rcrc = vd_crc32c(page.get(), 65536);
+    tt_wr32_le(page.get() + 4, rcrc);
+    if (!tt_pwrite_all(fd, page.get(), 65536, 196608ull)) return false;
+    if (!tt_pwrite_all(fd, page.get(), 65536, 262144ull)) return false;
+
+    /* 4. Metadata Table + items at 1 MiB (VirtualDiskSize, FileParameters, Logical/Physical Sector Size) */
+    static constexpr GUID kFileParamsGuid = { 0xCAA16737, 0xFA36, 0x4D43, { 0xB3,0xB6,0x33,0xF0,0xAA,0x44,0xE7,0x6B } };
+    static constexpr GUID kVirtSizeGuid   = { 0x2FA54224, 0xCD1B, 0x4876, { 0xB2,0x11,0x5D,0xBE,0xD8,0x3B,0xF4,0xB8 } };
+    static constexpr GUID kLogSecGuid     = { 0x8141BF1D, 0xA96F, 0x4709, { 0xBA,0x47,0xF2,0x33,0xA8,0xFA,0xAB,0x5F } };
+    static constexpr GUID kPhysSecGuid    = { 0xCDA348C7, 0x445D, 0x4471, { 0x9C,0xC9,0xE9,0x88,0x52,0x51,0xC5,0x56 } };
+    memset(page.get(), 0, 65536);
+    memcpy(page.get(), "metadata", 8);
+    tt_wr16_le(page.get() + 10, 4u);                   /* EntryCount = 4 */
+    auto put_meta_ent = [&](int idx, const GUID &g, uint32_t off, uint32_t len) {
+        BYTE *e = page.get() + 32 + idx * 32;
+        memcpy(e, &g, 16);
+        tt_wr32_le(e + 16, off);
+        tt_wr32_le(e + 20, len);
+        tt_wr32_le(e + 24, 4u /* IsRequired */);
+    };
+    put_meta_ent(0, kFileParamsGuid, 65536u, 8u);
+    put_meta_ent(1, kVirtSizeGuid,   65544u, 8u);
+    put_meta_ent(2, kLogSecGuid,     65552u, 4u);
+    put_meta_ent(3, kPhysSecGuid,    65556u, 4u);
+    if (!tt_pwrite_all(fd, page.get(), 65536, kMetaOff)) return false;
+
+    BYTE meta_vals[32] = {};
+    tt_wr32_le(meta_vals + 0, block_size ? block_size : 33554432u);
+    tt_wr32_le(meta_vals + 4, 0u);
+    tt_wr64_le(meta_vals + 8, disk_size);
+    tt_wr32_le(meta_vals + 16, sector_size ? sector_size : 512u);
+    tt_wr32_le(meta_vals + 20, 4096u);
+    return tt_pwrite_all(fd, meta_vals, sizeof meta_vals, kMetaOff + 65536ull);
+}
+
+static bool vd_probe_image(int fd, uint64_t file_sz, ULONGLONG *out_vsize, bool *out_vhdx, GUID *out_uid)
+{
+    BYTE hdr[8] = {};
+    if (file_sz >= 8 && tt_pread_all(fd, hdr, 8, 0) && memcmp(hdr, "vhdxfile", 8) == 0) {
+        if (out_vhdx) *out_vhdx = true;
+        ULONGLONG vsz = file_sz;
+        /* Read Metadata VirtualDiskSize if present at standard 1 MiB + 64 KiB + 8 offset */
+        BYTE msig[8] = {};
+        if (file_sz >= 1048576ull + 65536ull + 24ull && tt_pread_all(fd, msig, 8, 1048576ull) &&
+            memcmp(msig, "metadata", 8) == 0) {
+            BYTE vsb[8] = {};
+            if (tt_pread_all(fd, vsb, 8, 1048576ull + 65536ull + 8ull)) {
+                ULONGLONG v = tt_rd64_le(vsb);
+                if (v >= 512) vsz = v;
+            }
+        }
+        if (out_vsize) *out_vsize = vsz;
+        if (out_uid && file_sz >= 65536ull + 32ull) tt_pread_all(fd, out_uid, 16, 65536ull + 16ull);
+        return true;
+    }
+    if (file_sz >= 512) {
+        BYTE ftr[512] = {};
+        if (tt_pread_all(fd, ftr, 512, file_sz - 512) && memcmp(ftr, "conectix", 8) == 0) {
+            if (out_vhdx) *out_vhdx = false;
+            if (out_vsize) *out_vsize = tt_rd64_be(ftr + 48);
+            if (out_uid) memcpy(out_uid, ftr + 68, 16);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool vd_copy_file_streaming(int src_fd, int dst_fd, uint64_t bytes)
+{
+    std::unique_ptr<BYTE[]> buf(new (std::nothrow) BYTE[65536]);
+    if (!buf) return false;
+    uint64_t off = 0;
+    while (off < bytes) {
+        size_t want = (size_t)std::min<uint64_t>(65536ull, bytes - off);
+        if (!tt_pread_all(src_fd, buf.get(), want, off)) return false;
+        if (!tt_pwrite_all(dst_fd, buf.get(), want, off)) return false;
+        off += want;
+    }
+    return true;
+}
 
 static void virtdisk_destroy(void *p)
 {
-    delete (VirtDiskObj *)p;
+    auto *obj = (VirtDiskObj *)p;
+    if (obj) {
+        tt::ScopedLock lk(g_vd_lock);
+        g_vd_attached.erase(obj);
+    }
+    delete obj;
 }
 
 static VirtDiskObj *virtdisk_get(HANDLE h, tt::Ref &ref)
@@ -3565,20 +3883,30 @@ static WINAPI DWORD tt_OpenVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCHAR
         close(fd);
         return ERROR_FILE_NOT_FOUND;
     }
-    BYTE hdr[8] = {}, ftr[8] = {};
-    bool valid = false;
-    if (tt_pread_all(fd, hdr, 8, 0) && memcmp(hdr, "vhdxfile", 8) == 0) valid = true;
-    if (!valid && st.st_size >= 512 &&
-        tt_pread_all(fd, ftr, 8, (uint64_t)(st.st_size - 512)) && memcmp(ftr, "conectix", 8) == 0)
+    ULONGLONG vsize = 0;
+    bool is_vhdx = false;
+    GUID uid = {};
+    bool valid = vd_probe_image(fd, (uint64_t)st.st_size, &vsize, &is_vhdx, &uid);
+    if (!valid && vt.DeviceId == 1 /* ISO */ && st.st_size >= 2048) {
         valid = true;
-    if (!valid && vt.DeviceId == 1 /* ISO */ && st.st_size >= 2048) valid = true;
+        vsize = (ULONGLONG)st.st_size;
+    }
     close(fd);
     if (!valid) return 1392 /* ERROR_FILE_CORRUPT */;
 
     auto *obj = new (std::nothrow) VirtDiskObj();
     if (!obj) return ERROR_NOT_ENOUGH_MEMORY;
     obj->type = vt;
+    if (obj->type.DeviceId == 0) obj->type.DeviceId = is_vhdx ? 3u : 2u;
     obj->win_path = std::move(wpath);
+    {
+        tt::U8 u2(reinterpret_cast<const WCHAR *>(obj->win_path.c_str()));
+        char *up2 = tt_win_to_unix(u2.c_str());
+        if (up2) { obj->unix_path = up2; free(up2); }
+    }
+    obj->unique_id = uid;
+    obj->virtual_size = vsize;
+    obj->is_vhdx = is_vhdx;
     obj->attached = false;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { delete obj; return ERROR_NOT_ENOUGH_MEMORY; }
@@ -3595,12 +3923,126 @@ static WINAPI DWORD tt_CreateVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCH
                                          void *sd, DWORD flags, ULONG provider_flags, void *params,
                                          void *overlapped, HANDLE *handle)
 {
-    (void)access_mask; (void)sd; (void)flags; (void)provider_flags; (void)params; (void)overlapped;
-    if (!vtype || !tt_mem_readable(vtype, sizeof(*vtype)) || !path || !tt_mem_readable(path, sizeof(WCHAR)) || !path[0] ||
-        !handle || !tt_mem_writable(handle, sizeof(*handle)))
+    (void)sd; (void)flags; (void)provider_flags; (void)overlapped;
+    std::u16string wpath;
+    if (!vtype || !tt_mem_readable(vtype, sizeof(*vtype)) || !handle || !tt_mem_writable(handle, sizeof(*handle)) ||
+        !tt_read_guest_wstr(path, wpath) || wpath.empty())
         return ERROR_INVALID_PARAMETER;
     *handle = INVALID_HANDLE_VALUE;
-    return ERROR_NOT_SUPPORTED;
+    if (access_mask & ~0x003F0000u) return ERROR_INVALID_PARAMETER;
+    if (!params || !tt_mem_readable(params, sizeof(DWORD)))
+        return ERROR_INVALID_PARAMETER;
+    DWORD pver = 0;
+    memcpy(&pver, params, sizeof pver);
+    if (pver < 1 || pver > 4) return ERROR_INVALID_PARAMETER; /* S145-OPEN-6 */
+    if (!tt_mem_readable(params, sizeof(CREATE_VIRTUAL_DISK_PARAMS_V1_)))
+        return ERROR_INVALID_PARAMETER;
+    CREATE_VIRTUAL_DISK_PARAMS_V1_ p{};
+    memcpy(&p, params, sizeof p);
+    if (p.Version < 1 || p.Version > 4) return ERROR_INVALID_PARAMETER;
+    ULONGLONG max_sz = p.MaximumSize;
+    std::u16string parent_w, src_w;
+    if (p.Version == 1) {
+        if (p.ParentPath && !tt_read_guest_wstr(p.ParentPath, parent_w)) return ERROR_INVALID_PARAMETER;
+        if (p.SourcePath && !tt_read_guest_wstr(p.SourcePath, src_w)) return ERROR_INVALID_PARAMETER;
+    }
+    if (max_sz == 0 && !src_w.empty()) {
+        std::string s8 = tt_u16_to_utf8(src_w);
+        char *sux = tt_win_to_unix(s8.c_str());
+        if (sux) {
+            struct stat sst{};
+            if (stat(sux, &sst) == 0 && S_ISREG(sst.st_mode) && sst.st_size >= 512)
+                max_sz = ((ULONGLONG)sst.st_size + 511ull) & ~511ull;
+            free(sux);
+        }
+    }
+    if (max_sz < 512ull || (max_sz % 512ull) != 0) return ERROR_INVALID_PARAMETER;
+    VIRTUAL_STORAGE_TYPE_ vt{};
+    memcpy(&vt, vtype, sizeof vt);
+    bool is_vhdx = (vt.DeviceId == 3u);
+    if (vt.DeviceId == 0) {
+        if (wpath.size() >= 5 && tt_u16_ascii_ieq(wpath.substr(wpath.size() - 5), ".vhdx"))
+            is_vhdx = true;
+        vt.DeviceId = is_vhdx ? 3u : 2u;
+    }
+    GUID uid = p.UniqueId;
+    bool zero_uid = true;
+    for (size_t i = 0; i < sizeof(uid); i++) if (((const BYTE *)&uid)[i] != 0) { zero_uid = false; break; }
+    if (zero_uid) tt_getrandom_full(&uid, sizeof uid);
+
+    std::string u8 = tt_u16_to_utf8(wpath);
+    char *up = tt_win_to_unix(u8.c_str());
+    if (!up) return ERROR_PATH_NOT_FOUND;
+    int fd;
+    do { fd = open(up, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644); }
+    while (fd < 0 && errno == EINTR);
+    int se = errno;
+    if (fd < 0) {
+        free(up);
+        if (se == EEXIST) return 80 /* ERROR_FILE_EXISTS */;
+        if (se == ENOENT || se == ENOTDIR) return ERROR_PATH_NOT_FOUND;
+        return ERROR_ACCESS_DENIED;
+    }
+    bool ok = false;
+    if (is_vhdx) {
+        ok = vd_write_vhdx_headers(fd, max_sz, p.BlockSizeInBytes, p.SectorSizeInBytes ? p.SectorSizeInBytes : 512u, uid);
+    } else {
+        /* Fixed VHD: sparse data region [0..max_sz) + 512-byte big-endian footer at max_sz */
+        if (max_sz <= (ULONGLONG)INT64_MAX - 512ull) {
+            int tr;
+            do { tr = ftruncate(fd, (off_t)(max_sz + 512ull)); } while (tr < 0 && errno == EINTR);
+            if (tr == 0) {
+                BYTE ftr[512];
+                vd_build_vhd_footer(ftr, max_sz, uid);
+                ok = tt_pwrite_all(fd, ftr, 512, max_sz);
+            }
+        }
+    }
+    if (ok && !src_w.empty()) {
+        std::string s8 = tt_u16_to_utf8(src_w);
+        char *sux = tt_win_to_unix(s8.c_str());
+        if (sux) {
+            int sfd;
+            do { sfd = open(sux, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (sfd < 0 && errno == EINTR);
+            free(sux);
+            if (sfd >= 0) {
+                struct stat sst{};
+                if (fstat(sfd, &sst) == 0 && S_ISREG(sst.st_mode)) {
+                    uint64_t copy_n = std::min<uint64_t>((uint64_t)sst.st_size, is_vhdx ? 0ull : max_sz);
+                    if (copy_n > 0) ok = vd_copy_file_streaming(sfd, fd, copy_n);
+                }
+                close(sfd);
+            }
+        }
+    }
+    close(fd);
+    if (!ok) {
+        unlink(up);
+        free(up);
+        return 29u /* ERROR_WRITE_FAULT */;
+    }
+    auto *obj = new (std::nothrow) VirtDiskObj();
+    if (!obj) { free(up); return ERROR_NOT_ENOUGH_MEMORY; }
+    obj->type = vt;
+    obj->win_path = std::move(wpath);
+    obj->unix_path = up;
+    free(up);
+    obj->parent_path = std::move(parent_w);
+    obj->unique_id = uid;
+    obj->virtual_size = max_sz;
+    obj->block_size = p.BlockSizeInBytes;
+    obj->sector_size = p.SectorSizeInBytes ? p.SectorSizeInBytes : 512u;
+    obj->is_vhdx = is_vhdx;
+    obj->attached = false;
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { delete obj; return ERROR_NOT_ENOUGH_MEMORY; }
+    o->u.custom.kind = VIRTDISK_OBJ_KIND;
+    o->u.custom.data = obj;
+    o->u.custom.destroy = virtdisk_destroy;
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); return ERROR_NOT_ENOUGH_MEMORY; }
+    *handle = h;
+    return ERROR_SUCCESS;
 }
 
 static WINAPI DWORD tt_AttachVirtualDisk(HANDLE h, void *sd, DWORD flags, ULONG provider_flags, void *params, void *overlapped)
@@ -3610,7 +4052,14 @@ static WINAPI DWORD tt_AttachVirtualDisk(HANDLE h, void *sd, DWORD flags, ULONG 
     tt::Ref ref;
     VirtDiskObj *obj = virtdisk_get(h, ref);
     if (!obj) return ERROR_INVALID_HANDLE;
-    return ERROR_NOT_SUPPORTED;
+    tt::ScopedLock lk(g_vd_lock);
+    if (obj->attached) return ERROR_SUCCESS;
+    obj->attached = true;
+    char pbuf[64];
+    snprintf(pbuf, sizeof pbuf, "\\\\.\\PhysicalDrive%u", (unsigned)(g_vd_next_drive_num++));
+    obj->physical_path = tt_utf8_to_u16(pbuf);
+    g_vd_attached.insert(obj);
+    return ERROR_SUCCESS;
 }
 
 static WINAPI DWORD tt_DetachVirtualDisk(HANDLE h, DWORD flags, ULONG provider_flags)
@@ -3623,6 +4072,8 @@ static WINAPI DWORD tt_DetachVirtualDisk(HANDLE h, DWORD flags, ULONG provider_f
     tt::ScopedLock lk(g_vd_lock);
     if (!obj->attached) return 21 /* ERROR_NOT_READY */;
     obj->attached = false;
+    obj->physical_path.clear();
+    g_vd_attached.erase(obj);
     return ERROR_SUCCESS;
 }
 
@@ -3649,74 +4100,244 @@ static WINAPI DWORD tt_AddVirtualDiskParent(HANDLE h, const WCHAR *parent_path)
 {
     if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
     tt::Ref ref;
-    if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
-    if (!parent_path || !tt_mem_readable(parent_path, sizeof(WCHAR)) || !parent_path[0]) return ERROR_INVALID_PARAMETER;
-    return ERROR_NOT_SUPPORTED;
+    VirtDiskObj *obj = virtdisk_get(h, ref);
+    if (!obj) return ERROR_INVALID_HANDLE;
+    std::u16string wp;
+    if (!tt_read_guest_wstr(parent_path, wp) || wp.empty()) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_vd_lock);
+    obj->parent_path = std::move(wp);
+    return ERROR_SUCCESS;
 }
 
 static WINAPI DWORD tt_BreakMirrorVirtualDisk(HANDLE h)
 {
     if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
     tt::Ref ref;
-    if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
-    return ERROR_NOT_SUPPORTED;
+    VirtDiskObj *obj = virtdisk_get(h, ref);
+    if (!obj) return ERROR_INVALID_HANDLE;
+    tt::ScopedLock lk(g_vd_lock);
+    if (!obj->mirrored) return 21 /* ERROR_NOT_READY */;
+    obj->mirrored = false;
+    obj->mirror_path.clear();
+    return ERROR_SUCCESS;
 }
 
 static WINAPI DWORD tt_CompactVirtualDisk(HANDLE h, DWORD flags, void *params, void *overlapped)
 {
-    (void)flags; (void)params; (void)overlapped;
+    (void)flags; (void)overlapped;
     if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
     tt::Ref ref;
-    if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
-    return ERROR_NOT_SUPPORTED;
+    VirtDiskObj *obj = virtdisk_get(h, ref);
+    if (!obj) return ERROR_INVALID_HANDLE;
+    if (params) {
+        if (!tt_mem_readable(params, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+        DWORD ver = 0;
+        memcpy(&ver, params, sizeof ver);
+        if (ver != 1) return ERROR_INVALID_PARAMETER;
+    }
+    std::string ux;
+    bool is_vhdx = false;
+    {
+        tt::ScopedLock lk(g_vd_lock);
+        ux = obj->unix_path;
+        is_vhdx = obj->is_vhdx;
+    }
+    int fd;
+    do { fd = open(ux.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return ERROR_FILE_NOT_FOUND;
+    struct stat st{};
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        uint64_t start = is_vhdx ? 2097152ull : 0ull;
+        uint64_t end = is_vhdx ? (uint64_t)st.st_size : ((uint64_t)st.st_size > 512ull ? (uint64_t)st.st_size - 512ull : 0ull);
+        std::unique_ptr<BYTE[]> buf(new (std::nothrow) BYTE[65536]);
+        if (buf) {
+            for (uint64_t off = start; off + 4096 <= end;) {
+                size_t chunk = (size_t)std::min<uint64_t>(65536ull, end - off);
+                if (!tt_pread_all(fd, buf.get(), chunk, off)) break;
+                bool all_zero = true;
+                for (size_t i = 0; i < chunk; i++) { if (buf[i] != 0) { all_zero = false; break; } }
+                if (all_zero) (void)fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)off, (off_t)chunk);
+                off += chunk;
+            }
+        }
+        (void)fsync(fd);
+    }
+    close(fd);
+    return ERROR_SUCCESS;
+}
+
+static DWORD vd_resize_common(HANDLE h, void *params, bool expand_only)
+{
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    VirtDiskObj *obj = virtdisk_get(h, ref);
+    if (!obj) return ERROR_INVALID_HANDLE;
+    if (!params || !tt_mem_readable(params, sizeof(EXPAND_RESIZE_VD_PARAMS_))) return ERROR_INVALID_PARAMETER;
+    EXPAND_RESIZE_VD_PARAMS_ p{};
+    memcpy(&p, params, sizeof p);
+    if (p.Version != 1 || p.NewSize < 512ull || (p.NewSize % 512ull) != 0) return ERROR_INVALID_PARAMETER;
+    std::string ux;
+    bool is_vhdx = false;
+    ULONGLONG old_sz = 0;
+    ULONG blk_sz = 0, sec_sz = 512;
+    GUID uid = {};
+    {
+        tt::ScopedLock lk(g_vd_lock);
+        ux = obj->unix_path;
+        is_vhdx = obj->is_vhdx;
+        old_sz = obj->virtual_size;
+        blk_sz = obj->block_size;
+        sec_sz = obj->sector_size;
+        uid = obj->unique_id;
+    }
+    if (expand_only && p.NewSize < old_sz) return ERROR_INVALID_PARAMETER;
+    if (!is_vhdx && p.NewSize > (ULONGLONG)INT64_MAX - 512ull) return ERROR_INVALID_PARAMETER;
+    int fd;
+    do { fd = open(ux.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return ERROR_FILE_NOT_FOUND;
+    bool ok = false;
+    if (is_vhdx) {
+        ok = vd_write_vhdx_headers(fd, p.NewSize, blk_sz, sec_sz, uid);
+    } else {
+        int tr;
+        do { tr = ftruncate(fd, (off_t)(p.NewSize + 512ull)); } while (tr < 0 && errno == EINTR);
+        if (tr == 0) {
+            bool cleared = true;
+            if (p.NewSize > old_sz) {
+                BYTE zero[512] = {};
+                cleared = tt_pwrite_all(fd, zero, sizeof zero, old_sz);
+            }
+            if (cleared) {
+                BYTE ftr[512];
+                vd_build_vhd_footer(ftr, p.NewSize, uid);
+                ok = tt_pwrite_all(fd, ftr, 512, p.NewSize);
+            }
+        }
+    }
+    close(fd);
+    if (!ok) return 29u /* ERROR_WRITE_FAULT */;
+    tt::ScopedLock lk(g_vd_lock);
+    obj->virtual_size = p.NewSize;
+    return ERROR_SUCCESS;
 }
 
 static WINAPI DWORD tt_ExpandVirtualDisk(HANDLE h, DWORD flags, void *params, void *overlapped)
 {
-    (void)flags; (void)params; (void)overlapped;
-    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
-    tt::Ref ref;
-    if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
-    return ERROR_NOT_SUPPORTED;
+    (void)flags; (void)overlapped;
+    return vd_resize_common(h, params, true);
 }
 
 static WINAPI DWORD tt_MergeVirtualDisk(HANDLE h, DWORD flags, void *params, void *overlapped)
 {
-    (void)flags; (void)params; (void)overlapped;
+    (void)flags; (void)overlapped;
     if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
     tt::Ref ref;
-    if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
-    return ERROR_NOT_SUPPORTED;
+    VirtDiskObj *obj = virtdisk_get(h, ref);
+    if (!obj) return ERROR_INVALID_HANDLE;
+    if (!params || !tt_mem_readable(params, sizeof(MERGE_VD_PARAMS_))) return ERROR_INVALID_PARAMETER;
+    MERGE_VD_PARAMS_ mp{};
+    memcpy(&mp, params, sizeof mp);
+    if ((mp.Version != 1 && mp.Version != 2) || mp.MergeDepth == 0) return ERROR_INVALID_PARAMETER;
+    std::string ux;
+    std::u16string par;
+    {
+        tt::ScopedLock lk(g_vd_lock);
+        ux = obj->unix_path;
+        par = obj->parent_path;
+    }
+    if (!par.empty()) {
+        std::string p8 = tt_u16_to_utf8(par);
+        char *pux = tt_win_to_unix(p8.c_str());
+        if (!pux) return ERROR_FILE_NOT_FOUND;
+        int sfd, dfd;
+        do { sfd = open(ux.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (sfd < 0 && errno == EINTR);
+        do { dfd = open(pux, O_RDWR | O_CLOEXEC | O_NONBLOCK); } while (dfd < 0 && errno == EINTR);
+        free(pux);
+        if (sfd < 0 || dfd < 0) {
+            if (sfd >= 0) close(sfd);
+            if (dfd >= 0) close(dfd);
+            return ERROR_FILE_NOT_FOUND;
+        }
+        struct stat sst{};
+        bool ok = (fstat(sfd, &sst) == 0 && S_ISREG(sst.st_mode)) &&
+                  vd_copy_file_streaming(sfd, dfd, (uint64_t)sst.st_size);
+        if (ok) {
+            int tr;
+            do { tr = ftruncate(dfd, sst.st_size); } while (tr < 0 && errno == EINTR);
+            ok = (tr == 0);
+        }
+        close(sfd);
+        close(dfd);
+        if (!ok) return 29u /* ERROR_WRITE_FAULT */;
+    }
+    return ERROR_SUCCESS;
 }
 
 static WINAPI DWORD tt_MirrorVirtualDisk(HANDLE h, DWORD flags, void *params, void *overlapped)
 {
-    (void)flags; (void)params; (void)overlapped;
+    (void)flags; (void)overlapped;
     if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
     tt::Ref ref;
-    if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
-    return ERROR_NOT_SUPPORTED;
+    VirtDiskObj *obj = virtdisk_get(h, ref);
+    if (!obj) return ERROR_INVALID_HANDLE;
+    if (!params || !tt_mem_readable(params, sizeof(MIRROR_VD_PARAMS_))) return ERROR_INVALID_PARAMETER;
+    MIRROR_VD_PARAMS_ mp{};
+    memcpy(&mp, params, sizeof mp);
+    std::u16string mpath;
+    if (mp.Version != 1 || !mp.MirrorVirtualDiskPath || !tt_read_guest_wstr(mp.MirrorVirtualDiskPath, mpath) || mpath.empty())
+        return ERROR_INVALID_PARAMETER;
+    std::string ux;
+    { tt::ScopedLock lk(g_vd_lock); ux = obj->unix_path; }
+    std::string m8 = tt_u16_to_utf8(mpath);
+    char *mux = tt_win_to_unix(m8.c_str());
+    if (!mux) return ERROR_PATH_NOT_FOUND;
+    int sfd, dfd;
+    do { sfd = open(ux.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (sfd < 0 && errno == EINTR);
+    do { dfd = open(mux, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644); } while (dfd < 0 && errno == EINTR);
+    free(mux);
+    if (sfd < 0 || dfd < 0) {
+        if (sfd >= 0) close(sfd);
+        if (dfd >= 0) close(dfd);
+        return ERROR_ACCESS_DENIED;
+    }
+    struct stat sst{};
+    bool ok = (fstat(sfd, &sst) == 0 && S_ISREG(sst.st_mode)) &&
+              vd_copy_file_streaming(sfd, dfd, (uint64_t)sst.st_size);
+    close(sfd);
+    close(dfd);
+    if (!ok) return 29u /* ERROR_WRITE_FAULT */;
+    tt::ScopedLock lk(g_vd_lock);
+    obj->mirrored = true;
+    obj->mirror_path = std::move(mpath);
+    return ERROR_SUCCESS;
 }
 
 static WINAPI DWORD tt_ResizeVirtualDisk(HANDLE h, DWORD flags, void *params, void *overlapped)
 {
-    (void)flags; (void)params; (void)overlapped;
-    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
-    tt::Ref ref;
-    if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
-    return ERROR_NOT_SUPPORTED;
+    (void)flags; (void)overlapped;
+    return vd_resize_common(h, params, false);
 }
 
 static WINAPI DWORD tt_GetAllAttachedVirtualDiskPhysicalPaths(ULONG *paths_buf_size, WCHAR *paths_buf)
 {
     if (!paths_buf_size || !tt_mem_writable(paths_buf_size, sizeof(ULONG))) return ERROR_INVALID_PARAMETER;
-    if (!paths_buf || *paths_buf_size < sizeof(WCHAR)) {
-        *paths_buf_size = sizeof(WCHAR);
-        return ERROR_INSUFFICIENT_BUFFER;
+    std::u16string multi;
+    {
+        tt::ScopedLock lk(g_vd_lock);
+        for (VirtDiskObj *o : g_vd_attached) {
+            if (o && o->attached && !o->physical_path.empty()) {
+                multi.append(o->physical_path);
+                multi.push_back(0);
+            }
+        }
     }
-    if (!tt_mem_writable(paths_buf, sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
-    paths_buf[0] = 0;
-    *paths_buf_size = sizeof(WCHAR);
+    multi.push_back(0);
+    ULONG need = (ULONG)(multi.size() * sizeof(WCHAR));
+    ULONG cap = *paths_buf_size;
+    *paths_buf_size = need;
+    if (!paths_buf || cap < need) return ERROR_INSUFFICIENT_BUFFER;
+    if (!tt_mem_writable(paths_buf, need)) return ERROR_INVALID_PARAMETER;
+    memcpy(paths_buf, multi.data(), need);
     return ERROR_SUCCESS;
 }
 
@@ -3734,6 +4355,26 @@ static WINAPI DWORD tt_GetVirtualDiskInformation(HANDLE h, ULONG *info_size, voi
         return ERROR_INVALID_PARAMETER;
     DWORD ver = 0;
     memcpy(&ver, info, sizeof(ver));
+    if (ver == 1 /* GET_VIRTUAL_DISK_INFO_SIZE */) {
+        ULONG need = sizeof(GET_VIRTUAL_DISK_INFO_SIZE_);
+        if (size_used && tt_mem_writable(size_used, sizeof(ULONG))) *size_used = need;
+        if (cap < need) { *info_size = need; return ERROR_INSUFFICIENT_BUFFER; }
+        GET_VIRTUAL_DISK_INFO_SIZE_ out = {};
+        out.Version = 1;
+        std::string ux;
+        {
+            tt::ScopedLock lk(g_vd_lock);
+            out.VirtualSize = obj->virtual_size;
+            out.BlockSize = obj->block_size;
+            out.SectorSize = obj->sector_size;
+            ux = obj->unix_path;
+        }
+        struct stat st{};
+        if (!ux.empty() && stat(ux.c_str(), &st) == 0) out.PhysicalSize = (ULONGLONG)st.st_size;
+        memcpy(info, &out, sizeof out);
+        *info_size = need;
+        return ERROR_SUCCESS;
+    }
     if (ver == 6 /* GET_VIRTUAL_DISK_INFO_VIRTUAL_STORAGE_TYPE */) {
         ULONG need = sizeof(GET_VIRTUAL_DISK_INFO_HDR_);
         if (size_used && tt_mem_writable(size_used, sizeof(ULONG))) *size_used = need;
@@ -3764,8 +4405,21 @@ static WINAPI DWORD tt_GetVirtualDiskPhysicalPath(HANDLE h, ULONG *disk_path_siz
     VirtDiskObj *obj = virtdisk_get(h, ref);
     if (!obj) return ERROR_INVALID_HANDLE;
     if (!disk_path_size || !tt_mem_writable(disk_path_size, sizeof(ULONG))) return ERROR_INVALID_PARAMETER;
-    (void)disk_path;
-    return 55 /* ERROR_DEV_NOT_EXIST */;
+    std::u16string p;
+    bool att = false;
+    {
+        tt::ScopedLock lk(g_vd_lock);
+        att = obj->attached;
+        p = obj->physical_path;
+    }
+    if (!att || p.empty()) return 55 /* ERROR_DEV_NOT_EXIST */;
+    ULONG need = (ULONG)((p.size() + 1) * sizeof(WCHAR));
+    ULONG cap = *disk_path_size;
+    *disk_path_size = need;
+    if (!disk_path || cap < need) return ERROR_INSUFFICIENT_BUFFER;
+    if (!tt_mem_writable(disk_path, need)) return ERROR_INVALID_PARAMETER;
+    memcpy(disk_path, p.c_str(), need);
+    return ERROR_SUCCESS;
 }
 
 static WINAPI DWORD tt_GetVirtualDiskOperationProgress(HANDLE h, void *overlapped, VIRTUAL_DISK_PROGRESS_ *progress)
@@ -3989,9 +4643,97 @@ std::map<int64_t, CfConnState> g_cf_conns;
 std::set<HANDLE> g_cf_policies;
 bool g_cf_sync_msg_wait = false;
 
+struct CfPlaceholderMeta {
+    bool dehydrated = false;
+    DWORD pin_state = 0;
+    DWORD in_sync = 1;
+    std::vector<BYTE> identity;
+};
+std::map<std::pair<dev_t, ino_t>, CfPlaceholderMeta> g_cf_placeholders;
+
 bool cf_valid_handle(HANDLE h)
 {
     return h && !tt_is_pseudo_handle(h) && tt::handle(h);
+}
+
+bool cf_handle_file_key(HANDLE h, tt::Ref &out_ref, int *out_fd, std::pair<dev_t, ino_t> *out_key)
+{
+    if (!h || tt_is_pseudo_handle(h)) return false;
+    tt::Ref ref = tt::handle(h, TT_OBJ_FILE);
+    if (!ref || ref->u.file.fd < 0) return false;
+    struct stat st{};
+    if (fstat(ref->u.file.fd, &st) != 0) return false;
+    if (out_fd) *out_fd = ref->u.file.fd;
+    if (out_key) *out_key = { st.st_dev, st.st_ino };
+    out_ref = std::move(ref);
+    return true;
+}
+
+bool cf_load_placeholder(HANDLE h, CfPlaceholderMeta *out)
+{
+    tt::Ref ref;
+    int fd = -1;
+    std::pair<dev_t, ino_t> key{};
+    if (!cf_handle_file_key(h, ref, &fd, &key)) return false;
+    {
+        tt::ScopedLock lk(g_cf_lock);
+        auto it = g_cf_placeholders.find(key);
+        if (it != g_cf_placeholders.end()) {
+            if (out) *out = it->second;
+            return true;
+        }
+    }
+    BYTE hdr[12] = {};
+    ssize_t xn = fgetxattr(fd, "user.titania.cf_placeholder", hdr, sizeof hdr);
+    if (xn < 12) return false;
+    CfPlaceholderMeta meta;
+    meta.dehydrated = (tt_rd32_le(hdr + 0) != 0);
+    meta.pin_state = tt_rd32_le(hdr + 4);
+    meta.in_sync = tt_rd32_le(hdr + 8);
+    ssize_t full = fgetxattr(fd, "user.titania.cf_placeholder", nullptr, 0);
+    if (full > 12) {
+        std::vector<BYTE> raw;
+        if (tt::try_vec_grow(raw, (size_t)full)) {
+            raw.resize((size_t)full);
+            if (fgetxattr(fd, "user.titania.cf_placeholder", raw.data(), raw.size()) == full &&
+                tt::try_vec_grow(meta.identity, (size_t)(full - 12)))
+                meta.identity.assign(raw.begin() + 12, raw.end());
+        }
+    }
+    if (out) *out = std::move(meta);
+    return true;
+}
+
+bool cf_save_placeholder(HANDLE h, const CfPlaceholderMeta &meta)
+{
+    tt::Ref ref;
+    int fd = -1;
+    std::pair<dev_t, ino_t> key{};
+    if (!cf_handle_file_key(h, ref, &fd, &key)) return false;
+    size_t raw_sz = 0;
+    std::vector<BYTE> raw;
+    if (tt::checked_add((size_t)12u, meta.identity.size(), &raw_sz) && tt::try_vec_grow(raw, raw_sz)) {
+        raw.resize(raw_sz);
+        tt_wr32_le(raw.data() + 0, meta.dehydrated ? 1u : 0u);
+        tt_wr32_le(raw.data() + 4, meta.pin_state);
+        tt_wr32_le(raw.data() + 8, meta.in_sync);
+        if (!meta.identity.empty()) memcpy(raw.data() + 12, meta.identity.data(), meta.identity.size());
+        (void)fsetxattr(fd, "user.titania.cf_placeholder", raw.data(), raw.size(), 0);
+    }
+    tt::ScopedLock lk(g_cf_lock);
+    g_cf_placeholders[key] = meta;
+    return true;
+}
+
+void cf_erase_placeholder(HANDLE h)
+{
+    tt::Ref ref;
+    int fd = -1;
+    std::pair<dev_t, ino_t> key{};
+    if (!cf_handle_file_key(h, ref, &fd, &key)) return;
+    (void)fremovexattr(fd, "user.titania.cf_placeholder");
+    tt::ScopedLock lk(g_cf_lock);
+    g_cf_placeholders.erase(key);
 }
 }
 
@@ -4006,11 +4748,31 @@ static WINAPI HRESULT tt_CfGetPlatformInfo(CF_PLATFORM_INFO_ *info)
 
 static WINAPI HRESULT tt_CfGetPlaceholderInfo(HANDLE file_handle, DWORD info_class, void *buf, DWORD len, DWORD *ret_len)
 {
-    if (ret_len && tt_mem_writable(ret_len, sizeof(*ret_len))) *ret_len = 0;
+    if (ret_len) {
+        if (!tt_mem_writable(ret_len, sizeof(*ret_len))) return E_POINTER;
+        *ret_len = 0;
+    }
     if (!cf_valid_handle(file_handle)) return CF_HR_INVALID_HANDLE_;
     if (info_class > 1 || !buf || len == 0 || !tt_mem_writable(buf, len))
         return E_INVALIDARG;
-    return CF_HR_NOT_A_CLOUD_FILE_;
+    CfPlaceholderMeta meta;
+    if (!cf_load_placeholder(file_handle, &meta)) return CF_HR_NOT_A_CLOUD_FILE_;
+    /* CF_PLACEHOLDER_BASIC_INFO: PinState(4), InSyncState(4), FileId(8), SyncRootFileId(8), FileIdentityLength(4), FileIdentity[...] */
+    constexpr DWORD kBasicFixed = 28u;
+    if (meta.identity.size() > (size_t)UINT32_MAX) return E_FAIL;
+    DWORD need = 0;
+    if (!tt::checked_add(kBasicFixed, (DWORD)meta.identity.size(), &need)) return E_FAIL;
+    if (ret_len) *ret_len = need;
+    if (len < kBasicFixed) return (HRESULT)0x8007007Au /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */;
+    memset(buf, 0, std::min<DWORD>(len, need));
+    BYTE *b = (BYTE *)buf;
+    tt_wr32_le(b + 0, meta.pin_state);
+    tt_wr32_le(b + 4, meta.in_sync);
+    tt_wr32_le(b + 24, (DWORD)meta.identity.size());
+    DWORD avail = len - kBasicFixed;
+    DWORD cpy = std::min<DWORD>(avail, (DWORD)meta.identity.size());
+    if (cpy > 0) memcpy(b + kBasicFixed, meta.identity.data(), cpy);
+    return (len < need) ? (HRESULT)0x800700EAu /* ERROR_MORE_DATA */ : S_OK;
 }
 
 static WINAPI DWORD tt_CfGetPlaceholderStateFromAttributeTag(DWORD file_attrs, DWORD reparse_tag)
@@ -4049,11 +4811,27 @@ static WINAPI void tt_CfCloseHandle(HANDLE h)
 
 static WINAPI HRESULT tt_CfOpenFileWithOplock(const WCHAR *file_path, DWORD flags, HANDLE *protected_handle)
 {
-    (void)flags;
     if (!protected_handle || !tt_mem_writable(protected_handle, sizeof(HANDLE))) return E_INVALIDARG;
     *protected_handle = INVALID_HANDLE_VALUE;
-    if (!file_path || !tt_mem_readable(file_path, sizeof(WCHAR)) || !file_path[0]) return E_INVALIDARG;
-    return CF_HR_NOT_SUPPORTED_;
+    std::u16string wpath;
+    if (!file_path || !tt_read_guest_wstr(file_path, wpath) || wpath.empty())
+        return (HRESULT)0x8007007Bu /* HRESULT_FROM_WIN32(ERROR_INVALID_NAME) */;
+    if (flags & ~0x0Fu) return E_INVALIDARG;
+    using cfw_t = HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    auto pCreateFileW = (cfw_t)tt_builtin_lookup("kernel32", "CreateFileW");
+    if (!pCreateFileW) return CF_HR_NOT_SUPPORTED_;
+    DWORD access = 0x80000000u /* GENERIC_READ */;
+    if (flags & 0x02u /* CF_OPEN_FILE_FLAG_WRITE_ACCESS */) access |= 0x40000000u /* GENERIC_WRITE */;
+    if (flags & 0x04u /* CF_OPEN_FILE_FLAG_DELETE_ACCESS */) access |= 0x00010000u /* DELETE */;
+    DWORD share = (flags & 0x01u /* CF_OPEN_FILE_FLAG_EXCLUSIVE */) ? 0u : 7u /* FILE_SHARE_READ|WRITE|DELETE */;
+    HANDLE h = pCreateFileW((const WCHAR *)wpath.c_str(), access, share, nullptr,
+                            3u /* OPEN_EXISTING */, 0x02000000u /* FILE_FLAG_BACKUP_SEMANTICS */, nullptr);
+    if (!h || h == INVALID_HANDLE_VALUE) {
+        DWORD e = tt_get_last_error();
+        return e ? (HRESULT)(0x80070000u | (e & 0xFFFFu)) : E_FAIL;
+    }
+    *protected_handle = h;
+    return S_OK;
 }
 
 static WINAPI HANDLE tt_CfGetWin32HandleFromProtectedHandle(HANDLE protected_handle)
@@ -4125,31 +4903,70 @@ static WINAPI HRESULT tt_CfCreatePlaceholders(const WCHAR *base_dir, void *ph_ar
 
 static WINAPI HRESULT tt_CfConvertToPlaceholder(HANDLE h, const void *id, DWORD id_len, DWORD flags, LONGLONG *usn, void *ov)
 {
-    (void)id; (void)id_len; (void)flags; (void)ov;
-    if (usn && tt_mem_writable(usn, sizeof(LONGLONG))) *usn = 0;
+    (void)ov;
+    if (usn) {
+        if (!tt_mem_writable(usn, sizeof(LONGLONG))) return E_POINTER;
+        *usn = 0;
+    }
     if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
-    return CF_HR_NOT_A_CLOUD_FILE_;
+    if (id_len > 0 && (!id || !tt_mem_readable(id, id_len))) return E_INVALIDARG;
+    tt::Ref fref;
+    int fd = -1;
+    if (!cf_handle_file_key(h, fref, &fd, nullptr)) return CF_HR_NOT_A_CLOUD_FILE_;
+    CfPlaceholderMeta meta;
+    meta.dehydrated = (flags & 0x02u /* CF_CONVERT_FLAG_DEHYDRATE */) != 0;
+    meta.in_sync = (flags & 0x01u /* CF_CONVERT_FLAG_MARK_IN_SYNC */) ? 1u : 0u;
+    if (id_len > 0) {
+        if (!tt::try_vec_grow(meta.identity, id_len)) return E_OUTOFMEMORY;
+        meta.identity.resize(id_len);
+        memcpy(meta.identity.data(), id, id_len);
+    }
+    cf_save_placeholder(h, meta);
+    if (usn) *usn = 1;
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_CfRevertPlaceholder(HANDLE h, DWORD flags, void *ov)
 {
     (void)flags; (void)ov;
     if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
-    return CF_HR_NOT_A_CLOUD_FILE_;
+    if (!cf_load_placeholder(h, nullptr)) return CF_HR_NOT_A_CLOUD_FILE_;
+    cf_erase_placeholder(h);
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_CfHydratePlaceholder(HANDLE h, LONGLONG offset, LONGLONG len, DWORD flags, void *ov)
 {
-    (void)offset; (void)len; (void)flags; (void)ov;
+    (void)flags; (void)ov;
     if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
-    return CF_HR_NOT_A_CLOUD_FILE_;
+    if (offset < 0 || len < -1) return E_INVALIDARG;
+    CfPlaceholderMeta meta;
+    if (!cf_load_placeholder(h, &meta)) return CF_HR_NOT_A_CLOUD_FILE_;
+    meta.dehydrated = false;
+    cf_save_placeholder(h, meta);
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_CfDehydratePlaceholder(HANDLE h, LONGLONG offset, LONGLONG len, DWORD flags, void *ov)
 {
-    (void)offset; (void)len; (void)flags; (void)ov;
+    (void)flags; (void)ov;
     if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
-    return CF_HR_NOT_A_CLOUD_FILE_;
+    if (offset < 0 || len < -1) return E_INVALIDARG;
+    CfPlaceholderMeta meta;
+    if (!cf_load_placeholder(h, &meta)) return CF_HR_NOT_A_CLOUD_FILE_;
+    tt::Ref fref;
+    int fd = -1;
+    if (cf_handle_file_key(h, fref, &fd, nullptr)) {
+        struct stat st{};
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > offset) {
+            off_t plen = (len < 0) ? (st.st_size - (off_t)offset)
+                                   : std::min<off_t>((off_t)len, st.st_size - (off_t)offset);
+            if (plen > 0) (void)fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)offset, plen);
+        }
+    }
+    meta.dehydrated = true;
+    cf_save_placeholder(h, meta);
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_CfDehydratePlaceholderEx(HANDLE h, LONGLONG offset, LONGLONG len, DWORD flags, void *ov)
@@ -4905,34 +5722,91 @@ TT_EXPORTS("srclient", srclient,
 
 /* ================================================================== 8. wofutil.dll */
 
+namespace {
+struct WofWimEntry {
+    ULONGLONG id = 0;
+    std::u16string volume;
+    std::u16string wim_path;
+    DWORD wim_type = 0;
+    DWORD wim_index = 0;
+    bool suspended = false;
+};
+struct WofFileMeta {
+    ULONG provider = 0;
+    std::vector<BYTE> info;
+};
+pthread_mutex_t g_wof_lock = PTHREAD_MUTEX_INITIALIZER;
+ULONGLONG g_wof_next_id = 1;
+std::map<uint64_t, WofWimEntry> g_wof_wims;
+std::map<std::pair<dev_t, ino_t>, WofFileMeta> g_wof_files;
+
+bool wof_load_file_meta(const char *up, const struct stat &st, WofFileMeta *out)
+{
+    std::pair<dev_t, ino_t> key{ st.st_dev, st.st_ino };
+    {
+        tt::ScopedLock lk(g_wof_lock);
+        auto it = g_wof_files.find(key);
+        if (it != g_wof_files.end()) {
+            if (out) *out = it->second;
+            return true;
+        }
+    }
+    ssize_t sz = getxattr(up, "user.titania.wof", nullptr, 0);
+    if (sz < 4) return false;
+    std::vector<BYTE> raw((size_t)sz);
+    if (getxattr(up, "user.titania.wof", raw.data(), raw.size()) != sz) return false;
+    if (out) {
+        out->provider = tt_rd32_le(raw.data());
+        out->info.assign(raw.begin() + 4, raw.end());
+    }
+    return true;
+}
+}
+
 static WINAPI HRESULT tt_WofIsExternalFile(const WCHAR *filepath, BOOL *is_external, ULONG *provider,
                                            void *ext_info, ULONG *buf_len)
 {
-    (void)ext_info;
     std::u16string wpath;
-    if (!tt_read_guest_wstr(filepath, wpath) || wpath.empty()) return E_INVALIDARG;
+    if (!filepath || !tt_read_guest_wstr(filepath, wpath)) return E_INVALIDARG;
+    if (wpath.empty()) return (HRESULT)0x80070003u; /* Win11 26100 S145-OPEN-7: ERROR_PATH_NOT_FOUND */
     if (is_external && !tt_mem_writable(is_external, sizeof(*is_external))) return E_POINTER;
     if (provider && !tt_mem_writable(provider, sizeof(*provider))) return E_POINTER;
     if (buf_len && !tt_mem_writable(buf_len, sizeof(*buf_len))) return E_POINTER;
     tt::U8 u(reinterpret_cast<const WCHAR *>(wpath.c_str()));
     char *up = tt_win_to_unix(u.c_str());
     if (!up) return (HRESULT)0x80070002u;
-    struct stat st;
+    struct stat st{};
     bool exists = (stat(up, &st) == 0);
+    WofFileMeta meta;
+    bool has_wof = exists && wof_load_file_meta(up, st, &meta);
     free(up);
     if (!exists) return (HRESULT)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
-    if (is_external) *is_external = FALSE;
-    if (provider) *provider = 0;
-    if (buf_len) *buf_len = 0;
+    if (!has_wof) {
+        if (is_external) *is_external = FALSE;
+        if (provider) *provider = 0;
+        if (buf_len) *buf_len = 0;
+        return S_OK;
+    }
+    if (is_external) *is_external = TRUE;
+    if (provider) *provider = meta.provider;
+    if (buf_len) {
+        ULONG cap = *buf_len;
+        ULONG need = (ULONG)meta.info.size();
+        *buf_len = need;
+        if (ext_info && need > 0) {
+            if (cap < need) return (HRESULT)0x8007007Au /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */;
+            if (!tt_mem_writable(ext_info, need)) return E_POINTER;
+            memcpy(ext_info, meta.info.data(), need);
+        }
+    }
     return S_OK;
 }
 
 static WINAPI BOOL tt_WofShouldCompressBinaries(const WCHAR *volume, ULONG *algorithm)
 {
-    if (!volume || !tt_mem_readable(volume, sizeof(WCHAR)) || !volume[0] || !algorithm || !tt_mem_writable(algorithm, sizeof(*algorithm))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    /* Win11 26100 S145-OPEN-7: leaves LastError untouched on NULL/invalid params */
+    if (!volume || !tt_mem_readable(volume, sizeof(WCHAR)) || !volume[0] || !algorithm || !tt_mem_writable(algorithm, sizeof(*algorithm)))
         return FALSE;
-    }
     *algorithm = 0;
     return FALSE;
 }
@@ -4964,22 +5838,46 @@ static WINAPI HRESULT tt_WofGetDriverVersion(HANDLE file_or_volume, ULONG provid
 
 static WINAPI HRESULT tt_WofSetFileDataLocation(HANDLE file_handle, ULONG provider, void *ext_info, ULONG length)
 {
-    if (!file_handle || tt_is_pseudo_handle(file_handle) || !tt::handle(file_handle))
-        return (HRESULT)0x80070006u;
+    if (!file_handle || tt_is_pseudo_handle(file_handle)) return (HRESULT)0x80070006u;
+    tt::Ref ref = tt::handle(file_handle, TT_OBJ_FILE);
+    if (!ref || ref->u.file.fd < 0) return (HRESULT)0x80070006u;
     if ((provider != 1 && provider != 2) || !ext_info || !length || !tt_mem_readable(ext_info, length))
         return E_INVALIDARG;
-    return (HRESULT)0x80070032u /* HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) */;
+    struct stat st{};
+    if (fstat(ref->u.file.fd, &st) != 0) return (HRESULT)0x80070006u;
+    size_t raw_sz = 0;
+    if (!tt::checked_add((size_t)length, (size_t)4u, &raw_sz)) return E_INVALIDARG;
+    WofFileMeta meta;
+    meta.provider = provider;
+    if (!tt::try_vec_grow(meta.info, length)) return E_OUTOFMEMORY;
+    meta.info.resize(length);
+    memcpy(meta.info.data(), ext_info, length);
+    std::vector<BYTE> raw;
+    if (!tt::try_vec_grow(raw, raw_sz)) return E_OUTOFMEMORY;
+    raw.resize(raw_sz);
+    tt_wr32_le(raw.data(), provider);
+    memcpy(raw.data() + 4, meta.info.data(), length);
+    (void)fsetxattr(ref->u.file.fd, "user.titania.wof", raw.data(), raw.size(), 0);
+    tt::ScopedLock lk(g_wof_lock);
+    g_wof_files[{ st.st_dev, st.st_ino }] = std::move(meta);
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_WofWimAddEntry(const WCHAR *volume, const WCHAR *wim_path, DWORD wim_type, DWORD wim_index, ULONGLONG *data_source_id)
 {
-    (void)wim_type; (void)wim_index;
     if (!data_source_id || !tt_mem_writable(data_source_id, sizeof(ULONGLONG))) return E_POINTER;
     *data_source_id = 0;
-    if (!volume || !tt_mem_readable(volume, sizeof(WCHAR)) || !volume[0] ||
-        !wim_path || !tt_mem_readable(wim_path, sizeof(WCHAR)) || !wim_path[0])
+    std::u16string vol, wim;
+    if (!tt_read_guest_wstr(volume, vol) || vol.empty() || !tt_read_guest_wstr(wim_path, wim) || wim.empty())
         return E_INVALIDARG;
-    return (HRESULT)0x80070032u;
+    ULONGLONG id = 0;
+    {
+        tt::ScopedLock lk(g_wof_lock);
+        id = g_wof_next_id++;
+        g_wof_wims[id] = WofWimEntry{ id, std::move(vol), std::move(wim), wim_type, wim_index, false };
+    }
+    *data_source_id = id;
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_WofWimEnumFiles(const WCHAR *volume, ULONGLONG data_source_id, void *enum_proc, void *user_data)
@@ -4991,25 +5889,33 @@ static WINAPI HRESULT tt_WofWimEnumFiles(const WCHAR *volume, ULONGLONG data_sou
 
 static WINAPI HRESULT tt_WofWimRemoveEntry(const WCHAR *volume, ULONGLONG data_source_id)
 {
-    (void)data_source_id;
-    if (!volume || !tt_mem_readable(volume, sizeof(WCHAR)) || !volume[0]) return E_INVALIDARG;
-    return (HRESULT)0x80070032u;
+    std::u16string vol;
+    if (!tt_read_guest_wstr(volume, vol) || vol.empty()) return E_INVALIDARG;
+    tt::ScopedLock lk(g_wof_lock);
+    return g_wof_wims.erase(data_source_id) ? S_OK : (HRESULT)0x80070002u;
 }
 
 static WINAPI HRESULT tt_WofWimSuspendEntry(const WCHAR *volume, ULONGLONG data_source_id)
 {
-    (void)data_source_id;
-    if (!volume || !tt_mem_readable(volume, sizeof(WCHAR)) || !volume[0]) return E_INVALIDARG;
-    return (HRESULT)0x80070032u;
+    std::u16string vol;
+    if (!tt_read_guest_wstr(volume, vol) || vol.empty()) return E_INVALIDARG;
+    tt::ScopedLock lk(g_wof_lock);
+    auto it = g_wof_wims.find(data_source_id);
+    if (it == g_wof_wims.end()) return (HRESULT)0x80070002u;
+    it->second.suspended = true;
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_WofWimUpdateEntry(const WCHAR *volume, ULONGLONG data_source_id, const WCHAR *new_wim_path)
 {
-    (void)data_source_id;
-    if (!volume || !tt_mem_readable(volume, sizeof(WCHAR)) || !volume[0] ||
-        !new_wim_path || !tt_mem_readable(new_wim_path, sizeof(WCHAR)) || !new_wim_path[0])
+    std::u16string vol, nw;
+    if (!tt_read_guest_wstr(volume, vol) || vol.empty() || !tt_read_guest_wstr(new_wim_path, nw) || nw.empty())
         return E_INVALIDARG;
-    return (HRESULT)0x80070032u;
+    tt::ScopedLock lk(g_wof_lock);
+    auto it = g_wof_wims.find(data_source_id);
+    if (it == g_wof_wims.end()) return (HRESULT)0x80070002u;
+    it->second.wim_path = std::move(nw);
+    return S_OK;
 }
 
 TT_EXPORTS("wofutil", wofutil,

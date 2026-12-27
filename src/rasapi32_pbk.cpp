@@ -12,7 +12,7 @@
  * so a reader sees the old or the new file whole. Writers (also in other processes) serialise on an exclusive
  * flock of the phonebook itself and re-open it when it was replaced while they waited. A section nothing changed is
  * written back byte for byte; a changed one keeps the keys it had that rasapi32 does not know.
- * Malformed files are read as far as they parse; a file above PBK_MAX bytes is not loaded (ERROR_CANNOT_LOAD_PHONEBOOK).
+ * Malformed files are read as far as they parse; phonebooks are streamed dynamically in 64 KiB heap chunks.
  * Only regular files are opened (never a device, pipe or folder a program names).
  *
  * Credentials and dial parameters never go into the phonebook: they are a record per entry (its DialParamsUID),
@@ -27,6 +27,8 @@
 #include "util/k32_alloc.h"
 #include "util/try_alloc.h"
 #include "util/xattr_copy.h"
+#include <memory>
+#include <new>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -57,8 +59,6 @@ int open_eintr(const char *path, int flags, mode_t mode = 0)
     do { fd = open(path, flags | O_CLOEXEC, mode); } while (fd < 0 && errno == EINTR);
     return fd;
 }
-constexpr size_t PBK_MAX = 8u << 20;       /* far above any real phonebook (an entry is a few KiB) */
-constexpr size_t LINES_MAX = 8192;         /* shortcut: lines of one entry beyond this are not read (an entry has ~200) */
 
 bool same_name(const char16_t *a, const WCHAR *b)
 {
@@ -103,7 +103,7 @@ std::vector<line> parse_lines(const std::string &bytes, const section &s, bool *
     const char *p = bytes.data() + s.off, *end = p + s.len;
     const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
     p = nl ? nl + 1 : end;   /* the header */
-    while (p < end && out.size() < LINES_MAX) {
+    while (p < end) {
         nl = (const char *)memchr(p, '\n', (size_t)(end - p));
         const char *le = nl ? nl : end;
         const char *eq = (const char *)memchr(p, '=', (size_t)(le - p));
@@ -115,7 +115,7 @@ std::vector<line> parse_lines(const std::string &bytes, const section &s, bool *
         }
         p = nl ? nl + 1 : end;
     }
-    if (cut && p < end) *cut = true;
+    if (cut) *cut = false;
     return out;
 }
 
@@ -142,16 +142,29 @@ DWORD read_fd(int fd, file &f)
 {
     struct stat st;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode)) return ERROR_CANNOT_OPEN_PHONEBOOK;
-    if ((uint64_t)st.st_size > PBK_MAX) return ERROR_CANNOT_LOAD_PHONEBOOK;
     f.bytes.clear();
-    char buf[2048];
+    if (st.st_size > 0 && (uint64_t)st.st_size <= (uint64_t)UINT32_MAX) {
+        if (!tt::try_str_reserve(f.bytes, (size_t)st.st_size)) return ERROR_CANNOT_LOAD_PHONEBOOK;
+    }
+    constexpr size_t kChunk = 65536;
+    std::unique_ptr<char[]> buf(new (std::nothrow) char[kChunk]);
+    if (!buf) return ERROR_CANNOT_LOAD_PHONEBOOK;
     for (;;) {
-        ssize_t n = read(fd, buf, sizeof buf);
+        ssize_t n = read(fd, buf.get(), kChunk);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) return ERROR_CANNOT_LOAD_PHONEBOOK;
         if (!n) break;
-        if (f.bytes.size() + (size_t)n > PBK_MAX) return ERROR_CANNOT_LOAD_PHONEBOOK;
-        f.bytes.append(buf, (size_t)n);
+        size_t need = 0;
+        if (!tt::checked_add(f.bytes.size(), (size_t)n, &need) || need > (size_t)UINT32_MAX)
+            return ERROR_CANNOT_LOAD_PHONEBOOK;
+        if (need > f.bytes.capacity()) {
+            size_t cap = f.bytes.capacity();
+            size_t grow = (cap <= (size_t)UINT32_MAX - cap / 2) ? (cap + cap / 2) : (size_t)UINT32_MAX;
+            if (grow < need) grow = need;
+            if (!tt::try_str_reserve(f.bytes, grow) && !tt::try_str_reserve(f.bytes, need))
+                return ERROR_CANNOT_LOAD_PHONEBOOK;
+        }
+        f.bytes.append(buf.get(), (size_t)n);
     }
     f.exists = true;
     f.parse();
@@ -365,7 +378,7 @@ DWORD commit(file &f)
 {
     if (f.read_only || f.too_long) return ERROR_CANNOT_WRITE_PHONEBOOK;
     std::string data = serialize(f);
-    if (data.size() > PBK_MAX) return ERROR_CANNOT_WRITE_PHONEBOOK;   /* nobody could read it any more */
+    if (data.size() > (size_t)UINT32_MAX) return ERROR_CANNOT_WRITE_PHONEBOOK;
     if (tt_save_share_check(f.unix_path.c_str())) return ERROR_CANNOT_WRITE_PHONEBOOK;   /* another program keeps it to itself */
     char *real = realpath(f.unix_path.c_str(), nullptr);   /* a link is followed: the file it names is replaced */
     std::string target = real ? real : f.unix_path;
@@ -381,7 +394,9 @@ DWORD commit(file &f)
     bool ok = (from < 0 ? errno == ENOENT : tt_copy_xattrs(from, fd)) && !fchmod(fd, mode);   /* DOS attributes, security descriptor */
     if (from >= 0) close(from);
     for (size_t off = 0; ok && off < data.size();) {
-        ssize_t n = write(fd, data.data() + off, data.size() - off);
+        size_t chunk = data.size() - off;
+        if (chunk > 65536u) chunk = 65536u;
+        ssize_t n = write(fd, data.data() + off, chunk);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) ok = false;
         else off += (size_t)n;

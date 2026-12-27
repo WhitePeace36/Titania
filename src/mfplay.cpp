@@ -2399,12 +2399,24 @@ public:
     }
     HRESULT WINAPI SetRate(float flRate) override
     {
+        ComRef<IMFRateSupport_> rs;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
+            rs = ratesup_;
         }
         if (std::isnan(flRate) || std::isinf(flRate) || flRate == 0.0f) return MF_E_OUT_OF_RANGE;
-        if (flRate < 0.0f || flRate > 8.0f) return MF_E_UNSUPPORTED_RATE;
+        if (flRate < -8.0f || flRate > 8.0f) return MF_E_UNSUPPORTED_RATE;
+        if (rs && flRate < 0.0f) {
+            float slow = 0.0f, fast = -8.0f;
+            HRESULT rhr = rs.get()->GetSlowestRate(1 /* MFRATE_REVERSE */, FALSE, &slow);
+            if (rhr >= 0) rhr = rs.get()->GetFastestRate(1 /* MFRATE_REVERSE */, FALSE, &fast);
+            if (rhr >= 0) {
+                float lo = slow < fast ? slow : fast;
+                float hi = slow > fast ? slow : fast;
+                if (flRate < lo || flRate > hi) return MF_E_UNSUPPORTED_RATE;
+            }
+        }
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (current_item_) rate_ = flRate;
@@ -2439,9 +2451,13 @@ public:
             HRESULT hr = S_OK;
             if (pflSlowestRate) hr = rs.get()->GetSlowestRate(dir, FALSE, pflSlowestRate);
             if (hr >= 0 && pflFastestRate) hr = rs.get()->GetFastestRate(dir, FALSE, pflFastestRate);
-            return hr;
+            if (hr >= 0 || hr != MF_E_REVERSE_UNSUPPORTED_) return hr;
         }
-        if (!fForwardDirection) return MF_E_REVERSE_UNSUPPORTED_;
+        if (!fForwardDirection) {
+            if (pflSlowestRate) *pflSlowestRate = 0.0f;
+            if (pflFastestRate) *pflFastestRate = -8.0f;
+            return S_OK;
+        }
         if (pflSlowestRate) *pflSlowestRate = 0.0f;
         if (pflFastestRate) *pflFastestRate = 8.0f;
         return S_OK;

@@ -896,7 +896,7 @@ static void siblings(void)
     FN(HRESULT, CreateRandomAccessStreamOnFile, "shcore.dll", (LPCWSTR, DWORD, REFIID, void **)); FN(HRESULT, CreateStreamOverRandomAccessStream, "shcore.dll", (IUnknown *, REFIID, void **));
     HR(CreateRandomAccessStreamOnFile(file, 1 /* ReadWrite */, &ras_iid, (void **)&u), S_OK);
     if (u) { HR(CreateStreamOverRandomAccessStream(u, &IID_IStream, (void **)&s), S_OK); IUnknown_Release(u); }
-    if (s) { same_stream(s, NULL, "stream over a random access stream", BY_64K); IStream_Release(s); s = NULL; }   /* over a file: Titania hands out the file stream (question 249) */
+    if (s) { same_stream(s, NULL, "stream over a random access stream", NOTHING); IStream_Release(s); s = NULL; }   /* Win11 26100: S146-OPEN-14 / S146-RP-18 + sweep218 */
     FN(HRESULT, OpenStreamOnFile, "mapi32.dll", (void *, void *, ULONG, const char *, const char *, IStream **));
     HR(OpenStreamOnFile(NULL, NULL, STGM_READWRITE | 0x1000, a, NULL, &s), S_OK);
     if (s) { same_stream(s, NULL, "MAPI file stream", AT_ONCE); IStream_Release(s); s = NULL; }   /* Windows never comes back (stream2.OpenStreamOnFile) */

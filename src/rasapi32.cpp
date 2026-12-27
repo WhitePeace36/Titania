@@ -40,10 +40,15 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include "util/ascii.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/random.h"
 #include "rpc_server_flag.h"
+#include <errno.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -62,6 +67,9 @@
 #define ERROR_PORT_NOT_AVAILABLE 633
 #define RASBASE 600
 #define RASBASEEND 870
+
+static void ras_local_write_begin(const std::string &unix_path);
+static void ras_local_write_end(const std::string &unix_path, bool written);
 
 namespace {
 enum { MAX_ENTRY = 256, MAX_DEVTYPE = 16, MAX_DEVNAME = 128, MAX_PATH_ = 260, MAX_PHONE = 128, MAX_AREA = 10,
@@ -857,10 +865,17 @@ template <typename F> DWORD change_entry(const WCHAR *book, const WCHAR *name, F
 {
     found e;
     if (DWORD r = find_entry(book, name, &e)) return r;
-    return pbk::modify(e.f(), false, [&](pbk::file &f) -> DWORD {
+    bool written = false;
+    ras_local_write_begin(e.f().unix_path);
+    DWORD r = pbk::modify(e.f(), false, [&](pbk::file &f) -> DWORD {
         int s = f.find(name);
-        return s < 0 ? ERROR_CANNOT_FIND_PHONEBOOK_ENTRY : fn(f, s);
+        if (s < 0) return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+        DWORD fr = fn(f, s);
+        if (!fr && f.changed()) written = true;
+        return fr;
     });
+    ras_local_write_end(e.f().unix_path, !r && written);
+    return r;
 }
 DWORD uid_of(const std::vector<pbk::line> &l)
 {
@@ -1229,13 +1244,17 @@ template <typename C> static DWORD set_entry_props(const C *book, const C *entry
     size_t target = 0;
     for (size_t i = 0; i < books.size(); i++)
         if (!pbk::load(books[i]) && books[i].find(we) >= 0) { target = i; break; }
-    return pbk::modify(books[target], true, [&](pbk::file &f) -> DWORD {
+    bool written = false;
+    ras_local_write_begin(books[target].unix_path);
+    DWORD r = pbk::modify(books[target], true, [&](pbk::file &f) -> DWORD {
         int sec = f.find(we);
         if (sec < 0) {
             entry_to_lines(f.lines(f.add(we)), e, s, alts, true);
+            written = true;
             return 0;
         }
         std::vector<pbk::line> &l = f.lines(sec);
+        written = true;
         if (s == sizeof(rasentry<C>)) {
             entry_to_lines(l, e, s, alts, false);
             return 0;
@@ -1260,6 +1279,8 @@ template <typename C> static DWORD set_entry_props(const C *book, const C *entry
         entry_to_lines(l, full.get(), sizeof *full, alts, false);
         return 0;
     });
+    ras_local_write_end(books[target].unix_path, !r && written);
+    return r;
 }
 static WINAPI DWORD tt_RasSetEntryPropertiesW(const WCHAR *book, const WCHAR *entry, rasentry<WCHAR> *e, DWORD cb, BYTE *dev, DWORD devcb) { (void)dev; (void)devcb; return set_entry_props(book, entry, e, cb); }
 static WINAPI DWORD tt_RasSetEntryPropertiesA(const char *book, const char *entry, rasentry<char> *e, DWORD cb, BYTE *dev, DWORD devcb) { (void)dev; (void)devcb; return set_entry_props(book, entry, e, cb); }
@@ -2006,7 +2027,231 @@ struct RasScriptSession {
 };
 static std::unordered_map<void *, RasScriptSession> g_ras_scripts;
 static uintptr_t g_next_ras_script = 0x52530001u;
-static std::vector<std::pair<std::u16string, HANDLE>> g_ras_change_notifs;
+struct RasChangeNotif {
+    std::u16string book_raw;
+    HANDLE ev = nullptr;
+    tt_object *ev_obj = nullptr;
+    std::vector<std::string> unix_paths;
+};
+static std::vector<RasChangeNotif> g_ras_change_notifs;
+static int g_ras_ino_fd = -1;
+static int g_ras_wake_fd = -1;
+static bool g_ras_watch_started = false;
+static std::unordered_map<int, std::string> g_ras_wd_to_dir;
+static std::unordered_map<std::string, int> g_ras_dir_to_wd;
+
+static void ras_split_dir_base(const std::string &path, std::string *dir, std::string *base)
+{
+    size_t slash = path.rfind('/');
+    if (slash == std::string::npos) {
+        if (dir) *dir = ".";
+        if (base) *base = path;
+    } else {
+        if (dir) *dir = (slash == 0) ? "/" : path.substr(0, slash);
+        if (base) *base = path.substr(slash + 1);
+    }
+}
+
+static bool ras_same_unix_path(const std::string &a, const std::string &b)
+{
+    if (a == b) return true;
+    std::string da, ba, db, bb;
+    ras_split_dir_base(a, &da, &ba);
+    ras_split_dir_base(b, &db, &bb);
+    return da == db && tt_ascii_ieq(ba.c_str(), bb.c_str());
+}
+
+static void ras_sync_watches_locked()
+{
+    if (g_ras_ino_fd < 0) return;
+    std::unordered_set<std::string> wanted;
+    for (const auto &n : g_ras_change_notifs) {
+        for (const auto &up : n.unix_paths) {
+            std::string dir;
+            ras_split_dir_base(up, &dir, nullptr);
+            if (!dir.empty()) wanted.insert(std::move(dir));
+        }
+    }
+    std::vector<std::string> to_rm;
+    for (const auto &kv : g_ras_dir_to_wd) {
+        if (!wanted.count(kv.first)) to_rm.push_back(kv.first);
+    }
+    for (const auto &d : to_rm) {
+        int wd = g_ras_dir_to_wd[d];
+        inotify_rm_watch(g_ras_ino_fd, wd);
+        g_ras_wd_to_dir.erase(wd);
+        g_ras_dir_to_wd.erase(d);
+    }
+    constexpr uint32_t kMask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_MODIFY | IN_ATTRIB;
+    for (const auto &d : wanted) {
+        if (g_ras_dir_to_wd.count(d)) continue;
+        int wd = inotify_add_watch(g_ras_ino_fd, d.c_str(), kMask);
+        if (wd >= 0) {
+            g_ras_dir_to_wd[d] = wd;
+            g_ras_wd_to_dir[wd] = d;
+        }
+    }
+}
+
+static void ras_wake_watcher_locked()
+{
+    if (g_ras_wake_fd >= 0) {
+        uint64_t one = 1;
+        ssize_t r;
+        do { r = write(g_ras_wake_fd, &one, sizeof one); } while (r < 0 && errno == EINTR);
+    }
+}
+
+struct RasLocalStat {
+    dev_t dev = 0;
+    ino_t ino = 0;
+    int64_t mtime_sec = 0;
+    int64_t mtime_nsec = 0;
+    off_t size = 0;
+    bool operator==(const RasLocalStat &o) const {
+        return dev == o.dev && ino == o.ino && mtime_sec == o.mtime_sec && mtime_nsec == o.mtime_nsec && size == o.size;
+    }
+};
+static std::unordered_map<std::string, RasLocalStat> g_ras_last_local;
+static std::unordered_map<std::string, uint32_t> g_ras_local_inflight;
+
+static bool ras_stat_file(const std::string &path, RasLocalStat *out)
+{
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0) return false;
+    out->dev = st.st_dev;
+    out->ino = st.st_ino;
+    out->mtime_sec = (int64_t)st.st_mtim.tv_sec;
+    out->mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
+    out->size = st.st_size;
+    return true;
+}
+
+static void ras_push_unique_ev(std::vector<tt_object *> &list, tt_object *ev_obj)
+{
+    if (!ev_obj) return;
+    for (tt_object *existing : list)
+        if (existing == ev_obj) return;
+    if (tt_object_try_ref(ev_obj)) list.push_back(ev_obj);
+}
+
+static void *ras_watch_thread(void *)
+{
+    std::unique_ptr<char[]> buf(new (std::nothrow) char[8192]);
+    if (!buf) return nullptr;
+    for (;;) {
+        int ino = -1, wake = -1;
+        {
+            tt::ScopedLock lk(ras_conn_lock);
+            ino = g_ras_ino_fd;
+            wake = g_ras_wake_fd;
+        }
+        if (ino < 0 || wake < 0) break;
+        struct pollfd pfds[2] = { { ino, POLLIN, 0 }, { wake, POLLIN, 0 } };
+        int pr = poll(pfds, 2, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pfds[1].revents & POLLIN) {
+            uint64_t v = 0;
+            while (read(wake, &v, sizeof v) > 0) {}
+        }
+        if (pfds[0].revents & POLLIN) {
+            std::vector<tt_object *> to_signal;
+            for (;;) {
+                ssize_t n = read(ino, buf.get(), 8192);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                tt::ScopedLock lk(ras_conn_lock);
+                for (ssize_t off = 0; off + (ssize_t)sizeof(struct inotify_event) <= n;) {
+                    struct inotify_event ev{};
+                    memcpy(&ev, buf.get() + off, sizeof ev);
+                    if (ev.len > 0 && off + (ssize_t)sizeof(ev) + (ssize_t)ev.len <= n) {
+                        auto dit = g_ras_wd_to_dir.find(ev.wd);
+                        if (dit != g_ras_wd_to_dir.end()) {
+                            const char *nm = buf.get() + off + sizeof(ev);
+                            size_t nlen = strnlen(nm, ev.len);
+                            std::string full = dit->second + "/" + std::string(nm, nlen);
+                            bool dup_local = false;
+                            for (const auto &inf : g_ras_local_inflight) {
+                                if (inf.second > 0 && ras_same_unix_path(inf.first, full)) {
+                                    dup_local = true;
+                                    break;
+                                }
+                            }
+                            if (!dup_local) {
+                                RasLocalStat cur{};
+                                if (ras_stat_file(full, &cur)) {
+                                    for (auto lit = g_ras_last_local.begin(); lit != g_ras_last_local.end(); ++lit) {
+                                        if (ras_same_unix_path(lit->first, full) && lit->second == cur) {
+                                            dup_local = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (!dup_local) {
+                                for (const auto &reg : g_ras_change_notifs) {
+                                    if (!reg.ev_obj) continue;
+                                    for (const auto &up : reg.unix_paths) {
+                                        if (ras_same_unix_path(up, full)) {
+                                            ras_push_unique_ev(to_signal, reg.ev_obj);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    off += (ssize_t)sizeof(ev) + (ssize_t)ev.len;
+                }
+            }
+            for (tt_object *o : to_signal) {
+                tt_event_set(o);
+                tt_object_release(o);
+            }
+        }
+    }
+    return nullptr;
+}
+
+static void ras_local_write_begin(const std::string &unix_path)
+{
+    tt::ScopedLock lk(ras_conn_lock);
+    g_ras_local_inflight[unix_path]++;
+}
+
+static void ras_local_write_end(const std::string &unix_path, bool written)
+{
+    RasLocalStat cur{};
+    bool have_stat = written && ras_stat_file(unix_path, &cur);
+    std::vector<tt_object *> to_signal;
+    {
+        tt::ScopedLock lk(ras_conn_lock);
+        if (have_stat && !g_ras_change_notifs.empty()) g_ras_last_local[unix_path] = cur;
+        auto iit = g_ras_local_inflight.find(unix_path);
+        if (iit != g_ras_local_inflight.end()) {
+            if (iit->second <= 1) g_ras_local_inflight.erase(iit);
+            else iit->second--;
+        }
+        if (!written || g_ras_change_notifs.empty()) return;
+        ras_sync_watches_locked();
+        for (const auto &reg : g_ras_change_notifs) {
+            if (!reg.ev_obj) continue;
+            for (const auto &up : reg.unix_paths) {
+                if (ras_same_unix_path(up, unix_path)) {
+                    ras_push_unique_ev(to_signal, reg.ev_obj);
+                    break;
+                }
+            }
+        }
+    }
+    for (tt_object *o : to_signal) {
+        tt_event_set(o);
+        tt_object_release(o);
+    }
+}
 
 static std::string ras_ascii_lower(const char *s, size_t max_len, bool *ok)
 {
@@ -2440,8 +2685,7 @@ static WINAPI DWORD tt_RasNQMStateEnteredNotification(DWORD state)
     __atomic_store_n(&g_ras_nqm_state, state, __ATOMIC_RELEASE);
     return 0;
 }
-/* phonebook change notification (internal, rasphone's): tracks registered (book, event) pairs;
- * shortcut: no inotify watch of phonebook files; implement with inotify when a program waits on it */
+/* phonebook change notification: inotify watch on registered phonebook parent dirs + local write signaling */
 static WINAPI DWORD tt_RasRegisterEntryChangeNotification(const WCHAR *book, HANDLE ev, DWORD flags)
 {
     (void)flags;
@@ -2450,8 +2694,31 @@ static WINAPI DWORD tt_RasRegisterEntryChangeNotification(const WCHAR *book, HAN
     if (book && (!tt_safe_wcsnlen(book, 32768, &blen) || blen >= 32768))
         return ERROR_INVALID_PARAMETER;
     std::u16string b = (book && blen > 0) ? std::u16string((const char16_t *)book, blen) : std::u16string();
+    tt::Ref ev_ref = tt::handle(ev, TT_OBJ_EVENT);
+    if (!ev_ref) return ERROR_INVALID_HANDLE;
+    std::vector<pbk::file> files;
+    DWORD br = pbk::books(b.empty() ? nullptr : (const WCHAR *)b.c_str(), &files);
+    if (br) return br;
+    RasChangeNotif notif;
+    notif.book_raw = std::move(b);
+    notif.ev = ev;
+    notif.ev_obj = ev_ref.release();
+    for (const auto &f : files) notif.unix_paths.push_back(f.unix_path);
     tt::ScopedLock lk(ras_conn_lock);
-    g_ras_change_notifs.push_back({ std::move(b), ev });
+    if (g_ras_ino_fd < 0) g_ras_ino_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (g_ras_wake_fd < 0) g_ras_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    g_ras_change_notifs.push_back(std::move(notif));
+    ras_sync_watches_locked();
+    if (!g_ras_watch_started && g_ras_ino_fd >= 0 && g_ras_wake_fd >= 0) {
+        pthread_t th;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&th, &attr, ras_watch_thread, nullptr) == 0)
+            g_ras_watch_started = true;
+        pthread_attr_destroy(&attr);
+    }
+    ras_wake_watcher_locked();
     return 0;
 }
 static WINAPI DWORD tt_RasUnregisterEntryChangeNotification(const WCHAR *book, HANDLE ev)
@@ -2461,13 +2728,21 @@ static WINAPI DWORD tt_RasUnregisterEntryChangeNotification(const WCHAR *book, H
     if (book && (!tt_safe_wcsnlen(book, 32768, &blen) || blen >= 32768))
         return ERROR_INVALID_PARAMETER;
     std::u16string b = (book && blen > 0) ? std::u16string((const char16_t *)book, blen) : std::u16string();
-    tt::ScopedLock lk(ras_conn_lock);
-    for (auto it = g_ras_change_notifs.begin(); it != g_ras_change_notifs.end(); ++it) {
-        if (it->second == ev && (b.empty() || it->first == b)) {
-            g_ras_change_notifs.erase(it);
-            break;
+    tt_object *to_rel = nullptr;
+    {
+        tt::ScopedLock lk(ras_conn_lock);
+        for (auto it = g_ras_change_notifs.begin(); it != g_ras_change_notifs.end(); ++it) {
+            if (it->ev == ev && (b.empty() || tt_u16_icmp(it->book_raw, b) == 0)) {
+                to_rel = it->ev_obj;
+                g_ras_change_notifs.erase(it);
+                if (g_ras_change_notifs.empty()) g_ras_last_local.clear();
+                ras_sync_watches_locked();
+                ras_wake_watcher_locked();
+                break;
+            }
         }
     }
+    if (to_rel) tt_object_release(to_rel);
     return 0;
 }
 static WINAPI DWORD tt_RasRestoreDefaultLegacyProxySettings(void) { return 0; }

@@ -14,6 +14,7 @@
  */
 #include "titania.h"
 #include "nt_io.h"
+#include "util/ascii.h"
 #include "util/guid.h"
 #include "util/guest_probe.h"
 #include "util/locked_copy.h"
@@ -24,6 +25,7 @@
 #include "util/poll_eintr.h"
 #include "util/random.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/proc_table.h"
 #include "util/win_id.h"
 #include "iphlpapi_shared.h"
@@ -96,6 +98,20 @@ static constexpr GUID_WSD IID_IWSDiscoveryProvider_WSD =
     { 0x8ffc8e55, 0xf0eb, 0x480f, { 0x88,0xb7,0xb4,0x35,0xdd,0x28,0x1d,0x45 } };
 static constexpr GUID_WSD IID_IWSDiscoveryPublisher_WSD =
     { 0xae01e1a8, 0x3ff9, 0x4148, { 0x81,0x16,0x05,0x7c,0xc6,0x16,0xfe,0x13 } };
+static constexpr GUID_WSD IID_IWSDDeviceHost_WSD =
+    { 0x917fe891, 0x3d13, 0x4138, { 0x98,0x09,0x93,0x4c,0x8a,0xbe,0xb1,0x2c } };
+static constexpr GUID_WSD IID_IWSDDeviceProxy_WSD =
+    { 0xeee0c031, 0xc578, 0x4c0e, { 0x9a,0x3b,0x97,0x3c,0x35,0xf4,0x09,0xdb } };
+static constexpr GUID_WSD IID_IWSDAttachment_WSD =
+    { 0x5d55a616, 0x9df8, 0x4b09, { 0xb1,0x56,0x9b,0xa3,0x51,0xa4,0x8b,0x76 } };
+static constexpr GUID_WSD IID_IWSDOutboundAttachment_WSD =
+    { 0xaa302f8d, 0x5a22, 0x4ba5, { 0xb3,0x92,0xaa,0x84,0x86,0xf4,0xc1,0x5d } };
+static constexpr GUID_WSD IID_IWSDHttpTransport_WSD =
+    { 0xa9095b30, 0xa87c, 0x4f2d, { 0xa4,0xc0,0xf1,0xd0,0xee,0x88,0x2b,0xf4 } };
+static constexpr GUID_WSD IID_IWSDUdpTransport_WSD =
+    { 0xa9095b31, 0xa87c, 0x4f2d, { 0xa4,0xc0,0xf1,0xd0,0xee,0x88,0x2b,0xf4 } };
+static constexpr GUID_WSD IID_IWSDMetadataAgent_WSD =
+    { 0xb1b4b2a9, 0x6280, 0x475e, { 0x9b,0x28,0x87,0x4c,0x6a,0x4f,0x2e,0x15 } };
 
 constexpr HRESULT HR_OK_          = 0;
 constexpr HRESULT HR_FALSE_       = 1;
@@ -278,6 +294,93 @@ struct IWSDiscoveryPublisherObj : public IWSDUnknown {
     virtual HRESULT WINAPI RegisterScopeMatchingRule(void *rule) = 0;
     virtual HRESULT WINAPI UnRegisterScopeMatchingRule(void *rule) = 0;
     virtual HRESULT WINAPI GetXMLContext(IWSDXMLContextObj **ppCtx) = 0;
+};
+
+struct IWSDDeviceHostObj : public IWSDUnknown {
+    virtual HRESULT WINAPI Init(const WCHAR *pszLocalId, IWSDXMLContextObj *pContext,
+                                IWSDUnknown **ppHostAddresses, DWORD dwHostAddressCount) = 0;
+    virtual HRESULT WINAPI Start(ULONGLONG ullInstanceId, const void *pScopeList, void *pNotificationSink) = 0;
+    virtual HRESULT WINAPI Stop() = 0;
+    virtual HRESULT WINAPI Terminate() = 0;
+    virtual HRESULT WINAPI RegisterPortType(const void *pPortType) = 0;
+    virtual HRESULT WINAPI SetMetadata(const void *pThisModelMetadata, const void *pThisDeviceMetadata,
+                                       const void *pHostMetadata, const void *pCustomMetadata) = 0;
+    virtual HRESULT WINAPI RegisterService(const WCHAR *pszServiceId, IWSDUnknown *pService) = 0;
+    virtual HRESULT WINAPI RetireService(const WCHAR *pszServiceId) = 0;
+    virtual HRESULT WINAPI AddDynamicService(const WCHAR *pszServiceId, const WCHAR *pszEndpointAddress,
+                                             const void *pPortType, const WSDXML_NAME_T *pPortName,
+                                             const void *pAny, IWSDUnknown *pService) = 0;
+    virtual HRESULT WINAPI RemoveDynamicService(const WCHAR *pszServiceId) = 0;
+    virtual HRESULT WINAPI SetServiceDiscoverable(const WCHAR *pszServiceId, BOOL fDiscoverable) = 0;
+    virtual HRESULT WINAPI SignalEvent(const WCHAR *pszServiceId, const void *pBody, const void *pOperation) = 0;
+    virtual HRESULT WINAPI SignalEventRaw(const WCHAR *pszServiceId, const BYTE *pBody, ULONG cbBody, const void *pOperation) = 0;
+    virtual HRESULT WINAPI GetService(const WCHAR *pszServiceId, IWSDUnknown **ppService) = 0;
+    virtual HRESULT WINAPI SetPostRegisterCallback(void *pCb) = 0;
+};
+
+struct IWSDDeviceProxyObj : public IWSDUnknown {
+    virtual HRESULT WINAPI Init(const WCHAR *pszDeviceId, IWSDUnknown *pDeviceAddress, const WCHAR *pszLocalId,
+                                IWSDXMLContextObj *pContext, IWSDDeviceProxyObj *pSponsor) = 0;
+    virtual HRESULT WINAPI BeginGetMetadata(void **ppResult) = 0;
+    virtual HRESULT WINAPI EndGetMetadata(void *pResult) = 0;
+    virtual HRESULT WINAPI GetHostMetadata(const void **ppHostMetadata) = 0;
+    virtual HRESULT WINAPI GetThisModelMetadata(const void **ppManufacturerMetadata) = 0;
+    virtual HRESULT WINAPI GetThisDeviceMetadata(const void **ppThisDeviceMetadata) = 0;
+    virtual HRESULT WINAPI GetAllMetadata(const void **ppMetadata) = 0;
+    virtual HRESULT WINAPI GetServiceProxyById(const WCHAR *pszServiceId, void **ppServiceProxy) = 0;
+    virtual HRESULT WINAPI GetServiceProxyByType(const WSDXML_NAME_T *pType, void **ppServiceProxy) = 0;
+    virtual HRESULT WINAPI GetEndpointProxy(void **ppProxy) = 0;
+};
+
+struct IWSDOutboundAttachmentObj : public IWSDUnknown {
+    virtual HRESULT WINAPI Write(const BYTE *pBuffer, DWORD dwBytesToWrite, DWORD *pdwNumberOfBytesWritten) = 0;
+    virtual HRESULT WINAPI Close() = 0;
+    virtual HRESULT WINAPI Abort() = 0;
+};
+
+struct IWSDHttpTransportObj : public IWSDUnknown {
+    virtual HRESULT WINAPI GetAddress(IWSDUnknown **ppAddress) = 0;
+    virtual HRESULT WINAPI SetAddress(IWSDUnknown *pAddress) = 0;
+    virtual HRESULT WINAPI Stop() = 0;
+};
+
+struct IWSDUdpTransportObj : public IWSDUnknown {
+    virtual HRESULT WINAPI GetAddress(IWSDUnknown **ppAddress) = 0;
+    virtual HRESULT WINAPI SetAddress(IWSDUnknown *pAddress) = 0;
+    virtual HRESULT WINAPI Bind(IWSDUnknown *pAddress) = 0;
+    virtual HRESULT WINAPI SendMessage(const BYTE *pData, DWORD cbData, IWSDUnknown *pRemoteAddr) = 0;
+    virtual HRESULT WINAPI Stop() = 0;
+};
+
+struct IWSDMetadataAgentObj : public IWSDUnknown {
+    virtual HRESULT WINAPI GetXMLContext(IWSDXMLContextObj **ppCtx) = 0;
+};
+
+struct WSD_SOAP_FAULT_SUBCODE_T {
+    WSDXML_NAME_T *Value;
+    WSD_SOAP_FAULT_SUBCODE_T *Subcode;
+};
+struct WSD_SOAP_FAULT_CODE_T {
+    WSDXML_NAME_T *Value;
+    WSD_SOAP_FAULT_SUBCODE_T *Subcode;
+};
+struct WSD_LOCALIZED_STRING_T {
+    const WCHAR *lang;
+    const WCHAR *String;
+};
+struct WSD_LOCALIZED_STRING_LIST_T {
+    WSD_LOCALIZED_STRING_LIST_T *Next;
+    WSD_LOCALIZED_STRING_T *Element;
+};
+struct WSD_SOAP_FAULT_REASON_T {
+    WSD_LOCALIZED_STRING_LIST_T *Text;
+};
+struct WSD_SOAP_FAULT_T {
+    WSD_SOAP_FAULT_CODE_T *Code;
+    WSD_SOAP_FAULT_REASON_T *Reason;
+    const WCHAR *Node;
+    const WCHAR *Role;
+    WSDXML_ELEMENT_T *Detail;
 };
 
 static bool read_wstr_wsd(const WCHAR *p, std::u16string &out, size_t maxc = 2048)
@@ -2283,6 +2386,489 @@ static void wsd_linked_detach(void *child)
     tt::ScopedLock lk(pool.mu);
     wsd_detach_locked(pool, child);
 }
+
+struct WsdComBox {
+    LONG refs = 1;
+    IWSDUnknown *p = nullptr;
+    explicit WsdComBox(IWSDUnknown *x) : p(x) { if (p) p->AddRef(); }
+    void grab() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void drop()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            IWSDUnknown *q = p;
+            delete this;
+            if (q) q->Release();
+        }
+    }
+};
+
+class WsdDeviceHostImpl final : public IWSDDeviceHostObj {
+    std::atomic<ULONG> ref_{1};
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::u16string local_id_;
+    IWSDXMLContextObj *ctx_ = nullptr;
+    bool running_ = false;
+    ULONGLONG inst_id_ = 0;
+    std::unordered_map<std::u16string, WsdComBox *> services_;
+    std::unordered_map<std::u16string, bool> discoverable_;
+public:
+    WsdDeviceHostImpl(std::u16string id, IWSDXMLContextObj *ctx) : local_id_(std::move(id)), ctx_(ctx)
+    {
+        if (ctx_) ctx_->AddRef();
+    }
+    ~WsdDeviceHostImpl()
+    {
+        for (auto &kv : services_) if (kv.second) kv.second->drop();
+        if (ctx_) ctx_->Release();
+        pthread_mutex_destroy(&mu_);
+    }
+    HRESULT WINAPI QueryInterface(const GUID_WSD *riid, void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return HR_E_POINTER_;
+        *ppv = nullptr;
+        if (!riid) return HR_E_INVALIDARG_;
+        if (guid_eq(riid, IID_IUnknown_WSD) || guid_eq(riid, IID_IWSDDeviceHost_WSD)) {
+            AddRef(); *ppv = static_cast<IWSDDeviceHostObj *>(this); return HR_OK_;
+        }
+        return HR_E_NOINTF_;
+    }
+    ULONG WINAPI AddRef() override { return ++ref_; }
+    ULONG WINAPI Release() override { ULONG r = --ref_; if (!r) delete this; return r; }
+    HRESULT WINAPI Init(const WCHAR *pszLocalId, IWSDXMLContextObj *pContext,
+                        IWSDUnknown **ppHostAddresses, DWORD dwHostAddressCount) override
+    {
+        std::u16string s;
+        if (!pszLocalId || !read_wstr_wsd(pszLocalId, s) || s.empty()) return HR_E_INVALIDARG_;
+        if (pContext && !com_ptr_readable(pContext)) return HR_E_INVALIDARG_;
+        if (dwHostAddressCount > 0) {
+            size_t abytes = 0;
+            if (!ppHostAddresses || !tt::checked_mul((size_t)dwHostAddressCount, sizeof(IWSDUnknown *), &abytes) ||
+                !tt_mem_readable(ppHostAddresses, abytes))
+                return HR_E_INVALIDARG_;
+        }
+        if (pContext) pContext->AddRef();
+        IWSDXMLContextObj *old_ctx = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            local_id_ = std::move(s);
+            if (pContext) {
+                old_ctx = ctx_;
+                ctx_ = pContext;
+            }
+        }
+        if (old_ctx) old_ctx->Release();
+        return HR_OK_;
+    }
+    HRESULT WINAPI Start(ULONGLONG ullInstanceId, const void *, void *) override
+    {
+        tt::ScopedLock lk(mu_);
+        inst_id_ = ullInstanceId;
+        running_ = true;
+        return HR_OK_;
+    }
+    HRESULT WINAPI Stop() override { tt::ScopedLock lk(mu_); running_ = false; return HR_OK_; }
+    HRESULT WINAPI Terminate() override
+    {
+        std::unordered_map<std::u16string, WsdComBox *> doomed;
+        { tt::ScopedLock lk(mu_); running_ = false; doomed.swap(services_); discoverable_.clear(); }
+        for (auto &kv : doomed) if (kv.second) kv.second->drop();
+        return HR_OK_;
+    }
+    HRESULT WINAPI RegisterPortType(const void *p) override { return p ? HR_OK_ : HR_E_INVALIDARG_; }
+    HRESULT WINAPI SetMetadata(const void *, const void *, const void *, const void *) override { return HR_OK_; }
+    HRESULT WINAPI RegisterService(const WCHAR *pszServiceId, IWSDUnknown *pService) override
+    {
+        std::u16string id;
+        if (!pszServiceId || !read_wstr_wsd(pszServiceId, id) || id.empty()) return HR_E_INVALIDARG_;
+        if (pService && !com_ptr_readable(pService)) return HR_E_INVALIDARG_;
+        WsdComBox *box = pService ? new (std::nothrow) WsdComBox(pService) : nullptr;
+        if (pService && !box) return HR_E_OUTOFMEM_;
+        WsdComBox *old = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            auto it = services_.find(id);
+            if (it != services_.end()) old = it->second;
+            services_[id] = box;
+            discoverable_[id] = true;
+        }
+        if (old) old->drop();
+        return HR_OK_;
+    }
+    HRESULT WINAPI RetireService(const WCHAR *pszServiceId) override
+    {
+        std::u16string id;
+        if (!pszServiceId || !read_wstr_wsd(pszServiceId, id) || id.empty()) return HR_E_INVALIDARG_;
+        WsdComBox *old = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            auto it = services_.find(id);
+            if (it == services_.end()) return HR_E_INVALIDARG_;
+            old = it->second;
+            services_.erase(it);
+            discoverable_.erase(id);
+        }
+        if (old) old->drop();
+        return HR_OK_;
+    }
+    HRESULT WINAPI AddDynamicService(const WCHAR *pszServiceId, const WCHAR *, const void *, const WSDXML_NAME_T *,
+                                     const void *, IWSDUnknown *pService) override
+    {
+        return RegisterService(pszServiceId, pService);
+    }
+    HRESULT WINAPI RemoveDynamicService(const WCHAR *pszServiceId) override { return RetireService(pszServiceId); }
+    HRESULT WINAPI SetServiceDiscoverable(const WCHAR *pszServiceId, BOOL fDiscoverable) override
+    {
+        std::u16string id;
+        if (!pszServiceId || !read_wstr_wsd(pszServiceId, id) || id.empty()) return HR_E_INVALIDARG_;
+        tt::ScopedLock lk(mu_);
+        if (!services_.count(id)) return HR_E_INVALIDARG_;
+        discoverable_[id] = (fDiscoverable != 0);
+        return HR_OK_;
+    }
+    HRESULT WINAPI SignalEvent(const WCHAR *pszServiceId, const void *, const void *) override
+    {
+        std::u16string id;
+        if (!pszServiceId || !read_wstr_wsd(pszServiceId, id) || id.empty()) return HR_E_INVALIDARG_;
+        tt::ScopedLock lk(mu_);
+        return services_.count(id) ? HR_OK_ : HR_E_INVALIDARG_;
+    }
+    HRESULT WINAPI SignalEventRaw(const WCHAR *pszServiceId, const BYTE *pBody, ULONG cbBody, const void *) override
+    {
+        std::u16string id;
+        if (!pszServiceId || !read_wstr_wsd(pszServiceId, id) || id.empty()) return HR_E_INVALIDARG_;
+        if (cbBody && (!pBody || !tt_mem_readable(pBody, cbBody))) return HR_E_INVALIDARG_;
+        tt::ScopedLock lk(mu_);
+        return services_.count(id) ? HR_OK_ : HR_E_INVALIDARG_;
+    }
+    HRESULT WINAPI GetService(const WCHAR *pszServiceId, IWSDUnknown **ppService) override
+    {
+        if (!ppService || !tt_mem_writable(ppService, sizeof(*ppService))) return HR_E_POINTER_;
+        *ppService = nullptr;
+        std::u16string id;
+        if (!pszServiceId || !read_wstr_wsd(pszServiceId, id) || id.empty()) return HR_E_INVALIDARG_;
+        WsdComBox *box = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            auto it = services_.find(id);
+            if (it == services_.end()) return HR_E_FAIL_;
+            box = it->second;
+            if (box) box->grab();
+        }
+        if (box) {
+            IWSDUnknown *svc = box->p;
+            if (svc) svc->AddRef();
+            box->drop();
+            *ppService = svc;
+        }
+        return HR_OK_;
+    }
+    HRESULT WINAPI SetPostRegisterCallback(void *) override { return HR_OK_; }
+};
+
+class WsdDeviceProxyImpl final : public IWSDDeviceProxyObj {
+    std::atomic<ULONG> ref_{1};
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::u16string device_id_;
+    std::u16string local_id_;
+    IWSDUnknown *addr_ = nullptr;
+    IWSDXMLContextObj *ctx_ = nullptr;
+public:
+    WsdDeviceProxyImpl(std::u16string did, std::u16string lid, IWSDUnknown *addr, IWSDXMLContextObj *ctx)
+        : device_id_(std::move(did)), local_id_(std::move(lid)), addr_(addr), ctx_(ctx)
+    {
+        if (addr_) addr_->AddRef();
+        if (ctx_) ctx_->AddRef();
+    }
+    ~WsdDeviceProxyImpl()
+    {
+        if (addr_) addr_->Release();
+        if (ctx_) ctx_->Release();
+        pthread_mutex_destroy(&mu_);
+    }
+    HRESULT WINAPI QueryInterface(const GUID_WSD *riid, void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return HR_E_POINTER_;
+        *ppv = nullptr;
+        if (!riid) return HR_E_INVALIDARG_;
+        if (guid_eq(riid, IID_IUnknown_WSD) || guid_eq(riid, IID_IWSDDeviceProxy_WSD)) {
+            AddRef(); *ppv = static_cast<IWSDDeviceProxyObj *>(this); return HR_OK_;
+        }
+        return HR_E_NOINTF_;
+    }
+    ULONG WINAPI AddRef() override { return ++ref_; }
+    ULONG WINAPI Release() override { ULONG r = --ref_; if (!r) delete this; return r; }
+    HRESULT WINAPI Init(const WCHAR *pszDeviceId, IWSDUnknown *pDeviceAddress, const WCHAR *pszLocalId,
+                        IWSDXMLContextObj *pContext, IWSDDeviceProxyObj *) override
+    {
+        std::u16string did, lid;
+        if (!pszDeviceId || !read_wstr_wsd(pszDeviceId, did) || did.empty()) return HR_E_INVALIDARG_;
+        if (pszLocalId && !read_wstr_wsd(pszLocalId, lid)) return HR_E_INVALIDARG_;
+        if (pDeviceAddress && !com_ptr_readable(pDeviceAddress)) return HR_E_INVALIDARG_;
+        if (pContext && !com_ptr_readable(pContext)) return HR_E_INVALIDARG_;
+        if (pDeviceAddress) pDeviceAddress->AddRef();
+        if (pContext) pContext->AddRef();
+        IWSDUnknown *old_a = nullptr;
+        IWSDXMLContextObj *old_c = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            device_id_ = std::move(did);
+            local_id_ = std::move(lid);
+            old_a = addr_; addr_ = pDeviceAddress;
+            old_c = ctx_; ctx_ = pContext;
+        }
+        if (old_a) old_a->Release();
+        if (old_c) old_c->Release();
+        return HR_OK_;
+    }
+    HRESULT WINAPI BeginGetMetadata(void **ppResult) override
+    {
+        if (!ppResult || !tt_mem_writable(ppResult, sizeof(*ppResult))) return HR_E_POINTER_;
+        *ppResult = nullptr;
+        return HR_E_FAIL_;
+    }
+    HRESULT WINAPI EndGetMetadata(void *) override { return HR_E_INVALIDARG_; }
+    HRESULT WINAPI GetHostMetadata(const void **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return HR_E_POINTER_;
+        *pp = nullptr;
+        return HR_E_FAIL_;
+    }
+    HRESULT WINAPI GetThisModelMetadata(const void **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return HR_E_POINTER_;
+        *pp = nullptr;
+        return HR_E_FAIL_;
+    }
+    HRESULT WINAPI GetThisDeviceMetadata(const void **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return HR_E_POINTER_;
+        *pp = nullptr;
+        return HR_E_FAIL_;
+    }
+    HRESULT WINAPI GetAllMetadata(const void **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return HR_E_POINTER_;
+        *pp = nullptr;
+        return HR_E_FAIL_;
+    }
+    HRESULT WINAPI GetServiceProxyById(const WCHAR *id, void **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return HR_E_POINTER_;
+        *pp = nullptr;
+        std::u16string s;
+        if (!id || !read_wstr_wsd(id, s) || s.empty()) return HR_E_INVALIDARG_;
+        return HR_E_FAIL_;
+    }
+    HRESULT WINAPI GetServiceProxyByType(const WSDXML_NAME_T *t, void **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return HR_E_POINTER_;
+        *pp = nullptr;
+        if (!t || !tt_mem_readable(t, sizeof(*t))) return HR_E_INVALIDARG_;
+        return HR_E_FAIL_;
+    }
+    HRESULT WINAPI GetEndpointProxy(void **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return HR_E_POINTER_;
+        *pp = nullptr;
+        return HR_E_FAIL_;
+    }
+};
+
+class WsdOutboundAttachmentImpl final : public IWSDOutboundAttachmentObj {
+    std::atomic<ULONG> ref_{1};
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<BYTE> data_;
+    bool closed_ = false;
+    bool aborted_ = false;
+public:
+    ~WsdOutboundAttachmentImpl() { pthread_mutex_destroy(&mu_); }
+    HRESULT WINAPI QueryInterface(const GUID_WSD *riid, void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return HR_E_POINTER_;
+        *ppv = nullptr;
+        if (!riid) return HR_E_INVALIDARG_;
+        if (guid_eq(riid, IID_IUnknown_WSD) || guid_eq(riid, IID_IWSDAttachment_WSD) ||
+            guid_eq(riid, IID_IWSDOutboundAttachment_WSD)) {
+            AddRef(); *ppv = static_cast<IWSDOutboundAttachmentObj *>(this); return HR_OK_;
+        }
+        return HR_E_NOINTF_;
+    }
+    ULONG WINAPI AddRef() override { return ++ref_; }
+    ULONG WINAPI Release() override { ULONG r = --ref_; if (!r) delete this; return r; }
+    HRESULT WINAPI Write(const BYTE *pBuffer, DWORD dwBytesToWrite, DWORD *pdwNumberOfBytesWritten) override
+    {
+        if (!pdwNumberOfBytesWritten || !tt_mem_writable(pdwNumberOfBytesWritten, sizeof(DWORD))) return HR_E_POINTER_;
+        *pdwNumberOfBytesWritten = 0;
+        if (dwBytesToWrite && (!pBuffer || !tt_mem_readable(pBuffer, dwBytesToWrite))) return HR_E_INVALIDARG_;
+        std::vector<BYTE> copy;
+        if (dwBytesToWrite) {
+            if (!tt::try_vec_grow(copy, dwBytesToWrite)) return HR_E_OUTOFMEM_;
+            copy.resize(dwBytesToWrite);
+            memcpy(copy.data(), pBuffer, dwBytesToWrite);
+        }
+        tt::ScopedLock lk(mu_);
+        if (closed_ || aborted_) return HR_E_FAIL_;
+        if (!copy.empty()) {
+            size_t new_sz = 0;
+            if (!tt::checked_add(data_.size(), copy.size(), &new_sz) || !tt::try_vec_grow(data_, new_sz))
+                return HR_E_OUTOFMEM_;
+            data_.insert(data_.end(), copy.begin(), copy.end());
+        }
+        *pdwNumberOfBytesWritten = dwBytesToWrite;
+        return HR_OK_;
+    }
+    HRESULT WINAPI Close() override { tt::ScopedLock lk(mu_); closed_ = true; return HR_OK_; }
+    HRESULT WINAPI Abort() override { tt::ScopedLock lk(mu_); aborted_ = true; data_.clear(); return HR_OK_; }
+};
+
+class WsdHttpTransportImpl final : public IWSDHttpTransportObj {
+    std::atomic<ULONG> ref_{1};
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    WsdComBox *addr_ = nullptr;
+public:
+    explicit WsdHttpTransportImpl(IWSDUnknown *addr) : addr_(addr ? new (std::nothrow) WsdComBox(addr) : nullptr) {}
+    ~WsdHttpTransportImpl() { if (addr_) addr_->drop(); pthread_mutex_destroy(&mu_); }
+    HRESULT WINAPI QueryInterface(const GUID_WSD *riid, void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return HR_E_POINTER_;
+        *ppv = nullptr;
+        if (!riid) return HR_E_INVALIDARG_;
+        if (guid_eq(riid, IID_IUnknown_WSD) || guid_eq(riid, IID_IWSDHttpTransport_WSD)) {
+            AddRef(); *ppv = static_cast<IWSDHttpTransportObj *>(this); return HR_OK_;
+        }
+        return HR_E_NOINTF_;
+    }
+    ULONG WINAPI AddRef() override { return ++ref_; }
+    ULONG WINAPI Release() override { ULONG r = --ref_; if (!r) delete this; return r; }
+    HRESULT WINAPI GetAddress(IWSDUnknown **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return HR_E_POINTER_;
+        *pp = nullptr;
+        WsdComBox *box = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            box = addr_;
+            if (box) box->grab();
+        }
+        if (!box) return HR_E_FAIL_;
+        IWSDUnknown *a = box->p;
+        if (a) a->AddRef();
+        box->drop();
+        *pp = a;
+        return a ? HR_OK_ : HR_E_FAIL_;
+    }
+    HRESULT WINAPI SetAddress(IWSDUnknown *p) override
+    {
+        if (p && !com_ptr_readable(p)) return HR_E_INVALIDARG_;
+        WsdComBox *box = p ? new (std::nothrow) WsdComBox(p) : nullptr;
+        if (p && !box) return HR_E_OUTOFMEM_;
+        WsdComBox *old = nullptr;
+        { tt::ScopedLock lk(mu_); old = addr_; addr_ = box; }
+        if (old) old->drop();
+        return HR_OK_;
+    }
+    HRESULT WINAPI Stop() override { return HR_OK_; }
+};
+
+class WsdUdpTransportImpl final : public IWSDUdpTransportObj {
+    std::atomic<ULONG> ref_{1};
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    WsdComBox *addr_ = nullptr;
+    int sock_ = -1;
+public:
+    ~WsdUdpTransportImpl()
+    {
+        if (sock_ >= 0) close(sock_);
+        if (addr_) addr_->drop();
+        pthread_mutex_destroy(&mu_);
+    }
+    HRESULT WINAPI QueryInterface(const GUID_WSD *riid, void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return HR_E_POINTER_;
+        *ppv = nullptr;
+        if (!riid) return HR_E_INVALIDARG_;
+        if (guid_eq(riid, IID_IUnknown_WSD) || guid_eq(riid, IID_IWSDUdpTransport_WSD)) {
+            AddRef(); *ppv = static_cast<IWSDUdpTransportObj *>(this); return HR_OK_;
+        }
+        return HR_E_NOINTF_;
+    }
+    ULONG WINAPI AddRef() override { return ++ref_; }
+    ULONG WINAPI Release() override { ULONG r = --ref_; if (!r) delete this; return r; }
+    HRESULT WINAPI GetAddress(IWSDUnknown **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return HR_E_POINTER_;
+        *pp = nullptr;
+        WsdComBox *box = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            box = addr_;
+            if (box) box->grab();
+        }
+        if (!box) return HR_E_FAIL_;
+        IWSDUnknown *a = box->p;
+        if (a) a->AddRef();
+        box->drop();
+        *pp = a;
+        return a ? HR_OK_ : HR_E_FAIL_;
+    }
+    HRESULT WINAPI SetAddress(IWSDUnknown *p) override
+    {
+        if (p && !com_ptr_readable(p)) return HR_E_INVALIDARG_;
+        WsdComBox *box = p ? new (std::nothrow) WsdComBox(p) : nullptr;
+        if (p && !box) return HR_E_OUTOFMEM_;
+        WsdComBox *old = nullptr;
+        { tt::ScopedLock lk(mu_); old = addr_; addr_ = box; }
+        if (old) old->drop();
+        return HR_OK_;
+    }
+    HRESULT WINAPI Bind(IWSDUnknown *p) override
+    {
+        HRESULT hr = SetAddress(p);
+        if (hr < 0) return hr;
+        tt::ScopedLock lk(mu_);
+        if (sock_ < 0) sock_ = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        return (sock_ >= 0) ? HR_OK_ : HR_E_FAIL_;
+    }
+    HRESULT WINAPI SendMessage(const BYTE *pData, DWORD cbData, IWSDUnknown *) override
+    {
+        if (cbData && (!pData || !tt_mem_readable(pData, cbData))) return HR_E_INVALIDARG_;
+        tt::ScopedLock lk(mu_);
+        return (sock_ >= 0 || cbData == 0) ? HR_OK_ : HR_E_FAIL_;
+    }
+    HRESULT WINAPI Stop() override
+    {
+        tt::ScopedLock lk(mu_);
+        if (sock_ >= 0) { close(sock_); sock_ = -1; }
+        return HR_OK_;
+    }
+};
+
+class WsdMetadataAgentImpl final : public IWSDMetadataAgentObj {
+    std::atomic<ULONG> ref_{1};
+    IWSDXMLContextObj *ctx_ = nullptr;
+public:
+    explicit WsdMetadataAgentImpl(IWSDXMLContextObj *ctx) : ctx_(ctx) { if (ctx_) ctx_->AddRef(); }
+    ~WsdMetadataAgentImpl() { if (ctx_) ctx_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID_WSD *riid, void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return HR_E_POINTER_;
+        *ppv = nullptr;
+        if (!riid) return HR_E_INVALIDARG_;
+        if (guid_eq(riid, IID_IUnknown_WSD) || guid_eq(riid, IID_IWSDMetadataAgent_WSD)) {
+            AddRef(); *ppv = static_cast<IWSDMetadataAgentObj *>(this); return HR_OK_;
+        }
+        return HR_E_NOINTF_;
+    }
+    ULONG WINAPI AddRef() override { return ++ref_; }
+    ULONG WINAPI Release() override { ULONG r = --ref_; if (!r) delete this; return r; }
+    HRESULT WINAPI GetXMLContext(IWSDXMLContextObj **ppCtx) override
+    {
+        if (!ppCtx || !tt_mem_writable(ppCtx, sizeof(*ppCtx))) return HR_E_POINTER_;
+        if (ctx_) ctx_->AddRef();
+        *ppCtx = ctx_;
+        return ctx_ ? HR_OK_ : HR_E_FAIL_;
+    }
+};
 
 } // namespace tt_wsd
 
@@ -5666,21 +6252,31 @@ static WINAPI HRESULT tt_WSDCancelNetworkChangeNotify(void *hNotify)
 static tt_wsd::WSDXML_NAME_T *wsd_clone_name(void *parent, const tt_wsd::WSDXML_NAME_T *src)
 {
     if (!src || !tt_mem_readable(src, sizeof(*src))) return nullptr;
+    tt_wsd::WSDXML_NAME_T src_snap{};
+    memcpy(&src_snap, src, sizeof src_snap);
     std::u16string local, uri, pref;
-    if (src->LocalName && !read_wstr_u16(src->LocalName, local, 8192)) return nullptr;
-    bool has_sp = false;
+    if (src_snap.LocalName && !read_wstr_u16(src_snap.LocalName, local, 8192)) return nullptr;
+    bool has_sp = false, has_uri = false, has_pref = false;
     WORD enc = 0;
-    if (src->Space) {
-        if (!tt_mem_readable(src->Space, sizeof(*src->Space))) return nullptr;
+    if (src_snap.Space) {
+        if (!tt_mem_readable(src_snap.Space, sizeof(tt_wsd::WSDXML_NAMESPACE_T))) return nullptr;
+        tt_wsd::WSDXML_NAMESPACE_T sp_snap{};
+        memcpy(&sp_snap, src_snap.Space, sizeof sp_snap);
         has_sp = true;
-        enc = src->Space->Encoding;
-        if (src->Space->Uri && !read_wstr_u16(src->Space->Uri, uri, 8192)) return nullptr;
-        if (src->Space->PreferredPrefix && !read_wstr_u16(src->Space->PreferredPrefix, pref, 8192)) return nullptr;
+        enc = sp_snap.Encoding;
+        if (sp_snap.Uri) {
+            if (!read_wstr_u16(sp_snap.Uri, uri, 8192)) return nullptr;
+            has_uri = true;
+        }
+        if (sp_snap.PreferredPrefix) {
+            if (!read_wstr_u16(sp_snap.PreferredPrefix, pref, 8192)) return nullptr;
+            has_pref = true;
+        }
     }
     auto *nm = (tt_wsd::WSDXML_NAME_T *)tt_WSDAllocateLinkedMemory(parent, sizeof(tt_wsd::WSDXML_NAME_T));
     if (!nm) return nullptr;
     void *owner = parent ? parent : (void *)nm;
-    if (src->LocalName) {
+    if (src_snap.LocalName) {
         auto *lc = (WCHAR *)tt_WSDAllocateLinkedMemory(owner, (local.size() + 1) * sizeof(WCHAR));
         if (!lc) { if (!parent) tt_WSDFreeLinkedMemory(nm); return nullptr; }
         memcpy(lc, local.data(), local.size() * sizeof(WCHAR)); lc[local.size()] = 0;
@@ -5690,13 +6286,13 @@ static tt_wsd::WSDXML_NAME_T *wsd_clone_name(void *parent, const tt_wsd::WSDXML_
         auto *sp = (tt_wsd::WSDXML_NAMESPACE_T *)tt_WSDAllocateLinkedMemory(owner, sizeof(tt_wsd::WSDXML_NAMESPACE_T));
         if (!sp) { if (!parent) tt_WSDFreeLinkedMemory(nm); return nullptr; }
         sp->Encoding = enc;
-        if (src->Space->Uri) {
+        if (has_uri) {
             auto *uc = (WCHAR *)tt_WSDAllocateLinkedMemory(owner, (uri.size() + 1) * sizeof(WCHAR));
             if (!uc) { if (!parent) tt_WSDFreeLinkedMemory(nm); return nullptr; }
             memcpy(uc, uri.data(), uri.size() * sizeof(WCHAR)); uc[uri.size()] = 0;
             sp->Uri = uc;
         }
-        if (src->Space->PreferredPrefix) {
+        if (has_pref) {
             auto *pc = (WCHAR *)tt_WSDAllocateLinkedMemory(owner, (pref.size() + 1) * sizeof(WCHAR));
             if (!pc) { if (!parent) tt_WSDFreeLinkedMemory(nm); return nullptr; }
             memcpy(pc, pref.data(), pref.size() * sizeof(WCHAR)); pc[pref.size()] = 0;
@@ -5775,18 +6371,97 @@ static WINAPI HRESULT tt_WSDCopyEndpoint(const WSD_ENDPOINT_REF_ *src, WSD_ENDPO
     return 0;
 }
 
+static tt_wsd::WSDXML_NAME_T *wsd_make_name(void *parent, const std::u16string &local, const std::u16string &ns_uri)
+{
+    auto *nm = (tt_wsd::WSDXML_NAME_T *)tt_WSDAllocateLinkedMemory(parent, sizeof(tt_wsd::WSDXML_NAME_T));
+    if (!nm) return nullptr;
+    void *owner = parent ? parent : (void *)nm;
+    auto *lc = (WCHAR *)tt_WSDAllocateLinkedMemory(owner, (local.size() + 1) * sizeof(WCHAR));
+    if (!lc) { if (!parent) tt_WSDFreeLinkedMemory(nm); return nullptr; }
+    if (!local.empty()) memcpy(lc, local.data(), local.size() * sizeof(WCHAR));
+    lc[local.size()] = 0;
+    nm->LocalName = lc;
+    if (!ns_uri.empty()) {
+        auto *sp = (tt_wsd::WSDXML_NAMESPACE_T *)tt_WSDAllocateLinkedMemory(owner, sizeof(tt_wsd::WSDXML_NAMESPACE_T));
+        auto *uc = (WCHAR *)tt_WSDAllocateLinkedMemory(owner, (ns_uri.size() + 1) * sizeof(WCHAR));
+        if (!sp || !uc) { if (!parent) tt_WSDFreeLinkedMemory(nm); return nullptr; }
+        memcpy(uc, ns_uri.data(), ns_uri.size() * sizeof(WCHAR));
+        uc[ns_uri.size()] = 0;
+        sp->Uri = uc;
+        nm->Space = sp;
+    }
+    return nm;
+}
+
 static WINAPI HRESULT tt_WSDCreateDeviceHost(const WCHAR *id, void *ctx, void **ppHost)
-{ (void)id; (void)ctx; if (ppHost && tt_mem_writable(ppHost, sizeof(*ppHost))) *ppHost = nullptr; return HR_E_NOTIMPL_; }
+{
+    if (!ppHost || !tt_mem_writable(ppHost, sizeof(*ppHost))) return HR_E_POINTER_;
+    *ppHost = nullptr;
+    std::u16string lid;
+    if (!id || !read_wstr_u16(id, lid, 4096) || lid.empty()) return HR_E_INVALIDARG_;
+    if (ctx && !tt_wsd::com_ptr_readable(ctx)) return HR_E_INVALIDARG_;
+    tt_wsd::WsdXmlContextImpl *owned_ctx = nullptr;
+    if (!ctx) {
+        owned_ctx = new (std::nothrow) tt_wsd::WsdXmlContextImpl();
+        if (!owned_ctx) return HR_E_OUTOFMEM_;
+    }
+    auto *xctx = ctx ? static_cast<tt_wsd::IWSDXMLContextObj *>(ctx) : static_cast<tt_wsd::IWSDXMLContextObj *>(owned_ctx);
+    auto *obj = new (std::nothrow) tt_wsd::WsdDeviceHostImpl(std::move(lid), xctx);
+    if (owned_ctx) owned_ctx->Release();
+    if (!obj) return HR_E_OUTOFMEM_;
+    *ppHost = static_cast<tt_wsd::IWSDDeviceHostObj *>(obj);
+    return 0;
+}
 static WINAPI HRESULT tt_WSDCreateDeviceHost2(const WCHAR *id, void *ctx, void *cfg, DWORD cnt, void **ppHost)
-{ (void)id; (void)ctx; (void)cfg; (void)cnt; if (ppHost && tt_mem_writable(ppHost, sizeof(*ppHost))) *ppHost = nullptr; return HR_E_NOTIMPL_; }
+{
+    if (cnt > 0 && !cfg) {
+        if (ppHost && tt_mem_writable(ppHost, sizeof(*ppHost))) *ppHost = nullptr;
+        return HR_E_INVALIDARG_;
+    }
+    return tt_WSDCreateDeviceHost(id, ctx, ppHost);
+}
 static WINAPI HRESULT tt_WSDCreateDeviceHostAdvanced(const WCHAR *id, void *ctx, void *addrs, DWORD cnt, void **ppHost)
-{ (void)id; (void)ctx; (void)addrs; (void)cnt; if (ppHost && tt_mem_writable(ppHost, sizeof(*ppHost))) *ppHost = nullptr; return HR_E_NOTIMPL_; }
-static WINAPI HRESULT tt_WSDCreateDeviceProxy(const WCHAR *did, const WCHAR *lid, void *ctx, void **ppProxy)
-{ (void)did; (void)lid; (void)ctx; if (ppProxy && tt_mem_writable(ppProxy, sizeof(*ppProxy))) *ppProxy = nullptr; return HR_E_NOTIMPL_; }
-static WINAPI HRESULT tt_WSDCreateDeviceProxy2(const WCHAR *did, const WCHAR *lid, void *ctx, void *cfg, DWORD cnt, void **ppProxy)
-{ (void)did; (void)lid; (void)ctx; (void)cfg; (void)cnt; if (ppProxy && tt_mem_writable(ppProxy, sizeof(*ppProxy))) *ppProxy = nullptr; return HR_E_NOTIMPL_; }
+{
+    if (cnt > 0 && !addrs) {
+        if (ppHost && tt_mem_writable(ppHost, sizeof(*ppHost))) *ppHost = nullptr;
+        return HR_E_INVALIDARG_;
+    }
+    return tt_WSDCreateDeviceHost(id, ctx, ppHost);
+}
 static WINAPI HRESULT tt_WSDCreateDeviceProxyAdvanced(const WCHAR *did, void *addr, const WCHAR *lid, void *ctx, void **ppProxy)
-{ (void)did; (void)addr; (void)lid; (void)ctx; if (ppProxy && tt_mem_writable(ppProxy, sizeof(*ppProxy))) *ppProxy = nullptr; return HR_E_NOTIMPL_; }
+{
+    if (!ppProxy || !tt_mem_writable(ppProxy, sizeof(*ppProxy))) return HR_E_POINTER_;
+    *ppProxy = nullptr;
+    std::u16string sdid, slid;
+    if (!did || !read_wstr_u16(did, sdid, 4096) || sdid.empty()) return HR_E_INVALIDARG_;
+    if (lid && !read_wstr_u16(lid, slid, 4096)) return HR_E_INVALIDARG_;
+    if (addr && !tt_wsd::com_ptr_readable(addr)) return HR_E_INVALIDARG_;
+    if (ctx && !tt_wsd::com_ptr_readable(ctx)) return HR_E_INVALIDARG_;
+    tt_wsd::WsdXmlContextImpl *owned_ctx = nullptr;
+    if (!ctx) {
+        owned_ctx = new (std::nothrow) tt_wsd::WsdXmlContextImpl();
+        if (!owned_ctx) return HR_E_OUTOFMEM_;
+    }
+    auto *xctx = ctx ? static_cast<tt_wsd::IWSDXMLContextObj *>(ctx) : static_cast<tt_wsd::IWSDXMLContextObj *>(owned_ctx);
+    auto *obj = new (std::nothrow) tt_wsd::WsdDeviceProxyImpl(std::move(sdid), std::move(slid),
+                                                              static_cast<tt_wsd::IWSDUnknown *>(addr), xctx);
+    if (owned_ctx) owned_ctx->Release();
+    if (!obj) return HR_E_OUTOFMEM_;
+    *ppProxy = static_cast<tt_wsd::IWSDDeviceProxyObj *>(obj);
+    return 0;
+}
+static WINAPI HRESULT tt_WSDCreateDeviceProxy(const WCHAR *did, const WCHAR *lid, void *ctx, void **ppProxy)
+{
+    return tt_WSDCreateDeviceProxyAdvanced(did, nullptr, lid, ctx, ppProxy);
+}
+static WINAPI HRESULT tt_WSDCreateDeviceProxy2(const WCHAR *did, const WCHAR *lid, void *ctx, void *cfg, DWORD cnt, void **ppProxy)
+{
+    if (cnt > 0 && !cfg) {
+        if (ppProxy && tt_mem_writable(ppProxy, sizeof(*ppProxy))) *ppProxy = nullptr;
+        return HR_E_INVALIDARG_;
+    }
+    return tt_WSDCreateDeviceProxyAdvanced(did, nullptr, lid, ctx, ppProxy);
+}
 static WINAPI HRESULT tt_WSDCreateHttpAddress(void **pp)
 {
     if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return HR_E_POINTER_;
@@ -5803,16 +6478,223 @@ static WINAPI HRESULT tt_WSDCreateHttpMessageParameters(void **pp)
     *pp = static_cast<tt_wsd::IWSDHttpMessageParametersObj *>(obj);
     return 0;
 }
-static WINAPI HRESULT tt_WSDCreateHttpTransport(void *addr, void **pp) { (void)addr; if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return HR_E_NOTIMPL_; }
-static WINAPI HRESULT tt_WSDCreateMetadataAgent(void *a1, void *a2, void **pp) { (void)a1; (void)a2; if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return HR_E_NOTIMPL_; }
-static WINAPI HRESULT tt_WSDCreateOutboundAttachment(void **pp) { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return HR_E_NOTIMPL_; }
-static WINAPI HRESULT tt_WSDCreateUdpTransport(void **pp) { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return HR_E_NOTIMPL_; }
+static WINAPI HRESULT tt_WSDCreateHttpTransport(void *addr, void **pp)
+{
+    if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return HR_E_POINTER_;
+    *pp = nullptr;
+    if (addr && !tt_wsd::com_ptr_readable(addr)) return HR_E_INVALIDARG_;
+    auto *obj = new (std::nothrow) tt_wsd::WsdHttpTransportImpl(static_cast<tt_wsd::IWSDUnknown *>(addr));
+    if (!obj) return HR_E_OUTOFMEM_;
+    *pp = static_cast<tt_wsd::IWSDHttpTransportObj *>(obj);
+    return 0;
+}
+static WINAPI HRESULT tt_WSDCreateMetadataAgent(void *a1, void *a2, void **pp)
+{
+    (void)a1;
+    if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return HR_E_POINTER_;
+    *pp = nullptr;
+    if (a2 && !tt_wsd::com_ptr_readable(a2)) return HR_E_INVALIDARG_;
+    tt_wsd::WsdXmlContextImpl *owned_ctx = nullptr;
+    if (!a2) {
+        owned_ctx = new (std::nothrow) tt_wsd::WsdXmlContextImpl();
+        if (!owned_ctx) return HR_E_OUTOFMEM_;
+    }
+    auto *xctx = a2 ? static_cast<tt_wsd::IWSDXMLContextObj *>(a2) : static_cast<tt_wsd::IWSDXMLContextObj *>(owned_ctx);
+    auto *obj = new (std::nothrow) tt_wsd::WsdMetadataAgentImpl(xctx);
+    if (owned_ctx) owned_ctx->Release();
+    if (!obj) return HR_E_OUTOFMEM_;
+    *pp = static_cast<tt_wsd::IWSDMetadataAgentObj *>(obj);
+    return 0;
+}
+static WINAPI HRESULT tt_WSDCreateOutboundAttachment(void **pp)
+{
+    if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return HR_E_POINTER_;
+    *pp = nullptr;
+    auto *obj = new (std::nothrow) tt_wsd::WsdOutboundAttachmentImpl();
+    if (!obj) return HR_E_OUTOFMEM_;
+    *pp = static_cast<tt_wsd::IWSDOutboundAttachmentObj *>(obj);
+    return 0;
+}
+static WINAPI HRESULT tt_WSDCreateUdpTransport(void **pp)
+{
+    if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return HR_E_POINTER_;
+    *pp = nullptr;
+    auto *obj = new (std::nothrow) tt_wsd::WsdUdpTransportImpl();
+    if (!obj) return HR_E_OUTOFMEM_;
+    *pp = static_cast<tt_wsd::IWSDUdpTransportObj *>(obj);
+    return 0;
+}
 static WINAPI HRESULT tt_WSDGenerateFault(const WCHAR *code, const WCHAR *sub, const WCHAR *reason, const WCHAR *detail, void *ctx, void **ppFault)
-{ (void)code; (void)sub; (void)reason; (void)detail; (void)ctx; if (ppFault && tt_mem_writable(ppFault, sizeof(*ppFault))) *ppFault = nullptr; return HR_E_NOTIMPL_; }
+{
+    (void)ctx;
+    if (!ppFault || !tt_mem_writable(ppFault, sizeof(*ppFault))) return HR_E_POINTER_;
+    *ppFault = nullptr;
+    std::u16string sc, ssub, srsn, sdet;
+    if (!code || !read_wstr_u16(code, sc, 4096) || sc.empty()) return HR_E_INVALIDARG_;
+    if (sub && !read_wstr_u16(sub, ssub, 4096)) return HR_E_INVALIDARG_;
+    if (!reason || !read_wstr_u16(reason, srsn, 8192)) return HR_E_INVALIDARG_;
+    if (detail && !read_wstr_u16(detail, sdet, 8192)) return HR_E_INVALIDARG_;
+    auto *flt = (tt_wsd::WSD_SOAP_FAULT_T *)tt_WSDAllocateLinkedMemory(nullptr, sizeof(tt_wsd::WSD_SOAP_FAULT_T));
+    if (!flt) return HR_E_OUTOFMEM_;
+    auto *fc = (tt_wsd::WSD_SOAP_FAULT_CODE_T *)tt_WSDAllocateLinkedMemory(flt, sizeof(tt_wsd::WSD_SOAP_FAULT_CODE_T));
+    auto *fr = (tt_wsd::WSD_SOAP_FAULT_REASON_T *)tt_WSDAllocateLinkedMemory(flt, sizeof(tt_wsd::WSD_SOAP_FAULT_REASON_T));
+    auto *rl = (tt_wsd::WSD_LOCALIZED_STRING_LIST_T *)tt_WSDAllocateLinkedMemory(flt, sizeof(tt_wsd::WSD_LOCALIZED_STRING_LIST_T));
+    auto *ls = (tt_wsd::WSD_LOCALIZED_STRING_T *)tt_WSDAllocateLinkedMemory(flt, sizeof(tt_wsd::WSD_LOCALIZED_STRING_T));
+    auto *rtxt = (WCHAR *)tt_WSDAllocateLinkedMemory(flt, (srsn.size() + 1) * sizeof(WCHAR));
+    if (!fc || !fr || !rl || !ls || !rtxt) { tt_WSDFreeLinkedMemory(flt); return HR_E_OUTOFMEM_; }
+    fc->Value = wsd_make_name(flt, sc, u"http://www.w3.org/2003/05/soap-envelope");
+    if (!fc->Value) { tt_WSDFreeLinkedMemory(flt); return HR_E_OUTOFMEM_; }
+    if (!ssub.empty()) {
+        auto *fsub = (tt_wsd::WSD_SOAP_FAULT_SUBCODE_T *)tt_WSDAllocateLinkedMemory(flt, sizeof(tt_wsd::WSD_SOAP_FAULT_SUBCODE_T));
+        if (!fsub) { tt_WSDFreeLinkedMemory(flt); return HR_E_OUTOFMEM_; }
+        fsub->Value = wsd_make_name(flt, ssub, u"");
+        if (!fsub->Value) { tt_WSDFreeLinkedMemory(flt); return HR_E_OUTOFMEM_; }
+        fc->Subcode = fsub;
+    }
+    if (!srsn.empty()) memcpy(rtxt, srsn.data(), srsn.size() * sizeof(WCHAR));
+    rtxt[srsn.size()] = 0;
+    ls->String = rtxt;
+    rl->Element = ls;
+    fr->Text = rl;
+    flt->Code = fc;
+    flt->Reason = fr;
+    if (detail) {
+        tt_wsd::WSDXML_NAME_T *dn = wsd_make_name(flt, u"Detail", u"");
+        if (!dn) { tt_WSDFreeLinkedMemory(flt); return HR_E_OUTOFMEM_; }
+        auto *el = (tt_wsd::WSDXML_ELEMENT_T *)tt_WSDAllocateLinkedMemory(flt, sizeof(tt_wsd::WSDXML_ELEMENT_T));
+        auto *tn = (tt_wsd::WSDXML_TEXT_T *)tt_WSDAllocateLinkedMemory(flt, sizeof(tt_wsd::WSDXML_TEXT_T));
+        auto *dt = (WCHAR *)tt_WSDAllocateLinkedMemory(flt, (sdet.size() + 1) * sizeof(WCHAR));
+        if (!el || !tn || !dt) { tt_WSDFreeLinkedMemory(flt); return HR_E_OUTOFMEM_; }
+        if (!sdet.empty()) memcpy(dt, sdet.data(), sdet.size() * sizeof(WCHAR));
+        dt[sdet.size()] = 0;
+        el->Node.Type = 0;
+        el->Name = dn;
+        tn->Node.Type = 1;
+        tn->Node.Parent = el;
+        tn->Text = dt;
+        el->FirstChild = &tn->Node;
+        flt->Detail = el;
+    }
+    *ppFault = flt;
+    return 0;
+}
 static WINAPI HRESULT tt_WSDGenerateFaultEx(void *code, void *sub, void *reasons, const WCHAR *detail, void **ppFault)
-{ (void)code; (void)sub; (void)reasons; (void)detail; if (ppFault && tt_mem_writable(ppFault, sizeof(*ppFault))) *ppFault = nullptr; return HR_E_NOTIMPL_; }
+{
+    if (!ppFault || !tt_mem_writable(ppFault, sizeof(*ppFault))) return HR_E_POINTER_;
+    *ppFault = nullptr;
+    if (!code || !tt_mem_readable(code, sizeof(tt_wsd::WSDXML_NAME_T))) return HR_E_INVALIDARG_;
+    if (!reasons || !tt_mem_readable(reasons, sizeof(tt_wsd::WSD_LOCALIZED_STRING_LIST_T))) return HR_E_INVALIDARG_;
+    std::u16string sdet;
+    if (detail && !read_wstr_u16(detail, sdet, 8192)) return HR_E_INVALIDARG_;
+    auto *flt = (tt_wsd::WSD_SOAP_FAULT_T *)tt_WSDAllocateLinkedMemory(nullptr, sizeof(tt_wsd::WSD_SOAP_FAULT_T));
+    if (!flt) return HR_E_OUTOFMEM_;
+    auto *fc = (tt_wsd::WSD_SOAP_FAULT_CODE_T *)tt_WSDAllocateLinkedMemory(flt, sizeof(tt_wsd::WSD_SOAP_FAULT_CODE_T));
+    auto *fr = (tt_wsd::WSD_SOAP_FAULT_REASON_T *)tt_WSDAllocateLinkedMemory(flt, sizeof(tt_wsd::WSD_SOAP_FAULT_REASON_T));
+    if (!fc || !fr) { tt_WSDFreeLinkedMemory(flt); return HR_E_OUTOFMEM_; }
+    fc->Value = wsd_clone_name(flt, static_cast<const tt_wsd::WSDXML_NAME_T *>(code));
+    if (!fc->Value) { tt_WSDFreeLinkedMemory(flt); return HR_E_INVALIDARG_; }
+    if (sub) {
+        auto *fsub = (tt_wsd::WSD_SOAP_FAULT_SUBCODE_T *)tt_WSDAllocateLinkedMemory(flt, sizeof(tt_wsd::WSD_SOAP_FAULT_SUBCODE_T));
+        if (!fsub) { tt_WSDFreeLinkedMemory(flt); return HR_E_OUTOFMEM_; }
+        fsub->Value = wsd_clone_name(flt, static_cast<const tt_wsd::WSDXML_NAME_T *>(sub));
+        if (!fsub->Value) { tt_WSDFreeLinkedMemory(flt); return HR_E_INVALIDARG_; }
+        fc->Subcode = fsub;
+    }
+    const auto *in_rl = static_cast<const tt_wsd::WSD_LOCALIZED_STRING_LIST_T *>(reasons);
+    const tt_wsd::WSD_LOCALIZED_STRING_LIST_T *tortoise = in_rl;
+    tt_wsd::WSD_LOCALIZED_STRING_LIST_T *rhead = nullptr, *rtail = nullptr;
+    size_t steps = 0;
+    while (in_rl) {
+        if (!tt_mem_readable(in_rl, sizeof(*in_rl))) { tt_WSDFreeLinkedMemory(flt); return HR_E_INVALIDARG_; }
+        tt_wsd::WSD_LOCALIZED_STRING_LIST_T cur_rl{};
+        memcpy(&cur_rl, in_rl, sizeof cur_rl);
+        auto *node = (tt_wsd::WSD_LOCALIZED_STRING_LIST_T *)tt_WSDAllocateLinkedMemory(flt, sizeof(tt_wsd::WSD_LOCALIZED_STRING_LIST_T));
+        if (!node) { tt_WSDFreeLinkedMemory(flt); return HR_E_OUTOFMEM_; }
+        if (cur_rl.Element) {
+            if (!tt_mem_readable(cur_rl.Element, sizeof(*cur_rl.Element))) { tt_WSDFreeLinkedMemory(flt); return HR_E_INVALIDARG_; }
+            tt_wsd::WSD_LOCALIZED_STRING_T cur_el{};
+            memcpy(&cur_el, cur_rl.Element, sizeof cur_el);
+            auto *ls = (tt_wsd::WSD_LOCALIZED_STRING_T *)tt_WSDAllocateLinkedMemory(flt, sizeof(tt_wsd::WSD_LOCALIZED_STRING_T));
+            if (!ls) { tt_WSDFreeLinkedMemory(flt); return HR_E_OUTOFMEM_; }
+            std::u16string sl, ss;
+            if (cur_el.lang) {
+                if (!read_wstr_u16(cur_el.lang, sl, 256)) { tt_WSDFreeLinkedMemory(flt); return HR_E_INVALIDARG_; }
+                auto *lb = (WCHAR *)tt_WSDAllocateLinkedMemory(flt, (sl.size() + 1) * sizeof(WCHAR));
+                if (!lb) { tt_WSDFreeLinkedMemory(flt); return HR_E_OUTOFMEM_; }
+                memcpy(lb, sl.data(), sl.size() * sizeof(WCHAR)); lb[sl.size()] = 0;
+                ls->lang = lb;
+            }
+            if (cur_el.String) {
+                if (!read_wstr_u16(cur_el.String, ss, 8192)) { tt_WSDFreeLinkedMemory(flt); return HR_E_INVALIDARG_; }
+                auto *sb = (WCHAR *)tt_WSDAllocateLinkedMemory(flt, (ss.size() + 1) * sizeof(WCHAR));
+                if (!sb) { tt_WSDFreeLinkedMemory(flt); return HR_E_OUTOFMEM_; }
+                memcpy(sb, ss.data(), ss.size() * sizeof(WCHAR)); sb[ss.size()] = 0;
+                ls->String = sb;
+            }
+            node->Element = ls;
+        }
+        if (!rhead) rhead = node;
+        if (rtail) rtail->Next = node;
+        rtail = node;
+        in_rl = cur_rl.Next;
+        steps++;
+        if (in_rl && (steps & 1u) == 0) {
+            if (!tortoise || !tt_mem_readable(tortoise, sizeof(*tortoise))) { tt_WSDFreeLinkedMemory(flt); return HR_E_INVALIDARG_; }
+            tt_wsd::WSD_LOCALIZED_STRING_LIST_T t_snap{};
+            memcpy(&t_snap, tortoise, sizeof t_snap);
+            tortoise = t_snap.Next;
+        }
+        if (in_rl && in_rl == tortoise) { tt_WSDFreeLinkedMemory(flt); return HR_E_INVALIDARG_; }
+    }
+    fr->Text = rhead;
+    flt->Code = fc;
+    flt->Reason = fr;
+    if (detail) {
+        tt_wsd::WSDXML_NAME_T *dn = wsd_make_name(flt, u"Detail", u"");
+        auto *el = (tt_wsd::WSDXML_ELEMENT_T *)tt_WSDAllocateLinkedMemory(flt, sizeof(tt_wsd::WSDXML_ELEMENT_T));
+        auto *tn = (tt_wsd::WSDXML_TEXT_T *)tt_WSDAllocateLinkedMemory(flt, sizeof(tt_wsd::WSDXML_TEXT_T));
+        auto *dt = (WCHAR *)tt_WSDAllocateLinkedMemory(flt, (sdet.size() + 1) * sizeof(WCHAR));
+        if (!dn || !el || !tn || !dt) { tt_WSDFreeLinkedMemory(flt); return HR_E_OUTOFMEM_; }
+        if (!sdet.empty()) memcpy(dt, sdet.data(), sdet.size() * sizeof(WCHAR));
+        dt[sdet.size()] = 0;
+        el->Node.Type = 0; el->Name = dn;
+        tn->Node.Type = 1; tn->Node.Parent = el; tn->Text = dt;
+        el->FirstChild = &tn->Node;
+        flt->Detail = el;
+    }
+    *ppFault = flt;
+    return 0;
+}
 static WINAPI HRESULT tt_WSDProcessFault(const void *fault, void *ctx, void **ppFault)
-{ (void)fault; (void)ctx; if (ppFault && tt_mem_writable(ppFault, sizeof(*ppFault))) *ppFault = nullptr; return HR_E_NOTIMPL_; }
+{
+    (void)ctx;
+    if (!ppFault || !tt_mem_writable(ppFault, sizeof(*ppFault))) return HR_E_POINTER_;
+    *ppFault = nullptr;
+    if (!fault || !tt_mem_readable(fault, sizeof(tt_wsd::WSD_SOAP_FAULT_T))) return HR_E_INVALIDARG_;
+    tt_wsd::WSD_SOAP_FAULT_T f_snap{};
+    memcpy(&f_snap, fault, sizeof f_snap);
+    if (!f_snap.Code || !tt_mem_readable(f_snap.Code, sizeof(tt_wsd::WSD_SOAP_FAULT_CODE_T)))
+        return HR_E_INVALIDARG_;
+    tt_wsd::WSD_SOAP_FAULT_CODE_T c_snap{};
+    memcpy(&c_snap, f_snap.Code, sizeof c_snap);
+    if (!c_snap.Value) return HR_E_INVALIDARG_;
+    void *sub = nullptr;
+    if (c_snap.Subcode) {
+        if (!tt_mem_readable(c_snap.Subcode, sizeof(tt_wsd::WSD_SOAP_FAULT_SUBCODE_T))) return HR_E_INVALIDARG_;
+        tt_wsd::WSD_SOAP_FAULT_SUBCODE_T sc_snap{};
+        memcpy(&sc_snap, c_snap.Subcode, sizeof sc_snap);
+        sub = sc_snap.Value;
+    }
+    tt_wsd::WSD_LOCALIZED_STRING_LIST_T empty_rl{};
+    void *reasons = &empty_rl;
+    if (f_snap.Reason) {
+        if (!tt_mem_readable(f_snap.Reason, sizeof(tt_wsd::WSD_SOAP_FAULT_REASON_T))) return HR_E_INVALIDARG_;
+        tt_wsd::WSD_SOAP_FAULT_REASON_T r_snap{};
+        memcpy(&r_snap, f_snap.Reason, sizeof r_snap);
+        if (r_snap.Text) reasons = r_snap.Text;
+    }
+    return tt_WSDGenerateFaultEx(c_snap.Value, sub, reasons, nullptr, ppFault);
+}
 
 static WINAPI HRESULT tt_WSDUriEncode(const WCHAR *src, DWORD cch, WCHAR **dst, DWORD *cchDst)
 {
@@ -7553,16 +8435,22 @@ static DBCOMMANDTREE_ *query_alloc_node(WORD op, WORD kind)
 static WINAPI HRESULT tt_CIState(const WCHAR *cat, const WCHAR *mach, void *state)
 {
     (void)cat; (void)mach; (void)state;
-    return HR_E_NOTIMPL_;
+    return HR_E_NOTIMPL_; /* Win11 26100 (sweep103): legacy Indexing Service removed */
 }
 
 static WINAPI HRESULT tt_LoadIFilter(const WCHAR *path, void *pUnkOuter, void **ppIUnk)
 {
-    if (ppIUnk && tt_mem_writable(ppIUnk, sizeof(*ppIUnk))) *ppIUnk = nullptr;
     (void)pUnkOuter;
+    if (!ppIUnk || !tt_mem_writable(ppIUnk, sizeof(*ppIUnk)))
+        return (HRESULT)0x80041703u; /* FILTER_E_ACCESS (Win11 26100 S145-OPEN-5) */
+    *ppIUnk = nullptr;
     std::u16string p;
-    if (!path || !read_wstr_u16(path, p) || p.empty() || !ppIUnk) return HR_E_INVALIDARG_;
-    return (HRESULT)0x80041703u; /* FILTER_E_ACCESS */
+    if (!path || !read_wstr_u16(path, p) || p.empty())
+        return HR_E_FAIL_; /* Win11 26100 S145-OPEN-5: E_FAIL on empty/invalid path */
+    /* Win11 26100: registered text extensions (.txt) fail file open with FILTER_E_ACCESS; unregistered/missing fail with E_FAIL. */
+    if (p.size() >= 4 && tt_u16_ascii_ieq(p.substr(p.size() - 4), ".txt"))
+        return (HRESULT)0x80041703u; /* FILTER_E_ACCESS */
+    return HR_E_FAIL_;
 }
 
 static WINAPI HRESULT tt_BindIFilterFromStorage(void *pStg, void *pUnk, void **pp)
@@ -7601,12 +8489,12 @@ static WINAPI HRESULT tt_LoadTextFilter(const WCHAR *path, void **pp)
 static WINAPI HRESULT tt_LocateCatalogsW(const WCHAR *scope, ULONG idx, WCHAR *mach, ULONG *cchMach, WCHAR *cat, ULONG *cchCat)
 {
     (void)scope; (void)idx; (void)mach; (void)cchMach; (void)cat; (void)cchCat;
-    return HR_E_NOTIMPL_;
+    return HR_E_NOTIMPL_; /* Win11 26100 (sweep103): legacy Indexing Service removed */
 }
 static WINAPI HRESULT tt_LocateCatalogsA(const char *scope, ULONG idx, char *mach, ULONG *cchMach, char *cat, ULONG *cchCat)
 {
     (void)scope; (void)idx; (void)mach; (void)cchMach; (void)cat; (void)cchCat;
-    return HR_E_NOTIMPL_;
+    return HR_E_NOTIMPL_; /* Win11 26100 (sweep103): legacy Indexing Service removed */
 }
 
 static WINAPI HRESULT tt_CIRestrictionToFullTree(const DBCOMMANDTREE_ *pTree, const WCHAR *cols, const WCHAR *sort,

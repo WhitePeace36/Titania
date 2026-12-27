@@ -11,9 +11,23 @@
 #include "titania.h"
 #include "com.h"
 #include "com_server.h"
+#include "util/ascii.h"
+#include "util/code_ptr.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/readdir.h"
+#include "util/str_conv.h"
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <memory>
+#include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace {
 
@@ -98,31 +112,82 @@ WINAPI HRESULT tt_gm_CanSetGamingFullScreenExperience(BOOL *out)
     *out = FALSE;
     return S_OK;
 }
+/* Note: SetGamingFullScreenExperience stays unsupported (no host scheduling / fullscreen mode). */
 WINAPI HRESULT tt_gm_SetGamingFullScreenExperience(BOOL) { return E_NOTIMPL; }
-WINAPI HRESULT tt_gm_RegisterGamingFullScreenExperienceChangeNotification(void *, void *, void **reg)
+
+pthread_mutex_t g_gm_lock = PTHREAD_MUTEX_INITIALIZER;
+struct GmFseNotif { void *cb; void *ctx; };
+std::unordered_map<uintptr_t, GmFseNotif> g_gm_notifs;
+uintptr_t g_gm_next_notif = 0x474D0001u;
+std::unordered_map<std::u16string, std::u16string> g_gm_policy_str;
+std::unordered_map<std::u16string, uint64_t> g_gm_policy_u64;
+std::unordered_map<std::u16string, std::u16string> g_gm_gcs_games;
+
+WINAPI HRESULT tt_gm_RegisterGamingFullScreenExperienceChangeNotification(void *cb, void *ctx, void **reg)
 {
-    if (reg) {
-        if (!tt_mem_writable(reg, sizeof(*reg))) return E_POINTER;
-        *reg = nullptr;
-    }
-    return E_NOTIMPL;
+    if (!reg || !tt_probe_out_ptr(reg)) return E_POINTER;
+    if (!cb || !tt_code_callable(cb)) return E_INVALIDARG;
+    tt::ScopedLock lk(g_gm_lock);
+    uintptr_t id = g_gm_next_notif;
+    g_gm_next_notif += 4;
+    if (g_gm_next_notif < 0x474D0001u) g_gm_next_notif = 0x474D0001u;
+    g_gm_notifs[id] = { cb, ctx };
+    *reg = (void *)id;
+    return S_OK;
 }
-WINAPI HRESULT tt_gm_UnregisterGamingFullScreenExperienceChangeNotification(void *) { return E_NOTIMPL; }
-WINAPI HRESULT tt_gm_MsixvcAddGameToGCS(const WCHAR *, const WCHAR *) { return E_NOTIMPL; }
-WINAPI HRESULT tt_gm_MsixvcAddPackageAsync(const WCHAR *, void *, void *, void **out)
+WINAPI HRESULT tt_gm_UnregisterGamingFullScreenExperienceChangeNotification(void *reg)
+{
+    if (!reg) return E_INVALIDARG;
+    tt::ScopedLock lk(g_gm_lock);
+    return g_gm_notifs.erase((uintptr_t)reg) ? S_OK : E_INVALIDARG;
+}
+WINAPI HRESULT tt_gm_MsixvcAddGameToGCS(const WCHAR *aumid, const WCHAR *path)
+{
+    std::u16string k, v;
+    if (!aumid || !tt_read_guest_wstr(aumid, k) || k.empty()) return E_INVALIDARG;
+    if (path && !tt_read_guest_wstr(path, v)) return E_INVALIDARG;
+    tt::ScopedLock lk(g_gm_lock);
+    g_gm_gcs_games[std::move(k)] = std::move(v);
+    return S_OK;
+}
+WINAPI HRESULT tt_gm_MsixvcAddPackageAsync(const WCHAR *uri, void *, void *, void **out)
 {
     if (out) { if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER; *out = nullptr; }
-    return E_NOTIMPL;
+    std::u16string s;
+    if (!uri || !tt_read_guest_wstr(uri, s) || s.empty()) return E_INVALIDARG;
+    return (HRESULT)0x80070032u /* HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) */;
 }
-WINAPI HRESULT tt_gm_MsixvcRemediateMutablePackagesForVolumeAsync(const WCHAR *, void **out)
+WINAPI HRESULT tt_gm_MsixvcRemediateMutablePackagesForVolumeAsync(const WCHAR *vol, void **out)
 {
     if (out) { if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER; *out = nullptr; }
-    return E_NOTIMPL;
+    std::u16string s;
+    if (!vol || !tt_read_guest_wstr(vol, s) || s.empty()) return E_INVALIDARG;
+    return (HRESULT)0x80070032u /* HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) */;
 }
-WINAPI HRESULT tt_gm_MsixvcUpdatePolicyString(const WCHAR *, const WCHAR *) { return E_NOTIMPL; }
-WINAPI HRESULT tt_gm_MsixvcUpdatePolicyUInt64(const WCHAR *, uint64_t) { return E_NOTIMPL; }
+WINAPI HRESULT tt_gm_MsixvcUpdatePolicyString(const WCHAR *name, const WCHAR *val)
+{
+    std::u16string k, v;
+    if (!name || !tt_read_guest_wstr(name, k) || k.empty()) return E_INVALIDARG;
+    if (val && !tt_read_guest_wstr(val, v)) return E_INVALIDARG;
+    tt::ScopedLock lk(g_gm_lock);
+    if (val) g_gm_policy_str[std::move(k)] = std::move(v);
+    else g_gm_policy_str.erase(k);
+    return S_OK;
+}
+WINAPI HRESULT tt_gm_MsixvcUpdatePolicyUInt64(const WCHAR *name, uint64_t val)
+{
+    std::u16string k;
+    if (!name || !tt_read_guest_wstr(name, k) || k.empty()) return E_INVALIDARG;
+    tt::ScopedLock lk(g_gm_lock);
+    g_gm_policy_u64[std::move(k)] = val;
+    return S_OK;
+}
 
 /* ================================================================ MDMRegistration.dll */
+
+pthread_mutex_t g_mdm_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<std::u16string, std::u16string> g_mdm_configs;
+bool g_mdm_managed_externally = false;
 
 WINAPI HRESULT tt_mdm_IsDeviceRegisteredWithManagement(BOOL *is_reg, DWORD cch_upn, WCHAR *upn)
 {
@@ -155,69 +220,278 @@ WINAPI HRESULT tt_mdm_GetDeviceRegistrationInfo(DWORD, void **pp)
     if (!tt_probe_out_ptr(pp)) return E_POINTER;
     return kMdmNotReg;
 }
-WINAPI HRESULT tt_mdm_GetDeviceManagementConfigInfo(const WCHAR *, DWORD *len, WCHAR *)
+WINAPI HRESULT tt_mdm_GetDeviceManagementConfigInfo(const WCHAR *prov, DWORD *len, WCHAR *out)
 {
     if (len && !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+    std::u16string k;
+    if (!prov || !tt_read_guest_wstr(prov, k) || k.empty()) return E_INVALIDARG;
+    std::u16string val;
+    {
+        tt::ScopedLock lk(g_mdm_lock);
+        auto it = g_mdm_configs.find(k);
+        if (it == g_mdm_configs.end()) return kMdmNotReg;
+        val = it->second;
+    }
+    if (!len) return E_INVALIDARG;
+    DWORD need = (DWORD)(val.size() + 1);
+    DWORD cap = *len;
+    *len = need;
+    if (!out || cap < need) return (HRESULT)0x8007007Au /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &bytes) || !tt_mem_writable(out, bytes))
+        return E_POINTER;
+    memcpy(out, val.c_str(), bytes);
+    return S_OK;
+}
+WINAPI HRESULT tt_mdm_SetDeviceManagementConfigInfo(const WCHAR *prov, const WCHAR *cfg)
+{
+    std::u16string k, v;
+    if (!prov || !tt_read_guest_wstr(prov, k) || k.empty()) return E_INVALIDARG;
+    if (cfg && !tt_read_guest_wstr(cfg, v)) return E_INVALIDARG;
+    tt::ScopedLock lk(g_mdm_lock);
+    if (cfg) g_mdm_configs[std::move(k)] = std::move(v);
+    else g_mdm_configs.erase(k);
+    return S_OK;
+}
+WINAPI HRESULT tt_mdm_DiscoverManagementService(const WCHAR *upn, void **pp)
+{
+    if (!tt_probe_out_ptr(pp)) return E_POINTER;
+    std::u16string s;
+    if (!upn || !tt_read_guest_wstr(upn, s) || s.empty()) return E_INVALIDARG;
     return kMdmNotReg;
 }
-WINAPI HRESULT tt_mdm_SetDeviceManagementConfigInfo(const WCHAR *, const WCHAR *) { return E_NOTIMPL; }
-WINAPI HRESULT tt_mdm_DiscoverManagementService(const WCHAR *, void **pp)
+WINAPI HRESULT tt_mdm_DiscoverManagementServiceEx(const WCHAR *upn, const WCHAR *disc, void **pp)
 {
     if (!tt_probe_out_ptr(pp)) return E_POINTER;
-    return E_NOTIMPL;
+    std::u16string s1, s2;
+    if (!upn || !tt_read_guest_wstr(upn, s1) || s1.empty()) return E_INVALIDARG;
+    if (disc && !tt_read_guest_wstr(disc, s2)) return E_INVALIDARG;
+    return kMdmNotReg;
 }
-WINAPI HRESULT tt_mdm_DiscoverManagementServiceEx(const WCHAR *, const WCHAR *, void **pp)
+WINAPI HRESULT tt_mdm_FindDiscoveryService(const WCHAR *upn, WCHAR *out, DWORD *len)
 {
-    if (!tt_probe_out_ptr(pp)) return E_POINTER;
-    return E_NOTIMPL;
+    if (!len || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+    std::u16string s;
+    if (!upn || !tt_read_guest_wstr(upn, s) || s.empty()) return E_INVALIDARG;
+    if (out && *len) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)*len, sizeof(WCHAR), &bytes) || !tt_mem_writable(out, bytes))
+            return E_POINTER;
+        out[0] = 0;
+    }
+    *len = 0;
+    return kMdmNotReg;
 }
-WINAPI HRESULT tt_mdm_FindDiscoveryService(const WCHAR *, WCHAR *, DWORD *) { return E_NOTIMPL; }
-WINAPI HRESULT tt_mdm_GetManagementAppHyperlink(DWORD, WCHAR *) { return E_NOTIMPL; }
-WINAPI HRESULT tt_mdm_RegisterDeviceWithManagement(const WCHAR *, const WCHAR *, const WCHAR *) { return E_NOTIMPL; }
-WINAPI HRESULT tt_mdm_RegisterDeviceWithManagementUsingAADCredentials(HANDLE) { return E_NOTIMPL; }
-WINAPI HRESULT tt_mdm_RegisterDeviceWithManagementUsingAADDeviceCredentials(void) { return E_NOTIMPL; }
-WINAPI HRESULT tt_mdm_RegisterDeviceWithManagementUsingAADDeviceCredentials2(const WCHAR *) { return E_NOTIMPL; }
-WINAPI HRESULT tt_mdm_SetManagedExternally(BOOL) { return E_NOTIMPL; }
+WINAPI HRESULT tt_mdm_GetManagementAppHyperlink(DWORD cch, WCHAR *out)
+{
+    if (!out || cch == 0) return E_INVALIDARG;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) || !tt_mem_writable(out, bytes))
+        return E_POINTER;
+    out[0] = 0;
+    return kMdmNotReg;
+}
+WINAPI HRESULT tt_mdm_RegisterDeviceWithManagement(const WCHAR *upn, const WCHAR *url, const WCHAR *tok)
+{
+    std::u16string a, b, c;
+    if (!upn || !tt_read_guest_wstr(upn, a) || a.empty()) return E_INVALIDARG;
+    if (!url || !tt_read_guest_wstr(url, b) || b.empty()) return E_INVALIDARG;
+    if (tok && !tt_read_guest_wstr(tok, c)) return E_INVALIDARG;
+    return kMdmNotReg;
+}
+WINAPI HRESULT tt_mdm_RegisterDeviceWithManagementUsingAADCredentials(HANDLE) { return kMdmNotReg; }
+WINAPI HRESULT tt_mdm_RegisterDeviceWithManagementUsingAADDeviceCredentials(void) { return kMdmNotReg; }
+WINAPI HRESULT tt_mdm_RegisterDeviceWithManagementUsingAADDeviceCredentials2(const WCHAR *a)
+{
+    std::u16string s;
+    if (a && !tt_read_guest_wstr(a, s)) return E_INVALIDARG;
+    return kMdmNotReg;
+}
+WINAPI HRESULT tt_mdm_SetManagedExternally(BOOL ext)
+{
+    tt::ScopedLock lk(g_mdm_lock);
+    g_mdm_managed_externally = (ext != 0);
+    return S_OK;
+}
 WINAPI HRESULT tt_mdm_UnregisterDeviceWithManagement(const WCHAR *) { return kMdmNotReg; }
 
 /* ================================================================ drvstore.dll */
 
-pthread_mutex_t g_ds_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_set<uintptr_t> g_ds_handles;
-uintptr_t g_ds_next = 0x44530001u;
+struct DsHandleObj {
+    std::u16string sysroot;
+};
+struct DpHandleObj {
+    std::u16string inf_path;
+};
 
-bool ds_valid(HANDLE h)
+pthread_mutex_t g_ds_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<uintptr_t, DsHandleObj> g_ds_handles;
+std::unordered_map<uintptr_t, DpHandleObj> g_dp_handles;
+uintptr_t g_ds_next = 0x44530001u;
+uintptr_t g_dp_next = 0x44500001u;
+
+bool ds_get_sysroot(HANDLE h, std::u16string *out)
 {
     if (!h) return false;
     tt::ScopedLock l(g_ds_lock);
-    return g_ds_handles.count((uintptr_t)h) != 0;
+    auto it = g_ds_handles.find((uintptr_t)h);
+    if (it == g_ds_handles.end()) return false;
+    if (out) *out = it->second.sysroot;
+    return true;
 }
 
-WINAPI HANDLE tt_ds_OpenW(const WCHAR *sysroot, const WCHAR *boot, DWORD, void *)
+bool ds_valid(HANDLE h) { return ds_get_sysroot(h, nullptr); }
+
+std::u16string ds_repo_win_path(const std::u16string &sysroot)
 {
-    if (sysroot && !tt_safe_cwcsnlen(sysroot, 32767, nullptr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    if (boot && !tt_safe_cwcsnlen(boot, 32767, nullptr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    tt::ScopedLock l(g_ds_lock);
-    uintptr_t id = g_ds_next;
-    g_ds_next += 4;
-    if (g_ds_next < 0x44530001u) g_ds_next = 0x44530001u;
-    g_ds_handles.insert(id);
+    std::u16string base = sysroot.empty() ? std::u16string(u"C:\\Windows") : sysroot;
+    while (!base.empty() && (base.back() == u'\\' || base.back() == u'/')) base.pop_back();
+    base += u"\\System32\\DriverStore\\FileRepository";
+    return base;
+}
+
+std::vector<std::u16string> ds_scan_infs(const std::u16string &sysroot)
+{
+    std::vector<std::u16string> out;
+    std::u16string repo_win = ds_repo_win_path(sysroot);
+    std::string repo_u8 = tt_u16_to_utf8(repo_win);
+    char *repo_ux = tt_win_to_unix(repo_u8.c_str());
+    if (!repo_ux) return out;
+    DIR *d = opendir(repo_ux);
+    if (!d) { free(repo_ux); return out; }
+    while (struct dirent *de = tt_readdir(d)) {
+        if (!de->d_name[0] || !strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        std::string sub_ux = std::string(repo_ux) + "/" + de->d_name;
+        struct stat st{};
+        if (stat(sub_ux.c_str(), &st) != 0) continue;
+        if (S_ISREG(st.st_mode)) {
+            size_t nlen = strlen(de->d_name);
+            if (nlen > 4 && tt_ascii_ieq(de->d_name + nlen - 4, ".inf")) {
+                out.push_back(repo_win + u"\\" + tt_utf8_to_u16(de->d_name));
+            }
+            continue;
+        }
+        if (!S_ISDIR(st.st_mode)) continue;
+        DIR *sd = opendir(sub_ux.c_str());
+        if (!sd) continue;
+        std::u16string sub_w = tt_utf8_to_u16(de->d_name);
+        while (struct dirent *sde = tt_readdir(sd)) {
+            size_t nlen = strlen(sde->d_name);
+            if (nlen <= 4 || !tt_ascii_ieq(sde->d_name + nlen - 4, ".inf")) continue;
+            std::string f_ux = sub_ux + "/" + sde->d_name;
+            struct stat fst{};
+            if (stat(f_ux.c_str(), &fst) == 0 && S_ISREG(fst.st_mode)) {
+                out.push_back(repo_win + u"\\" + sub_w + u"\\" + tt_utf8_to_u16(sde->d_name));
+            }
+        }
+        closedir(sd);
+    }
+    closedir(d);
+    free(repo_ux);
+    return out;
+}
+
+bool ds_find_inf_match(const std::u16string &sysroot, const std::u16string &query, std::u16string *matched)
+{
+    if (query.empty()) return false;
+    /* Direct path check first if caller gave a path with separator or drive */
+    if (query.find(u'\\') != std::u16string::npos || query.find(u'/') != std::u16string::npos) {
+        std::string q8 = tt_u16_to_utf8(query);
+        char *ux = tt_win_to_unix(q8.c_str());
+        if (ux) {
+            struct stat st{};
+            bool ok = (stat(ux, &st) == 0 && S_ISREG(st.st_mode));
+            free(ux);
+            if (ok) { *matched = query; return true; }
+        }
+    }
+    std::u16string qbase = query;
+    size_t sep = qbase.find_last_of(u"\\/");
+    if (sep != std::u16string::npos) qbase = qbase.substr(sep + 1);
+    std::vector<std::u16string> infs = ds_scan_infs(sysroot);
+    for (const auto &p : infs) {
+        size_t s = p.find_last_of(u"\\/");
+        std::u16string base = (s == std::u16string::npos) ? p : p.substr(s + 1);
+        if (tt_u16_icmp(base, qbase) == 0) {
+            *matched = p;
+            return true;
+        }
+    }
+    return false;
+}
+
+WINAPI HANDLE tt_ds_OpenW(const WCHAR *sysroot, const WCHAR *boot, DWORD flags, void *)
+{
+    std::u16string sr, bt;
+    if (flags & ~0x3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; } /* S145-OPEN-8 */
+    if (sysroot && !tt_read_guest_wstr(sysroot, sr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (boot && !tt_read_guest_wstr(boot, bt)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    uintptr_t id = 0;
+    {
+        tt::ScopedLock l(g_ds_lock);
+        id = g_ds_next;
+        g_ds_next += 4;
+        if (g_ds_next < 0x44530001u) g_ds_next = 0x44530001u;
+        g_ds_handles[id] = DsHandleObj{ std::move(sr) };
+    }
+    tt_set_last_error(0); /* S145-OPEN-8 */
     return (HANDLE)id;
 }
 WINAPI BOOL tt_ds_Close(HANDLE h)
 {
-    if (!h) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt::ScopedLock l(g_ds_lock);
-    if (!g_ds_handles.erase((uintptr_t)h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } /* S145-OPEN-8: 87 not 6 */
+    {
+        tt::ScopedLock l(g_ds_lock);
+        if (!g_ds_handles.erase((uintptr_t)h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    }
+    tt_set_last_error(0); /* S145-OPEN-8 */
     return TRUE;
 }
 WINAPI BOOL tt_ds_FindW(HANDLE h, const WCHAR *inf, WORD, const WCHAR *, DWORD, WCHAR *out, DWORD cch, void *)
 {
-    if (!ds_valid(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!inf || !tt_safe_cwcsnlen(inf, 32767, nullptr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (out && cch && (cch > SIZE_MAX / sizeof(WCHAR) || !tt_mem_writable(out, (size_t)cch * sizeof(WCHAR)))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt_set_last_error(ERROR_FILE_NOT_FOUND);
-    return FALSE;
+    std::u16string sysroot, q;
+    if (!ds_get_sysroot(h, &sysroot)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!inf || !tt_read_guest_wstr(inf, q) || q.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (out && cch && (cch > SIZE_MAX / sizeof(WCHAR) || !tt_mem_writable(out, (size_t)cch * sizeof(WCHAR)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::u16string matched;
+    if (!ds_find_inf_match(sysroot, q, &matched)) {
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    if (out) {
+        if (cch < matched.size() + 1) {
+            tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
+        memcpy(out, matched.c_str(), (matched.size() + 1) * sizeof(WCHAR));
+    }
+    return TRUE;
+}
+WINAPI BOOL tt_ds_EnumW(HANDLE h, DWORD, void *cb_ptr, void *ctx)
+{
+    std::u16string sysroot;
+    if (!ds_get_sysroot(h, &sysroot)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!cb_ptr || !tt_code_callable(cb_ptr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    using enum_cb_t = BOOL (WINAPI *)(HANDLE, const WCHAR *, void *, void *);
+    auto cb = reinterpret_cast<enum_cb_t>(cb_ptr);
+    std::vector<std::u16string> infs = ds_scan_infs(sysroot);
+    struct DsPkgInfo_ { WORD arch; WCHAR locale[85]; WCHAR inf_name[260]; DWORD flags; } info{};
+    for (const auto &p : infs) {
+        memset(&info, 0, sizeof info);
+        info.arch = TT_64 ? 9u /* PROCESSOR_ARCHITECTURE_AMD64 */ : 0u;
+        size_t sep = p.find_last_of(u"\\/");
+        std::u16string base = (sep == std::u16string::npos) ? p : p.substr(sep + 1);
+        size_t n = base.size() < 259 ? base.size() : 259;
+        memcpy(info.inf_name, base.data(), n * sizeof(WCHAR));
+        info.inf_name[n] = 0;
+        BOOL cont = FALSE;
+        { tt::AppCall ac; cont = cb(h, (const WCHAR *)p.c_str(), &info, ctx); }
+        if (!cont) break;
+    }
+    return TRUE;
 }
 WINAPI BOOL tt_ds_Enum4(HANDLE h, DWORD, void *, void *)
 {
@@ -234,17 +508,121 @@ WINAPI BOOL tt_ds_Enum6(HANDLE h, const WCHAR *, WORD, DWORD, void *, void *)
     if (!ds_valid(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     return TRUE;
 }
-WINAPI HANDLE tt_dp_OpenW(const WCHAR *, WORD, const WCHAR *, DWORD, void *)
+WINAPI HANDLE tt_dp_OpenW(const WCHAR *inf, WORD, const WCHAR *, DWORD, void *)
 {
-    tt_set_last_error(ERROR_FILE_NOT_FOUND);
-    return nullptr;
+    std::u16string q, matched;
+    if (!inf || !tt_read_guest_wstr(inf, q) || q.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    if (!ds_find_inf_match(u"", q, &matched)) {
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return nullptr;
+    }
+    DpHandleObj dp;
+    dp.inf_path = matched;
+    tt::ScopedLock l(g_ds_lock);
+    uintptr_t id = g_dp_next;
+    g_dp_next += 4;
+    if (g_dp_next < 0x44500001u) g_dp_next = 0x44500001u;
+    g_dp_handles[id] = std::move(dp);
+    return (HANDLE)id;
 }
-WINAPI BOOL tt_dp_Close(HANDLE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-WINAPI DWORD tt_ds_OfflineFind(const WCHAR *, DWORD, const WCHAR *, WORD, const WCHAR *, WCHAR *, DWORD *, const WCHAR *)
+WINAPI BOOL tt_dp_Close(HANDLE h)
 {
-    return ERROR_FILE_NOT_FOUND;
+    if (!h) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::ScopedLock l(g_ds_lock);
+    if (!g_dp_handles.erase((uintptr_t)h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    return TRUE;
 }
-WINAPI DWORD tt_ds_OfflineEnum(void *, void *, const WCHAR *) { return ERROR_SUCCESS; }
+WINAPI BOOL tt_dp_GetVersionInfoW(HANDLE h, void *out)
+{
+    if (!h) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!out || !tt_mem_writable(out, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    {
+        tt::ScopedLock l(g_ds_lock);
+        if (g_dp_handles.find((uintptr_t)h) == g_dp_handles.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    }
+    DWORD sz = 0;
+    memcpy(&sz, out, sizeof sz);
+    if (sz < sizeof(DWORD) || !tt_mem_writable(out, sz)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    memset((BYTE *)out + sizeof(DWORD), 0, sz - sizeof(DWORD));
+    return TRUE;
+}
+WINAPI DWORD tt_ds_OfflineFindW(const WCHAR *inf, DWORD, const WCHAR *, WORD, const WCHAR *, WCHAR *out, DWORD *pcch, const WCHAR *sysroot)
+{
+    std::u16string q, sr;
+    if (!inf || !tt_read_guest_wstr(inf, q) || q.empty()) return ERROR_INVALID_PARAMETER;
+    if (sysroot && !tt_read_guest_wstr(sysroot, sr)) return ERROR_INVALID_PARAMETER;
+    if (!pcch || !tt_mem_writable(pcch, sizeof(*pcch))) return ERROR_INVALID_PARAMETER;
+    std::u16string matched;
+    if (!ds_find_inf_match(sr, q, &matched)) return ERROR_FILE_NOT_FOUND;
+    DWORD need = (DWORD)(matched.size() + 1);
+    DWORD cap = *pcch;
+    *pcch = need;
+    if (!out || cap < need) return ERROR_INSUFFICIENT_BUFFER;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &bytes) || !tt_mem_writable(out, bytes))
+        return ERROR_INVALID_PARAMETER;
+    memcpy(out, matched.c_str(), bytes);
+    return ERROR_SUCCESS;
+}
+WINAPI DWORD tt_ds_OfflineFindA(const char *inf, DWORD f, const char *res, WORD arch, const char *loc, char *out, DWORD *pcch, const char *sysroot)
+{
+    (void)f; (void)res; (void)arch; (void)loc;
+    std::string qa, sra;
+    if (!inf || !tt_read_guest_astr(inf, qa) || qa.empty()) return ERROR_INVALID_PARAMETER;
+    if (sysroot && !tt_read_guest_astr(sysroot, sra)) return ERROR_INVALID_PARAMETER;
+    if (!pcch || !tt_mem_writable(pcch, sizeof(*pcch))) return ERROR_INVALID_PARAMETER;
+    std::u16string matched;
+    if (!ds_find_inf_match(tt_acp_to_u16(sra), tt_acp_to_u16(qa), &matched)) return ERROR_FILE_NOT_FOUND;
+    std::string ma = tt_u16_to_acp(matched);
+    DWORD need = (DWORD)(ma.size() + 1);
+    DWORD cap = *pcch;
+    *pcch = need;
+    if (!out || cap < need) return ERROR_INSUFFICIENT_BUFFER;
+    if (!tt_mem_writable(out, need)) return ERROR_INVALID_PARAMETER;
+    memcpy(out, ma.c_str(), need);
+    return ERROR_SUCCESS;
+}
+WINAPI DWORD tt_ds_OfflineEnumW(void *cb_ptr, void *ctx, const WCHAR *sysroot)
+{
+    if (!cb_ptr || !tt_code_callable(cb_ptr)) return ERROR_INVALID_PARAMETER;
+    std::u16string sr;
+    if (sysroot && !tt_read_guest_wstr(sysroot, sr)) return ERROR_INVALID_PARAMETER;
+    using cb_t = BOOL (WINAPI *)(const WCHAR *, const WCHAR *, void *);
+    auto cb = reinterpret_cast<cb_t>(cb_ptr);
+    std::vector<std::u16string> infs = ds_scan_infs(sr);
+    for (const auto &p : infs) {
+        size_t sep = p.find_last_of(u"\\/");
+        std::u16string base = (sep == std::u16string::npos) ? p : p.substr(sep + 1);
+        BOOL cont = FALSE;
+        { tt::AppCall ac; cont = cb((const WCHAR *)base.c_str(), (const WCHAR *)p.c_str(), ctx); }
+        if (!cont) break;
+    }
+    return ERROR_SUCCESS;
+}
+WINAPI DWORD tt_ds_OfflineEnumA(void *cb_ptr, void *ctx, const char *sysroot)
+{
+    if (!cb_ptr || !tt_code_callable(cb_ptr)) return ERROR_INVALID_PARAMETER;
+    std::string sra;
+    if (sysroot && !tt_read_guest_astr(sysroot, sra)) return ERROR_INVALID_PARAMETER;
+    using cb_t = BOOL (WINAPI *)(const char *, const char *, void *);
+    auto cb = reinterpret_cast<cb_t>(cb_ptr);
+    std::vector<std::u16string> infs = ds_scan_infs(tt_acp_to_u16(sra));
+    for (const auto &p : infs) {
+        size_t sep = p.find_last_of(u"\\/");
+        std::string base = tt_u16_to_acp((sep == std::u16string::npos) ? p : p.substr(sep + 1));
+        std::string full = tt_u16_to_acp(p);
+        BOOL cont = FALSE;
+        { tt::AppCall ac; cont = cb(base.c_str(), full.c_str(), ctx); }
+        if (!cont) break;
+    }
+    return ERROR_SUCCESS;
+}
 WINAPI DWORD tt_ds_OfflineNotImpl4(const WCHAR *, DWORD, const WCHAR *, const WCHAR *) { return ERROR_CALL_NOT_IMPLEMENTED; }
 WINAPI DWORD tt_ds_OfflineAdd6(const WCHAR *, DWORD, const WCHAR *, WORD, void *, const WCHAR *) { return ERROR_CALL_NOT_IMPLEMENTED; }
 WINAPI BOOL tt_ds_FailBool2(void *, void *) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
@@ -257,8 +635,54 @@ WINAPI BOOL tt_ds_FailBool8(void *, void *, void *, void *, void *, void *, void
 WINAPI void tt_ds_RunDllW(HWND, HANDLE, const WCHAR *, int) {}
 
 /* ================================================================ mfperfhelper.dll */
+/* Emits Media Foundation performance ETW events via advapi32/etw.cpp. */
 
-WINAPI HRESULT tt_mfperf_unimpl(void) { return E_NOTIMPL; }
+TT_GUID(kMFPerfProviderGuid, 0xf404b94e, 0x27e0, 0x4384, 0xbf, 0xe8, 0x1d, 0x8d, 0x39, 0x0b, 0x0a, 0xa3);
+pthread_mutex_t g_mfperf_lock = PTHREAD_MUTEX_INITIALIZER;
+ULONGLONG g_mfperf_reg = 0;
+bool g_mfperf_tried = false;
+
+struct MfPerfEventDesc_ {
+    USHORT Id;
+    UCHAR Version;
+    UCHAR Channel;
+    UCHAR Level;
+    UCHAR Opcode;
+    USHORT Task;
+    ULONGLONG Keyword;
+};
+
+void mfperf_emit_etw(USHORT event_id)
+{
+    ULONGLONG reg = __atomic_load_n(&g_mfperf_reg, __ATOMIC_ACQUIRE);
+    if (!reg && !__atomic_load_n(&g_mfperf_tried, __ATOMIC_ACQUIRE)) {
+        tt::ScopedLock lk(g_mfperf_lock);
+        if (!__atomic_load_n(&g_mfperf_tried, __ATOMIC_RELAXED)) {
+            auto pReg = (ULONG (WINAPI *)(const GUID *, void *, void *, ULONGLONG *))tt_builtin_lookup("advapi32", "EventRegister");
+            ULONGLONG h = 0;
+            if (pReg && pReg(&kMFPerfProviderGuid, nullptr, nullptr, &h) == 0) {
+                __atomic_store_n(&g_mfperf_reg, h, __ATOMIC_RELEASE);
+                reg = h;
+            }
+            __atomic_store_n(&g_mfperf_tried, true, __ATOMIC_RELEASE);
+        } else {
+            reg = __atomic_load_n(&g_mfperf_reg, __ATOMIC_ACQUIRE);
+        }
+    }
+    if (!reg) return;
+    static void *s_ev_en = nullptr, *s_ev_wr = nullptr;
+    auto pEn = (BOOLEAN (WINAPI *)(ULONGLONG, const MfPerfEventDesc_ *))tt_cached_builtin(&s_ev_en, "advapi32", "EventEnabled");
+    auto pWr = (ULONG (WINAPI *)(ULONGLONG, const MfPerfEventDesc_ *, ULONG, void *))tt_cached_builtin(&s_ev_wr, "advapi32", "EventWrite");
+    MfPerfEventDesc_ desc = { event_id, 0, 0, 4 /* WINEVENT_LEVEL_INFO */, 0, 0, 1ull };
+    if (pEn && pWr && pEn(reg, &desc)) pWr(reg, &desc, 0, nullptr);
+}
+
+template <USHORT Ord>
+WINAPI HRESULT tt_mfperf_ord(void)
+{
+    mfperf_emit_etw(Ord);
+    return S_OK;
+}
 
 } /* namespace */
 
@@ -315,7 +739,7 @@ TT_EXPORTS("drvstore", drvstore,
     { "DriverPackageEnumServicesW", (void *)tt_ds_FailBool4 },
     { "DriverPackageEnumSoftwareW", (void *)tt_ds_FailBool4 },
     { "DriverPackageGetPropertyW", (void *)tt_ds_FailBool8 },
-    { "DriverPackageGetVersionInfoW", (void *)tt_ds_FailBool2 },
+    { "DriverPackageGetVersionInfoW", (void *)tt_dp_GetVersionInfoW },
     { "DriverPackageOpenW", (void *)tt_dp_OpenW },
     { "DriverStoreClose", (void *)tt_ds_Close },
     { "DriverStoreConfigureW", (void *)tt_ds_FailBool5 },
@@ -326,7 +750,7 @@ TT_EXPORTS("drvstore", drvstore,
     { "DriverStoreEnumNodesW", (void *)tt_ds_Enum4 },
     { "DriverStoreEnumObjectsW", (void *)tt_ds_Enum5 },
     { "DriverStoreEnumRelatedDriversW", (void *)tt_ds_Enum6 },
-    { "DriverStoreEnumW", (void *)tt_ds_Enum4 },
+    { "DriverStoreEnumW", (void *)tt_ds_EnumW },
     { "DriverStoreFindW", (void *)tt_ds_FindW },
     { "DriverStoreGetObjectPropertyKeysW", (void *)tt_ds_FailBool7 },
     { "DriverStoreGetObjectPropertyW", (void *)tt_ds_FailBool8 },
@@ -337,10 +761,10 @@ TT_EXPORTS("drvstore", drvstore,
     { "DriverStoreOfflineAddDriverPackageW", (void *)tt_ds_OfflineAdd6 },
     { "DriverStoreOfflineDeleteDriverPackageA", (void *)tt_ds_OfflineNotImpl4 },
     { "DriverStoreOfflineDeleteDriverPackageW", (void *)tt_ds_OfflineNotImpl4 },
-    { "DriverStoreOfflineEnumDriverPackageA", (void *)tt_ds_OfflineEnum },
-    { "DriverStoreOfflineEnumDriverPackageW", (void *)tt_ds_OfflineEnum },
-    { "DriverStoreOfflineFindDriverPackageA", (void *)tt_ds_OfflineFind },
-    { "DriverStoreOfflineFindDriverPackageW", (void *)tt_ds_OfflineFind },
+    { "DriverStoreOfflineEnumDriverPackageA", (void *)tt_ds_OfflineEnumA },
+    { "DriverStoreOfflineEnumDriverPackageW", (void *)tt_ds_OfflineEnumW },
+    { "DriverStoreOfflineFindDriverPackageA", (void *)tt_ds_OfflineFindA },
+    { "DriverStoreOfflineFindDriverPackageW", (void *)tt_ds_OfflineFindW },
     { "DriverStoreOpenW", (void *)tt_ds_OpenW },
     { "DriverStorePublishW", (void *)tt_ds_FailBool6 },
     { "DriverStoreReflectCriticalW", (void *)tt_ds_FailBool4 },
@@ -403,17 +827,17 @@ TT_EXPORTS("mfsvr", mfsvr,
     { "DllUnregisterServer", (void *)tt_mv2_DllUnregisterServer })
 
 #define MFPERF_ORD10(base) \
-    { "#" #base "0", (void *)tt_mfperf_unimpl }, { "#" #base "1", (void *)tt_mfperf_unimpl }, \
-    { "#" #base "2", (void *)tt_mfperf_unimpl }, { "#" #base "3", (void *)tt_mfperf_unimpl }, \
-    { "#" #base "4", (void *)tt_mfperf_unimpl }, { "#" #base "5", (void *)tt_mfperf_unimpl }, \
-    { "#" #base "6", (void *)tt_mfperf_unimpl }, { "#" #base "7", (void *)tt_mfperf_unimpl }, \
-    { "#" #base "8", (void *)tt_mfperf_unimpl }, { "#" #base "9", (void *)tt_mfperf_unimpl }
+    { "#" #base "0", (void *)tt_mfperf_ord<base##0> }, { "#" #base "1", (void *)tt_mfperf_ord<base##1> }, \
+    { "#" #base "2", (void *)tt_mfperf_ord<base##2> }, { "#" #base "3", (void *)tt_mfperf_ord<base##3> }, \
+    { "#" #base "4", (void *)tt_mfperf_ord<base##4> }, { "#" #base "5", (void *)tt_mfperf_ord<base##5> }, \
+    { "#" #base "6", (void *)tt_mfperf_ord<base##6> }, { "#" #base "7", (void *)tt_mfperf_ord<base##7> }, \
+    { "#" #base "8", (void *)tt_mfperf_ord<base##8> }, { "#" #base "9", (void *)tt_mfperf_ord<base##9> }
 
 TT_EXPORTS("mfperfhelper", mfperfhelper,
-    { "#1", (void *)tt_mfperf_unimpl }, { "#2", (void *)tt_mfperf_unimpl }, { "#3", (void *)tt_mfperf_unimpl },
-    { "#4", (void *)tt_mfperf_unimpl }, { "#5", (void *)tt_mfperf_unimpl }, { "#6", (void *)tt_mfperf_unimpl },
-    { "#7", (void *)tt_mfperf_unimpl }, { "#8", (void *)tt_mfperf_unimpl }, { "#9", (void *)tt_mfperf_unimpl },
+    { "#1", (void *)tt_mfperf_ord<1> }, { "#2", (void *)tt_mfperf_ord<2> }, { "#3", (void *)tt_mfperf_ord<3> },
+    { "#4", (void *)tt_mfperf_ord<4> }, { "#5", (void *)tt_mfperf_ord<5> }, { "#6", (void *)tt_mfperf_ord<6> },
+    { "#7", (void *)tt_mfperf_ord<7> }, { "#8", (void *)tt_mfperf_ord<8> }, { "#9", (void *)tt_mfperf_ord<9> },
     MFPERF_ORD10(1), MFPERF_ORD10(2), MFPERF_ORD10(3), MFPERF_ORD10(4), MFPERF_ORD10(5), MFPERF_ORD10(6),
     MFPERF_ORD10(7), MFPERF_ORD10(8), MFPERF_ORD10(9), MFPERF_ORD10(10), MFPERF_ORD10(11), MFPERF_ORD10(12),
-    { "#130", (void *)tt_mfperf_unimpl }, { "#131", (void *)tt_mfperf_unimpl }, { "#132", (void *)tt_mfperf_unimpl })
+    { "#130", (void *)tt_mfperf_ord<130> }, { "#131", (void *)tt_mfperf_ord<131> }, { "#132", (void *)tt_mfperf_ord<132> })
 #undef MFPERF_ORD10

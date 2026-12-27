@@ -636,14 +636,15 @@ static void test_files(void)
     CHECK((r = RasSetEntryPropertiesW(bad, L"TT Junk", &e, sizeof e, NULL, 0)) == 0, "rewrite a malformed file: %lu", r);
     CHECK(RasGetEntryPropertiesW(bad, L"TT Junk", &e, &cb, NULL, NULL) == 0, "read back");
 
-    /* a file no phonebook is that big */
+    /* STUB-S56-P2-9: no artificial 8 MiB phonebook cap; streaming handles > 8 MiB files */
     path_in(huge, test_dir, L"huge.pbk");
     HANDLE f = CreateFileW(huge, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     LARGE_INTEGER sz = { .QuadPart = 9 << 20 };
     CHECK(f != INVALID_HANDLE_VALUE && SetFilePointerEx(f, sz, NULL, FILE_BEGIN) && SetEndOfFile(f), "huge file");
     CloseHandle(f);
-    CHECK((r = RasEnumEntriesW(NULL, huge, names, &cb, &n)) == ERROR_CANNOT_LOAD_PHONEBOOK, "a huge file: %lu", r);
-    CHECK((r = RasSetEntryPropertiesW(huge, L"TT X", &e, sizeof e, NULL, 0)) == ERROR_CANNOT_LOAD_PHONEBOOK, "write a huge file: %lu", r);
+    CHECK((r = RasEnumEntriesW(NULL, huge, names, &cb, &n)) == 0 && n == 0, "a huge file: %lu", r);
+    CHECK((r = RasSetEntryPropertiesW(huge, L"TT X", &e, sizeof e, NULL, 0)) == 0, "write a huge file: %lu", r);
+    DeleteFileW(huge);
 
     /* review M2: AuthRestrictions as Windows writes them; bits rasapi32 does not know stay */
     WCHAR auth[MAX_PATH];
@@ -705,7 +706,7 @@ static void test_files(void)
     SetFileAttributesW(ro, FILE_ATTRIBUTE_NORMAL);
     DeleteFileW(ro);
 
-    /* review L3: an entry longer than rasapi32 reads is not rewritten (it would be cut); deleting it works */
+    /* STUB-S56-P2-9: no artificial 8192-line cap; >8192-line entries rewrite and clone intact */
     WCHAR lng[MAX_PATH];
     path_in(lng, test_dir, L"long.pbk");
     char *lb = malloc(200000), *lp = lb;
@@ -715,13 +716,15 @@ static void test_files(void)
     free(lb);
     cb = sizeof e; e.dwSize = sizeof e;
     CHECK(RasGetEntryPropertiesW(lng, L"Long", &e, &cb, NULL, NULL) == 0, "read a long entry");
-    CHECK((r = RasSetEntryPropertiesW(lng, L"Long", &e, sizeof e, NULL, 0)) == ERROR_CANNOT_WRITE_PHONEBOOK && file_has(lng, "K8999=1\r\n"), "not cut: %lu", r);
-    RAS_FN(DWORD (WINAPI *)(LPCWSTR, LPCWSTR, LPCWSTR), DwCloneEntry);   /* re-review 2: no cut copy either */
-    CHECK((r = DwCloneEntry(lng, L"Long", L"Long2")) == ERROR_CANNOT_WRITE_PHONEBOOK && RasValidateEntryNameW(lng, L"Long2") == 0, "clone it: %lu", r);
+    CHECK((r = RasSetEntryPropertiesW(lng, L"Long", &e, sizeof e, NULL, 0)) == 0 && file_has(lng, "K8999=1\r\n"), "not cut: %lu", r);
+    RAS_FN(DWORD (WINAPI *)(LPCWSTR, LPCWSTR, LPCWSTR), DwCloneEntry);
+    CHECK((r = DwCloneEntry(lng, L"Long", L"Long2")) == 0 && RasValidateEntryNameW(lng, L"Long2") == ERROR_ALREADY_EXISTS &&
+          file_has(lng, "[Long2]\r\n") && file_has(lng, "K8999=1\r\n"), "clone it: %lu", r);
+    CHECK((r = RasDeleteEntryW(lng, L"Long2")) == 0, "delete clone: %lu", r);
     CHECK((r = RasDeleteEntryW(lng, L"Long")) == 0, "delete it: %lu", r);
     DeleteFileW(lng);
 
-    /* review L2: no write makes a phonebook too big to be read */
+    /* STUB-S56-P2-9: no artificial 8 MiB write cap; phonebooks grow past 8 MiB cleanly */
     WCHAR bigp[MAX_PATH];
     path_in(bigp, test_dir, L"big.pbk");
     size_t bs = (8u << 20) - 16384;
@@ -733,7 +736,7 @@ static void test_files(void)
     CHECK((r = RasSetEntryPropertiesW(bigp, L"Small", &e, sizeof e, NULL, 0)) == 0, "a small entry still fits: %lu", r);
     RAS_FN(DWORD (WINAPI *)(LPCWSTR, LPCWSTR, BYTE *, DWORD), RasSetCustomAuthDataW);
     BYTE *blob = calloc(1, 65536);
-    CHECK((r = RasSetCustomAuthDataW(bigp, L"Small", blob, 65536)) == ERROR_CANNOT_WRITE_PHONEBOOK, "past the limit: %lu", r);
+    CHECK((r = RasSetCustomAuthDataW(bigp, L"Small", blob, 65536)) == 0, "past old 8MiB cap succeeds: %lu", r);
     free(blob);
     cb = sizeof names;
     CHECK(RasEnumEntriesW(NULL, bigp, names, &cb, &n) == 0 && n == 2, "still readable: n %lu", n);
