@@ -2239,7 +2239,8 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
         bool foreign_parent = false;
         bool parentless_child = false;
         for (int d = 0; d < 64; d++) {
-            if (!top->enabled || (top->style & WS_DISABLED) || top->message_only) return NULL;
+            if (!top->enabled || (top->style & WS_DISABLED)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+            if (top->message_only) return NULL;
             if (!tt_is_child(top)) break;
             if (!top->parent) { parentless_child = true; break; }
             tt_window *p = tt_window_get(top->parent);
@@ -2250,7 +2251,10 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
             if (p->destroyed) return NULL;
             top = p;
         }
-        if (!parentless_child && ((!foreign_parent && tt_is_child(top)) || !top->enabled || (top->style & WS_DISABLED) || top->message_only)) return NULL;
+        if (!parentless_child) {
+            if (!top->enabled || (top->style & WS_DISABLED)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+            if ((!foreign_parent && tt_is_child(top)) || top->message_only) return NULL;
+        }
         if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)h, (LPARAM)cur)) return NULL;
         if (parentless_child) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
         nw = tt_window_get(h);

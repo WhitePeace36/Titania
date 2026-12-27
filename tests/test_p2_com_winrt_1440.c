@@ -2043,10 +2043,12 @@ static void test_xml_dom_and_toast(void)
             CHECK(SUCCEEDED(VT(rnode, XNodeV)->get_ChildNodes(rnode, &rcn)) && rcn && SUCCEEDED(VT(rcn, XListV)->get_Length(rcn, &rlen)) && rlen == 0, "Prior parent child count==0 after Doc::AppendChild");
             if (rcn) IUnknown_Release((IUnknown *)rcn);
 
-            /* Depth cap test: build chain of 64 nested children, 65th must be rejected */
-            void *cur = NULL, *top = NULL;
+            /* Depth > 64 succeeds (no artificial nesting cap) while cyclic ancestor insert returns E_INVALIDARG */
+            void *cur = NULL, *top = NULL, *topn = NULL;
             if (SUCCEEDED(VT(doc, XDocV)->CreateElement(doc, hitem, &top)) && top) {
-                IUnknown_QueryInterface((IUnknown *)top, &IID_IXmlNode_t, &cur);
+                IUnknown_QueryInterface((IUnknown *)top, &IID_IXmlNode_t, &topn);
+                cur = topn;
+                if (cur) IUnknown_AddRef((IUnknown *)cur);
                 int ok_depth = 1;
                 for (int d = 0; d < 64 && cur; ++d) {
                     void *ch = NULL, *chn = NULL, *outn = NULL;
@@ -2066,12 +2068,17 @@ static void test_xml_dom_and_toast(void)
                         IUnknown_QueryInterface((IUnknown *)extra, &IID_IXmlNode_t, &extran);
                         IUnknown_Release((IUnknown *)extra);
                         HRESULT ohr = VT(cur, XNodeV)->AppendChild(cur, extran, &outn);
-                        CHECK(ohr == E_INVALIDARG && outn == NULL, "XML DOM rejects depth > 64 hr=0x%lx", (unsigned long)ohr);
+                        CHECK(ohr == S_OK && outn != NULL, "XML DOM allows depth > 64 hr=0x%lx", (unsigned long)ohr);
                         if (outn) IUnknown_Release((IUnknown *)outn);
                         if (extran) IUnknown_Release((IUnknown *)extran);
                     }
+                    void *cyc_out = NULL;
+                    HRESULT chr = VT(cur, XNodeV)->AppendChild(cur, topn, &cyc_out);
+                    CHECK(chr == E_INVALIDARG && cyc_out == NULL, "XML DOM rejects cyclic ancestor insert hr=0x%lx", (unsigned long)chr);
+                    if (cyc_out) IUnknown_Release((IUnknown *)cyc_out);
                     IUnknown_Release((IUnknown *)cur);
                 }
+                if (topn) IUnknown_Release((IUnknown *)topn);
                 IUnknown_Release((IUnknown *)top);
             }
         }

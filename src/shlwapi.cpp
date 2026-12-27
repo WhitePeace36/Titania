@@ -1118,8 +1118,8 @@ struct Stream final : IStream_ {
     }
     HRESULT WINAPI Commit(DWORD) override { return S_OK; }
     HRESULT WINAPI Revert() override { return mb->is_hglobal ? S_OK : E_NOTIMPL; }
-    HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) override { return (HRESULT)0x80030001; /* STG_E_INVALIDFUNCTION-ish */ }
-    HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return (HRESULT)0x80030001; }
+    HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) override { return mb->is_hglobal ? (HRESULT)0x80030001 : E_NOTIMPL; }
+    HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return mb->is_hglobal ? (HRESULT)0x80030001 : E_NOTIMPL; }
     HRESULT WINAPI Stat(STATSTG_ *st, DWORD flags) override
     {
         if (!st || !tt_mem_writable(st, sizeof *st)) return E_INVALIDARG;

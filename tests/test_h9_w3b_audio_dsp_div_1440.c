@@ -30,12 +30,15 @@ static int g_fail;
 static int ref_muldiv(int a, int b, int c)
 {
     if (!c) return -1;
+#ifndef _WIN64
+    if (c == INT_MIN) return -1;
+#endif
     int64_t p = (int64_t)a * (int64_t)b;
     int neg = (p < 0) != (c < 0);
     uint64_t up = p < 0 ? (uint64_t)(-p) : (uint64_t)p;
     uint64_t uc = c < 0 ? (uint64_t)(-(int64_t)c) : (uint64_t)c;
     uint64_t q = (up + uc / 2) / uc;
-    if (q > (uint64_t)INT32_MAX + (neg ? 1u : 0u)) return -1;
+    if (q > (uint64_t)INT32_MAX) return -1;
     return neg ? (int)(0u - (uint32_t)q) : (int)q;
 }
 

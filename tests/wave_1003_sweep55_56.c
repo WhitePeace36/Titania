@@ -169,7 +169,8 @@ static void test_emf_path_playback(void)
     RECT r = { 0, 0, 32, 32 };
     PatBlt(dst, 0, 0, 32, 32, BLACKNESS);
 
-    HDC mdc = CreateEnhMetaFileW(NULL, NULL, NULL, NULL);
+    RECT frame = { 0, 0, 1000, 1000 };
+    HDC mdc = CreateEnhMetaFileW(NULL, NULL, &frame, NULL);
     CHECK(BeginPath(mdc) && MoveToEx(mdc, 0, 0, NULL) && LineTo(mdc, 31, 0) && LineTo(mdc, 31, 31), "record path");
     CHECK(EndPath(mdc) && FlattenPath(mdc) && WidenPath(mdc) && AbortPath(mdc), "record End/Flatten/WidenPath");
     HENHMETAFILE mf = CloseEnhMetaFile(mdc);

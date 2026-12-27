@@ -17974,3 +17974,10 @@ src/process.cpp                      ^test_bodycam_eos_1440\b
 src/amd_gpu.cpp                      ^test_bodycam_eos_1440\b
 src/display.cpp                      ^test_bodycam_eos_1440\b
 tests/test_bodycam_eos_1440.c        ^test_bodycam_eos_1440\b
+# Push-185 lock-free get_dc_dpi_step + S145-OPEN-9/11/12 + S143-OPEN-12 + SIB-VK-32-PNEXT-CYCLE
+src/user32_display.cpp               ^test_s145_reds_tail_1440\b
+src/crypt32.cpp                      ^test_s145_reds_tail_1440\b
+src/shlwapi.cpp                      ^test_s145_reds_tail_1440\b
+src/user32_geom.cpp                  ^test_s145_reds_tail_1440\b
+src/vulkan32.h                       ^test_s145_reds_tail_1440\b
+tests/test_s145_reds_tail_1440.c     ^test_s145_reds_tail_1440\b

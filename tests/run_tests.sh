@@ -7936,6 +7936,7 @@ finally:
     shutil.rmtree(td, ignore_errors=True)
 print("TEST_BODYCAM_EOS_1440 OK")
 '
+run "test_s145_reds_tail_1440 (Push-185 lock-free get_dc_dpi_step + S145-OPEN-9/11/12 + S143-OPEN-12 + SIB-VK-32-PNEXT-CYCLE)" "TEST_S145_REDS_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s145_reds_tail_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -251,12 +251,14 @@ static void vk32_conv_in(vk32_arena *a, int s, const char *w, char *h, int depth
 static void *vk32_in_d(vk32_arena *a, int s, const void *win, uint32_t count, int depth);
 static void *vk32_chain_in(vk32_arena *a, const void *w, int depth = 0)
 {
-    if (depth >= 64) return NULL;
+    if (depth >= 64) { a->oom = true; return NULL; }
     void *head = NULL;
     void **tail = &head;
-    int steps = 0;
     NTSTATUS pst = 0;
-    for (const vk32_base *n = (const vk32_base *)w; n && steps < 1024; steps++) {
+    const vk32_base *n = (const vk32_base *)w;
+    const vk32_base *slow = n;
+    bool advance_slow = false;
+    while (n) {
         uint32_t wstype = 0;
         void *wnext = NULL;
         if (!tt_peek_u32(&n->sType, &wstype) || !tt_peek_ptr(&n->pNext, &wnext)) { a->oom = true; return head; }
@@ -287,19 +289,30 @@ static void *vk32_chain_in(vk32_arena *a, const void *w, int depth = 0)
             if (!vk32_peek_copy(h, (const char *)n, (int)win32_sz)) { a->oom = true; return head; }
         } else {
             s = vk32_lookup(hdr.sType, a);
-            if (s < 0) { n = (const vk32_base *)hdr.pNext; continue; }   /* newer than our headers: the host could not use it either */
-            if (!tt_probe_read_range(n, vk32_structs[s].wsize, &pst)) { a->oom = true; return head; }
-            h = (char *)vk32_alloc(a, vk32_structs[s].hsize);
-            if (!h) return head;
-            vk32_conv_in(a, s, (const char *)n, h, depth + 1, false);
-            if (a->oom) return head;
+            if (s >= 0) {
+                if (!tt_probe_read_range(n, vk32_structs[s].wsize, &pst)) { a->oom = true; return head; }
+                h = (char *)vk32_alloc(a, vk32_structs[s].hsize);
+                if (!h) return head;
+                vk32_conv_in(a, s, (const char *)n, h, depth + 1, false);
+                if (a->oom) return head;
+            }
         }
-        *(VkStructureType *)h = hdr.sType;   /* the one h was made for: the program may have written another meanwhile */
-        *tail = h;
-        if (s == VK32_S_VkGraphicsPipelineCreateInfo) return head;   /* has converted the nodes behind it */
-        *(void **)(h + 4) = NULL;
-        tail = (void **)(h + 4);
+        if (h) {
+            *(VkStructureType *)h = hdr.sType;   /* the one h was made for: the program may have written another meanwhile */
+            *tail = h;
+            if (s == VK32_S_VkGraphicsPipelineCreateInfo) return head;   /* has converted the nodes behind it */
+            *(void **)(h + 4) = NULL;
+            tail = (void **)(h + 4);
+        }
         n = (const vk32_base *)hdr.pNext;
+        if (n && n == slow) { a->oom = true; return head; } /* cycle */
+        if (advance_slow && slow) {
+            void *snext = NULL;
+            if (!tt_peek_ptr(&slow->pNext, &snext)) { a->oom = true; return head; }
+            slow = (const vk32_base *)snext;
+            if (n && n == slow) { a->oom = true; return head; } /* cycle */
+        }
+        advance_slow = !advance_slow;
     }
     return head;
 }
@@ -702,7 +715,7 @@ static void vk32_gfx_pipe_in(vk32_arena *a, const char *w, char *h, int depth)
 static void vk32_conv_in(vk32_arena *a, int s, const char *w, char *h, int depth, bool walk_pnext)
 {
     const vk32_struct *st = &vk32_structs[s];
-    if (depth >= 64) { vk32_clear(h, (int)st->hsize); return; }
+    if (depth >= 64) { a->oom = true; vk32_clear(h, (int)st->hsize); return; }
     if (s == VK32_S_VkGraphicsPipelineCreateInfo) { vk32_gfx_pipe_in(a, w, h, depth); return; }
     for (int i = 0; i < st->nm && !a->oom; i++) vk32_in_step(a, s, &vk32_members[st->first + i], w, h, depth, walk_pnext, ~0u);
 }
@@ -719,7 +732,7 @@ static inline __attribute__((always_inline)) void vk32_in_hot(vk32_arena *a, con
 static void *vk32_in_d(vk32_arena *a, int s, const void *win, uint32_t count, int depth)
 {
     if (!win || !count) return (void *)win;
-    if (depth >= 64) return NULL;
+    if (depth >= 64) { a->oom = true; return NULL; }
     const vk32_struct *st = &vk32_structs[s];
     size_t wbytes = 0, bytes = 0;
     NTSTATUS pst = 0;
@@ -810,31 +823,42 @@ static bool vk32_conv_out(int s, char *w, const char *h, int depth = 0, bool wal
                 if (!vk32_conv_out(m->aux, w + m->woff + k * e->wsize, h + m->hoff + k * e->hsize, depth + 1, true)) return false;
             break;
         }
-        case VK32_PNEXT: {   /* pair the chains by sType iteratively (cap 1024); nodes the host never saw are skipped */
+        case VK32_PNEXT: {   /* pair the chains by sType iteratively with Floyd cycle guard; nodes the host never saw are skipped */
             if (!walk_pnext) break;
             void *wn_raw = NULL;
             const vk32_base *hn = NULL;
             if (!tt_peek_ptr(w + m->woff, &wn_raw)) return false;
             vk32_base *wn = (vk32_base *)wn_raw;
+            vk32_base *wslow = wn;
+            bool wadv = false;
             memcpy(&hn, h + m->hoff, sizeof hn);
-            int wsteps = 0;
             NTSTATUS pst = 0;
-            for (int steps = 0; wn && hn && steps < 1024; steps++) {
+            auto wn_step = [&](void *wnext) -> bool {
+                wn = (vk32_base *)wnext;
+                if (wn && wn == wslow) return false;
+                if (wadv && wslow) {
+                    void *snext = NULL;
+                    if (!tt_peek_ptr(&wslow->pNext, &snext)) return false;
+                    wslow = (vk32_base *)snext;
+                    if (wn && wn == wslow) return false;
+                }
+                wadv = !wadv;
+                return true;
+            };
+            while (wn && hn) {
                 uint32_t wstype = 0;
                 void *wnext = NULL;
-                while (wn && wsteps < 1024) {
+                while (wn) {
                     if (!tt_peek_u32(&wn->sType, &wstype) || !tt_peek_ptr(&wn->pNext, &wnext)) return false;
                     if ((VkStructureType)wstype == hn->sType) break;
-                    wn = (vk32_base *)wnext;
-                    wsteps++;
+                    if (!wn_step(wnext)) return false;
                 }
-                if (!wn || wsteps >= 1024) break;
+                if (!wn) break;
                 int t = vk32_lookup(hn->sType, NULL);
                 if (t >= 0 && tt_probe_write_range(wn, vk32_structs[t].wsize, &pst))
                     if (!vk32_conv_out(t, (char *)wn, (const char *)hn, depth + 1, false)) return false;
-                wn = (vk32_base *)wnext;
+                if (!wn_step(wnext)) return false;
                 hn = (const vk32_base *)hn->pNext;
-                wsteps++;
             }
             break;
         }
@@ -892,19 +916,29 @@ static void vk32_conv_to_win(vk32_arena *a, int s, char *w, const char *h, int d
 static void *vk32_to_win_d(vk32_arena *a, int s, const void *host, uint32_t count, int depth);
 static void *vk32_chain_to_win(vk32_arena *a, const void *h, int depth = 0)
 {
-    if (depth >= 64) return NULL;
+    if (depth >= 64) { a->oom = true; return NULL; }
     void *head = NULL;
     void **tail = &head;
-    int steps = 0;
-    for (const vk32_base *n = (const vk32_base *)h; n && steps < 1024; n = (const vk32_base *)n->pNext, steps++) {
+    const vk32_base *n = (const vk32_base *)h;
+    const vk32_base *slow = n;
+    bool advance_slow = false;
+    while (n) {
         int s = vk32_lookup(n->sType, a);
-        if (s < 0) continue;
-        char *w = (char *)vk32_alloc(a, vk32_structs[s].wsize);
-        if (!w) return head;
-        vk32_conv_to_win(a, s, w, (const char *)n, depth + 1, false);
-        *(void **)(w + 4) = NULL;
-        *tail = w;
-        tail = (void **)(w + 4);
+        if (s >= 0) {
+            char *w = (char *)vk32_alloc(a, vk32_structs[s].wsize);
+            if (!w) return head;
+            vk32_conv_to_win(a, s, w, (const char *)n, depth + 1, false);
+            *(void **)(w + 4) = NULL;
+            *tail = w;
+            tail = (void **)(w + 4);
+        }
+        n = (const vk32_base *)n->pNext;
+        if (n && n == slow) { a->oom = true; return head; }
+        if (advance_slow && slow) {
+            slow = (const vk32_base *)slow->pNext;
+            if (n && n == slow) { a->oom = true; return head; }
+        }
+        advance_slow = !advance_slow;
     }
     return head;
 }
@@ -986,7 +1020,7 @@ static void vk32_conv_to_win(vk32_arena *a, int s, char *w, const char *h, int d
 static void *vk32_to_win_d(vk32_arena *a, int s, const void *host, uint32_t count, int depth)
 {
     if (!host || !count) return (void *)host;
-    if (depth >= 64) return NULL;
+    if (depth >= 64) { a->oom = true; return NULL; }
     const vk32_struct *st = &vk32_structs[s];
     size_t bytes = 0;
     if (__builtin_mul_overflow((size_t)st->wsize, (size_t)count, &bytes)) { a->oom = true; return NULL; }

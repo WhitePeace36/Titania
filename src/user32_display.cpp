@@ -423,9 +423,13 @@ static uint32_t disp_my_tag = 0;
 /* Dynamic per-monitor display state (no fixed 16/64 monitor caps; leaf lock ordered strictly inside emu_mode_lock). */
 static pthread_mutex_t disp_state_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<uint32_t, uint32_t> mon_orient_map;
-static std::unordered_map<uint32_t, int> dc_dpi_step_map;
 static std::unordered_set<uint32_t> dc_boot_persist_set;
 static std::unordered_set<uint32_t> dc_disable_virt_res_set;
+
+/* Lock-free atomic snapshot/retired chain for per-monitor DPI step (zero monitor cap, zero locked writes on reader path). */
+struct dc_dpi_entry { uint32_t id; int step; };
+struct dc_dpi_snap { dc_dpi_snap *prev; size_t n; size_t cap; dc_dpi_entry entries[]; };
+static dc_dpi_snap *dc_dpi_cur = nullptr;
 
 static uint32_t get_mon_orient(int mon)
 {
@@ -442,14 +446,50 @@ static void set_mon_orient(int mon, uint32_t v)
 }
 static int get_dc_dpi_step(UINT id)
 {
-    tt::ScopedLock l(disp_state_lock);
-    auto it = dc_dpi_step_map.find(id);
-    return it == dc_dpi_step_map.end() ? 0 : it->second;
+    const dc_dpi_snap *s = __atomic_load_n(&dc_dpi_cur, __ATOMIC_ACQUIRE);
+    if (!s) return 0;
+    size_t n = __atomic_load_n(&s->n, __ATOMIC_ACQUIRE);
+    for (size_t i = 0; i < n; i++)
+        if (s->entries[i].id == id)
+            return __atomic_load_n(&s->entries[i].step, __ATOMIC_ACQUIRE);
+    return 0;
 }
 static void set_dc_dpi_step(UINT id, int step)
 {
     tt::ScopedLock l(disp_state_lock);
-    dc_dpi_step_map[id] = step;
+    dc_dpi_snap *s = __atomic_load_n(&dc_dpi_cur, __ATOMIC_RELAXED);
+    if (s) {
+        for (size_t i = 0; i < s->n; i++) {
+            if (s->entries[i].id == id) {
+                __atomic_store_n(&s->entries[i].step, step, __ATOMIC_RELEASE);
+                return;
+            }
+        }
+        if (s->n < s->cap) {
+            s->entries[s->n].id = id;
+            __atomic_store_n(&s->entries[s->n].step, step, __ATOMIC_RELAXED);
+            __atomic_store_n(&s->n, s->n + 1, __ATOMIC_RELEASE);
+            return;
+        }
+    } else if (step == 0) {
+        return;
+    }
+    size_t old_n = s ? s->n : 0;
+    size_t new_cap = s ? s->cap * 2 : 8;
+    size_t ent_bytes = 0, total_bytes = 0;
+    if (new_cap < old_n + 1 ||
+        __builtin_mul_overflow(new_cap, sizeof(dc_dpi_entry), &ent_bytes) ||
+        __builtin_add_overflow(offsetof(dc_dpi_snap, entries), ent_bytes, &total_bytes))
+        return;
+    dc_dpi_snap *ns = (dc_dpi_snap *)malloc(total_bytes);
+    if (!ns) return;
+    ns->prev = s;
+    ns->n = old_n + 1;
+    ns->cap = new_cap;
+    for (size_t i = 0; i < old_n; i++)
+        ns->entries[i] = { s->entries[i].id, __atomic_load_n(&s->entries[i].step, __ATOMIC_RELAXED) };
+    ns->entries[old_n] = { id, step };
+    __atomic_store_n(&dc_dpi_cur, ns, __ATOMIC_RELEASE);
 }
 static bool get_dc_flag(const std::unordered_set<uint32_t> &s, UINT id)
 {
@@ -894,15 +934,15 @@ static WINAPI BOOL tt_EnumDisplayDevicesW(LPCWSTR dev, DWORD idx, DISPLAY_DEVICE
     DWORD cb = 0;
     if (!dd) return FALSE;
     if (!tt_peek_copy(&cb, &dd->cb, sizeof cb)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    if (cb < offsetof(DISPLAY_DEVICEW, DeviceID)) return FALSE;
     WCHAR first = 0;
     if (dev && !tt_peek_copy(&first, dev, sizeof first)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    bool full = cb >= sizeof(DISPLAY_DEVICEW);
-    size_t write_sz = full ? sizeof(DISPLAY_DEVICEW) : offsetof(DISPLAY_DEVICEW, DeviceID);
-    if (!tt_mem_writable(dd, write_sz)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    size_t write_sz = cb < sizeof(DISPLAY_DEVICEW) ? (size_t)cb : sizeof(DISPLAY_DEVICEW);
+    bool full = write_sz > offsetof(DISPLAY_DEVICEW, DeviceID);
+    if (write_sz > sizeof(DWORD) && !tt_mem_writable(dd, write_sz)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     DISPLAY_DEVICEW tmp = {}; tmp.cb = cb;
     if (!enum_display_devices_w_inner(dev && first ? dev : NULL, idx, &tmp, full, flags)) return FALSE;
-    memcpy((BYTE *)dd + sizeof(DWORD), (const BYTE *)&tmp + sizeof(DWORD), write_sz - sizeof(DWORD));
+    if (write_sz > sizeof(DWORD))
+        memcpy((BYTE *)dd + sizeof(DWORD), (const BYTE *)&tmp + sizeof(DWORD), write_sz - sizeof(DWORD));
     return TRUE;
 }
 static WINAPI BOOL tt_EnumDisplayDevicesA(LPCSTR dev, DWORD idx, void *dd, DWORD f)
@@ -911,20 +951,21 @@ static WINAPI BOOL tt_EnumDisplayDevicesA(LPCSTR dev, DWORD idx, void *dd, DWORD
     if (!dd) return FALSE;
     DWORD cb = 0;
     if (!tt_peek_copy(&cb, dd, sizeof cb)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    if (cb < offsetof(A, DeviceID)) return FALSE;
     std::u16string dev_w;
     if (!read_disp_dev_a(dev, dev_w)) return FALSE;
-    bool full = cb >= sizeof(A);
-    size_t write_sz = full ? sizeof(A) : offsetof(A, DeviceID);
-    if (!tt_mem_writable(dd, write_sz)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    size_t write_sz = cb < sizeof(A) ? (size_t)cb : sizeof(A);
+    bool full = write_sz > offsetof(A, DeviceID);
+    if (write_sz > sizeof(DWORD) && !tt_mem_writable(dd, write_sz)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     DISPLAY_DEVICEW w = {}; w.cb = sizeof w;
     if (!enum_display_devices_w_inner(dev && !dev_w.empty() ? (LPCWSTR)dev_w.c_str() : NULL, idx, &w, full, f)) return FALSE;
-    A tmp = {}; tmp.cb = cb;
-    tt_utf16_to_acp(w.DeviceName, -1, tmp.DeviceName, 32);
-    tt_utf16_to_acp(w.DeviceString, -1, tmp.DeviceString, 128);
-    tmp.StateFlags = w.StateFlags;
-    if (full) { tt_utf16_to_acp(w.DeviceID, -1, tmp.DeviceID, 128); tt_utf16_to_acp(w.DeviceKey, -1, tmp.DeviceKey, 128); }
-    memcpy((BYTE *)dd + sizeof(DWORD), (const BYTE *)&tmp + sizeof(DWORD), write_sz - sizeof(DWORD));
+    if (write_sz > sizeof(DWORD)) {
+        A tmp = {}; tmp.cb = cb;
+        tt_utf16_to_acp(w.DeviceName, -1, tmp.DeviceName, 32);
+        tt_utf16_to_acp(w.DeviceString, -1, tmp.DeviceString, 128);
+        tmp.StateFlags = w.StateFlags;
+        if (full) { tt_utf16_to_acp(w.DeviceID, -1, tmp.DeviceID, 128); tt_utf16_to_acp(w.DeviceKey, -1, tmp.DeviceKey, 128); }
+        memcpy((BYTE *)dd + sizeof(DWORD), (const BYTE *)&tmp + sizeof(DWORD), write_sz - sizeof(DWORD));
+    }
     return TRUE;
 }
 

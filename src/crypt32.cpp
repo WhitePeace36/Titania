@@ -331,6 +331,11 @@ cdata *data_from_der(ctype t, const BYTE *der, size_t n, DWORD *err)
     if (!der || !n) { *err = E_ASN1_EOD; return nullptr; }
     if (!tt_mem_readable(der, n)) { *err = 0xC0000005u; return nullptr; }
     if (der[0] != 0x30) { *err = E_ASN1_BADTAG; return nullptr; }
+    /* Win11 msasn1 validates the first inner tag (TBSCertificate/TBSCertList = SEQUENCE 0x30) before scanning to EOC on indefinite-length encodings. */
+    if ((t == CT_CERT || t == CT_CRL) && n >= 3 && der[1] == 0x80 && der[2] != 0x30 && der[2] != 0x00) {
+        *err = E_ASN1_BADTAG;
+        return nullptr;
+    }
     tlv w;
     if (!der_read(der, n, w, err)) return nullptr;
     cdata *d = new (std::nothrow) cdata();

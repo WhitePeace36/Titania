@@ -40,8 +40,9 @@ static void test_enum_display_devices(void)
     CHECK(wstarts(dd.DeviceKey, L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{") && wends(dd.DeviceKey, L"}\\0000"));
     dd.cb = sizeof dd;
     CHECK(!EnumDisplayDevicesW(NULL, 1, &dd, 0));
-    dd.cb = 4;
-    CHECK(!EnumDisplayDevicesW(NULL, 0, &dd, 0));
+    /* Win11 26100 (S146-OPEN-11): small cb (0/4) succeeds without writing past cb */
+    dd.cb = 4; dd.DeviceName[0] = 0x55;
+    CHECK(EnumDisplayDevicesW(NULL, 0, &dd, 0) && dd.DeviceName[0] == 0x55);
     /* the older, shorter structure: no DeviceID/DeviceKey */
     dd.cb = offsetof(DISPLAY_DEVICEW, DeviceID); dd.DeviceID[0] = 0x55;
     CHECK(EnumDisplayDevicesW(NULL, 0, &dd, 0) && dd.DeviceID[0] == 0x55);
@@ -63,8 +64,8 @@ static void test_enum_display_devices(void)
     DISPLAY_DEVICEA da = { sizeof da };
     CHECK(EnumDisplayDevicesA(NULL, 0, &da, 0) && !strcmp(da.DeviceName, "\\\\.\\DISPLAY1") && !strcmp(da.DeviceID, "PCI\\VEN_1234&DEV_1111&SUBSYS_11001AF4&REV_02"));
     CHECK(EnumDisplayDevicesA("\\\\.\\DISPLAY1", 0, &da, 0) && !strcmp(da.DeviceID, "MONITOR\\TTA1234\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000"));
-    da.cb = 8;
-    CHECK(!EnumDisplayDevicesA(NULL, 0, &da, 0));
+    da.cb = 8; da.DeviceName[4] = 0x55;
+    CHECK(EnumDisplayDevicesA(NULL, 0, &da, 0) && da.DeviceName[4] == 0x55);
 }
 
 static void test_setupapi(void)

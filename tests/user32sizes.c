@@ -238,7 +238,7 @@ static void test_devmode(void)
     CHECK(ChangeDisplaySettingsA(&dma, CDS_TEST) == DISP_CHANGE_SUCCESSFUL && dma.dmDriverExtra == 0);
 }
 
-/* ---- EnumDisplayDevices: the current struct and the old one without DeviceID/DeviceKey; less fails */
+/* ---- EnumDisplayDevices: Win11 26100 accepts arbitrary cb (incl. 0, 4, 8, < DeviceID) and writes min(cb, sizeof) bytes (classified.tsv:16675-16677, S145-WO-41, S146-RP-14) */
 static void test_display_devices(void)
 {
     DISPLAY_DEVICEW full; memset(&full, 0, sizeof full); full.cb = sizeof full;
@@ -249,16 +249,16 @@ static void test_display_devices(void)
         CHECK(EnumDisplayDevicesW(NULL, 0, (DISPLAY_DEVICEW *)buf, 0));
         DISPLAY_DEVICEW *d = (DISPLAY_DEVICEW *)buf;
         CHECK(!wcscmp(d->DeviceName, full.DeviceName) && d->StateFlags == full.StateFlags);
-        CHECK(untouched_from(okw[i] < sizeof(DISPLAY_DEVICEW) ? offsetof(DISPLAY_DEVICEW, DeviceID) : sizeof(DISPLAY_DEVICEW)));
+        CHECK(untouched_from(okw[i]));
     }
     const UINT badw[] = { 0, 4, offsetof(DISPLAY_DEVICEW, DeviceID) - 1 }, bada[] = { 0, 4, 8, offsetof(DISPLAY_DEVICEA, DeviceID) - 1 };
     for (size_t i = 0; i < sizeof badw / sizeof badw[0]; i++) {
         fill(badw[i]);
-        CHECK(!EnumDisplayDevicesW(NULL, 0, (DISPLAY_DEVICEW *)buf, 0) && untouched_from(4));
+        CHECK(EnumDisplayDevicesW(NULL, 0, (DISPLAY_DEVICEW *)buf, 0) && untouched_from(badw[i] > 4 ? badw[i] : 4));
     }
     for (size_t i = 0; i < sizeof bada / sizeof bada[0]; i++) {
         fill(bada[i]);
-        CHECK(!EnumDisplayDevicesA(NULL, 0, (DISPLAY_DEVICEA *)buf, 0) && untouched_from(4));
+        CHECK(EnumDisplayDevicesA(NULL, 0, (DISPLAY_DEVICEA *)buf, 0) && untouched_from(bada[i] > 4 ? bada[i] : 4));
     }
     const UINT oka[] = { offsetof(DISPLAY_DEVICEA, DeviceID), sizeof(DISPLAY_DEVICEA) };
     for (size_t i = 0; i < sizeof oka / sizeof oka[0]; i++) {

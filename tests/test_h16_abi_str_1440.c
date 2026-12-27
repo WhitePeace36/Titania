@@ -40,6 +40,8 @@ typedef struct {
     BYTE payload[32];
     ULONG copy_len;
     ULONG fake_got;
+    int eof_after_first;
+    int reads;
 } MalStream;
 
 static HRESULT WINAPI ms_qi(ISequentialStream *s, REFIID iid, void **out)
@@ -58,6 +60,10 @@ static ULONG WINAPI ms_release(ISequentialStream *s) { return (ULONG)Interlocked
 static HRESULT WINAPI ms_read(ISequentialStream *s, void *pv, ULONG cb, ULONG *got)
 {
     MalStream *m = (MalStream *)s;
+    if (m->eof_after_first && m->reads++ > 0) {
+        if (got) *got = 0;
+        return S_FALSE;
+    }
     ULONG n = cb < m->copy_len ? cb : m->copy_len;
     if (n && pv) memcpy(pv, m->payload, n);
     if (got) *got = m->fake_got;
@@ -297,6 +303,8 @@ static HRESULT WINAPI ues_do(ITfEditSession *s, TfEditCookie ec)
         stm.payload[2] = 0x78; stm.payload[3] = 0x56; stm.payload[4] = 0x34; stm.payload[5] = 0x12;
         stm.copy_len = 6;
         stm.fake_got = 6;
+        stm.eof_after_first = 1;
+        stm.reads = 0;
         prop.set_calls = 0;
         hr = ITfContextOwnerServices_Unserialize(cos, &prop.iface, &hdr, (IStream *)&stm.iface, NULL);
         CHECK(hr == S_OK, "valid short-read VT_I4 hr=%#lx", (unsigned long)hr);
