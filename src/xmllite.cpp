@@ -2735,8 +2735,9 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
         if (!bytes) return E_OUTOFMEMORY_;
         tt::CallRefs refs;
         refs.hold(bytes, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+        bool wrote_bom = false;
         if (!bom_written_) {
-            bom_written_ = true;
+            wrote_bom = true;
             if (bom_) {
                 if (codepage_ == 1200) {
                     const uint8_t b[2] = { 0xFF, 0xFE };
@@ -2749,6 +2750,7 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
         }
         HRESULT ehr = encode_u16_to_bytes(out_buf_, codepage_, *bytes);
         if (FAILED(ehr)) return ehr;
+        if (wrote_bom) bom_written_ = true;
         out_buf_.clear();
         if (tt_probe_com_iface(stm, 3, true)) {
             { tt::AppCall app; stm->AddRef(); }

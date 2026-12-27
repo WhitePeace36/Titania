@@ -35,6 +35,7 @@
 #include "util/url_pct.h"
 #include "util/win_dir_rm.h"
 #include "util/win_path.h"
+#include <string_view>
 #include "portal.h"
 #include <sys/eventfd.h>
 
@@ -11964,7 +11965,7 @@ static std::vector<RegisteredPkgInfo> &reg_pkgs()
     return v;
 }
 
-static std::string xml_attr_val(const std::string &xml, const char *tag, const char *attr)
+static std::string xml_attr_val(std::string_view xml, const char *tag, const char *attr)
 {
     size_t tlen = strlen(tag), alen = strlen(attr), pos = 0;
     auto is_ws = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
@@ -11988,7 +11989,7 @@ static std::string xml_attr_val(const std::string &xml, const char *tag, const c
                 if (cur + alen + 2 <= te && xml.compare(cur, alen, attr) == 0 &&
                     xml[cur + alen] == '=' && xml[cur + alen + 1] == '"') {
                     size_t vs = cur + alen + 2, ve = xml.find('"', vs);
-                    if (ve != std::string::npos && ve < te) return xml.substr(vs, ve - vs);
+                    if (ve != std::string_view::npos && ve < te) return std::string(xml.substr(vs, ve - vs));
                     return {};
                 }
                 while (cur < te && !is_ws(xml[cur]) && xml[cur] != '"') cur++;
@@ -12028,7 +12029,7 @@ static bool parse_dev_manifest(const std::u16string &uri_raw, RegisteredPkgInfo 
         if (!xml_buf.append(buf, (size_t)n)) { close(fd); return false; }
     }
     close(fd);
-    std::string xml(xml_buf.data(), xml_buf.size());
+    std::string_view xml(xml_buf.data() ? xml_buf.data() : "", xml_buf.size());
     std::string name = xml_attr_val(xml, "<Identity", "Name");
     std::string pub = xml_attr_val(xml, "<Identity", "Publisher");
     std::string ver = xml_attr_val(xml, "<Identity", "Version");

@@ -620,9 +620,16 @@ typedef struct MiniStream {
     LONG refs;
     LONG addrefs;
     LONG releases;
+    int throw_in_addref;
 } MiniStream;
 static HRESULT WINAPI ms_QI(IUnknown *u, REFIID r, void **p) { (void)u; (void)r; if (p) *p = NULL; return E_NOINTERFACE; }
-static ULONG WINAPI ms_AddRef(IUnknown *u) { MiniStream *s = (MiniStream *)u; InterlockedIncrement(&s->addrefs); return (ULONG)InterlockedIncrement(&s->refs); }
+static ULONG WINAPI ms_AddRef(IUnknown *u)
+{
+    MiniStream *s = (MiniStream *)u;
+    InterlockedIncrement(&s->addrefs);
+    if (s->throw_in_addref) RaiseException(0xE0144073u, 0, 0, NULL);
+    return (ULONG)InterlockedIncrement(&s->refs);
+}
 static ULONG WINAPI ms_Release(IUnknown *u) { MiniStream *s = (MiniStream *)u; InterlockedIncrement(&s->releases); return (ULONG)InterlockedDecrement(&s->refs); }
 static const IUnknownVtbl g_ms_vtbl = { ms_QI, ms_AddRef, ms_Release };
 
@@ -630,6 +637,48 @@ typedef struct VersionedStream_C {
     GUID guidVersion;
     IUnknown *pStream;
 } VersionedStream_C;
+
+struct pv_copy_arg {
+    PROPVARIANT *dst;
+    const PROPVARIANT *src;
+};
+static void call_pv_copy(void *p)
+{
+    struct pv_copy_arg *a = (struct pv_copy_arg *)p;
+    PropVariantCopy(a->dst, a->src);
+}
+
+/* Minimal IMallocSpy to verify VT_VERSIONED_STREAM PropVariantCopy SEH unwind does not leak CoTaskMemAlloc */
+typedef struct LeakSpy {
+    const IMallocSpyVtbl *lpVtbl;
+    LONG refs;
+    LONG allocs;
+    LONG frees;
+} LeakSpy;
+static HRESULT WINAPI ls_QI(IMallocSpy *s, REFIID r, void **p)
+{
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IMallocSpy)) { InterlockedIncrement(&((LeakSpy *)s)->refs); *p = s; return S_OK; }
+    *p = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI ls_AddRef(IMallocSpy *s) { return (ULONG)InterlockedIncrement(&((LeakSpy *)s)->refs); }
+static ULONG WINAPI ls_Release(IMallocSpy *s) { return (ULONG)InterlockedDecrement(&((LeakSpy *)s)->refs); }
+static SIZE_T WINAPI ls_PreAlloc(IMallocSpy *s, SIZE_T cb) { (void)s; return cb; }
+static void *WINAPI ls_PostAlloc(IMallocSpy *s, void *p) { if (p) InterlockedIncrement(&((LeakSpy *)s)->allocs); return p; }
+static void *WINAPI ls_PreFree(IMallocSpy *s, void *p, BOOL f) { (void)f; if (p) InterlockedIncrement(&((LeakSpy *)s)->frees); return p; }
+static void WINAPI ls_PostFree(IMallocSpy *s, BOOL f) { (void)s; (void)f; }
+static SIZE_T WINAPI ls_PreRealloc(IMallocSpy *s, void *p, SIZE_T cb, void **np, BOOL f) { (void)s; (void)f; *np = p; return cb; }
+static void *WINAPI ls_PostRealloc(IMallocSpy *s, void *p, BOOL f) { (void)s; (void)f; return p; }
+static void *WINAPI ls_PreGetSize(IMallocSpy *s, void *p, BOOL f) { (void)s; (void)f; return p; }
+static SIZE_T WINAPI ls_PostGetSize(IMallocSpy *s, SIZE_T cb, BOOL f) { (void)s; (void)f; return cb; }
+static void *WINAPI ls_PreDidAlloc(IMallocSpy *s, void *p, BOOL f) { (void)s; (void)f; return p; }
+static int WINAPI ls_PostDidAlloc(IMallocSpy *s, void *p, BOOL f, int r) { (void)s; (void)p; (void)f; return r; }
+static void WINAPI ls_PreHeapMin(IMallocSpy *s) { (void)s; }
+static void WINAPI ls_PostHeapMin(IMallocSpy *s) { (void)s; }
+static const IMallocSpyVtbl g_ls_vtbl = {
+    ls_QI, ls_AddRef, ls_Release, ls_PreAlloc, ls_PostAlloc, ls_PreFree, ls_PostFree,
+    ls_PreRealloc, ls_PostRealloc, ls_PreGetSize, ls_PostGetSize, ls_PreDidAlloc, ls_PostDidAlloc,
+    ls_PreHeapMin, ls_PostHeapMin
+};
 
 static void test_ole32_propset(void)
 {
@@ -650,6 +699,19 @@ static void test_ole32_propset(void)
     CHECK(PropStgNameToFmtId(L"abc", (GUID *)g_noaccess) == E_POINTER, "H20-S4-07 PropStgNameToFmtId(ok, noaccess)");
     CHECK(PropStgNameToFmtId((WCHAR *)g_noaccess, &g) == STG_E_INVALIDNAME, "H20-S4-07 PropStgNameToFmtId(noaccess, ok)");
 
+    /* Review fix #4: >32-char PropStgNameToFmtId zeroes *fmtid and returns S_OK without large heap alloc */
+    {
+        WCHAR long_name[80];
+        for (int i = 0; i < 79; i++) long_name[i] = L'A';
+        long_name[79] = 0;
+        GUID g_out;
+        memset(&g_out, 0x5A, sizeof(g_out));
+        GUID g_zero;
+        memset(&g_zero, 0, sizeof(g_zero));
+        CHECK(PropStgNameToFmtId(long_name, &g_out) == S_OK && memcmp(&g_out, &g_zero, sizeof(g_out)) == 0,
+              "Review#4 PropStgNameToFmtId(>32 chars) must return S_OK and zero fmtid");
+    }
+
     /* Unprobed ca.p in VT_VECTOR | VT_VARIANT */
     PROPVARIANT bad_vec;
     memset(&bad_vec, 0, sizeof(bad_vec));
@@ -659,7 +721,7 @@ static void test_ole32_propset(void)
     CHECK(PropVariantClear(&bad_vec) == STG_E_INVALIDPARAMETER, "H20-S4-07 PropVariantClear(bad ca.p)");
 
     /* VT_VERSIONED_STREAM (73) copy + clear must AddRef / Release pStream and free struct */
-    MiniStream ms = { &g_ms_vtbl, 1, 0, 0 };
+    MiniStream ms = { &g_ms_vtbl, 1, 0, 0, 0 };
     VersionedStream_C *vs = (VersionedStream_C *)CoTaskMemAlloc(sizeof(VersionedStream_C));
     CHECK(vs != NULL, "CoTaskMemAlloc VersionedStream");
     if (vs) {
@@ -682,6 +744,27 @@ static void test_ole32_propset(void)
         hr = PropVariantClear(&dst);
         CHECK(hr == S_OK && dst.vt == VT_EMPTY && ms.refs == 2,
               "H20-S4-07 PropVariantClear(dst VT_VERSIONED_STREAM) hr=%#lx refs=%ld", (unsigned long)hr, (long)ms.refs);
+
+        /* Review fix #6: VT_VERSIONED_STREAM PropVariantCopy SEH unwind in AddRef must not leak CoTaskMemAlloc */
+        {
+            LeakSpy spy = { &g_ls_vtbl, 1, 0, 0 };
+            HRESULT sh = CoRegisterMallocSpy((IMallocSpy *)&spy);
+            ms.throw_in_addref = 1;
+            PROPVARIANT dst2;
+            memset(&dst2, 0, sizeof(dst2));
+            struct pv_copy_arg pa = { &dst2, &src };
+            struct seh_node sn = { 0, 0 };
+            int caught = seh_call(call_pv_copy, &pa, &sn);
+            ms.throw_in_addref = 0;
+            if (SUCCEEDED(sh)) CoRevokeMallocSpy();
+            CHECK(caught && sn.code == 0xE0144073u, "Review#6 VT_VERSIONED_STREAM SEH unwind caught=%d code=%#lx", caught, (unsigned long)sn.code);
+            if (SUCCEEDED(sh)) {
+                CHECK(spy.allocs >= 1 && spy.frees >= spy.allocs,
+                      "Review#6 VT_VERSIONED_STREAM SEH unwind leaked CoTaskMemAlloc (allocs=%ld frees=%ld)",
+                      (long)spy.allocs, (long)spy.frees);
+            }
+        }
+
         hr = PropVariantClear(&src);
         CHECK(hr == S_OK && src.vt == VT_EMPTY && ms.refs == 1,
               "H20-S4-07 PropVariantClear(src VT_VERSIONED_STREAM) hr=%#lx refs=%ld", (unsigned long)hr, (long)ms.refs);
@@ -727,6 +810,15 @@ static DWORD WINAPI stk64k_misc_thread(void *arg)
             IPersistStream *psi = NULL;
             if (stm && SUCCEEDED(CoCreateInstance(&MY_CLSID_XMLDocument1, NULL, CLSCTX_INPROC_SERVER, &IID_IPersistStream, (void **)&psi)) && psi) {
                 if (SUCCEEDED(IPersistStream_Load(psi, stm))) xml1_ok = 1;
+                /* Review fix #3: 0-byte empty stream load must not UB on std::string(nullptr, 0) */
+                IStream *empty_stm = SHCreateMemStream(NULL, 0);
+                if (empty_stm) {
+                    HRESULT ehr = IPersistStream_Load(psi, empty_stm);
+                    if (ehr != E_FAIL) xml1_ok = 0;
+                    IStream_Release(empty_stm);
+                } else {
+                    xml1_ok = 0;
+                }
                 IPersistStream_Release(psi);
             }
             if (stm) IStream_Release(stm);

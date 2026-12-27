@@ -496,10 +496,13 @@ HRESULT pv_copy(PV *d, const PV *s, int depth)
             memcpy(&snap_vs, src_vs, sizeof(snap_vs));
             if (!(t.pVersionedStream = (VERSIONEDSTREAM_ *)co_alloc(sizeof(VERSIONEDSTREAM_)))) return E_OUTOFMEMORY;
             memcpy(t.pVersionedStream, &snap_vs, sizeof(snap_vs));
+            tt::UnwindUndo vs_undo(t.pVersionedStream, co_free);
             if (snap_vs.pStream && !tt::com_addref_safe((tt::IUnknown *)snap_vs.pStream)) {
+                vs_undo.end();
                 co_free(t.pVersionedStream);
                 return E_POINTER;
             }
+            vs_undo.end();
         }
         break;
     case VT_UNKNOWN: case VT_DISPATCH: case VT_STREAM_: case VT_STORAGE_: case 68: case 69:
@@ -2197,10 +2200,12 @@ static WINAPI HRESULT tt_PropStgNameToFmtId(const WCHAR *name, GUID *fmtid)
     if (!tt_mem_writable(fmtid, sizeof(GUID))) return E_POINTER;
     size_t nlen = 0;
     if (!tt_peek_len(name, &nlen)) return cfb::STG_E_INVALIDNAME;
-    ustr s(nlen, 0);
-    if (nlen && !tt_peek_copy(&s[0], name, nlen * sizeof(WCHAR))) return cfb::STG_E_INVALIDNAME;
     GUID g{};
-    if (name_fmtid(s, &g) < 0) memset(&g, 0, sizeof g);   /* any other name: S_OK too (Win11 26100) */
+    if (nlen <= 32) {
+        char16_t tmp[32];
+        if (nlen && !tt_peek_copy(tmp, name, nlen * sizeof(WCHAR))) return cfb::STG_E_INVALIDNAME;
+        if (name_fmtid(ustr(tmp, nlen), &g) < 0) memset(&g, 0, sizeof g);   /* any other name: S_OK too (Win11 26100) */
+    }
     if (!tt_poke_copy(fmtid, &g, sizeof g)) return E_POINTER;
     return S_OK;
 }

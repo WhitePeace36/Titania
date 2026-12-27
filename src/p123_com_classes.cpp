@@ -465,8 +465,10 @@ static bool safe_read_wstr(const WCHAR *p, std::u16string *out, size_t max_chars
     if (!tt_peek_len(p, &len)) return false;
     if (len > max_chars) return false;
     if (!len) return true;
-    size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || !tt::try_alloc_probe(bytes + sizeof(WCHAR))) return false;
+    size_t bytes = 0, alloc_bytes = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) ||
+        !tt::checked_add(bytes, sizeof(WCHAR), &alloc_bytes) ||
+        !tt::try_alloc_probe(alloc_bytes)) return false;
     out->resize(len);
     if (!tt_peek_copy(&(*out)[0], p, bytes)) { out->clear(); return false; }
     return true;
@@ -4167,6 +4169,7 @@ public:
                 }
             }
         }
+        if (xml.size() > (size_t)INT_MAX) return E_OUTOFMEMORY;
         xmlDocPtr doc = xmlReadMemory(xml.data(), (int)xml.size(), "document.xml", nullptr,
                                       XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_NONET | XML_PARSE_NOBLANKS);
         if (!doc) return E_FAIL;
@@ -4198,7 +4201,7 @@ public:
         HRESULT hr = read_stream_all(pStm, &*xml_buf);
         if (hr < 0) return hr;
         if (xml_buf->size() && !tt::try_alloc_probe(xml_buf->size() + 1)) return E_OUTOFMEMORY;
-        std::string xml(xml_buf->data(), xml_buf->size());
+        std::string xml = xml_buf->size() ? std::string(xml_buf->data(), xml_buf->size()) : std::string();
         return parse_xml_bytes(xml);
     }
 
@@ -4427,7 +4430,7 @@ public:
         }
         close_h(hf);
         if (xml_buf.size() && !tt::try_alloc_probe(xml_buf.size() + 1)) return E_OUTOFMEMORY;
-        std::string xml(xml_buf.data(), xml_buf.size());
+        std::string xml = xml_buf.size() ? std::string(xml_buf.data(), xml_buf.size()) : std::string();
         return parse_xml_bytes(xml);
     }
     HRESULT WINAPI get_mimeType(BSTR *p) override
@@ -5436,12 +5439,11 @@ class MsiInstallerObj final : public IDispatch {
             DWORD type = 0, cb = 0;
             lr = rqv(hk, is_null ? nullptr : reinterpret_cast<const WCHAR *>(vname.c_str()), nullptr, &type, nullptr, &cb);
             if (lr != 0) { rclose(hk); return DISP_E_BADINDEX; }
-            size_t alloc_sz = 0;
-            if (!tt::checked_add((size_t)cb, (size_t)4, &alloc_sz)) { rclose(hk); return E_OUTOFMEMORY; }
+            if (cb > UINT32_MAX - 4u) { rclose(hk); return E_OUTOFMEMORY; }
+            size_t alloc_sz = (size_t)cb + 4u;
             auto data = tt::try_make_unique<BYTE[]>(alloc_sz);
             if (!data) { rclose(hk); return E_OUTOFMEMORY; }
-            memset(data.get(), 0, alloc_sz);
-            DWORD cb2 = cb + 2;
+            DWORD cb2 = cb + 2u;
             lr = rqv(hk, is_null ? nullptr : reinterpret_cast<const WCHAR *>(vname.c_str()), nullptr, &type, data.get(), &cb2);
             rclose(hk);
             if (lr != 0) return DISP_E_BADINDEX;
@@ -5459,13 +5461,12 @@ class MsiInstallerObj final : public IDispatch {
                 auto ees = api_fn<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "ExpandEnvironmentStringsW");
                 const WCHAR *ws = reinterpret_cast<const WCHAR *>(data.get());
                 DWORD need = ees ? ees(ws, nullptr, 0) : 0;
-                size_t exp_cnt = 0;
-                if (need > 0 && tt::checked_add((size_t)need, (size_t)1, &exp_cnt)) {
-                    auto exp = tt::try_make_unique<WCHAR[]>(exp_cnt);
+                size_t exp_bytes = 0;
+                if (need > 0 && need < UINT32_MAX && tt::checked_mul((size_t)need + 1u, sizeof(WCHAR), &exp_bytes)) {
+                    auto exp = tt::try_make_unique<WCHAR[]>((size_t)need + 1u);
                     if (!exp) return E_OUTOFMEMORY;
-                    memset(exp.get(), 0, exp_cnt * sizeof(WCHAR));
-                    DWORD got = ees(ws, exp.get(), need + 1);
-                    UINT len = (got > 0) ? (UINT)(got <= need + 1 ? got - 1 : need) : 0u;
+                    DWORD got = ees(ws, exp.get(), need + 1u);
+                    UINT len = (got > 0) ? (UINT)(got <= need + 1u ? got - 1u : need) : 0u;
                     res->vt = VT_BSTR;
                     res->bstrVal = tt_SysAllocStringLen(exp.get(), len);
                 } else {
@@ -9215,16 +9216,25 @@ class PackageObj final : public IOleObject_ {
             uint16_t fmt = 0;
             memcpy(&fmt, bdata + pos, 2); pos += 2;
             if (fmt != 2) return S_OK;
+            bool skip_oom = false;
             auto skip_cstr = [&](std::string *out_s) -> bool {
                 size_t start = pos;
                 while (pos < bsize && bdata[pos] != 0) pos++;
                 if (pos >= bsize) return false;
-                if (out_s) out_s->assign((const char *)bdata + start, pos - start);
+                if (out_s) {
+                    size_t slen = pos - start;
+                    size_t need = 0;
+                    if (slen && (!tt::checked_add(slen, (size_t)1, &need) || !tt::try_alloc_probe(need))) {
+                        skip_oom = true;
+                        return false;
+                    }
+                    out_s->assign((const char *)bdata + start, slen);
+                }
                 pos++;
                 return true;
             };
             std::string label, orig_name;
-            if (!skip_cstr(&label) || !skip_cstr(&orig_name)) return S_OK;
+            if (!skip_cstr(&label) || !skip_cstr(&orig_name)) return skip_oom ? E_OUTOFMEMORY : S_OK;
             if (pos + 4 > bsize) return S_OK;
             pos += 2; /* flags1 */
             uint16_t type_id = 0;
@@ -9234,6 +9244,9 @@ class PackageObj final : public IOleObject_ {
             uint32_t ascii_len = 0;
             memcpy(&ascii_len, bdata + pos, 4); pos += 4;
             if (ascii_len > bsize - pos) return S_OK;
+            size_t ascii_alloc = 0;
+            if (ascii_len && (!tt::checked_add((size_t)ascii_len, (size_t)1, &ascii_alloc) || !tt::try_alloc_probe(ascii_alloc)))
+                return E_OUTOFMEMORY;
             std::string ascii_path((const char *)bdata + pos, ascii_len);
             ascii_path.resize(strnlen(ascii_path.data(), ascii_path.size())); /* stop at the first NUL */
             pos += ascii_len;
@@ -9249,8 +9262,10 @@ class PackageObj final : public IOleObject_ {
             if (pos + 4 <= bsize) {
                 uint32_t wchars = 0;
                 memcpy(&wchars, bdata + pos, 4); pos += 4;
-                size_t wbytes = 0;
+                size_t wbytes = 0, walloc = 0;
                 if (tt::checked_mul((size_t)wchars, (size_t)2, &wbytes) && wbytes <= bsize - pos) {
+                    if (wchars && (!tt::checked_add(wbytes, sizeof(char16_t), &walloc) || !tt::try_alloc_probe(walloc)))
+                        return E_OUTOFMEMORY;
                     wpath.resize(wchars);
                     if (wbytes) memcpy(&wpath[0], bdata + pos, wbytes);
                     size_t z = wpath.find(u'\0'); /* stop at the first NUL: no truncation inside CreateFileW */
