@@ -911,6 +911,9 @@ void collect_subkey_section(HKEY sk, const ws &sec, const ws &file, bool keys_on
 /* the core operations in UTF-16; *out receives exactly what goes into the caller's buffer */
 static DWORD get_string(const ws *sec, const ws *key, const ws *def, ws *out, DWORD size, const ws &file)
 {
+    ws tsec, tkey;
+    if (sec) { tsec = trim(*sec); sec = &tsec; }
+    if (key) { tkey = trim(*key); key = &tkey; }
     RegKey mk;
     if (open_ini_map(file, mk)) {
         if (!sec) {
@@ -941,7 +944,7 @@ static DWORD get_string(const ws *sec, const ws *key, const ws *def, ws *out, DW
                     return copy_value(v, out, size);
                 }
                 ws d = def ? *def : ws();
-                while (!d.empty() && (d.back() == u' ' || d.back() == u'\t')) d.pop_back();
+                while (!d.empty() && d.back() == u' ') d.pop_back();
                 tt_set_last_error(ERROR_FILE_NOT_FOUND);
                 return copy_value(d, out, size);
             }
@@ -990,7 +993,7 @@ static DWORD get_string(const ws *sec, const ws *key, const ws *def, ws *out, DW
         }
     }
     ws d = def ? *def : ws();
-    while (!d.empty() && (d.back() == u' ' || d.back() == u'\t')) d.pop_back();
+    while (!d.empty() && d.back() == u' ') d.pop_back();
     tt_set_last_error(ERROR_FILE_NOT_FOUND);
     return copy_value(d, out, size);
 }
@@ -1002,8 +1005,13 @@ static BOOL write_string(const ws *sec, const ws *key, const ws *val, const ws &
         if (key || val) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
         flush_ini_cache(file_given ? &file : nullptr);
         RegKey mk;
-        return open_ini_map(file, mk) ? TRUE : FALSE;
+        if (open_ini_map(file, mk)) return TRUE;
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
     }
+    ws tsec = trim(*sec), tkey;
+    sec = &tsec;
+    if (key) { tkey = trim(*key); key = &tkey; }
     RegKey mk;
     if (open_ini_map(file, mk)) {
         if (key) {
@@ -1073,8 +1081,9 @@ static BOOL write_string(const ws *sec, const ws *key, const ws *val, const ws &
 }
 /* the section's lines as "name=value" ("name" for a line without '='); ERROR_SUCCESS when the section
  * exists, ERROR_FILE_NOT_FOUND when not */
-static DWORD get_section(const ws &sec, ws *out, DWORD size, const ws &file)
+static DWORD get_section(const ws &sec_in, ws *out, DWORD size, const ws &file)
 {
+    const ws sec = trim(sec_in);
     RegKey mk;
     if (open_ini_map(file, mk)) {
         RegKey sk;
@@ -1106,8 +1115,9 @@ static DWORD get_section(const ws &sec, ws *out, DWORD size, const ws &file)
     tt_set_last_error(0);
     return copy_keys(items, out, size);
 }
-static BOOL write_section(const ws &sec, const WCHAR *list, const ws &file)
+static BOOL write_section(const ws &sec_in, const WCHAR *list, const ws &file)
 {
+    const ws sec = trim(sec_in);
     RegKey mk;
     if (open_ini_map(file, mk)) {
         if (!list) return write_string(&sec, nullptr, nullptr, file);
@@ -1212,6 +1222,7 @@ static WINAPI BOOL tt_WritePrivateProfileSectionW(LPCWSTR sec, LPCWSTR list, LPC
         ws f;
         if (file && safe_from_w(file, f)) flush_ini_cache(&f);
         else if (!file) flush_ini_cache(nullptr);
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return FALSE;   /* both NULL: the cache flush, FALSE */
     }
     ws s, f;
@@ -1373,6 +1384,7 @@ static WINAPI BOOL tt_WritePrivateProfileSectionA(LPCSTR sec, LPCSTR list, LPCST
         ws f;
         if (file && safe_from_a(file, f)) flush_ini_cache(&f);
         else if (!file) flush_ini_cache(nullptr);
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return FALSE;
     }
     ws s, f, w;

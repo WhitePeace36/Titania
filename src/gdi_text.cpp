@@ -4914,7 +4914,7 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
     /* Windows' order (Wine user32:text test_DrawTextCalcRect): with a bad DC nothing else is looked at (wild
      * string and rectangle pointers are fine, the last error stays), a count of 0 on a non-empty string answers
      * the line height, then a DRAWTEXTPARAMS of the wrong size fails */
-    if (!str) return 0;
+    if (!str || n < -1) return 0;
     TEXTMETRICW_ tm;
     DWORD le = tt_get_last_error();
     int y_dir = 1;
@@ -4932,7 +4932,7 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
         if (!tt_mem_writable(params, sizeof *params)) { tt_raise_av(true, params); return 0; }
     }
     size_t slen = 0;
-    if (n < 0) {
+    if (n == -1) {
         if (!tt_safe_cwcsnlen(str, (size_t)INT_MAX, &slen)) { tt_raise_av(false, str); return 0; }
     } else if (n > 0) {
         size_t sbytes = 0;
@@ -5055,7 +5055,7 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
                 s.resize((size_t)fit);
             else s.clear();
             s += e;
-            if ((fmt & DT_MODIFYSTRING) && (fmt & (DT_END_ELLIPSIS | DT_PATH_ELLIPSIS)) && n < 0 && lines.size() == 1) {
+            if ((fmt & DT_MODIFYSTRING) && (fmt & (DT_END_ELLIPSIS | DT_PATH_ELLIPSIS)) && n == -1 && lines.size() == 1) {
                 size_t k = 0; for (; k < s.size() && k + 1 < text.size() + 4; k++) str[k] = s[k]; str[k] = 0;
                 if (modified) *modified = true;
             }
@@ -5118,9 +5118,9 @@ static int draw_text_ex_a(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPAR
 {
     TEXTMETRICW_ tm;
     if (!get_text_metrics_w(h, &tm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-    if (!n || (!s && n > 0)) return 0;
-    bool nul_term = (n < 0);
-    if (n < 0) {
+    if (!n || n < -1 || (!s && n > 0)) return 0;
+    bool nul_term = (n == -1);
+    if (n == -1) {
         size_t sl = 0;
         if (s && !tt_safe_cstrnlen(s, (size_t)INT_MAX, &sl)) { tt_raise_av(false, s); return 0; }
         n = (int)sl;

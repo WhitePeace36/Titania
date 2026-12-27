@@ -16733,3 +16733,8 @@ src/loader.cpp               ^test_s120_e_net_cry_1440\b
 src/loader_api.cpp           ^test_s120_e_net_cry_1440\b
 src/loader_builtin.cpp       ^test_s120_e_net_cry_1440\b
 tests/test_s120_e_net_cry_1440.c ^test_s120_e_net_cry_1440\b
+
+# test_s121_prof_gditext_1440: Sweep-121 S121-OPEN-1/17/40 (profile) + S121-OPEN-28 (gdi_text)
+src/profile.cpp                      ^test_s121_prof_gditext_1440\b
+src/gdi_text.cpp                     ^test_s121_prof_gditext_1440\b
+tests/test_s121_prof_gditext_1440.c  ^test_s121_prof_gditext_1440\b
