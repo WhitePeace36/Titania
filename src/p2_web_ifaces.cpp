@@ -3357,13 +3357,23 @@ public:
         bool is_get = (flags & 2u /* DISPATCH_PROPERTYGET */) != 0;
         auto get_arg_unk = [&](IUnknown **out_u) -> HRESULT {
             *out_u = nullptr;
-            if (!dp || !tt_mem_readable(dp, sizeof(DISPPARAMS)) || dp->cArgs < 1 || !dp->rgvarg || !tt_mem_readable(dp->rgvarg, sizeof(VARIANT)))
+            DISPPARAMS dsnap{};
+            if (!dp || !tt_peek_copy(&dsnap, dp, sizeof(dsnap)) || dsnap.cArgs < 1 || !dsnap.rgvarg)
                 return (HRESULT)0x8002000E /* DISP_E_BADPARAMCOUNT */;
-            VARIANT a = dp->rgvarg[0];
-            if (a.vt == (VT_VARIANT | VT_BYREF) && a.pvarVal && tt_mem_readable(a.pvarVal, sizeof(VARIANT))) a = *a.pvarVal;
+            VARIANT a{};
+            if (!tt_peek_copy(&a, dsnap.rgvarg, sizeof(a)))
+                return (HRESULT)0x8002000E /* DISP_E_BADPARAMCOUNT */;
+            if (a.vt == (VT_VARIANT | VT_BYREF)) {
+                if (!a.pvarVal || !tt_peek_copy(&a, a.pvarVal, sizeof(a))) return E_INVALIDARG_;
+                if (a.vt == (VT_VARIANT | VT_BYREF)) return E_INVALIDARG_;
+            }
             if (a.vt == VT_EMPTY || a.vt == VT_NULL) return S_OK;
             if (a.vt == VT_DISPATCH) { *out_u = a.pdispVal; return S_OK; }
             if (a.vt == VT_UNKNOWN) { *out_u = a.punkVal; return S_OK; }
+            if (a.vt == (VT_BYREF | VT_DISPATCH) || a.vt == (VT_BYREF | VT_UNKNOWN)) {
+                if (!a.byref || !tt_peek_copy(out_u, a.byref, sizeof(IUnknown *))) return E_INVALIDARG_;
+                return S_OK;
+            }
             return (HRESULT)0x80020005 /* DISP_E_TYPEMISMATCH */;
         };
         auto finish_get = [&](IDispatch *h, HRESULT hr) -> HRESULT {

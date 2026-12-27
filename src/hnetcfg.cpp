@@ -1653,10 +1653,39 @@ public:
         bool is_put = (flags & (4 | 8) /* DISPATCH_PROPERTYPUT | PUTREF */) != 0;
         if (!is_get && !is_put) return DISP_E_MEMBERNOTFOUND;
         if (is_put) {
-            if (!dp || !tt_mem_readable(dp, sizeof(*dp)) || dp->cArgs != 1 ||
-                !dp->rgvarg || !tt_mem_readable(dp->rgvarg, sizeof(VARIANT)))
+            DISPPARAMS dsnap{};
+            if (!dp || !tt_peek_copy(&dsnap, dp, sizeof(dsnap)) || dsnap.cArgs != 1 || !dsnap.rgvarg)
                 return (HRESULT)0x8002000E; /* DISP_E_BADPARAMCOUNT */
-            const VARIANT &v = dp->rgvarg[0];
+            VARIANT raw{};
+            if (!tt_peek_copy(&raw, dsnap.rgvarg, sizeof(raw)))
+                return (HRESULT)0x8002000E; /* DISP_E_BADPARAMCOUNT */
+            if (id == 12) return put_Interfaces(raw);
+            VARIANT v = raw;
+            if (v.vt == (VT_BYREF | VT_VARIANT)) {
+                if (!v.pvarVal || !tt_peek_copy(&v, v.pvarVal, sizeof(v))) return E_INVALIDARG;
+                if (v.vt == (VT_BYREF | VT_VARIANT)) return E_INVALIDARG;
+            }
+            if (v.vt & VT_BYREF) {
+                VARTYPE base = (VARTYPE)(v.vt & ~VT_BYREF);
+                if (!v.byref) return E_INVALIDARG;
+                VARIANT tmp{};
+                tmp.vt = base;
+                bool ok = false;
+                switch (base) {
+                case VT_BSTR: ok = tt_peek_copy(&tmp.bstrVal, v.byref, sizeof(BSTR)); break;
+                case VT_I1: case VT_UI1: ok = tt_peek_copy(&tmp.bVal, v.byref, 1); break;
+                case VT_I2: case VT_UI2: case VT_BOOL: ok = tt_peek_copy(&tmp.iVal, v.byref, 2); break;
+                case VT_I4: case VT_INT: case VT_UI4: case VT_UINT: case VT_R4: case VT_ERROR:
+                    ok = tt_peek_copy(&tmp.lVal, v.byref, 4); break;
+                case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE:
+                    ok = tt_peek_copy(&tmp.llVal, v.byref, 8); break;
+                case VT_DISPATCH: case VT_UNKNOWN:
+                    ok = tt_peek_copy(&tmp.byref, v.byref, sizeof(void *)); break;
+                default: return (base & VT_ARRAY) ? (HRESULT)0x80020005 : E_INVALIDARG;
+                }
+                if (!ok) return E_INVALIDARG;
+                v = tmp;
+            }
             auto as_bstr = [&](BSTR *b) -> HRESULT {
                 if (v.vt == VT_BSTR) { *b = v.bstrVal; return S_OK; }
                 if (v.vt == VT_EMPTY || v.vt == VT_NULL) { *b = nullptr; return S_OK; }

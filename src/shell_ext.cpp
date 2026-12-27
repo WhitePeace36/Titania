@@ -5314,7 +5314,19 @@ class StdAccessible final : public IAccessible_acc {
     AccEnumVariantTearOff enum_var_{ this };
     AccServiceProviderTearOff svc_prov_{ this };
 
-    static bool is_self(const AccVar_ &v) { return v.vt == VT_I4 && v.lVal == CHILDID_SELF_; }
+    static bool is_self(const AccVar_ &v)
+    {
+        AccVar_ cur = v;
+        if (cur.vt == (VT_VARIANT | 0x4000 /* VT_BYREF */)) {
+            if (!cur.pdispVal || !tt_peek_copy(&cur, cur.pdispVal, sizeof(cur))) return false;
+            if (cur.vt == (VT_VARIANT | 0x4000)) return false;
+        }
+        if (cur.vt == (VT_I4 | 0x4000 /* VT_BYREF */)) {
+            LONG lv = -1;
+            return cur.pdispVal && tt_peek_copy(&lv, cur.pdispVal, sizeof(lv)) && lv == CHILDID_SELF_;
+        }
+        return cur.vt == VT_I4 && cur.lVal == CHILDID_SELF_;
+    }
 
 public:
     StdAccessible(HWND h, LONG id) : hwnd_(h), objid_(id) {}
@@ -5431,16 +5443,14 @@ public:
         struct AccDispParams_ { AccVar_ *rgvarg; LONG *rgdispidNamedArgs; UINT cArgs; UINT cNamedArgs; };
         AccDispParams_ dp{};
         bool have_dp = false;
-        if (pDispParams && tt_mem_readable(pDispParams, sizeof(AccDispParams_))) {
-            memcpy(&dp, pDispParams, sizeof(dp));
+        if (pDispParams && tt_peek_copy(&dp, pDispParams, sizeof(dp))) {
             have_dp = true;
             if (!(wFlags & 4 /* DISPATCH_PROPERTYPUT */) &&
-                dp.cArgs >= 1 && dp.cArgs <= 16 && dp.rgvarg &&
-                tt_mem_readable(dp.rgvarg + (dp.cArgs - 1), sizeof(AccVar_))) {
-                memcpy(&self, &dp.rgvarg[dp.cArgs - 1], sizeof(AccVar_));
+                dp.cArgs >= 1 && dp.cArgs <= 16 && dp.rgvarg) {
+                tt_peek_copy(&self, dp.rgvarg + (dp.cArgs - 1), sizeof(AccVar_));
             }
         }
-        auto set_bstr = [&](HRESULT hr, WCHAR *b) -> HRESULT {
+        auto set_bstr = [&](HRESULT hr, WCHAR *&b) -> HRESULT {
             if (hr >= 0 && pVarResult) { pVarResult->vt = VT_BSTR; pVarResult->pdispVal = b; }
             else if (b) tt_SysFreeString(b);
             return hr;
@@ -5466,15 +5476,18 @@ public:
                 if (!have_dp || dp.cArgs < 1 || dp.cArgs > 16 || !tt_probe_read_array(dp.rgvarg, dp.cArgs, sizeof(AccVar_)))
                     return (HRESULT)0x8002000E /* DISP_E_BADPARAMCOUNT */;
                 AccVar_ val{};
-                memcpy(&val, &dp.rgvarg[0], sizeof(AccVar_));
+                if (!tt_peek_copy(&val, &dp.rgvarg[0], sizeof(AccVar_))) return E_INVALIDARG_;
                 AccVar_ child = self;
-                if (dp.cArgs >= 2) memcpy(&child, &dp.rgvarg[1], sizeof(AccVar_));
+                if (dp.cArgs >= 2 && !tt_peek_copy(&child, &dp.rgvarg[1], sizeof(AccVar_))) return E_INVALIDARG_;
+                if (val.vt == (VT_VARIANT | 0x4000 /* VT_BYREF */)) {
+                    if (!val.pdispVal || !tt_peek_copy(&val, val.pdispVal, sizeof(AccVar_))) return E_INVALIDARG_;
+                    if (val.vt == (VT_VARIANT | 0x4000)) return E_INVALIDARG_;
+                }
                 WCHAR *bstr = nullptr;
                 if (val.vt == VT_BSTR) {
                     bstr = (WCHAR *)val.pdispVal;
                 } else if (val.vt == (VT_BSTR | 0x4000 /* VT_BYREF */)) {
-                    if (!val.pdispVal || !tt_mem_readable(val.pdispVal, sizeof(WCHAR *))) return E_INVALIDARG_;
-                    memcpy(&bstr, val.pdispVal, sizeof(WCHAR *));
+                    if (!val.pdispVal || !tt_peek_copy(&bstr, val.pdispVal, sizeof(WCHAR *))) return E_INVALIDARG_;
                 } else if (val.vt != VT_EMPTY && val.vt != VT_NULL) {
                     return (HRESULT)0x80020005 /* DISP_E_TYPEMISMATCH */;
                 }

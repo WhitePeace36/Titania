@@ -496,11 +496,6 @@ static WCHAR *alloc_co_wstr(const std::u16string &s)
 static bool ascii_ieq(const std::string &a, const char *b) { return b && tt_ascii_ieq(a, b); }
 static std::string ascii_lower(const std::string &s) { return tt_ascii_lower_str(s); }
 
-static bool is_optional_missing(const VARIANT &v)
-{
-    return v.vt == VT_EMPTY || (v.vt == VT_ERROR && (uint32_t)v.scode == 0x80020004u /* DISP_E_PARAMNOTFOUND */);
-}
-
 /* Iteratively unwrap VT_BYREF|VT_VARIANT (depth cap 16) and validate any remaining VT_BYREF pointee */
 static HRESULT unwrap_variant_value(const VARIANT &in, VARIANT *out_val)
 {
@@ -562,6 +557,32 @@ static HRESULT unwrap_variant_value(const VARIANT &in, VARIANT *out_val)
     }
     *out_val = cur;
     return S_OK;
+}
+
+static bool is_optional_missing(const VARIANT &v)
+{
+    VARIANT u;
+    if (unwrap_variant_value(v, &u) < 0) return false;
+    return u.vt == VT_EMPTY || (u.vt == VT_ERROR && (uint32_t)u.scode == 0x80020004u /* DISP_E_PARAMNOTFOUND */);
+}
+
+static void write_out_bool(const VARIANT &arg, VARIANT_BOOL val)
+{
+    if (arg.vt == (VT_BYREF | VT_BOOL)) {
+        if (arg.pboolVal) tt_poke_copy(arg.pboolVal, &val, sizeof(val));
+        return;
+    }
+    if (arg.vt == (VT_BYREF | VT_VARIANT)) {
+        if (!arg.pvarVal || !tt_mem_writable(arg.pvarVal, sizeof(VARIANT))) return;
+        VARIANT old{};
+        if (!tt_peek_copy(&old, arg.pvarVal, sizeof(old))) return;
+        VARIANT nv;
+        tt_VariantInit(&nv);
+        nv.vt = VT_BOOL;
+        nv.boolVal = val;
+        if (tt_poke_copy(arg.pvarVal, &nv, sizeof(nv)))
+            tt_VariantClear(&old);
+    }
 }
 
 /* Validated deep-copy of a guest VARIANT producing an owned non-VT_BYREF VARIANT */
@@ -8740,9 +8761,14 @@ public:
             VARIANT_BOOL ex = VARIANT_FALSE;
             ISharedProperty_ *prop = nullptr;
             HRESULT hr = CreatePropertyByPosition((INT)idx, &ex, &prop);
-            if (hr >= 0 && p->cArgs == 2 && p->rgvarg[0].vt == (VT_BYREF | VT_BOOL) &&
-                p->rgvarg[0].pboolVal && tt_mem_writable(p->rgvarg[0].pboolVal, sizeof(VARIANT_BOOL)))
-                *p->rgvarg[0].pboolVal = ex;
+            if (hr >= 0 && p->cArgs == 2) {
+                VARIANT arg0{};
+                if (tt_peek_copy(&arg0, &p->rgvarg[0], sizeof(arg0))) {
+                    tt::UnwindUndo prop_undo(prop, [](void *u) { if (u) static_cast<ISharedProperty_ *>(u)->Release(); });
+                    write_out_bool(arg0, ex);
+                    prop_undo.end();
+                }
+            }
             if (hr >= 0 && res) { res->vt = VT_DISPATCH; res->pdispVal = prop; } else if (prop) prop->Release();
             return hr;
         }
@@ -8754,9 +8780,14 @@ public:
             ISharedProperty_ *prop = nullptr;
             HRESULT hr = CreateProperty(b, &ex, &prop);
             tt_SysFreeString(b);
-            if (hr >= 0 && p->cArgs == 2 && p->rgvarg[0].vt == (VT_BYREF | VT_BOOL) &&
-                p->rgvarg[0].pboolVal && tt_mem_writable(p->rgvarg[0].pboolVal, sizeof(VARIANT_BOOL)))
-                *p->rgvarg[0].pboolVal = ex;
+            if (hr >= 0 && p->cArgs == 2) {
+                VARIANT arg0{};
+                if (tt_peek_copy(&arg0, &p->rgvarg[0], sizeof(arg0))) {
+                    tt::UnwindUndo prop_undo(prop, [](void *u) { if (u) static_cast<ISharedProperty_ *>(u)->Release(); });
+                    write_out_bool(arg0, ex);
+                    prop_undo.end();
+                }
+            }
             if (hr >= 0 && res) { res->vt = VT_DISPATCH; res->pdispVal = prop; } else if (prop) prop->Release();
             return hr;
         }
@@ -8950,9 +8981,14 @@ public:
             ISharedPropertyGroup_ *g = nullptr;
             HRESULT hr = CreatePropertyGroup(b, &iso, &rel, &ex, &g);
             tt_SysFreeString(b);
-            if (hr >= 0 && p->cArgs == 4 && p->rgvarg[0].vt == (VT_BYREF | VT_BOOL) &&
-                p->rgvarg[0].pboolVal && tt_mem_writable(p->rgvarg[0].pboolVal, sizeof(VARIANT_BOOL)))
-                *p->rgvarg[0].pboolVal = ex;
+            if (hr >= 0 && p->cArgs == 4) {
+                VARIANT arg0{};
+                if (tt_peek_copy(&arg0, &p->rgvarg[0], sizeof(arg0))) {
+                    tt::UnwindUndo grp_undo(g, [](void *u) { if (u) static_cast<ISharedPropertyGroup_ *>(u)->Release(); });
+                    write_out_bool(arg0, ex);
+                    grp_undo.end();
+                }
+            }
             if (hr >= 0 && res) { res->vt = VT_DISPATCH; res->pdispVal = g; } else if (g) g->Release();
             return hr;
         }

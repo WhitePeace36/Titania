@@ -7630,6 +7630,7 @@ run "test_s120_wsa_sync_1440 (Sweep-120 Wave A: S120-OPEN-7/11/22/23/26/27/28 + 
 run "test_s119_wave3_1440 (Sweep-119 Wave 3: S119-OPEN-3/5/10/11 WinHTTP/WinINet decomp, Rtwq explicit MTA, MFCreateMediaSession shutdown, RichEdit class lifetime)" "TEST_S119_WAVE3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s119_wave3_1440.exe
 run "test_s120_shl_url_aud_1440 (Sweep-120 Wave C: S120-OPEN-6/17/18/19/20/21 Win11 26100 shlwapi/urlmon/xaudio2/mmdevapi parity)" "TEST_S120_SHL_URL_AUD_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_s120_shl_url_aud_1440.exe
 run "test_sib_disp_byref_b3_1440 (SIB-DISP-BYREF Batch 3: WSH Invoke/byref probes, ScriptDispatchObj/ScriptletObj VariantCopyInd & PUTREF byref, VBS cmp deref_byref)" "TEST_SIB_DISP_BYREF_B3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_disp_byref_b3_1440.exe
+run "test_sib_disp_byref_b4_1440 (SIB-DISP-BYREF Batch 4: hnetcfg, p123, dshow, shell_ext, taskschd, p2_web_ifaces VT_BYREF)" "TEST_SIB_DISP_BYREF_B4_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_disp_byref_b4_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

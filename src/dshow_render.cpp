@@ -3310,9 +3310,11 @@ static bool ds_disp_get_ptr_arg(DISPPARAMS *p, UINT idx, LONG_PTR *out)
     if (src.vt == VT_UI8) { *out = (LONG_PTR)src.ullVal; return true; }
     if (src.vt == VT_I4) { *out = (LONG_PTR)src.lVal; return true; }
     if (src.vt == VT_UI4) { *out = (LONG_PTR)src.ulVal; return true; }
-    LONG v = 0;
-    if (!ds_disp_get_long_arg(p, idx, &v)) return false;
-    *out = (LONG_PTR)v;
+    VARIANT dst{};
+    tt_VariantInit(&dst);
+    if (tt_VariantChangeType(&dst, &src, 0, TT_64 ? VT_I8 : VT_I4) < 0) return false;
+    *out = TT_64 ? (LONG_PTR)dst.llVal : (LONG_PTR)dst.lVal;
+    tt_VariantClear(&dst);
     return true;
 }
 

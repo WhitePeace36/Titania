@@ -481,15 +481,30 @@ bool read_bstr_u8(BSTR b, std::string *out, bool wipe = false)
     return ok;
 }
 /* a VARIANT that names a string (VT_BSTR, by reference too); empty for VT_EMPTY / VT_NULL */
-bool var_str(const VARIANT &v, std::string *s)
+bool var_str(const VARIANT &in, std::string *s, bool wipe = false, bool *has_bstr = nullptr)
 {
     s->clear();
-    if (v.vt == VT_BSTR) return read_bstr_u8(v.bstrVal, s);
+    if (has_bstr) *has_bstr = false;
+    VARIANT v = in;
+    if (v.vt == (VT_VARIANT | VT_BYREF)) {
+        if (!v.pvarVal) return true;   /* null byref VARIANT treated as omitted/empty */
+        if (!tt_peek_copy(&v, v.pvarVal, sizeof(v))) return false;
+        if (v.vt == (VT_VARIANT | VT_BYREF)) return false;
+    }
+    if (v.vt == VT_BSTR) {
+        if (!v.bstrVal) return true;
+        if (!read_bstr_u8(v.bstrVal, s, wipe)) return false;
+        if (has_bstr) *has_bstr = true;
+        return true;
+    }
     if (v.vt == (VT_BSTR | VT_BYREF)) {
         if (!v.pbstrVal) return false;
         BSTR b = nullptr;
         if (!tt_peek_copy(&b, v.pbstrVal, sizeof(b))) return false;
-        return read_bstr_u8(b, s);
+        if (!b) return true;
+        if (!read_bstr_u8(b, s, wipe)) return false;
+        if (has_bstr) *has_bstr = true;
+        return true;
     }
     /* a parameter a script left out (VBScript's RegisterTaskDefinition(path, def, 6, , , 3)) is VT_ERROR
      * DISP_E_PARAMNOTFOUND, as ITypeInfo::Invoke fills an optional or skipped argument: empty, as on Windows */
@@ -1876,8 +1891,11 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
                     }
                 }
             }
-        } else if (var_str(params, &s)) { if (params.vt == VT_BSTR) args.push_back(s); }
-        else return E_INVALIDARG;
+        } else {
+            bool has_str = false;
+            if (!var_str(params, &s, false, &has_str)) return E_INVALIDARG;
+            if (has_str) args.push_back(s);
+        }
         Instance in; in.path = path(); in.start = time(nullptr);
         if (HRESULT hr = run_task(path(), flags, args, &in.guid)) return hr;
         in.pid = engine_pid();
@@ -2568,22 +2586,7 @@ HRESULT TaskFolder::register_tree(BSTR name, Node *task, LONG flags, const VARIA
     tt_wipe_on_exit<std::string> wipe_pw{ pw };
     if (!var_str(user, &usr) || !var_str(sddl, &sd)) return E_INVALIDARG;
     bool has_pw = false;
-    if (password.vt == VT_BSTR) {
-        if (password.bstrVal) {
-            if (!read_bstr_u8(password.bstrVal, &pw, true)) return E_INVALIDARG;
-            has_pw = true;
-        }
-    } else if (password.vt == (VT_BSTR | VT_BYREF)) {
-        if (!password.pbstrVal) return E_INVALIDARG;
-        BSTR b = nullptr;
-        if (!tt_peek_copy(&b, password.pbstrVal, sizeof(b))) return E_INVALIDARG;
-        if (b) {
-            if (!read_bstr_u8(b, &pw, true)) return E_INVALIDARG;
-            has_pw = true;
-        }
-    } else if (!(password.vt == VT_EMPTY || password.vt == VT_NULL || (password.vt == VT_ERROR && password.scode == (SCODE)0x80020004))) {
-        return E_INVALIDARG;
-    }
+    if (!var_str(password, &pw, true, &has_pw)) return E_INVALIDARG;
     std::string nm;
     if (name && !read_bstr_u8(name, &nm)) return E_INVALIDARG;
     HRESULT hr = register_task(path(), nm, task, flags, usr, (int)logon, sd, &tp, true, has_pw, pw);
