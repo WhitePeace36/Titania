@@ -1881,11 +1881,13 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         *p = nullptr;
-        tt::TryBuf snap;
+        std::unique_ptr<tt::TryBuf> snap(new (std::nothrow) tt::TryBuf());
+        if (!snap) return E_OUTOFMEMORY;
+        tt::UnwindUndo snap_u(snap.get(), [](void *x) { delete static_cast<tt::TryBuf *>(x); });
         {
             tt::ScopedLock l(mu_);
             if (ready_state_ < 4) return S_OK;
-            if (!snap.append(resp_body_.data(), resp_body_.size())) return E_OUTOFMEMORY;
+            if (!snap->append(resp_body_.data(), resp_body_.size())) return E_OUTOFMEMORY;
         }
         typedef HRESULT (WINAPI *cci_fn)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
         static void *cci_slot_;
@@ -1922,8 +1924,11 @@ public:
         }
 
         /* Load response body via IXMLDOMDocument::loadXML */
-        BSTR xml_bstr = utf8_response_to_bstr(snap.data() ? snap.data() : "", snap.size());
-        if (!xml_bstr && snap.size()) {
+        const size_t snap_sz = snap->size();
+        BSTR xml_bstr = utf8_response_to_bstr(snap->data() ? snap->data() : "", snap_sz);
+        snap_u.end();
+        snap.reset();
+        if (!xml_bstr && snap_sz) {
             xml_u.end();
             tt::com_release_safe(xml_disp);
             return E_OUTOFMEMORY;

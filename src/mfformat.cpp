@@ -1720,9 +1720,10 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromAMMediaType(IMFMediaType_ *t, const 
     } else if (snap.majortype == MFMediaType_Audio) {
         if (ft == FORMAT_WaveFormatEx && n >= 16 /* PCMWAVEFORMAT */) {
             if (n > (16u << 20) || !tt_mem_readable(f, n)) return E_INVALIDARG;
-            tt::TryBuf fsnap;
-            if (!fsnap.append(f, n)) return E_OUTOFMEMORY;
-            hr = init_from_wfx(t, fsnap.data(), n);
+            std::unique_ptr<tt::TryBuf> fsnap(new (std::nothrow) tt::TryBuf());
+            if (!fsnap || !fsnap->append(f, n)) return E_OUTOFMEMORY;
+            tt::UnwindUndo fsnap_u(fsnap.get(), [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+            hr = init_from_wfx(t, fsnap->data(), n);
         } else if (ft == GUID{}) {   /* no format block: the types alone */
             { tt::AppCall app; t->DeleteAllItems(); }
             Setter s{ t };

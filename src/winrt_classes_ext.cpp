@@ -2340,17 +2340,19 @@ public:
         }
         tt::CallRefs refs;
         refs.hold(stm, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
-        tt::TryBuf pending;
+        auto *pending = new (std::nothrow) tt::TryBuf();
+        if (!pending) return E_OUTOFMEMORY;
+        refs.hold(pending, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         bool was_closed = false;
         {
             tt::ScopedLock l(mu_);
             if (closed_) was_closed = true;
-            else pending.swap(buf_);
+            else pending->swap(buf_);
         }
         if (was_closed) return RO_E_CLOSED_;
         HRESULT whr = S_OK;
-        uint32_t written = (uint32_t)pending.size();
-        if (pending.size()) {
+        uint32_t written = (uint32_t)pending->size();
+        if (pending->size()) {
             IOutputStream_wr_ *os = nullptr;
             HRESULT qhr = E_FAIL;
             GUID g_os = IID_IOutputStream_wr_;
@@ -2361,7 +2363,9 @@ public:
                     whr = E_UNEXPECTED_;
                     written = 0;
                 } else {
-                    auto *b = BufferImpl::make((uint32_t)pending.size(), pending.data(), (uint32_t)pending.size());
+                    auto *b = BufferImpl::make((uint32_t)pending->size(), pending->data(), (uint32_t)pending->size());
+                    refs.undo(pending);
+                    pending = nullptr;
                     if (!b) {
                         whr = E_OUTOFMEMORY;
                         written = 0;

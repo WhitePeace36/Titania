@@ -35,6 +35,7 @@
 #include "util/com_slots.h"
 #include "util/com_box.h"
 #include "util/call_refs.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/str_conv.h"
 #include "util/url_pct.h"
@@ -113,14 +114,16 @@ static bool safe_read_wstr(const WCHAR *p, std::u16string *out, bool allow_null 
     size_t len = 0;
     if (!tt_peek_len(p, &len)) return false;
     if (!len) return true;
+    if (len > out->max_size()) return false;
     size_t bytes = 0;
     if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (bytes >= 65536u) {
-        size_t probe_sz = 0;
-        if (!tt::checked_add(bytes, sizeof(WCHAR) + 32u, &probe_sz)) return false;
-        void *volatile probe = malloc(probe_sz);
-        if (!probe) return false;
-        free(probe);
+    if (len > out->capacity()) {
+        std::u16string().swap(*out);
+        if (bytes >= 65536u) {
+            size_t probe_sz = 0;
+            if (!tt::checked_add(bytes, sizeof(WCHAR) + 32u, &probe_sz) || !tt::try_alloc_probe(probe_sz))
+                return false;
+        }
     }
     out->resize(len);
     if (!tt_peek_copy(&(*out)[0], p, bytes)) { out->clear(); return false; }
@@ -133,16 +136,19 @@ static bool safe_read_wstr_len(const WCHAR *p, int32_t n, std::u16string *out)
     if (n < 0 || !out) return false;
     out->clear();
     if (!n) return true;
+    const size_t len = (size_t)n;
+    if (len > out->max_size()) return false;
     size_t bytes = 0;
-    if (!p || !tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) || !tt_mem_readable(p, bytes)) return false;
-    if (bytes >= 65536u) {
-        size_t probe_sz = 0;
-        if (!tt::checked_add(bytes, sizeof(WCHAR) + 32u, &probe_sz)) return false;
-        void *volatile probe = malloc(probe_sz);
-        if (!probe) return false;
-        free(probe);
+    if (!p || !tt::checked_mul(len, sizeof(WCHAR), &bytes) || !tt_mem_readable(p, bytes)) return false;
+    if (len > out->capacity()) {
+        std::u16string().swap(*out);
+        if (bytes >= 65536u) {
+            size_t probe_sz = 0;
+            if (!tt::checked_add(bytes, sizeof(WCHAR) + 32u, &probe_sz) || !tt::try_alloc_probe(probe_sz))
+                return false;
+        }
     }
-    out->resize((size_t)n);
+    out->resize(len);
     if (!tt_peek_copy(&(*out)[0], p, bytes)) { out->clear(); return false; }
     return true;
 }
@@ -5911,16 +5917,26 @@ void tt_p2_web_sax_report_vb_error(tt::IUnknown *vb_err_handler, int32_t line, i
 {
     if (!vb_err_handler || !probe_vtable(vb_err_handler, 10)) return;
     auto *eh = reinterpret_cast<IVBSAXErrorHandler *>(vb_err_handler);
+    tt::CallRefs refs;
     auto *loc_raw = new (std::nothrow) SAXLocatorObj(nullptr, line, col, nullptr, sys_id, true);
     if (!loc_raw) return;
-    ScopedCom<SAXLocatorObj> loc(loc_raw);
+    refs.hold(loc_raw);
     IVBSAXLocator *vb_loc = nullptr;
-    if (loc->QueryInterface(IID_IVBSAXLocator, reinterpret_cast<void **>(&vb_loc)) < 0 || !vb_loc) return;
-    ScopedCom<IVBSAXLocator> vb_loc_g(vb_loc);
-    std::u16string m;
-    safe_read_wstr(msg, &m, true);
-    BstrGuard bm(m);
-    { tt::AppCall app; eh->fatalError(vb_loc, &bm.b, (LONG)code); }
+    if (loc_raw->QueryInterface(IID_IVBSAXLocator, reinterpret_cast<void **>(&vb_loc)) < 0 || !vb_loc) return;
+    refs.hold(vb_loc);
+    BSTR bm = nullptr;
+    {
+        std::u16string m;
+        safe_read_wstr(msg, &m, true);
+        bm = alloc_bstr(m);
+    }
+    BSTR bm_orig = bm;
+    if (bm) refs.hold(bm, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
+    { tt::AppCall app; eh->fatalError(vb_loc, &bm, (LONG)code); }
+    if (bm != bm_orig) {
+        if (bm_orig) refs.give(bm_orig);
+        if (bm) tt_SysFreeString(bm);
+    }
 }
 
 HRESULT tt_p2_web_mx_writer_qi(tt::IUnknown *owner, const GUID &iid, void **out)

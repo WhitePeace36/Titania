@@ -29,6 +29,7 @@
 #include <time.h>
 #include <deque>
 #include <map>
+#include <memory>
 #include <new>
 #include <unordered_map>
 #include <unordered_set>
@@ -1563,38 +1564,44 @@ public:
         HRESULT hr;
         { tt::AppCall app; hr = buf->Lock(&data, &max, &cur); }
         if (hr < 0) return hr;
-        tt::TryBuf copy;
-        bool oom = false;
+        std::unique_ptr<tt::TryBuf> copy(new (std::nothrow) tt::TryBuf());
+        bool oom = !copy;
+        tt::UnwindUndo copy_u(copy.get(), [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         size_t take = cur < MAX_HEADER_BYTES + DATA_OBJECT_HEADER ? (size_t)cur : MAX_HEADER_BYTES + DATA_OBJECT_HEADER;
-        if (take && data && tt_mem_readable(data, take)) {
-            if (!copy.append(data, take)) oom = true;   /* parse a private copy, unlocked */
+        if (!oom && take && data && tt_mem_readable(data, take)) {
+            if (!copy->append(data, take)) oom = true;   /* parse a private copy, unlocked */
         }
         { tt::AppCall app; buf->Unlock(); }
         if (oom) return E_OUTOFMEMORY;
-        if (copy.size() == 0) return MF_E_ASF_PARSINGINCOMPLETE_;
-        return parse_header((const uint8_t *)copy.data(), copy.size());
+        if (copy->size() == 0) return MF_E_ASF_PARSINGINCOMPLETE_;
+        return parse_header((const uint8_t *)copy->data(), copy->size());
     }
     HRESULT WINAPI GenerateHeader(IMFMediaBuffer_ *buf, DWORD *size) override
     {
         if (!size) return E_POINTER;
-        std::vector<uint8_t> h;
-        HRESULT hr = build_header(&h);
+        std::unique_ptr<std::vector<uint8_t>> h(new (std::nothrow) std::vector<uint8_t>());
+        if (!h) return E_OUTOFMEMORY;
+        tt::UnwindUndo h_u(h.get(), [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); });
+        HRESULT hr = build_header(h.get());
         if (hr < 0) return hr;
-        if (h.size() > 0xFFFFFFFFu) return E_OUTOFMEMORY;
+        if (h->size() > 0xFFFFFFFFu) return E_OUTOFMEMORY;
         if (buf && !tt_probe_com_iface(buf, 7, true)) return E_INVALIDARG;
-        *size = (DWORD)h.size();
+        const DWORD hsz = (DWORD)h->size();
+        *size = hsz;
         if (!buf) return S_OK;
         BYTE *data = nullptr;
         DWORD max = 0, cur = 0;
         { tt::AppCall app; hr = buf->Lock(&data, &max, &cur); }
         if (hr < 0) return hr;
-        if (max < h.size()) { { tt::AppCall app; buf->Unlock(); } return MF_E_BUFFERTOOSMALL; }
-        if (!data || !tt_mem_writable(data, h.size())) { { tt::AppCall app; buf->Unlock(); } return E_INVALIDARG; }
-        memcpy(data, h.data(), h.size());
+        if (max < hsz) { h_u.end(); h.reset(); { tt::AppCall app; buf->Unlock(); } return MF_E_BUFFERTOOSMALL; }
+        if (!data || !tt_mem_writable(data, hsz)) { h_u.end(); h.reset(); { tt::AppCall app; buf->Unlock(); } return E_INVALIDARG; }
+        memcpy(data, h->data(), hsz);
+        h_u.end();
+        h.reset();
         {
             tt::AppCall app;
             buf->Unlock();
-            return buf->SetCurrentLength((DWORD)h.size());
+            return buf->SetCurrentLength(hsz);
         }
     }
     HRESULT WINAPI GetProfile(IMFASFProfile_ **out) override

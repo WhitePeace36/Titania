@@ -5585,15 +5585,19 @@ class CUriObj final : public IUri_m {
             };
             std::u16string s;
             DWORD flags = Uri_CREATE_CANONICALIZE_m | Uri_CREATE_ALLOW_RELATIVE_m;
+            std::unique_ptr<tt::TryBuf> raw_uri(new (std::nothrow) tt::TryBuf());
+            if (!raw_uri) return E_OUTOFMEMORY;
+            tt::UnwindUndo raw_u(raw_uri.get(), [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+            size_t raw_chars = 0;
+            bool trim_trailing_nul = false;
             if (first == CURI_MAGIC) {
                 uint32_t chars = 0;
                 if (!read_exact(&chars, sizeof chars, hr)) return E_FAIL;
                 if (chars > 0) {
                     size_t bytes = 0;
                     if (!tt::checked_mul((size_t)chars, sizeof(WCHAR), &bytes)) return E_FAIL;
-                    tt::TryBuf raw;
-                    if (!read_to_buf(bytes, raw, hr)) return hr == E_OUTOFMEMORY ? E_OUTOFMEMORY : E_FAIL;
-                    s.assign(reinterpret_cast<const char16_t *>(raw.data()), chars);
+                    if (!read_to_buf(bytes, *raw_uri, hr)) return hr == E_OUTOFMEMORY ? E_OUTOFMEMORY : E_FAIL;
+                    raw_chars = chars;
                 }
             } else {
                 DWORD rest[6] = {};
@@ -5607,10 +5611,10 @@ class CUriObj final : public IUri_m {
                     if (!read_exact(ph, sizeof ph, hr)) return E_FAIL;
                     DWORD prop_id = ph[0], prop_bytes = ph[1];
                     if (prop_id == 11 /* Uri_PROPERTY_RAW_URI */ && prop_bytes >= sizeof(WCHAR) && (prop_bytes % sizeof(WCHAR)) == 0) {
-                        tt::TryBuf raw;
-                        if (!read_to_buf(prop_bytes, raw, hr)) return hr == E_OUTOFMEMORY ? E_OUTOFMEMORY : E_FAIL;
-                        s.assign(reinterpret_cast<const char16_t *>(raw.data()), prop_bytes / sizeof(WCHAR));
-                        while (!s.empty() && s.back() == 0) s.pop_back();
+                        *raw_uri = tt::TryBuf{};
+                        if (!read_to_buf(prop_bytes, *raw_uri, hr)) return hr == E_OUTOFMEMORY ? E_OUTOFMEMORY : E_FAIL;
+                        raw_chars = prop_bytes / sizeof(WCHAR);
+                        trim_trailing_nul = true;
                         have_raw = true;
                     } else {
                         BYTE skip[256];
@@ -5635,6 +5639,20 @@ class CUriObj final : public IUri_m {
                 }
                 if (!have_raw) return E_FAIL;
             }
+            if (raw_chars > 0) {
+                if (raw_chars > s.max_size()) return E_OUTOFMEMORY;
+                size_t alloc_bytes = 0;
+                if (!tt::checked_mul(raw_chars, sizeof(char16_t), &alloc_bytes) ||
+                    !tt::checked_add(alloc_bytes, sizeof(char16_t) + 32u, &alloc_bytes) ||
+                    !tt::try_alloc_probe(alloc_bytes))
+                    return E_OUTOFMEMORY;
+                s.assign(reinterpret_cast<const char16_t *>(raw_uri->data()), raw_chars);
+                if (trim_trailing_nul) {
+                    while (!s.empty() && s.back() == 0) s.pop_back();
+                }
+            }
+            raw_u.end();
+            raw_uri.reset();
 
             auto create_u = lookup_api<HRESULT (WINAPI *)(const WCHAR *, DWORD, ULONG_PTR, IUri_m **)>("urlmon", "CreateUri");
             if (!create_u) return E_FAIL;
@@ -6611,13 +6629,15 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         }
         if (is_aborted()) return;
 
-        tt::TryBuf body_to_send;
+        auto *body_to_send = new (std::nothrow) tt::TryBuf();
+        if (!body_to_send) { emit_error(E_OUTOFMEMORY, 0, u""); return; }
+        refs.hold(body_to_send, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         bool body_oom = false;
         pthread_mutex_lock(&mu_);
-        if (post_body_.size() > 0 && !body_to_send.append(post_body_.data(), post_body_.size()))
+        if (post_body_.size() > 0 && !body_to_send->append(post_body_.data(), post_body_.size()))
             body_oom = true;
         pthread_mutex_unlock(&mu_);
-        if (body_oom) { emit_error(E_OUTOFMEMORY, 0, u""); return; }
+        if (body_oom) { refs.undo(body_to_send); body_to_send = nullptr; emit_error(E_OUTOFMEMORY, 0, u""); return; }
 
         std::u16string cur_url = url;
         std::u16string cur_verb = (verb_id == 1) ? u"POST" : (verb_id == 2 ? u"PUT" : u"GET");
@@ -6687,8 +6707,9 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             refs.hold(active_hh, [](void *x) { static_cast<HttpHandles *>(x)->drop(); });
 
             BOOL sent = hsend(hReq, nullptr, 0,
-                              (hops == 0 && body_to_send.size() > 0) ? const_cast<char *>(body_to_send.data()) : nullptr,
-                              (hops == 0) ? (DWORD)body_to_send.size() : 0);
+                              (hops == 0 && body_to_send && body_to_send->size() > 0) ? const_cast<char *>(body_to_send->data()) : nullptr,
+                              (hops == 0 && body_to_send) ? (DWORD)body_to_send->size() : 0);
+            if (hops == 0 && body_to_send) { refs.undo(body_to_send); body_to_send = nullptr; }
             if (!sent) {
                 DWORD e = gle ? gle() : 12029;
                 drop_active_hh();
@@ -6708,6 +6729,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                 idx = 0;
                 if (loc_buf && hqinfo(hReq, 33 /* LOCATION */, loc_buf.get(), &lsz, &idx) && loc_buf[0]) {
                     std::u16string loc((const char16_t *)loc_buf.get());
+                    loc_buf.reset();
                     if (!starts_with_ci(loc, u"http://") && !starts_with_ci(loc, u"https://")) {
                         std::u16string bhost = (host.find(u':') != std::u16string::npos) ? (u"[" + host + u"]") : host;
                         std::u16string base = (is_https ? u"https://" : u"http://") + bhost;
@@ -6731,7 +6753,6 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                     cur_url = loc;
                     if (status == 301 || status == 302 || status == 303) {
                         cur_verb = u"GET";
-                        body_to_send = tt::TryBuf{};
                     }
                     continue;
                 }
@@ -6904,6 +6925,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                 http_more_pending_ = false;
                 pthread_cond_broadcast(&cv_);
                 pthread_mutex_unlock(&mu_);
+                more = tt::TryBuf{};
                 if (eof_now) close_cache_file();
 
                 if (sink && !is_aborted()) {
@@ -7485,7 +7507,9 @@ public:
                 if (!body.append(chunk.get(), got)) { ok = false; oom = true; break; }
             }
             ch(hf);
+            chunk.reset();
             if (!ok) {
+                body = tt::TryBuf{};
                 HRESULT ehr = oom ? E_OUTOFMEMORY : INET_E_DOWNLOAD_FAILURE_m;
                 if (pOIProtSink) { tt::AppCall ac; pOIProtSink->ReportResult(ehr, oom ? 0u : 30u /* ERROR_READ_FAULT */, nullptr); }
                 return ehr;
@@ -7508,6 +7532,7 @@ public:
             if (pOIProtSink) {
                 tt::CallRefs pr;
                 WCHAR *gp = stage_guest_wstr_m(pr, p);
+                std::u16string().swap(p);
                 const WCHAR *gmime = (mime_alloc && *mime_alloc) ? mime_alloc : stage_guest_wstr_m(pr, kHtmlMime);
                 if (gp) { tt::AppCall ac; pOIProtSink->ReportProgress(14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, gp); }
                 if (gmime) { tt::AppCall ac; pOIProtSink->ReportProgress((bindf & 0x00100000u) ? 22u /* BINDSTATUS_VERIFIEDMIMETYPEAVAILABLE */ : BINDSTATUS_MIMETYPEAVAILABLE_m, gmime); }
@@ -7537,6 +7562,8 @@ public:
             ULONG sz = (ULONG)(html.size() * sizeof(char16_t));
             tt::TryBuf tb;
             if (!tb.append(raw, sz)) return E_OUTOFMEMORY;
+            std::u16string().swap(html);
+            std::u16string().swap(body);
             pthread_mutex_lock(&mu_);
             data_ = std::move(tb);
             pos_ = 0;
@@ -7560,12 +7587,14 @@ public:
             std::vector<uint8_t> buf;
             HRESULT rhr = E_FAIL;
             if (!load_res_url_bytes(url, buf, &rhr)) {
+                std::vector<uint8_t>().swap(buf);
                 if (pOIProtSink) { tt::AppCall ac; pOIProtSink->ReportResult(rhr, 0, nullptr); }
                 return rhr;
             }
             ULONG sz = (ULONG)buf.size();
             tt::TryBuf tb;
             if (sz > 0 && !tb.append(buf.data(), sz)) return E_OUTOFMEMORY;
+            std::vector<uint8_t>().swap(buf);
             pthread_mutex_lock(&mu_);
             data_ = std::move(tb);
             pos_ = 0;
@@ -7742,6 +7771,7 @@ public:
         }
         iclose(hUrl);
         iclose(hInet);
+        chunk.reset();
         if (!ok) return oom ? E_OUTOFMEMORY : INET_E_DOWNLOAD_FAILURE_m;
         ULONG sz = (ULONG)body.size();
         pthread_mutex_lock(&mu_);

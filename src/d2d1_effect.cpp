@@ -2170,11 +2170,11 @@ public:
             }
             return E_INVALIDARG;
         }
-        tt::TryBuf vcopy;
-        if (n && !vcopy.append(v, n)) return E_OUTOFMEMORY;
         bool need_unk = false;
         tt::IUnknown *nu_pre = nullptr;
         {
+            tt::TryBuf vcopy;
+            if (n && !vcopy.append(v, n)) return E_OUTOFMEMORY;
             FLock l(dev->factory);
             Entry *e = find(i);
             if (!e) return D2DERR_INVALID_PROPERTY;

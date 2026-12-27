@@ -1706,7 +1706,7 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
     auto rclose = api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
     if (!snsi) return ERR_CALL_NOT_IMPLEMENTED_;
 
-    std::vector<BYTE> empty_acl = make_acl({}, 0, 2);
+    static const std::vector<BYTE> empty_acl = make_acl({}, 0, 2);
     DWORD first_err = ERR_SUCCESS_;
     int setting = pis;
 
@@ -1728,10 +1728,10 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
                     if (old_sd) tt_heap_free(old_sd);
                     child_dacl = (ACL_ *)kept_dacl.data();
                 } else {
-                    child_dacl = (ACL_ *)empty_acl.data();
+                    child_dacl = (ACL_ *)const_cast<BYTE *>(empty_acl.data());
                 }
             } else {
-                child_dacl = (ACL_ *)empty_acl.data();
+                child_dacl = (ACL_ *)const_cast<BYTE *>(empty_acl.data());
             }
         }
         if (info & 8u /* SACL_SECURITY_INFORMATION */) {
@@ -1743,10 +1743,10 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
                     if (old_sd) tt_heap_free(old_sd);
                     child_sacl = (ACL_ *)kept_sacl.data();
                 } else {
-                    child_sacl = (ACL_ *)empty_acl.data();
+                    child_sacl = (ACL_ *)const_cast<BYTE *>(empty_acl.data());
                 }
             } else {
-                child_sacl = (ACL_ *)empty_acl.data();
+                child_sacl = (ACL_ *)const_cast<BYTE *>(empty_acl.data());
             }
         }
         return snsi((WCHAR *)cur.c_str(), obj_type, child_info, owner, group, child_dacl, child_sacl);
@@ -1776,7 +1776,10 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
     /* (a key deleted between its opening and its change: ERROR_INVALID_HANDLE, src/security_objects.cpp key_store_handle) */
     auto vanished = [&](DWORD e) { return tt_reg_gone((LONG)e) || (obj_type == 1 ? e == ERR_PATH_NOT_FOUND_ : e == 6 /* ERROR_INVALID_HANDLE */); };
     struct Object { std::u16string name; DWORD err, list_err; std::vector<std::u16string> in; size_t next; };
-    std::vector<Object> path;   /* from the root to the object at work */
+    std::unique_ptr<std::vector<Object>> path_box(new (std::nothrow) std::vector<Object>());
+    if (!path_box) return ERR_NOT_ENOUGH_MEMORY_;
+    tt::UnwindUndo path_u(path_box.get(), [](void *p) { delete static_cast<std::vector<Object> *>(p); });
+    auto &path = *path_box;   /* from the root to the object at work */
     /* changes the object and lists what is in it; false: deleted before its turn, nothing is left to change */
     auto enter = [&](std::u16string cur) {
         const bool is_root = path.empty();
@@ -1815,15 +1818,16 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
         return true;
     };
     enter(std::u16string((const char16_t *)root_buf.data(), nlen));
+    root_buf = tt::TryBuf{};
     while (!path.empty()) {
         Object &o = path.back();
         if (o.next < o.in.size()) {
             const bool first = !o.next;
-            std::u16string cur = std::move(o.in[o.next++]);
             if (!first) {
-                int cn = call(cur, 0, FALSE);
+                int cn = call(o.in[o.next], 0, FALSE);
                 if (cn < 0 || cn == 4) return first_err;
             }
+            std::u16string cur = std::move(o.in[o.next++]);
             enter(std::move(cur));   /* (o is no longer valid) */
             continue;
         }

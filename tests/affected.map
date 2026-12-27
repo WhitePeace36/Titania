@@ -17241,3 +17241,12 @@ src/websocket.cpp                    ^test_sib_oom_a_1440\b
 src/dde.cpp                          ^test_sib_oom_a_1440\b
 src/uxtheme_ext.cpp                  ^test_sib_oom_a_1440\b
 tests/test_sib_oom_a_1440.c          ^test_sib_oom_a_1440\b
+src/p2_web_mshtml_classes.cpp        ^test_sib_unwind_b_1440\b
+src/mshtml_xhr.cpp                   ^test_sib_unwind_b_1440\b
+src/winrt_classes_ext.cpp            ^test_sib_unwind_b_1440\b
+src/d2d1_effect.cpp                  ^test_sib_unwind_b_1440\b
+src/mf_ext_asf.cpp                   ^test_sib_unwind_b_1440\b
+src/mfformat.cpp                     ^test_sib_unwind_b_1440\b
+src/advapi32_ext.cpp                 ^test_sib_unwind_b_1440\b
+src/p2_web_ifaces.cpp                ^test_sib_unwind_b_1440\b
+tests/test_sib_unwind_b_1440.c       ^test_sib_unwind_b_1440\b
