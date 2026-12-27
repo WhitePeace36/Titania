@@ -16675,3 +16675,7 @@ src/xaudio2_voice.cpp           ^test_s120_shl_url_aud_1440\b
 src/xaudio2_fx.cpp              ^test_s120_shl_url_aud_1440\b
 src/mmdevapi.cpp                ^test_s120_shl_url_aud_1440\b
 tests/test_s120_shl_url_aud_1440.c ^test_s120_shl_url_aud_1440\b
+# SIB-DISP-BYREF Batch 3 (SIB-DISP-BYREF-2, -3 script, -10)
+src/cli_wscript_exe.cpp               ^test_sib_disp_byref_b3_1440\b
+src/p2_web_script_classes.cpp         ^test_sib_disp_byref_b3_1440\b
+tests/test_sib_disp_byref_b3_1440.c   ^test_sib_disp_byref_b3_1440\b

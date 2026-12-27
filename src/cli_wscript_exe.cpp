@@ -6,7 +6,10 @@
 #include "cli_internal.h"
 #include "com.h"
 #include "oaidl.h"
+#include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
+#include "util/peek_len.h"
 #include <algorithm>
 #include <atomic>
 #include <new>
@@ -90,43 +93,138 @@ struct WshActiveScriptError : IUnknown {
     virtual HRESULT WINAPI GetSourceLineText(BSTR *) = 0;
 };
 
-static bool var_to_ws(const VARIANT &v, ws &out_s, int depth = 0)
+static bool read_guest_bstr(const WCHAR *s, ws &out_s)
 {
-    if (depth >= 8) return false;
-    if (v.vt == (VT_VARIANT | VT_BYREF) && v.pvarVal) return var_to_ws(*v.pvarVal, out_s, depth + 1);
-    if (v.vt == VT_BSTR) { out_s = v.bstrVal ? ws((const char16_t *)v.bstrVal) : ws(); return true; }
-    if (v.vt == VT_EMPTY || v.vt == VT_NULL) { out_s.clear(); return true; }
-    VARIANT tmp = {};
-    if (VariantChangeType_() && VariantChangeType_()(&tmp, &v, 0, VT_BSTR) >= 0) {
-        out_s = tmp.bstrVal ? ws((const char16_t *)tmp.bstrVal) : ws();
-        if (tmp.bstrVal) tt_SysFreeString(tmp.bstrVal);
+    out_s.clear();
+    if (!s) return true;
+    size_t len = 0;
+    if (!tt_peek_len(s, &len)) return false;
+    size_t bytes = 0, probe = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    if (bytes) {
+        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe)) return false;
+        void *volatile p = malloc(probe);
+        if (!p) return false;
+        free(p);
+    }
+    out_s.resize(len);
+    if (bytes && !tt_peek_copy(out_s.data(), s, bytes)) { out_s.clear(); return false; }
+    return true;
+}
+
+static bool unwrap_wsh_var(const VARIANT *src, VARIANT &out)
+{
+    tt_VariantInit(&out);
+    VARIANT cur;
+    if (!src || !tt_peek_copy(&cur, src, sizeof(VARIANT))) return false;
+    for (int depth = 0; cur.vt == (VT_VARIANT | VT_BYREF); depth++) {
+        if (depth >= 8 || !cur.pvarVal) return false;
+        VARIANT inner;
+        if (!tt_peek_copy(&inner, cur.pvarVal, sizeof(VARIANT))) return false;
+        cur = inner;
+    }
+    if (!(cur.vt & VT_BYREF)) {
+        out = cur;
         return true;
+    }
+    if (!cur.byref) return false;
+    VARTYPE base = (VARTYPE)(cur.vt & ~VT_BYREF);
+    if (base & VT_ARRAY) {
+        SAFEARRAY *psa = nullptr;
+        if (!tt_peek_copy(&psa, cur.byref, sizeof(psa))) return false;
+        out.vt = base;
+        out.parray = psa;
+        return true;
+    }
+    switch (base) {
+    case VT_I1: case VT_UI1:
+        if (!tt_peek_copy(&out.bVal, cur.byref, 1)) return false;
+        out.vt = base; return true;
+    case VT_I2: case VT_UI2: case VT_BOOL:
+        if (!tt_peek_copy(&out.iVal, cur.byref, 2)) return false;
+        out.vt = base; return true;
+    case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_R4: case VT_ERROR:
+        if (!tt_peek_copy(&out.lVal, cur.byref, 4)) return false;
+        out.vt = base; return true;
+    case VT_I8: case VT_UI8: case VT_R8: case VT_DATE: case VT_CY:
+        if (!tt_peek_copy(&out.llVal, cur.byref, 8)) return false;
+        out.vt = base; return true;
+    case VT_DECIMAL:
+        if (!tt_peek_copy(&out.decVal, cur.byref, sizeof(DECIMAL_))) return false;
+        out.vt = VT_DECIMAL; return true;
+    case VT_BSTR:
+        if (!tt_peek_copy(&out.bstrVal, cur.byref, sizeof(BSTR))) return false;
+        out.vt = VT_BSTR; return true;
+    case VT_UNKNOWN: case VT_DISPATCH:
+        if (!tt_peek_copy(&out.punkVal, cur.byref, sizeof(void *))) return false;
+        out.vt = base; return true;
+    default:
+        return false;
+    }
+}
+
+static HRESULT wsh_validate_invoke(DISPPARAMS *dp_in, DISPPARAMS &dp_snap, VARIANT *res)
+{
+    if (res && !tt_probe_write_obj(res)) return E_POINTER;
+    dp_snap = {};
+    if (dp_in) {
+        if (!tt_peek_copy(&dp_snap, dp_in, sizeof(DISPPARAMS))) return E_POINTER;
+        if (dp_snap.cNamedArgs > dp_snap.cArgs) return E_INVALIDARG;
+        if (dp_snap.cArgs > 0 && !tt_probe_read_array(dp_snap.rgvarg, dp_snap.cArgs, sizeof(VARIANT)))
+            return E_POINTER;
+        if (dp_snap.cNamedArgs > 0 && !tt_probe_read_array(dp_snap.rgdispidNamedArgs, dp_snap.cNamedArgs, sizeof(DISPID)))
+            return E_POINTER;
+    }
+    return S_OK;
+}
+
+static bool var_to_ws(const VARIANT *pv, ws &out_s)
+{
+    VARIANT v;
+    if (!unwrap_wsh_var(pv, v)) return false;
+    if (v.vt == VT_BSTR) return read_guest_bstr(v.bstrVal, out_s);
+    if (v.vt == VT_EMPTY || v.vt == VT_NULL) { out_s.clear(); return true; }
+    VARIANT tmp; tt_VariantInit(&tmp);
+    if (VariantChangeType_() && VariantChangeType_()(&tmp, &v, 0, VT_BSTR) >= 0) {
+        bool ok = read_guest_bstr(tmp.bstrVal, out_s);
+        tt_VariantClear(&tmp);
+        return ok;
     }
     return false;
 }
 
-static bool var_to_i4(const VARIANT &v, LONG &out_v, int depth = 0)
+static bool var_to_i4(const VARIANT *pv, LONG &out_v)
 {
-    if (depth >= 8) return false;
-    if (v.vt == (VT_VARIANT | VT_BYREF) && v.pvarVal) return var_to_i4(*v.pvarVal, out_v, depth + 1);
+    VARIANT v;
+    if (!unwrap_wsh_var(pv, v)) return false;
     if (v.vt == VT_I4) { out_v = v.lVal; return true; }
     if (v.vt == VT_I2) { out_v = v.iVal; return true; }
-    VARIANT tmp = {};
+    if (v.vt == VT_BSTR) {
+        ws chk;
+        if (!read_guest_bstr(v.bstrVal, chk)) return false;
+    }
+    VARIANT tmp; tt_VariantInit(&tmp);
     if (VariantChangeType_() && VariantChangeType_()(&tmp, &v, 0, VT_I4) >= 0) {
         out_v = tmp.lVal;
+        tt_VariantClear(&tmp);
         return true;
     }
     return false;
 }
 
-static bool var_to_bool(const VARIANT &v, bool &out_b, int depth = 0)
+static bool var_to_bool(const VARIANT *pv, bool &out_b)
 {
-    if (depth >= 8) return false;
-    if (v.vt == (VT_VARIANT | VT_BYREF) && v.pvarVal) return var_to_bool(*v.pvarVal, out_b, depth + 1);
+    VARIANT v;
+    if (!unwrap_wsh_var(pv, v)) return false;
     if (v.vt == VT_BOOL) { out_b = (v.boolVal != 0); return true; }
-    VARIANT tmp = {};
+    if (v.vt == VT_BSTR) {
+        ws chk;
+        if (!read_guest_bstr(v.bstrVal, chk)) return false;
+    }
+    VARIANT tmp; tt_VariantInit(&tmp);
     if (VariantChangeType_() && VariantChangeType_()(&tmp, &v, 0, VT_BOOL) >= 0) {
         out_b = (tmp.boolVal != 0);
+        tt_VariantClear(&tmp);
         return true;
     }
     return false;
@@ -166,7 +264,10 @@ struct WshTextStream : IDispatch {
         return DISP_E_UNKNOWNNAME;
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override {
-        UINT argc = (dp && dp->rgvarg) ? dp->cArgs : 0;
+        DISPPARAMS snap;
+        HRESULT vhr = wsh_validate_invoke(dp, snap, res);
+        if (vhr < 0) return vhr;
+        UINT argc = snap.cArgs;
         constexpr HRESULT E_BADFILEMODE = (HRESULT)0x800A0036u;
         auto bytes_to_bstr = [](const std::string &raw) -> BSTR {
             if (raw.empty() || raw.size() > (size_t)0x7FFFFFFF) return tt_SysAllocStringLen(nullptr, 0);
@@ -181,7 +282,7 @@ struct WshTextStream : IDispatch {
         case 1: case 2: {
             if (is_in) return E_BADFILEMODE;
             ws s;
-            if (argc >= 1) var_to_ws(dp->rgvarg[0], s);
+            if (argc >= 1 && !var_to_ws(&snap.rgvarg[0], s)) return DISP_E_TYPEMISMATCH;
             if (id == 2) s += u"\n";
             cli::write_to(h, s);
             if (res) res->vt = VT_EMPTY;
@@ -190,7 +291,7 @@ struct WshTextStream : IDispatch {
         case 3: {
             if (is_in) return E_BADFILEMODE;
             LONG n = 1;
-            if (argc >= 1) var_to_i4(dp->rgvarg[0], n);
+            if (argc >= 1 && !var_to_i4(&snap.rgvarg[0], n)) return DISP_E_TYPEMISMATCH;
             for (LONG i = 0; i < n; i++) cli::write_to(h, u"\n");
             if (res) res->vt = VT_EMPTY;
             return S_OK;
@@ -256,11 +357,14 @@ struct WshArguments : IDispatch {
         return DISP_E_UNKNOWNNAME;
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override {
-        UINT argc = (dp && dp->rgvarg) ? dp->cArgs : 0;
+        DISPPARAMS snap;
+        HRESULT vhr = wsh_validate_invoke(dp, snap, res);
+        if (vhr < 0) return vhr;
+        UINT argc = snap.cArgs;
         if (id == 0) { /* Item(i) / DISPID_VALUE */
             if (argc < 1) return (HRESULT)0x8002000Eu /* DISP_E_BADPARAMCOUNT */;
             LONG idx = -1;
-            if (!var_to_i4(dp->rgvarg[0], idx)) return DISP_E_TYPEMISMATCH;
+            if (!var_to_i4(&snap.rgvarg[0], idx)) return DISP_E_TYPEMISMATCH;
             if (idx < 0 || (size_t)idx >= items.size()) return (HRESULT)0x8002000Bu /* DISP_E_BADINDEX */;
             if (res) { res->vt = VT_BSTR; res->bstrVal = tt_SysAllocString(W(items[(size_t)idx])); }
             return S_OK;
@@ -355,8 +459,11 @@ struct WshHostObj : IDispatch {
         return DISP_E_UNKNOWNNAME;
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override {
+        DISPPARAMS snap;
+        HRESULT vhr = wsh_validate_invoke(dp, snap, res);
+        if (vhr < 0) return vhr;
         bool is_put = (flags & (4u /* DISPATCH_PROPERTYPUT */ | 8u /* DISPATCH_PROPERTYPUTREF */)) != 0;
-        UINT argc = (dp && dp->rgvarg) ? dp->cArgs : 0;
+        UINT argc = snap.cArgs;
         auto set_bstr = [&](const ws &s) {
             if (res) { res->vt = VT_BSTR; res->bstrVal = tt_SysAllocString(W(s)); }
         };
@@ -371,7 +478,7 @@ struct WshHostObj : IDispatch {
             if (is_put) {
                 if (argc < 1) return (HRESULT)0x8002000Eu;
                 bool b = false;
-                if (!var_to_bool(dp->rgvarg[0], b)) return DISP_E_TYPEMISMATCH;
+                if (!var_to_bool(&snap.rgvarg[0], b)) return DISP_E_TYPEMISMATCH;
                 interactive = b;
                 return S_OK;
             }
@@ -379,7 +486,7 @@ struct WshHostObj : IDispatch {
             return S_OK;
         case 6: /* Arguments */
             if (!arguments) return E_OUTOFMEMORY;
-            if (argc) return arguments->Invoke(0 /* DISPID_VALUE */, GUID{}, 0, flags, dp, res, nullptr, nullptr);   /* Arguments(i) */
+            if (argc) return arguments->Invoke(0 /* DISPID_VALUE */, GUID{}, 0, flags, &snap, res, nullptr, nullptr);   /* Arguments(i) */
             if (res) { res->vt = VT_DISPATCH; res->pdispVal = arguments; arguments->AddRef(); }
             return S_OK;
         case 7: set_bstr(script_full); return S_OK;
@@ -392,7 +499,7 @@ struct WshHostObj : IDispatch {
             if (is_put) {
                 if (argc < 1) return (HRESULT)0x8002000Eu;
                 LONG v = 0;
-                if (!var_to_i4(dp->rgvarg[0], v)) return DISP_E_TYPEMISMATCH;
+                if (!var_to_i4(&snap.rgvarg[0], v)) return DISP_E_TYPEMISMATCH;
                 if (v < 0) return (HRESULT)0x800A0005u /* CTL_E_ILLEGALFUNCTIONCALL (VBScript Err 5) */;
                 timeout_sec = v;
                 limit_time();
@@ -404,7 +511,7 @@ struct WshHostObj : IDispatch {
             ws msg;
             for (UINT i = argc; i > 0; i--) {
                 ws part;
-                var_to_ws(dp->rgvarg[i - 1], part);
+                if (!var_to_ws(&snap.rgvarg[i - 1], part)) return DISP_E_TYPEMISMATCH;
                 if (i < argc) msg += u" ";
                 msg += part;
             }
@@ -416,7 +523,7 @@ struct WshHostObj : IDispatch {
         }
         case 13: { /* Quit([code]) */
             LONG code = 0;
-            if (argc >= 1 && !var_to_i4(dp->rgvarg[0], code)) return DISP_E_TYPEMISMATCH;
+            if (argc >= 1 && !var_to_i4(&snap.rgvarg[0], code)) return DISP_E_TYPEMISMATCH;
             quit_code = (int)code;
             quitted = true;
             ExitProcess_()((UINT)code);
@@ -426,7 +533,7 @@ struct WshHostObj : IDispatch {
         case 14: { /* Sleep(ms) */
             if (argc < 1) return (HRESULT)0x8002000Eu;
             LONG ms = 0;
-            if (!var_to_i4(dp->rgvarg[0], ms)) return DISP_E_TYPEMISMATCH;
+            if (!var_to_i4(&snap.rgvarg[0], ms)) return DISP_E_TYPEMISMATCH;
             if (ms < 0) return E_INVALIDARG;
             if (ms > 0 && exceeded) cli::WaitForSingleObject_()(exceeded, (DWORD)ms);
             else if (ms > 0) Sleep_()((DWORD)ms);
@@ -436,7 +543,7 @@ struct WshHostObj : IDispatch {
         case 15: { /* CreateObject(progid [, prefix]) */
             if (argc < 1) return (HRESULT)0x8002000Eu;
             ws progid;
-            if (!var_to_ws(dp->rgvarg[argc - 1], progid) || progid.empty()) return E_INVALIDARG;
+            if (!var_to_ws(&snap.rgvarg[argc - 1], progid) || progid.empty()) return E_INVALIDARG;
             GUID clsid = {};
             HRESULT hr = CLSIDFromProgID_() ? CLSIDFromProgID_()(W(progid), &clsid) : E_FAIL;
             if (hr < 0) return hr;

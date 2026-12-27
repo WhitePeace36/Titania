@@ -910,12 +910,13 @@ static HRESULT variant_to_i4(const VARIANT *v, LONG *out)
 
 static HRESULT deref_variant(const VARIANT *v, VARIANT *out)
 {
-    if (!v || !tt_mem_readable(v, sizeof(VARIANT))) return E_INVALIDARG;
-    VARIANT cur = *v;
+    VARIANT cur;
+    if (!v || !tt_peek_copy(&cur, v, sizeof(VARIANT))) return E_INVALIDARG;
     int depth = 0;
     while ((cur.vt & VT_BYREF) && (cur.vt & VT_TYPEMASK) == VT_VARIANT && depth < 4) {
-        if (!cur.pvarVal || !tt_mem_readable(cur.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
-        cur = *cur.pvarVal;
+        VARIANT inner;
+        if (!cur.pvarVal || !tt_peek_copy(&inner, cur.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
+        cur = inner;
         depth++;
     }
     *out = cur;
@@ -936,38 +937,34 @@ static HRESULT unwrap_byref_readonly(const VARIANT *src, VARIANT *out)
     VARTYPE base = (VARTYPE)(cur.vt & ~VT_BYREF);
     tt_VariantInit(out);
     if (base & VT_ARRAY) {
-        if (!tt_mem_readable(cur.byref, sizeof(SAFEARRAY *))) return E_INVALIDARG;
+        if (!tt_peek_copy(&out->parray, cur.byref, sizeof(SAFEARRAY *))) return E_INVALIDARG;
         out->vt = base;
-        memcpy(&out->parray, cur.byref, sizeof(SAFEARRAY *));
         return S_OK;
     }
     switch (base) {
     case VT_I1: case VT_UI1:
-        if (!tt_mem_readable(cur.byref, 1)) return E_INVALIDARG;
-        out->vt = base; memcpy(&out->bVal, cur.byref, 1); return S_OK;
+        if (!tt_peek_copy(&out->bVal, cur.byref, 1)) return E_INVALIDARG;
+        out->vt = base; return S_OK;
     case VT_I2: case VT_UI2: case VT_BOOL:
-        if (!tt_mem_readable(cur.byref, 2)) return E_INVALIDARG;
-        out->vt = base; memcpy(&out->iVal, cur.byref, 2); return S_OK;
+        if (!tt_peek_copy(&out->iVal, cur.byref, 2)) return E_INVALIDARG;
+        out->vt = base; return S_OK;
     case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_R4: case VT_ERROR:
-        if (!tt_mem_readable(cur.byref, 4)) return E_INVALIDARG;
-        out->vt = base; memcpy(&out->lVal, cur.byref, 4); return S_OK;
+        if (!tt_peek_copy(&out->lVal, cur.byref, 4)) return E_INVALIDARG;
+        out->vt = base; return S_OK;
     case VT_I8: case VT_UI8: case VT_R8: case VT_DATE: case VT_CY:
-        if (!tt_mem_readable(cur.byref, 8)) return E_INVALIDARG;
-        out->vt = base; memcpy(&out->llVal, cur.byref, 8); return S_OK;
+        if (!tt_peek_copy(&out->llVal, cur.byref, 8)) return E_INVALIDARG;
+        out->vt = base; return S_OK;
     case VT_DECIMAL:
-        if (!tt_mem_readable(cur.byref, sizeof(DECIMAL_))) return E_INVALIDARG;
-        memcpy(&out->decVal, cur.byref, sizeof(DECIMAL_));
+        if (!tt_peek_copy(&out->decVal, cur.byref, sizeof(DECIMAL_))) return E_INVALIDARG;
         out->vt = VT_DECIMAL;
         return S_OK;
     case VT_BSTR:
-        if (!tt_mem_readable(cur.byref, sizeof(BSTR))) return E_INVALIDARG;
+        if (!tt_peek_copy(&out->bstrVal, cur.byref, sizeof(BSTR))) return E_INVALIDARG;
         out->vt = VT_BSTR;
-        memcpy(&out->bstrVal, cur.byref, sizeof(BSTR));
         return S_OK;
     case VT_UNKNOWN: case VT_DISPATCH:
-        if (!tt_mem_readable(cur.byref, sizeof(void *))) return E_INVALIDARG;
+        if (!tt_peek_copy(&out->punkVal, cur.byref, sizeof(void *))) return E_INVALIDARG;
         out->vt = base;
-        memcpy(&out->punkVal, cur.byref, sizeof(void *));
         return S_OK;
     default:
         return E_INVALIDARG;
@@ -1432,7 +1429,7 @@ static HRESULT std_get_type_info(ITypeInfo **ppti)
  * checked, sizes a vector and is the bound of a loop). One that cannot be read stays p, for the method's own error. */
 static void disp_snapshot(DISPPARAMS *&p, DISPPARAMS &copy)
 {
-    if (p && tt_mem_readable(p, sizeof copy)) { copy = *p; p = &copy; }
+    if (p && tt_peek_copy(&copy, p, sizeof copy)) p = &copy;
 }
 using tt::DispResult;
 /* Shared IDispatch::Invoke argument validation & result helpers */
@@ -10744,6 +10741,7 @@ public:
         DISPPARAMS one;
         disp_snapshot(pdp, one);
         if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
+        if (pei && !tt_mem_writable(pei, sizeof(EXCEPINFO))) return E_POINTER;
         DispResult result(pvarRes);
         if (is_closed() && !(wFlags == DISPATCH_PROPERTYGET_ && id != 0 && !is_vbs())) return E_UNEXPECTED_;
         if (!is_vbs() && (wFlags & 0x4000u /* DISPATCH_CONSTRUCT */) && (wFlags & ~0x4000u)) return E_INVALIDARG;
@@ -10755,8 +10753,9 @@ public:
             if (!is_vbs() && (wFlags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)))
                 return DISP_E_MEMBERNOTFOUND;
             if (is_vbs() && !vdef.empty() && (wFlags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_))) {
-                if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 || !pdp->rgvarg)
+                if (!pdp || pdp != &one || pdp->cArgs < 1 || !pdp->rgvarg)
                     return DISP_E_BADPARAMCOUNT_;
+                if (pdp->cNamedArgs > pdp->cArgs) return E_INVALIDARG;
                 if (pdp->cNamedArgs < 1 || !pdp->rgdispidNamedArgs || !tt_mem_readable(pdp->rgdispidNamedArgs, sizeof(DISPID)) ||
                     pdp->rgdispidNamedArgs[0] != -3 /* DISPID_PROPERTYPUT */)
                     return (HRESULT)0x8002000Fu; /* DISP_E_PARAMNOTOPTIONAL */
@@ -10773,16 +10772,18 @@ public:
                 if (!fwd) { acc_u.end(); acc_raw->Release(); return E_OUTOFMEMORY; }
                 tt::UnwindUndo fwd_u(fwd, OwnedVarVec::destroy);
                 size_t abytes = 0;
-                if (tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &abytes) && tt_mem_readable(pdp->rgvarg, abytes)) {
-                    void *volatile pr = malloc(abytes);
-                    if (!pr) { fwd_u.end(); OwnedVarVec::destroy(fwd); acc_u.end(); acc_raw->Release(); return E_OUTOFMEMORY; }
-                    free(pr);
-                    fwd->v.reserve(pdp->cArgs);
-                    for (UINT k = pdp->cArgs; k > 1; k--) {
-                        VARIANT v; tt_VariantInit(&v); tt_VariantCopy(&v, &pdp->rgvarg[k - 1]); fwd->v.push_back(v);
-                    }
-                    VARIANT v0; tt_VariantInit(&v0); tt_VariantCopy(&v0, &pdp->rgvarg[0]); fwd->v.push_back(v0);
+                if (!tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &abytes) || !tt_mem_readable(pdp->rgvarg, abytes)) {
+                    fwd_u.end(); OwnedVarVec::destroy(fwd); acc_u.end(); acc_raw->Release();
+                    return E_POINTER;
                 }
+                void *volatile pr = malloc(abytes);
+                if (!pr) { fwd_u.end(); OwnedVarVec::destroy(fwd); acc_u.end(); acc_raw->Release(); return E_OUTOFMEMORY; }
+                free(pr);
+                fwd->v.reserve(pdp->cArgs);
+                for (UINT k = pdp->cArgs; k > 1; k--) {
+                    VARIANT v; tt_VariantInit(&v); tt_VariantCopy(&v, &pdp->rgvarg[k - 1]); fwd->v.push_back(v);
+                }
+                VARIANT v0; tt_VariantInit(&v0); tt_VariantCopy(&v0, &pdp->rgvarg[0]); fwd->v.push_back(v0);
                 VARIANT self_v; tt_VariantInit(&self_v);
                 self_v.vt = VT_DISPATCH; self_v.pdispVal = static_cast<IDispatch *>(this);
                 HRESULT hr = acc_raw->call_with_this(&self_v, fwd->v, nullptr, pspCaller, true);
@@ -10802,7 +10803,9 @@ public:
                         tt_VariantClear(&dfn);
                         OwnedVarVec *dargs = nullptr;
                         tt::UnwindUndo dargs_u(nullptr, OwnedVarVec::destroy);
-                        if (pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS)) && pdp->cArgs > 0) {
+                        if (pdp && pdp != &one) { dsd_u.end(); dsd->Release(); return E_POINTER; }
+                        if (pdp && pdp->cNamedArgs > pdp->cArgs) { dsd_u.end(); dsd->Release(); return E_INVALIDARG; }
+                        if (pdp && pdp->cArgs > 0) {
                             size_t abytes = 0;
                             if (!pdp->rgvarg || !tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &abytes) ||
                                 !tt_mem_readable(pdp->rgvarg, abytes)) {
@@ -10838,7 +10841,9 @@ public:
                 VARIANT *this_copy = nullptr;
                 tt::UnwindUndo this_u(nullptr, [](void *p) { if (p) { auto *v = static_cast<VARIANT *>(p); tt_VariantClear(v); delete v; } });
                 const VARIANT *this_val = nullptr;
-                if (pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS)) && pdp->cArgs > 0 && pdp->rgvarg) {
+                if (pdp && pdp != &one) return E_POINTER;
+                if (pdp && pdp->cNamedArgs > pdp->cArgs) return E_INVALIDARG;
+                if (pdp && pdp->cArgs > 0 && pdp->rgvarg) {
                     size_t abytes = 0;
                     if (tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &abytes) &&
                         tt_mem_readable(pdp->rgvarg, abytes)) {
@@ -10908,9 +10913,10 @@ public:
         }
 
         if (wFlags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)) {
-            if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 || !pdp->rgvarg ||
+            if (!pdp || pdp != &one || pdp->cArgs < 1 || !pdp->rgvarg ||
                 !tt_mem_readable(pdp->rgvarg, sizeof(VARIANT)))
                 return DISP_E_BADPARAMCOUNT_;
+            if (pdp->cNamedArgs > pdp->cArgs) return E_INVALIDARG;
             bool is_vbs_cls = is_vbs() && !custom_type_name().empty();
             if (is_vbs_cls && (pdp->cNamedArgs < 1 || !pdp->rgdispidNamedArgs ||
                 !tt_mem_readable(pdp->rgdispidNamedArgs, sizeof(DISPID)) ||
@@ -10938,7 +10944,9 @@ public:
                 if (want_set && !want_put) acc = set_fn;
                 else if (want_put && !want_set) acc = let_fn;
                 else {
-                    bool is_obj = (pdp->rgvarg[0].vt == VT_DISPATCH || pdp->rgvarg[0].vt == VT_UNKNOWN);
+                    VARIANT pv0;
+                    bool is_obj = SUCCEEDED(unwrap_byref_readonly(&pdp->rgvarg[0], &pv0)) &&
+                                  (pv0.vt == VT_DISPATCH || pv0.vt == VT_UNKNOWN);
                     acc = (is_obj && set_fn) ? set_fn : (let_fn ? let_fn : set_fn);
                 }
                 if (acc) {
@@ -10953,16 +10961,18 @@ public:
                     if (!fwd) { acc_u.end(); acc_raw->Release(); return E_OUTOFMEMORY; }
                     tt::UnwindUndo fwd_u(fwd, OwnedVarVec::destroy);
                     size_t abytes = 0;
-                    if (tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &abytes) && tt_mem_readable(pdp->rgvarg, abytes)) {
-                        void *volatile pr = malloc(abytes);
-                        if (!pr) { fwd_u.end(); OwnedVarVec::destroy(fwd); acc_u.end(); acc_raw->Release(); return E_OUTOFMEMORY; }
-                        free(pr);
-                        fwd->v.reserve(pdp->cArgs);
-                        for (UINT k = pdp->cArgs; k > 1; k--) {
-                            VARIANT v; tt_VariantInit(&v); tt_VariantCopy(&v, &pdp->rgvarg[k - 1]); fwd->v.push_back(v);
-                        }
-                        VARIANT v0; tt_VariantInit(&v0); tt_VariantCopy(&v0, &pdp->rgvarg[0]); fwd->v.push_back(v0);
+                    if (!tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &abytes) || !tt_mem_readable(pdp->rgvarg, abytes)) {
+                        fwd_u.end(); OwnedVarVec::destroy(fwd); acc_u.end(); acc_raw->Release();
+                        return E_POINTER;
                     }
+                    void *volatile pr = malloc(abytes);
+                    if (!pr) { fwd_u.end(); OwnedVarVec::destroy(fwd); acc_u.end(); acc_raw->Release(); return E_OUTOFMEMORY; }
+                    free(pr);
+                    fwd->v.reserve(pdp->cArgs);
+                    for (UINT k = pdp->cArgs; k > 1; k--) {
+                        VARIANT v; tt_VariantInit(&v); tt_VariantCopy(&v, &pdp->rgvarg[k - 1]); fwd->v.push_back(v);
+                    }
+                    VARIANT v0; tt_VariantInit(&v0); tt_VariantCopy(&v0, &pdp->rgvarg[0]); fwd->v.push_back(v0);
                     VARIANT self_v; tt_VariantInit(&self_v);
                     self_v.vt = VT_DISPATCH; self_v.pdispVal = static_cast<IDispatch *>(this);
                     HRESULT hr = acc_raw->call_with_this(&self_v, fwd->v, nullptr, pspCaller, true);
@@ -10980,11 +10990,16 @@ public:
                             auto sape = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
                             std::vector<LONG> idxs(pdp->cArgs - 1);
                             for (UINT k = 0; k < pdp->cArgs - 1; k++) {
-                                double d = 0.0; script_to_number(pdp->rgvarg[pdp->cArgs - 1 - k], &d, true);
+                                VARIANT iv;
+                                double d = 0.0;
+                                if (SUCCEEDED(unwrap_byref_readonly(&pdp->rgvarg[pdp->cArgs - 1 - k], &iv)))
+                                    script_to_number(iv, &d, true);
                                 idxs[k] = script_double_to_long(d);
                             }
                             if (sape) {
-                                VARIANT c; tt_VariantInit(&c); tt_VariantCopy(&c, &pdp->rgvarg[0]);
+                                VARIANT c; tt_VariantInit(&c);
+                                HRESULT chr = tt_VariantCopyInd(&c, &pdp->rgvarg[0]);
+                                if (chr < 0) return chr;
                                 HRESULT shr = sape(cur_vb->v.parray, idxs.data(), &c);
                                 tt_VariantClear(&c);
                                 return shr;
@@ -10993,24 +11008,32 @@ public:
                     }
                     return DISP_E_MEMBERNOTFOUND;
                 }
-                if (want_set && !want_put && pdp->rgvarg[0].vt != VT_DISPATCH && pdp->rgvarg[0].vt != VT_UNKNOWN) {
-                    if (pei && tt_mem_writable(pei, sizeof(EXCEPINFO))) {
-                        memset(pei, 0, sizeof(EXCEPINFO));
-                        pei->scode = (HRESULT)0x800A01A8u; /* Object required */
+                if (want_set && !want_put) {
+                    VARIANT pv0;
+                    HRESULT uhr = unwrap_byref_readonly(&pdp->rgvarg[0], &pv0);
+                    if (FAILED(uhr)) return uhr;
+                    if (pv0.vt != VT_DISPATCH && pv0.vt != VT_UNKNOWN) {
+                        if (pei && tt_mem_writable(pei, sizeof(EXCEPINFO))) {
+                            memset(pei, 0, sizeof(EXCEPINFO));
+                            pei->scode = (HRESULT)0x800A01A8u; /* Object required */
+                        }
+                        return (HRESULT)0x80020009u; /* DISP_E_EXCEPTION */
                     }
-                    return (HRESULT)0x80020009u; /* DISP_E_EXCEPTION */
                 }
             }
             VARIANT copy;
             tt_VariantInit(&copy);
             const VARIANT *src_put = &pdp->rgvarg[0];
+            VARIANT unwrapped_put;
+            bool have_unwrapped = SUCCEEDED(unwrap_byref_readonly(src_put, &unwrapped_put));
             if (!is_vbs() && (wFlags & DISPATCH_PROPERTYPUT_) && !(wFlags & DISPATCH_PROPERTYPUTREF_) &&
-                src_put->vt == VT_DISPATCH && src_put->pdispVal && probe_com_vtable(src_put->pdispVal, 7)) {
+                have_unwrapped && unwrapped_put.vt == VT_DISPATCH && unwrapped_put.pdispVal &&
+                probe_com_vtable(unwrapped_put.pdispVal, 7)) {
                 void *raw_sd = nullptr;
-                if ((raw_sd = try_acquire_script_dispatch(src_put->pdispVal)) == nullptr) {
+                if ((raw_sd = try_acquire_script_dispatch(unwrapped_put.pdispVal)) == nullptr) {
                     tt::CallRefs refs;
                     IDispatchEx_ *vdex = nullptr;
-                    if (guest_qi_ex(src_put->pdispVal, refs, &vdex)) {
+                    if (guest_qi_ex(unwrapped_put.pdispVal, refs, &vdex)) {
                         DISPPARAMS dp0 = {}; EXCEPINFO ei0 = {};
                         VARIANT gv; tt_VariantInit(&gv);
                         auto *csp = new (std::nothrow) ScriptCallerSP(state_, true, pspCaller);
@@ -11019,19 +11042,30 @@ public:
                         if (ei0.bstrSource) tt_SysFreeString(ei0.bstrSource);
                         if (ei0.bstrDescription) tt_SysFreeString(ei0.bstrDescription);
                         if (ei0.bstrHelpFile) tt_SysFreeString(ei0.bstrHelpFile);
-                        if (SUCCEEDED(ghr)) { copy = gv; }
-                        else { tt_VariantClear(&gv); HRESULT chr = tt_VariantCopy(&copy, src_put); if (chr < 0) return chr; }
+                        if (SUCCEEDED(ghr)) {
+                            if (gv.vt & VT_BYREF) {
+                                HRESULT chr = tt_VariantCopyInd(&copy, &gv);
+                                tt_VariantClear(&gv);
+                                if (chr < 0) return chr;
+                            } else {
+                                copy = gv;
+                            }
+                        } else {
+                            tt_VariantClear(&gv);
+                            HRESULT chr = tt_VariantCopyInd(&copy, src_put);
+                            if (chr < 0) return chr;
+                        }
                     } else {
-                        HRESULT chr = tt_VariantCopy(&copy, src_put);
+                        HRESULT chr = tt_VariantCopyInd(&copy, src_put);
                         if (chr < 0) return chr;
                     }
                 } else {
                     static_cast<ScriptDispatchObj *>(raw_sd)->Release();
-                    HRESULT chr = tt_VariantCopy(&copy, src_put);
+                    HRESULT chr = tt_VariantCopyInd(&copy, src_put);
                     if (chr < 0) return chr;
                 }
             } else {
-                HRESULT hr = tt_VariantCopy(&copy, src_put);
+                HRESULT hr = tt_VariantCopyInd(&copy, src_put);
                 if (hr < 0) return hr;
             }
             if (is_vbs_cls && (wFlags & DISPATCH_PROPERTYPUT_) && !(wFlags & DISPATCH_PROPERTYPUTREF_) &&
@@ -11046,8 +11080,15 @@ public:
                 if (ei0.bstrSource) tt_SysFreeString(ei0.bstrSource);
                 if (ei0.bstrDescription) tt_SysFreeString(ei0.bstrDescription);
                 if (ei0.bstrHelpFile) tt_SysFreeString(ei0.bstrHelpFile);
-                if (SUCCEEDED(dhr)) { copy = defv; }
-                else {
+                if (SUCCEEDED(dhr)) {
+                    if (defv.vt & VT_BYREF) {
+                        HRESULT chr = tt_VariantCopyInd(&copy, &defv);
+                        tt_VariantClear(&defv);
+                        if (chr < 0) return chr;
+                    } else {
+                        copy = defv;
+                    }
+                } else {
                     tt_VariantClear(&defv);
                     refs.give(copy_d);
                     copy.vt = VT_DISPATCH;
@@ -11055,6 +11096,7 @@ public:
                 }
             }
             VarBox vb = adopt_var(copy);
+            if (!vb) return E_OUTOFMEMORY;
             VarBox old;
             bool found = false;
             pthread_mutex_lock(&mu_);
@@ -11082,9 +11124,10 @@ public:
         pthread_mutex_unlock(&mu_);
         if (!vb) return DISP_E_MEMBERNOTFOUND;
 
-        if (pdp && !tt_mem_readable(pdp, sizeof(DISPPARAMS))) return E_INVALIDARG;
+        if (pdp && pdp != &one) return E_INVALIDARG;
         DISPPARAMS dp0 = {};
         DISPPARAMS *use_dp = pdp ? pdp : &dp0;
+        if (use_dp->cNamedArgs > use_dp->cArgs) return E_INVALIDARG;
         if (is_vbs_cls && is_func && !is_prop_get && (!(wFlags & DISPATCH_METHOD_) || vb->v.vt == VT_EMPTY))
             return DISP_E_MEMBERNOTFOUND;
         if (is_vbs_cls && !is_func && use_dp->cArgs > 0) {
@@ -11095,7 +11138,10 @@ public:
                     auto sage = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayGetElement");
                     std::vector<LONG> idxs(use_dp->cArgs);
                     for (UINT k = 0; k < use_dp->cArgs; k++) {
-                        double d = 0.0; script_to_number(use_dp->rgvarg[use_dp->cArgs - 1 - k], &d, true);
+                        VARIANT iv;
+                        double d = 0.0;
+                        if (SUCCEEDED(unwrap_byref_readonly(&use_dp->rgvarg[use_dp->cArgs - 1 - k], &iv)))
+                            script_to_number(iv, &d, true);
                         idxs[k] = script_double_to_long(d);
                     }
                     if (sage && pvarRes) {
@@ -11123,21 +11169,22 @@ public:
                     if (is_vbs() && !custom_type_name().empty()) {
                         OwnedVarVec *fwd = nullptr;
                         tt::UnwindUndo fwd_u(nullptr, OwnedVarVec::destroy);
-                        if (use_dp->cArgs > 0 && use_dp->rgvarg) {
+                        if (use_dp->cArgs > 0) {
                             size_t abytes = 0;
-                            if (tt::checked_mul((size_t)use_dp->cArgs, sizeof(VARIANT), &abytes) &&
-                                tt_mem_readable(use_dp->rgvarg, abytes)) {
-                                void *volatile pr = malloc(abytes);
-                                if (!pr) { sd_u.end(); sd->Release(); return E_OUTOFMEMORY; }
-                                free(pr);
-                                fwd = new (std::nothrow) OwnedVarVec();
-                                if (!fwd) { sd_u.end(); sd->Release(); return E_OUTOFMEMORY; }
-                                fwd_u.held(fwd);
-                                fwd->v.reserve(use_dp->cArgs);
-                                for (UINT k = use_dp->cArgs; k > 0; k--) {
-                                    VARIANT v; tt_VariantInit(&v); tt_VariantCopy(&v, &use_dp->rgvarg[k - 1]);
-                                    fwd->v.push_back(v);
-                                }
+                            if (!use_dp->rgvarg || !tt::checked_mul((size_t)use_dp->cArgs, sizeof(VARIANT), &abytes) ||
+                                !tt_mem_readable(use_dp->rgvarg, abytes)) {
+                                sd_u.end(); sd->Release(); return E_POINTER;
+                            }
+                            void *volatile pr = malloc(abytes);
+                            if (!pr) { sd_u.end(); sd->Release(); return E_OUTOFMEMORY; }
+                            free(pr);
+                            fwd = new (std::nothrow) OwnedVarVec();
+                            if (!fwd) { sd_u.end(); sd->Release(); return E_OUTOFMEMORY; }
+                            fwd_u.held(fwd);
+                            fwd->v.reserve(use_dp->cArgs);
+                            for (UINT k = use_dp->cArgs; k > 0; k--) {
+                                VARIANT v; tt_VariantInit(&v); tt_VariantCopy(&v, &use_dp->rgvarg[k - 1]);
+                                fwd->v.push_back(v);
                             }
                         }
                         VARIANT this_v; tt_VariantInit(&this_v);
@@ -11157,25 +11204,26 @@ public:
                         if (!is_vbs() && !has_named_this && !(wFlags & 0x4000u) && kind_ != u"Global") {
                             OwnedVarVec *fwd = nullptr;
                             tt::UnwindUndo fwd_u(nullptr, OwnedVarVec::destroy);
-                            if (use_dp->cArgs > 0 && use_dp->rgvarg) {
+                            if (use_dp->cArgs > 0) {
                                 size_t abytes = 0;
-                                if (tt::checked_mul((size_t)use_dp->cArgs, sizeof(VARIANT), &abytes) &&
-                                    tt_mem_readable(use_dp->rgvarg, abytes)) {
-                                    void *volatile pr = malloc(abytes);
-                                    if (!pr) { sd_u.end(); sd->Release(); return E_OUTOFMEMORY; }
-                                    free(pr);
-                                    fwd = new (std::nothrow) OwnedVarVec();
-                                    if (!fwd) { sd_u.end(); sd->Release(); return E_OUTOFMEMORY; }
-                                    fwd_u.held(fwd);
-                                    fwd->v.reserve(use_dp->cArgs);
-                                    for (UINT k = use_dp->cArgs; k > 0; k--) {
-                                        VARIANT v; tt_VariantInit(&v);
-                                        const VARIANT sv = use_dp->rgvarg[k - 1];
-                                        tt_VariantCopy(&v, sv.vt == (VT_BYREF | VT_VARIANT) && sv.pvarVal &&
-                                                           tt_mem_readable(sv.pvarVal, sizeof(VARIANT)) ? sv.pvarVal : &sv);
-                                        script_js_normalize_var(&v);
-                                        fwd->v.push_back(v);
-                                    }
+                                if (!use_dp->rgvarg || !tt::checked_mul((size_t)use_dp->cArgs, sizeof(VARIANT), &abytes) ||
+                                    !tt_mem_readable(use_dp->rgvarg, abytes)) {
+                                    sd_u.end(); sd->Release(); return E_POINTER;
+                                }
+                                void *volatile pr = malloc(abytes);
+                                if (!pr) { sd_u.end(); sd->Release(); return E_OUTOFMEMORY; }
+                                free(pr);
+                                fwd = new (std::nothrow) OwnedVarVec();
+                                if (!fwd) { sd_u.end(); sd->Release(); return E_OUTOFMEMORY; }
+                                fwd_u.held(fwd);
+                                fwd->v.reserve(use_dp->cArgs);
+                                for (UINT k = use_dp->cArgs; k > 0; k--) {
+                                    VARIANT v; tt_VariantInit(&v);
+                                    const VARIANT sv = use_dp->rgvarg[k - 1];
+                                    tt_VariantCopy(&v, sv.vt == (VT_BYREF | VT_VARIANT) && sv.pvarVal &&
+                                                       tt_mem_readable(sv.pvarVal, sizeof(VARIANT)) ? sv.pvarVal : &sv);
+                                    script_js_normalize_var(&v);
+                                    fwd->v.push_back(v);
                                 }
                             }
                             VARIANT this_v; tt_VariantInit(&this_v);
@@ -11198,24 +11246,25 @@ public:
                 tt_VariantInit(&this_v);
                 this_v.vt = VT_DISPATCH;
                 this_v.pdispVal = static_cast<IDispatch *>(this);
-                if (use_dp->cArgs > 0 && use_dp->rgvarg) {
+                if (use_dp->cArgs > 0) {
                     size_t abytes = 0;
-                    if (tt::checked_mul((size_t)use_dp->cArgs, sizeof(VARIANT), &abytes) &&
-                        tt_mem_readable(use_dp->rgvarg, abytes)) {
-                        void *volatile pr = malloc(abytes);
-                        if (!pr) { vh_u.end(); vh->release(); return E_OUTOFMEMORY; }
-                        free(pr);
-                        fwd_args.reserve(use_dp->cArgs);
-                        UINT end_rev = 0;
-                        if (use_dp->cNamedArgs > 0 && use_dp->rgdispidNamedArgs &&
-                            tt_mem_readable(use_dp->rgdispidNamedArgs, sizeof(DISPID)) &&
-                            use_dp->rgdispidNamedArgs[0] == -613 /* DISPID_THIS */) {
-                            this_v = use_dp->rgvarg[0];
-                            end_rev = 1;
-                        }
-                        for (UINT k = use_dp->cArgs; k > end_rev; k--)
-                            fwd_args.push_back(use_dp->rgvarg[k - 1]);
+                    if (!use_dp->rgvarg || !tt::checked_mul((size_t)use_dp->cArgs, sizeof(VARIANT), &abytes) ||
+                        !tt_mem_readable(use_dp->rgvarg, abytes)) {
+                        vh_u.end(); vh->release(); return E_POINTER;
                     }
+                    void *volatile pr = malloc(abytes);
+                    if (!pr) { vh_u.end(); vh->release(); return E_OUTOFMEMORY; }
+                    free(pr);
+                    fwd_args.reserve(use_dp->cArgs);
+                    UINT end_rev = 0;
+                    if (use_dp->cNamedArgs > 0 && use_dp->rgdispidNamedArgs &&
+                        tt_mem_readable(use_dp->rgdispidNamedArgs, sizeof(DISPID)) &&
+                        use_dp->rgdispidNamedArgs[0] == -613 /* DISPID_THIS */) {
+                        this_v = use_dp->rgvarg[0];
+                        end_rev = 1;
+                    }
+                    for (UINT k = use_dp->cArgs; k > end_rev; k--)
+                        fwd_args.push_back(use_dp->rgvarg[k - 1]);
                 }
                 HRESULT hr = script_call_external_disp(state_, vh->v.pdispVal, &this_v, fwd_args,
                                                        DISPATCH_METHOD_, pvarRes, pspCaller, lcid, pei, true, false);
@@ -19635,6 +19684,16 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             if (FAILED(hr) || (st && __atomic_load_n(&st->err_seq, __ATOMIC_ACQUIRE) != eseq)) { tt_VariantClear(&lv); return hr; }
             hr = script_eval_expr(scope, st, t.substr(pos + oplen), &rv, depth + 1);
             if (FAILED(hr) || (st && __atomic_load_n(&st->err_seq, __ATOMIC_ACQUIRE) != eseq)) { tt_VariantClear(&lv); tt_VariantClear(&rv); return hr; }
+            auto deref_byref = [](VARIANT &v) {
+                if (v.vt & VT_BYREF) {
+                    VARIANT cp; tt_VariantInit(&cp);
+                    if (tt_VariantCopyInd(&cp, &v) >= 0) {
+                        tt_VariantClear(&v);
+                        v = cp;
+                    }
+                }
+            };
+            deref_byref(lv); deref_byref(rv);
             if (kind == 7 /* Is */) {
                 bool l_obj = (lv.vt == VT_DISPATCH || lv.vt == VT_UNKNOWN);
                 bool r_obj = (rv.vt == VT_DISPATCH || rv.vt == VT_UNKNOWN);
@@ -19647,15 +19706,6 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 IUnknown *ru = (rv.vt == VT_DISPATCH) ? static_cast<IUnknown *>(rv.pdispVal) : rv.punkVal;
                 out->vt = VT_BOOL; out->boolVal = (lu == ru) ? VARIANT_TRUE : VARIANT_FALSE;
             } else {
-                auto deref_byref = [](VARIANT &v) {
-                    if ((v.vt & VT_BYREF) && (v.vt & ~VT_BYREF) == VT_VARIANT && v.pvarVal) {
-                        VARIANT cp; tt_VariantInit(&cp);
-                        tt_VariantCopy(&cp, v.pvarVal);
-                        tt_VariantClear(&v);
-                        v = cp;
-                    }
-                };
-                deref_byref(lv); deref_byref(rv);
                 /* Unwrap default property if VT_DISPATCH */
                 auto unwrap_disp = [&](VARIANT &v) {
                     if (v.vt == VT_DISPATCH && v.pdispVal) {
@@ -39350,8 +39400,9 @@ public:
         DISPPARAMS empty_dp = {};
         DISPPARAMS *dp = &empty_dp;
         if (pdp) {
-            if (!tt_mem_readable(pdp, sizeof(DISPPARAMS)))
+            if (pdp != &one)
                 return (wFlags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)) ? DISP_E_BADPARAMCOUNT_ : E_POINTER;
+            if (pdp->cNamedArgs > pdp->cArgs) return E_INVALIDARG;
             if (pdp->cArgs > 0) {
                 size_t vbytes = 0;
                 if (!pdp->rgvarg || !tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &vbytes) ||
@@ -39385,7 +39436,7 @@ public:
             VARIANT copy;
             tt_VariantInit(&copy);
             HRESULT hr;
-            { tt::AppCall app; hr = tt_VariantCopy(&copy, &pdp->rgvarg[0]); }
+            { tt::AppCall app; hr = tt_VariantCopyInd(&copy, &pdp->rgvarg[0]); }
             if (hr < 0) return hr;
             VarBox nb = adopt_var(copy);
             if (!nb) return E_OUTOFMEMORY;
