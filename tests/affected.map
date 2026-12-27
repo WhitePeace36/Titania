@@ -17324,3 +17324,16 @@ src/util/fd_io.h                     ^test_sib_str_util_1440\b
 src/msi_api.cpp                      ^test_sib_str_util_1440\b
 src/util/sid.h                       ^test_sib_str_util_1440\b
 tests/test_sib_str_util_1440.c       ^test_sib_str_util_1440\b
+src/crypt_int.h                      ^test_h21_s5_p0_sec_1440\b
+src/crypt_sip.cpp                    ^test_h21_s5_p0_sec_1440\b
+src/crypt32.cpp                      ^test_h21_s5_p0_sec_1440\b
+src/advapi32_etw_elf_reg.cpp         ^test_h21_s5_p0_sec_1440\b
+src/msisip.cpp                       ^test_h21_s5_p0_sec_1440\b
+src/crypt_cmsg_encode.cpp            ^test_h21_s5_p0_sec_1440\b
+src/security_objects.cpp             ^test_h21_s5_p0_sec_1440\b
+src/crypto.cpp                       ^test_h21_s5_p0_sec_1440\b
+src/crypto_capi_rsa.inc              ^test_h21_s5_p0_sec_1440\b
+src/crypto_ncrypt.inc                ^test_h21_s5_p0_sec_1440\b
+src/ws2_32_ws1.cpp                   ^test_h21_s5_p0_sec_1440\b
+src/schannel.cpp                     ^test_h21_s5_p0_sec_1440\b
+tests/test_h21_s5_p0_sec_1440.c      ^test_h21_s5_p0_sec_1440\b

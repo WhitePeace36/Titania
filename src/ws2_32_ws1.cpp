@@ -6,7 +6,9 @@
 #include "util/peek_len.h"
 #include "util/read_once.h"
 #include "util/svc_main.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include <new>
 #include "fingerprint.h"
 #include "netlist.h"
 #include <deque>
@@ -409,15 +411,37 @@ static int type_by_name(const char *name, WS_GUID *g)
         return SOCKET_ERROR;
     }
     std::string sname(name, nlen);
-    struct servent se, *res = nullptr; char tmp[4096];
-    int kind = 9;
-    getservbyname_r(sname.c_str(), "tcp", &se, tmp, sizeof tmp, &res);
-    if (!res) { kind = 10; getservbyname_r(sname.c_str(), "udp", &se, tmp, sizeof tmp, &res); }
-    if (!res) { set_wsa(ERROR_SERVICE_DOES_NOT_EXIST_); return SOCKET_ERROR; }
-    memset(g, 0, sizeof *g);
-    g->Data1 = ((uint32_t)kind << 16) | ntohs((uint16_t)res->s_port);
-    memcpy(g->Data4, svcid_tail, 8);
-    return 0;
+    char tmp[1024];
+    for (int kind : { 9, 10 }) {
+        const char *proto = (kind == 9) ? "tcp" : "udp";
+        struct servent se, *res = nullptr;
+        int r = getservbyname_r(sname.c_str(), proto, &se, tmp, sizeof tmp, &res);
+        if (r == 0 && res) {
+            memset(g, 0, sizeof *g);
+            g->Data1 = ((uint32_t)kind << 16) | ntohs((uint16_t)res->s_port);
+            memcpy(g->Data4, svcid_tail, 8);
+            return 0;
+        }
+        if (r == ERANGE) {
+            for (size_t cap = 4096; r == ERANGE;) {
+                char *hbuf = (char *)malloc(cap);
+                if (!hbuf) { set_wsa(8 /* WSA_NOT_ENOUGH_MEMORY */); return SOCKET_ERROR; }
+                res = nullptr;
+                r = getservbyname_r(sname.c_str(), proto, &se, hbuf, cap, &res);
+                if (r == 0 && res) {
+                    memset(g, 0, sizeof *g);
+                    g->Data1 = ((uint32_t)kind << 16) | ntohs((uint16_t)res->s_port);
+                    memcpy(g->Data4, svcid_tail, 8);
+                    free(hbuf);
+                    return 0;
+                }
+                free(hbuf);
+                if (r != ERANGE || !tt::checked_mul(cap, (size_t)2, &cap)) break;
+            }
+        }
+    }
+    set_wsa(ERROR_SERVICE_DOES_NOT_EXIST_);
+    return SOCKET_ERROR;
 }
 static WINAPI int tt_GetTypeByNameA(const char *name, WS_GUID *g) { return type_by_name(name, g); }
 static WINAPI int tt_GetTypeByNameW(const WCHAR *name, WS_GUID *g)
@@ -433,11 +457,31 @@ static int name_by_type(const WS_GUID *g, std::string &out)
     if (!g || !user_readable(g, sizeof *g)) { set_wsa(ERROR_INVALID_PARAMETER_); return SOCKET_ERROR; }
     int k = svcid_kind(g);
     if (k != 9 && k != 10) { set_wsa(ERROR_SERVICE_DOES_NOT_EXIST_); return SOCKET_ERROR; }
-    struct servent se, *res = nullptr; char tmp[4096];
-    getservbyport_r(htons((uint16_t)(g->Data1 & 0xFFFF)), k == 9 ? "tcp" : "udp", &se, tmp, sizeof tmp, &res);
-    if (!res) { set_wsa(ERROR_SERVICE_DOES_NOT_EXIST_); return SOCKET_ERROR; }
-    out = res->s_name;
-    return 0;
+    int port = htons((uint16_t)(g->Data1 & 0xFFFF));
+    const char *proto = (k == 9) ? "tcp" : "udp";
+    struct servent se, *res = nullptr;
+    char tmp[1024];
+    int r = getservbyport_r(port, proto, &se, tmp, sizeof tmp, &res);
+    if (r == 0 && res) { out = res->s_name; return 0; }
+    if (r == ERANGE) {
+        for (size_t cap = 4096; r == ERANGE;) {
+            char *hbuf = (char *)malloc(cap);
+            if (!hbuf) { set_wsa(8 /* WSA_NOT_ENOUGH_MEMORY */); return SOCKET_ERROR; }
+            res = nullptr;
+            r = getservbyport_r(port, proto, &se, hbuf, cap, &res);
+            if (r == 0 && res) {
+                size_t n = strlen(res->s_name);
+                if (!tt::try_alloc_probe(n + 1)) { free(hbuf); set_wsa(8 /* WSA_NOT_ENOUGH_MEMORY */); return SOCKET_ERROR; }
+                out.assign(res->s_name, n);
+                free(hbuf);
+                return 0;
+            }
+            free(hbuf);
+            if (r != ERANGE || !tt::checked_mul(cap, (size_t)2, &cap)) break;
+        }
+    }
+    set_wsa(ERROR_SERVICE_DOES_NOT_EXIST_);
+    return SOCKET_ERROR;
 }
 static WINAPI int tt_GetNameByTypeA(const WS_GUID *g, char *name, DWORD len)
 {
@@ -971,7 +1015,8 @@ static int rnr_begin(const WS_QUERYSET *q, const std::string &inst, DWORD flags,
         memcpy(&cls_buf, qs.lpServiceClassId, sizeof cls_buf);
     }
     const WS_GUID *cls = &cls_buf;
-    rnr_lookup *l = new rnr_lookup();
+    rnr_lookup *l = new (std::nothrow) rnr_lookup();
+    if (!l) { set_wsa(8 /* WSA_NOT_ENOUGH_MEMORY */); return SOCKET_ERROR; }
     l->flags = flags;
     if (tt_guid_eq(cls, &nla_service_class) && (ns == NS_ALL || ns == NS_NLA)) {
         /* the connected adapters with an address (bug: also those without a carrier), Internet as iphlpapi and the

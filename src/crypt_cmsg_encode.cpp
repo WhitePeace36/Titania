@@ -846,7 +846,7 @@ WINAPI BOOL tt_cmsg::tt_CryptMsgUpdate(void *h, const BYTE *d, DWORD n, BOOL fin
     msg_ref m(msg_get(h));
     if (!m) return fail(E_INVALIDARG_);
     if (n && (!d || !tt_mem_readable(d, n))) return fail(E_INVALIDARG_);
-    tt::guest_array<BYTE, 4096> snap(n);
+    tt::guest_array<BYTE, 2048> snap(n);
     if (n && !snap.p) return fail(ERROR_NOT_ENOUGH_MEMORY);
     if (n && !snap.read(d, n)) return fail(E_INVALIDARG_);
     const BYTE *src = n ? snap.p : snap.fixed;

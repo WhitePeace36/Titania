@@ -613,21 +613,19 @@ static bool retrieve_subject_guid_impl(const WCHAR *fileName, HANDLE hFileIn, GU
     }
     if (is_pe_fd(sf.fd, sf.size)) { *pgSubject = GUID_SIP_PE; return true; }
 
-    FileView data;   /* sniff head without mapping multi-GB non-catalogs on i386 */
-    if (!data.map_fd(sf.fd, MAX_CAT_FILE_BYTES)) {
+    uint8_t hdr[512];   /* sniff CAB (36 B), DER (2 B), and CFB (512 B) without mapping non-catalogs */
+    size_t hlen = sf.size < sizeof(hdr) ? (size_t)sf.size : sizeof(hdr);
+    if (hlen && !tt_pread_all(sf.fd, hdr, hlen, 0)) {
         tt_set_last_error(have_handle ? ERROR_INVALID_PARAMETER : ERROR_FILE_NOT_FOUND_);
         return false;
     }
-    if (is_cab_file(data) || (data.size() >= 4 && !memcmp(data.data(), "MSCF", 4))) { *pgSubject = GUID_SIP_CAB; return true; }
-    if (!for_catalog) {
-        if (data.file_size <= data.size()) {
-            if (is_catalog_bytes(data)) { *pgSubject = GUID_SIP_CAT; return true; }
-        } else if (data.size() >= 2 && data[0] == 0x30) {
-            FileView full;
-            if (full.map_fd(sf.fd) && is_catalog_bytes(full)) { *pgSubject = GUID_SIP_CAT; return true; }
-        }
+    Bytes head(hdr, hlen);
+    if (is_cab_file(head) || (head.size() >= 4 && !memcmp(head.data(), "MSCF", 4))) { *pgSubject = GUID_SIP_CAB; return true; }
+    if (!for_catalog && head.size() >= 2 && head[0] == 0x30) {
+        FileView full;
+        if (full.map_fd(sf.fd) && is_catalog_bytes(full)) { *pgSubject = GUID_SIP_CAT; return true; }
     }
-    if (is_cfb_file(data)) { *pgSubject = GUID_SIP_MSI; return true; }
+    if (is_cfb_file(head)) { *pgSubject = GUID_SIP_MSI; return true; }
 
     /* Custom SIP providers */
     HANDLE open_h = hFileIn;
@@ -1190,7 +1188,9 @@ static WINAPI BOOL tt_CryptSIPCreateIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
     };
 
     packer sz{ nullptr, 0 };
-    DWORD need = (DWORD)build(sz);
+    size_t need_sz = build(sz);
+    if (sz.overflow || need_sz > 0xFFFFFFFFu) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    DWORD need = (DWORD)need_sz;
     if (!pIndirectData) {
         *pcbIndirectData = need;
         return TRUE;
@@ -1203,6 +1203,7 @@ static WINAPI BOOL tt_CryptSIPCreateIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
     memset(pIndirectData, 0, need);
     packer pk{ (BYTE *)pIndirectData, *pcbIndirectData };
     build(pk);
+    if (pk.overflow) return fail(ERROR_NOT_ENOUGH_MEMORY);
     *pcbIndirectData = need;
     return TRUE;
 }

@@ -1499,7 +1499,20 @@ static bool sym_blocks(capi_key *k, bool enc, BYTE *d, DWORD n)
             k->iv_cur[bl - 1] = ct;
         }
     } else {
-        ok = ok && EVP_CipherUpdate(ctx, d, &l, d, (int)n) > 0 && EVP_CipherFinal_ex(ctx, d + l, &l2) > 0 && (DWORD)(l + l2) == n;
+        constexpr DWORD kChunk = 0x40000000u; /* 1 GiB: <= INT_MAX and multiple of 8/16 block sizes */
+        uint64_t total = 0;
+        for (DWORD off = 0; ok && off < n;) {
+            DWORD step = (n - off > kChunk) ? kChunk : (n - off);
+            l = 0;
+            ok = EVP_CipherUpdate(ctx, d + total, &l, d + off, (int)step) > 0 && l >= 0;
+            if (ok) total += (uint64_t)l;
+            off += step;
+        }
+        if (ok) {
+            ok = EVP_CipherFinal_ex(ctx, d + total, &l2) > 0 && l2 >= 0;
+            if (ok) total += (uint64_t)l2;
+        }
+        ok = ok && total == (uint64_t)n;
         if (ok && k->mode != 2) memcpy(k->iv_cur, enc ? d + n - bl : last, bl);
     }
     EVP_CIPHER_CTX_free(ctx); EVP_CIPHER_free(c);
@@ -3572,8 +3585,8 @@ static WINAPI LONG tt_SslProtectSessionTicket(ULONG_PTR hProv, ULONG_PTR hKey, c
         (cbPlain && (!pbPlain || !tt_mem_readable(pbPlain, cbPlain)))) {
         ssl_put(k); return NTE_INVALID_PARAMETER__;
     }
-    if (cbPlain > 0x00FFFFFFu) { ssl_put(k); return NTE_INVALID_PARAMETER__; }
-    DWORD need = cbPlain + 28u;
+    DWORD need = 0;
+    if (!tt::checked_add(cbPlain, (DWORD)28u, &need)) { ssl_put(k); return NTE_INVALID_PARAMETER__; }
     *pcbResult = need;
     if (!pbProtected) { ssl_put(k); return 0; }
     if (cbProtected < need || !tt_mem_writable(pbProtected, need)) { ssl_put(k); return NTE_BUFFER_TOO_SMALL__; }
@@ -3602,13 +3615,24 @@ static WINAPI LONG tt_SslProtectSessionTicket(ULONG_PTR hProv, ULONG_PTR hKey, c
         OPENSSL_cleanse(key32, sizeof key32);
         return NTE_NO_MEMORY__;
     }
-    int out1 = 0, out2 = 0;
+    uint64_t out_total = 0;
+    int out2 = 0;
     bool ok = EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1 &&
               EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1 &&
-              EVP_EncryptInit_ex(ctx, nullptr, nullptr, key32, iv) == 1 &&
-              (cbPlain == 0 || EVP_EncryptUpdate(ctx, ct_dst, &out1, pbPlain, (int)cbPlain) == 1) &&
-              EVP_EncryptFinal_ex(ctx, ct_dst + out1, &out2) == 1 &&
-              EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, tag) == 1;
+              EVP_EncryptInit_ex(ctx, nullptr, nullptr, key32, iv) == 1;
+    constexpr DWORD kChunk = 0x40000000u;
+    for (DWORD off = 0; ok && off < cbPlain;) {
+        DWORD step = (cbPlain - off > kChunk) ? kChunk : (cbPlain - off);
+        int out1 = 0;
+        ok = EVP_EncryptUpdate(ctx, ct_dst + out_total, &out1, pbPlain + off, (int)step) == 1 && out1 >= 0;
+        if (ok) out_total += (uint64_t)out1;
+        off += step;
+    }
+    if (ok) {
+        ok = EVP_EncryptFinal_ex(ctx, ct_dst + out_total, &out2) == 1 && out2 >= 0;
+        if (ok) out_total += (uint64_t)out2;
+    }
+    if (ok) ok = out_total == (uint64_t)cbPlain && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, tag) == 1;
     EVP_CIPHER_CTX_free(ctx);
     OPENSSL_cleanse(key32, sizeof key32);
     if (!ok) {
@@ -3618,12 +3642,12 @@ static WINAPI LONG tt_SslProtectSessionTicket(ULONG_PTR hProv, ULONG_PTR hKey, c
     }
     memcpy(pbProtected, iv, 12u);
     if (overlap) {
-        if (out1 + out2 > 0) memcpy(pbProtected + 12u, ct_dst, (size_t)(out1 + out2));
+        if (out_total > 0) memcpy(pbProtected + 12u, ct_dst, (size_t)out_total);
         OPENSSL_cleanse(ct_dst, cbPlain);
         free(ct_heap);
     }
-    memcpy(pbProtected + 12u + out1 + out2, tag, 16u);
-    *pcbResult = 12u + (DWORD)(out1 + out2) + 16u;
+    memcpy(pbProtected + 12u + (size_t)out_total, tag, 16u);
+    *pcbResult = 12u + (DWORD)out_total + 16u;
     return 0;
 }
 
@@ -3638,7 +3662,7 @@ static WINAPI LONG tt_SslUnprotectSessionTicket(ULONG_PTR hProv, ULONG_PTR hKey,
     ssl_key *k = ssl_get<ssl_key>(hKey, SSL_KEY_MAGIC);
     if (!k) return NTE_INVALID_HANDLE__;
     if (!pcbResult || !tt_mem_writable(pcbResult, sizeof(DWORD)) ||
-        !pbProtected || cbProtected < 28u || cbProtected > 0x00FFFFFFu + 28u || !tt_mem_readable(pbProtected, cbProtected)) {
+        !pbProtected || cbProtected < 28u || !tt_mem_readable(pbProtected, cbProtected)) {
         ssl_put(k); return NTE_INVALID_PARAMETER__;
     }
     DWORD pt_len = cbProtected - 28u;
@@ -3659,28 +3683,34 @@ static WINAPI LONG tt_SslUnprotectSessionTicket(ULONG_PTR hProv, ULONG_PTR hKey,
     }
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     if (!ctx) { free(pt_heap); OPENSSL_cleanse(key32, sizeof key32); return NTE_NO_MEMORY__; }
-    int out1 = 0, out2 = 0;
+    uint64_t out_total = 0;
+    int out2 = 0;
     BYTE tag[16];
     memcpy(tag, pbProtected + 12u + pt_len, 16u);
     bool ok = EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1 &&
               EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1 &&
-              EVP_DecryptInit_ex(ctx, nullptr, nullptr, key32, pbProtected) == 1 &&
-              (pt_len == 0 || EVP_DecryptUpdate(ctx, pt_dst, &out1, pbProtected + 12u, (int)pt_len) == 1) &&
-              EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, tag) == 1 &&
-              EVP_DecryptFinal_ex(ctx, pt_dst + out1, &out2) == 1;
+              EVP_DecryptInit_ex(ctx, nullptr, nullptr, key32, pbProtected) == 1;
+    constexpr DWORD kChunk = 0x40000000u;
+    for (DWORD off = 0; ok && off < pt_len;) {
+        DWORD step = (pt_len - off > kChunk) ? kChunk : (pt_len - off);
+        int out1 = 0;
+        ok = EVP_DecryptUpdate(ctx, pt_dst + out_total, &out1, pbProtected + 12u + off, (int)step) == 1 && out1 >= 0;
+        if (ok) out_total += (uint64_t)out1;
+        off += step;
+    }
+    if (ok) {
+        ok = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, tag) == 1 &&
+             EVP_DecryptFinal_ex(ctx, pt_dst + out_total, &out2) == 1 && out2 >= 0;
+        if (ok) out_total += (uint64_t)out2;
+    }
     EVP_CIPHER_CTX_free(ctx);
     OPENSSL_cleanse(key32, sizeof key32);
-    if (!ok) {
+    if (!ok || out_total > (uint64_t)pt_len) {
         if (pt_len) OPENSSL_cleanse(pt_dst, pt_len);
         free(pt_heap);
         return NTE_BAD_DATA___;
     }
-    DWORD total = (DWORD)(out1 + out2);
-    if (total > pt_len) {
-        if (pt_len) OPENSSL_cleanse(pt_dst, pt_len);
-        free(pt_heap);
-        return NTE_BAD_DATA___;
-    }
+    DWORD total = (DWORD)out_total;
     if (total) memcpy(pbPlain, pt_dst, total);
     if (pt_len) OPENSSL_cleanse(pt_dst, pt_len);
     free(pt_heap);

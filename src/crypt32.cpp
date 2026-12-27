@@ -313,8 +313,13 @@ bool ctl_parse(cdata *d, DWORD *err)
         !api<param_t>("crypt32", "CryptMsgGetParam")(m, 2 /* CMSG_CONTENT_PARAM */, 0, nullptr, &len)) {
         *err = E_UNEXPECTED_ENCODING; api<close_t>("crypt32", "CryptMsgClose")(m); return false;
     }
+    if (len && !tt::try_alloc_probe(len)) {
+        *err = ERROR_NOT_ENOUGH_MEMORY; api<close_t>("crypt32", "CryptMsgClose")(m); return false;
+    }
     d->ctl_content.resize(len);
-    api<param_t>("crypt32", "CryptMsgGetParam")(m, 2, 0, d->ctl_content.data(), &len);
+    if (len && !api<param_t>("crypt32", "CryptMsgGetParam")(m, 2, 0, d->ctl_content.data(), &len)) {
+        *err = tt_get_last_error(); api<close_t>("crypt32", "CryptMsgClose")(m); return false;
+    }
     d->ctl_content.resize(len);
     d->info = decode_alloc(x509_type(37), d->ctl_content.data(), d->ctl_content.size(), err);
     if (!d->info) { api<close_t>("crypt32", "CryptMsgClose")(m); return false; }
@@ -330,6 +335,7 @@ cdata *data_from_der(ctype t, const BYTE *der, size_t n, DWORD *err)
     if (!der_read(der, n, w, err)) return nullptr;
     cdata *d = new (std::nothrow) cdata();
     if (!d) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
+    if (w.total && !tt::try_alloc_probe(w.total)) { delete d; *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
     d->type = t;
     d->der.assign(der, der + w.total);   /* trailing bytes are not part of it */
     if (t == CT_CERT || t == CT_CRL) {
@@ -1079,7 +1085,13 @@ void reg_load(store *s)   /* a store that nobody else sees yet */
             DWORD type = 0, size = 0;
             std::vector<BYTE> blob;
             do {   /* again when it grew meanwhile */
-                blob.resize(size);
+                if (size > blob.capacity()) {
+                    if (!tt::try_alloc_probe(size)) { e = ERROR_NOT_ENOUGH_MEMORY; break; }
+                    std::vector<BYTE> tmp(size);
+                    blob.swap(tmp);
+                } else {
+                    blob.resize(size);
+                }
                 e = (DWORD)api<reg_query_t>("advapi32", "RegQueryValueExW")(k, vn.data(), nullptr, &type, blob.empty() ? nullptr : blob.data(), &size);
             } while (e == 234 /* ERROR_MORE_DATA */ || (!e && size > blob.size()));
             if (!failed(e) && (!size || !load_element(s, t, blob.data(), size, w2u(name)))) failed(ERROR_INVALID_DATA);
@@ -1219,6 +1231,7 @@ bool load_pkcs7(store *s, const BYTE *d, size_t n, DWORD *err)
         for (DWORD i = cnt; i-- > 0;) {
             DWORD l = 0;
             if (!msg_get_param(m, 12 /* CMSG_CERT_PARAM */, i, nullptr, &l) || !l) continue;
+            if (!tt::try_alloc_probe(l)) { *err = ERROR_NOT_ENOUGH_MEMORY; msg_close(m); return false; }
             std::vector<BYTE> b(l);
             if (!msg_get_param(m, 12, i, b.data(), &l)) continue;
             DWORD e; std::vector<prop> none;
@@ -1230,6 +1243,7 @@ bool load_pkcs7(store *s, const BYTE *d, size_t n, DWORD *err)
         for (DWORD i = cnt; i-- > 0;) {
             DWORD l = 0;
             if (!msg_get_param(m, 14 /* CMSG_CRL_PARAM */, i, nullptr, &l) || !l) continue;
+            if (!tt::try_alloc_probe(l)) { *err = ERROR_NOT_ENOUGH_MEMORY; msg_close(m); return false; }
             std::vector<BYTE> b(l);
             if (!msg_get_param(m, 14, i, b.data(), &l)) continue;
             DWORD e; std::vector<prop> none;
@@ -1238,6 +1252,55 @@ bool load_pkcs7(store *s, const BYTE *d, size_t n, DWORD *err)
     }
     msg_close(m);
     return true;
+}
+/* Read-only 64-bit length BIO for PEM parsing: avoids BIO_new_mem_buf's signed int wrap (>2 GiB -> strlen OOB read). */
+struct Mem64Bio { const BYTE *p; size_t len, pos; };
+int mem64_bio_read(BIO *b, char *out, int outl)
+{
+    auto *m = (Mem64Bio *)BIO_get_data(b);
+    if (!m || outl <= 0 || m->pos >= m->len) return 0;
+    size_t rem = m->len - m->pos;
+    size_t take = rem < (size_t)outl ? rem : (size_t)outl;
+    memcpy(out, m->p + m->pos, take);
+    m->pos += take;
+    return (int)take;
+}
+int mem64_bio_gets(BIO *b, char *out, int size)
+{
+    auto *m = (Mem64Bio *)BIO_get_data(b);
+    if (!m || size <= 1 || m->pos >= m->len) return 0;
+    size_t rem = m->len - m->pos;
+    size_t lim = rem < (size_t)(size - 1) ? rem : (size_t)(size - 1);
+    const BYTE *nl = (const BYTE *)memchr(m->p + m->pos, '\n', lim);
+    size_t take = nl ? (size_t)(nl - (m->p + m->pos)) + 1 : lim;
+    memcpy(out, m->p + m->pos, take);
+    out[take] = '\0';
+    m->pos += take;
+    return (int)take;
+}
+long mem64_bio_ctrl(BIO *b, int cmd, long, void *)
+{
+    auto *m = (Mem64Bio *)BIO_get_data(b);
+    if (!m) return 0;
+    if (cmd == BIO_CTRL_EOF) return m->pos >= m->len ? 1 : 0;
+    if (cmd == BIO_CTRL_PENDING) {
+        size_t rem = m->len - m->pos;
+        return rem > (size_t)LONG_MAX ? LONG_MAX : (long)rem;
+    }
+    return cmd == BIO_CTRL_FLUSH ? 1 : 0;
+}
+BIO_METHOD *mem64_bio_method()
+{
+    static BIO_METHOD *meth = []() {
+        BIO_METHOD *bm = BIO_meth_new(BIO_TYPE_SOURCE_SINK, "tt_mem64");
+        if (bm) {
+            BIO_meth_set_read(bm, mem64_bio_read);
+            BIO_meth_set_gets(bm, mem64_bio_gets);
+            BIO_meth_set_ctrl(bm, mem64_bio_ctrl);
+        }
+        return bm;
+    }();
+    return meth;
 }
 /* a file's content: serialized store, PKCS#7 (DER or base64/PEM) or certificates (DER or PEM) */
 bool load_any(store *s, const BYTE *data, size_t len, int *fmt, DWORD *err)
@@ -1248,7 +1311,10 @@ bool load_any(store *s, const BYTE *data, size_t len, int *fmt, DWORD *err)
     if (load_pkcs7(s, data, len, &e2)) { *fmt = 1; return true; }
     if (cdata *cd = data_from_der(CT_CERT, data, len, &e2)) { std::vector<prop> none; add_loaded(s, cd, none); *fmt = 0; return true; }
     /* PEM / base64 */
-    BIO *b = BIO_new_mem_buf(data, (int)len);
+    Mem64Bio mctx{ data, len, 0 };
+    BIO_METHOD *bm = mem64_bio_method();
+    BIO *b = bm ? BIO_new(bm) : nullptr;
+    if (b) { BIO_set_data(b, &mctx); BIO_set_init(b, 1); }
     X509 *x; bool any = false;
     while (b && (x = PEM_read_bio_X509(b, NULL, NULL, NULL))) {
         unsigned char *der = NULL; int l = i2d_X509(x, &der);
@@ -1272,9 +1338,11 @@ bool load_any(store *s, const BYTE *data, size_t len, int *fmt, DWORD *err)
         size_t slen = len;
         while (slen > 0 && data[slen - 1] == 0) slen--;
         bool has_nul = false;
-        for (size_t i = 0; i < slen; i++) if (data[i] == 0) { has_nul = true; break; }
+        if (slen <= 0xFFFFFFFFu)
+            for (size_t i = 0; i < slen; i++) if (data[i] == 0) { has_nul = true; break; }
         DWORD need = 0;
-        if (slen && !has_nul && s2ba((const char *)data, (DWORD)slen, 6, nullptr, &need, nullptr, nullptr) && need) {
+        if (slen && slen <= 0xFFFFFFFFu && !has_nul && s2ba((const char *)data, (DWORD)slen, 6, nullptr, &need, nullptr, nullptr) && need) {
+            if (!tt::try_alloc_probe(need)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
             std::vector<BYTE> dec(need);
             if (s2ba((const char *)data, (DWORD)slen, 6, dec.data(), &need, nullptr, nullptr)) {
                 dec.resize(need);
@@ -1284,15 +1352,20 @@ bool load_any(store *s, const BYTE *data, size_t len, int *fmt, DWORD *err)
     }
     if (s2bw && len >= 4 && !(len & 1u)) {
         size_t wlen = len / 2;
-        std::vector<WCHAR> wbuf(wlen);
-        memcpy(wbuf.data(), data, wlen * sizeof(WCHAR));
-        while (wlen > 0 && wbuf[wlen - 1] == 0) wlen--;
-        DWORD need = 0;
-        if (wlen && s2bw(wbuf.data(), (DWORD)wlen, 6, nullptr, &need, nullptr, nullptr) && need) {
-            std::vector<BYTE> dec(need);
-            if (s2bw(wbuf.data(), (DWORD)wlen, 6, dec.data(), &need, nullptr, nullptr)) {
-                dec.resize(need);
-                if (try_b64(dec)) return true;
+        size_t wbytes = 0;
+        if (wlen <= 0xFFFFFFFFu && tt::checked_mul(wlen, sizeof(WCHAR), &wbytes)) {
+            if (!tt::try_alloc_probe(wbytes)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+            std::vector<WCHAR> wbuf(wlen);
+            memcpy(wbuf.data(), data, wbytes);
+            while (wlen > 0 && wbuf[wlen - 1] == 0) wlen--;
+            DWORD need = 0;
+            if (wlen && s2bw(wbuf.data(), (DWORD)wlen, 6, nullptr, &need, nullptr, nullptr) && need) {
+                if (!tt::try_alloc_probe(need)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+                std::vector<BYTE> dec(need);
+                if (s2bw(wbuf.data(), (DWORD)wlen, 6, dec.data(), &need, nullptr, nullptr)) {
+                    dec.resize(need);
+                    if (try_b64(dec)) return true;
+                }
             }
         }
     }

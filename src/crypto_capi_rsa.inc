@@ -515,13 +515,15 @@ EVP_PKEY *pkey_load_file(const std::string &path, DWORD *flags)
 {
     int fd = tt_open_regular_ro(path.c_str());
     if (fd < 0) return nullptr;
-    std::vector<BYTE> f; BYTE buf[4096]; ssize_t r = 0;
-    while ((r = tt_read_some_fd(fd, buf, sizeof buf)) > 0) f.insert(f.end(), buf, buf + r);
+    tt::TryBuf f; BYTE buf[1024]; ssize_t r = 0;
+    while ((r = tt_read_some_fd(fd, buf, sizeof buf)) > 0) {
+        if (!f.append(buf, (size_t)r)) { close(fd); return nullptr; }
+    }
     close(fd);
     if (r < 0 || f.size() < 4) return nullptr;
     if (flags) memcpy(flags, f.data(), 4);
     std::vector<BYTE> der;
-    if (!dpapi_open(f.data() + 4, f.size() - 4, der)) return nullptr;
+    if (!dpapi_open(reinterpret_cast<const BYTE *>(f.data()) + 4, f.size() - 4, der)) return nullptr;
     const unsigned char *p = der.data();
     PKCS8_PRIV_KEY_INFO *p8 = d2i_PKCS8_PRIV_KEY_INFO(NULL, &p, (long)der.size());
     OPENSSL_cleanse(der.data(), der.size());

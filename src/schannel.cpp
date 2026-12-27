@@ -2368,10 +2368,16 @@ SECURITY_STATUS ntlm_encrypt(sch_ctx *c, ULONG qop, SecBufferDesc *d, ULONG seq)
     int outl = 0;
     bool ok = EVP_EncryptInit_ex(ec, EVP_aes_256_ctr(), nullptr, c->sign_key, iv_full) == 1;
     explicit_bzero(iv_full, sizeof iv_full);
+    constexpr ULONG kChunk = 0x40000000u;
     for (ULONG i = 0; ok && i < s.count; i++) {
         SecBuffer &b = s.bufs[i];
         if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x90000000u) || !b.cbBuffer) continue;
-        ok = EVP_EncryptUpdate(ec, (unsigned char *)b.pvBuffer, &outl, (const unsigned char *)b.pvBuffer, (int)b.cbBuffer) == 1;
+        unsigned char *p = (unsigned char *)b.pvBuffer;
+        for (ULONG off = 0; ok && off < b.cbBuffer;) {
+            ULONG step = (b.cbBuffer - off > kChunk) ? kChunk : (b.cbBuffer - off);
+            ok = EVP_EncryptUpdate(ec, p + off, &outl, p + off, (int)step) == 1 && outl == (int)step;
+            off += step;
+        }
     }
     if (ok) ok = EVP_EncryptFinal_ex(ec, nullptr, &outl) == 1;
     EVP_CIPHER_CTX_free(ec);
@@ -2433,10 +2439,16 @@ SECURITY_STATUS ntlm_decrypt(sch_ctx *c, SecBufferDesc *d, ULONG seq, ULONG *pfQ
     int outl = 0;
     bool ok = EVP_DecryptInit_ex(dc, EVP_aes_256_ctr(), nullptr, c->sign_key, iv_full) == 1;
     explicit_bzero(iv_full, sizeof iv_full);
+    constexpr ULONG kChunk = 0x40000000u;
     for (ULONG i = 0; ok && i < s.count; i++) {
         SecBuffer &b = s.bufs[i];
         if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x90000000u) || !b.cbBuffer) continue;
-        ok = EVP_DecryptUpdate(dc, (unsigned char *)b.pvBuffer, &outl, (const unsigned char *)b.pvBuffer, (int)b.cbBuffer) == 1;
+        unsigned char *p = (unsigned char *)b.pvBuffer;
+        for (ULONG off = 0; ok && off < b.cbBuffer;) {
+            ULONG step = (b.cbBuffer - off > kChunk) ? kChunk : (b.cbBuffer - off);
+            ok = EVP_DecryptUpdate(dc, p + off, &outl, p + off, (int)step) == 1 && outl == (int)step;
+            off += step;
+        }
     }
     if (ok) ok = EVP_DecryptFinal_ex(dc, nullptr, &outl) == 1;
     EVP_CIPHER_CTX_free(dc);

@@ -2707,8 +2707,6 @@ template <class T> bool dng_close(void *h, DWORD magic)
     return true;
 }
 
-constexpr size_t kDngMaxPayload = 64u * 1024u * 1024u;
-
 bool dng_validate_alloc_para(const NCRYPT_ALLOC_PARA_ *mp, NCRYPT_ALLOC_PARA_ &snap)
 {
     snap = {};
@@ -2763,40 +2761,135 @@ void dng_drop_secret_vec(void *p)
     delete v;
 }
 
-bool dng_parse_header(const BYTE *blob, size_t nblob, std::string &rule_out, size_t *hdr_len_out)
+LONG dng_parse_header(const BYTE *blob, size_t nblob, std::string &rule_out, size_t *hdr_len_out)
 {
-    if (!blob || nblob < 12 || memcmp(blob, "TDNG1\0\0\0", 8) != 0) return false;
+    if (!blob || nblob < 12 || memcmp(blob, "TDNG1\0\0\0", 8) != 0) return NTE_BAD_DATA___;
     uint32_t rlen = 0;
     memcpy(&rlen, blob + 8, 4);
-    if (rlen > nblob - 12u) return false;
+    if (rlen > nblob - 12u) return NTE_BAD_DATA___;
+    if (rlen && !tt::try_alloc_probe((size_t)rlen + 1)) return NTE_NO_MEMORY__;
     rule_out.assign((const char *)(blob + 12), rlen);
     if (hdr_len_out) *hdr_len_out = 12u + rlen;
-    return true;
+    return 0;
 }
 
-/* Wire format: "TDNG1\0\0\0" (8) + u32(rule_len) (4) + rule_utf8 (rule_len) + cr::dpapi_seal(plain, aad=header) */
-bool dng_seal(const std::string &rule, const BYTE *plain, size_t nplain, std::vector<BYTE> &out)
+/* Wire format: "TDNG1\0\0\0" (8) + u32(rule_len) (4) + rule_utf8 (rule_len) + nonce[12] + tag[16] + AES-256-GCM(plain, aad=header) */
+LONG dng_seal(const std::string &rule, const BYTE *plain, size_t nplain, std::vector<BYTE> &out, bool limit_u32)
 {
-    if (rule.size() > (size_t)INT_MAX - 12u || nplain > (size_t)INT_MAX - 28u) return false;
-    tt::TryBuf hdr;
-    uint32_t rlen = (uint32_t)rule.size();
-    if (!hdr.append("TDNG1\0\0\0", 8) || !hdr.append(&rlen, 4) ||
-        (rlen && !hdr.append(rule.data(), rlen))) return false;
-    std::vector<BYTE> sealed;
-    if (!cr::dpapi_seal(plain, nplain, sealed, reinterpret_cast<const BYTE *>(hdr.data()), hdr.size())) return false;
+    if (rule.size() > 0xFFFFFFFFu) return NTE_INVALID_PARAMETER__;
+    size_t hdr_len = 0, pre_len = 0, total = 0;
+    if (!tt::checked_add((size_t)12u, rule.size(), &hdr_len) ||
+        !tt::checked_add(hdr_len, (size_t)28u, &pre_len) ||
+        !tt::checked_add(pre_len, nplain, &total) ||
+        (limit_u32 && total > 0xFFFFFFFFu))
+        return NTE_INVALID_PARAMETER__;
+    if (!tt::try_alloc_probe(total)) return NTE_NO_MEMORY__;
+    unsigned char key[32];
+    if (!tt_dpapi_key(key, false)) return NTE_FAIL__;
     out.clear();
-    out.reserve(hdr.size() + sealed.size());
-    out.insert(out.end(), reinterpret_cast<const BYTE *>(hdr.data()), reinterpret_cast<const BYTE *>(hdr.data()) + hdr.size());
-    out.insert(out.end(), sealed.begin(), sealed.end());
-    return true;
+    out.resize(total);
+    memcpy(out.data(), "TDNG1\0\0\0", 8);
+    uint32_t rlen = (uint32_t)rule.size();
+    memcpy(out.data() + 8, &rlen, 4);
+    if (rlen) memcpy(out.data() + 12, rule.data(), rlen);
+    BYTE *nonce = out.data() + hdr_len;
+    BYTE *tag = nonce + 12u;
+    BYTE *ct = nonce + 28u;
+    if (RAND_bytes(nonce, 12) != 1) {
+        OPENSSL_cleanse(key, sizeof key);
+        out.clear();
+        return NTE_FAIL__;
+    }
+    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
+    if (!c) {
+        OPENSSL_cleanse(key, sizeof key);
+        out.clear();
+        return NTE_NO_MEMORY__;
+    }
+    constexpr size_t kChunk = 0x40000000u;
+    bool ok = EVP_EncryptInit_ex(c, EVP_aes_256_gcm(), nullptr, key, nonce) == 1;
+    for (size_t off = 0; ok && off < hdr_len;) {
+        size_t step = (hdr_len - off > kChunk) ? kChunk : (hdr_len - off);
+        int la = 0;
+        ok = EVP_EncryptUpdate(c, nullptr, &la, out.data() + off, (int)step) == 1;
+        off += step;
+    }
+    size_t out_total = 0;
+    for (size_t off = 0; ok && off < nplain;) {
+        size_t step = (nplain - off > kChunk) ? kChunk : (nplain - off);
+        int l = 0;
+        ok = EVP_EncryptUpdate(c, ct + out_total, &l, plain + off, (int)step) == 1 && l >= 0;
+        if (ok) out_total += (size_t)l;
+        off += step;
+    }
+    int l2 = 0;
+    if (ok) {
+        ok = EVP_EncryptFinal_ex(c, ct + out_total, &l2) == 1 && l2 >= 0;
+        if (ok) out_total += (size_t)l2;
+    }
+    if (ok) ok = (out_total == nplain) && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_GET_TAG, 16, tag) == 1;
+    EVP_CIPHER_CTX_free(c);
+    OPENSSL_cleanse(key, sizeof key);
+    if (!ok) {
+        if (!out.empty()) OPENSSL_cleanse(out.data(), out.size());
+        out.clear();
+        return NTE_FAIL__;
+    }
+    return 0;
 }
 
-bool dng_unseal(const BYTE *blob, size_t nblob, std::string &rule_out, std::vector<BYTE> &plain_out)
+LONG dng_unseal(const BYTE *blob, size_t nblob, std::string &rule_out, std::vector<BYTE> &plain_out)
 {
     size_t hdr_len = 0;
-    if (!dng_parse_header(blob, nblob, rule_out, &hdr_len)) return false;
-    if (nblob - hdr_len > (size_t)INT_MAX || hdr_len > (size_t)INT_MAX) return false;
-    return cr::dpapi_open(blob + hdr_len, nblob - hdr_len, plain_out, blob, hdr_len);
+    LONG hrc = dng_parse_header(blob, nblob, rule_out, &hdr_len);
+    if (hrc != 0) return hrc;
+    if (nblob - hdr_len < 28u) return NTE_BAD_DATA___;
+    size_t ct_len = nblob - hdr_len - 28u;
+    if (ct_len && !tt::try_alloc_probe(ct_len)) return NTE_NO_MEMORY__;
+    unsigned char key[32];
+    if (!tt_dpapi_key(key, false)) return NTE_BAD_DATA___;
+    plain_out.clear();
+    plain_out.resize(ct_len);
+    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
+    if (!c) {
+        OPENSSL_cleanse(key, sizeof key);
+        plain_out.clear();
+        return NTE_NO_MEMORY__;
+    }
+    const BYTE *nonce = blob + hdr_len;
+    BYTE tag[16];
+    memcpy(tag, nonce + 12u, 16u);
+    const BYTE *ct = nonce + 28u;
+    constexpr size_t kChunk = 0x40000000u;
+    bool ok = EVP_DecryptInit_ex(c, EVP_aes_256_gcm(), nullptr, key, nonce) == 1;
+    for (size_t off = 0; ok && off < hdr_len;) {
+        size_t step = (hdr_len - off > kChunk) ? kChunk : (hdr_len - off);
+        int la = 0;
+        ok = EVP_DecryptUpdate(c, nullptr, &la, blob + off, (int)step) == 1;
+        off += step;
+    }
+    size_t out_total = 0;
+    for (size_t off = 0; ok && off < ct_len;) {
+        size_t step = (ct_len - off > kChunk) ? kChunk : (ct_len - off);
+        int l = 0;
+        ok = EVP_DecryptUpdate(c, plain_out.data() + out_total, &l, ct + off, (int)step) == 1 && l >= 0;
+        if (ok) out_total += (size_t)l;
+        off += step;
+    }
+    int l2 = 0;
+    if (ok) {
+        ok = EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_TAG, 16, tag) == 1 &&
+             EVP_DecryptFinal_ex(c, plain_out.data() + out_total, &l2) == 1 && l2 >= 0;
+        if (ok) out_total += (size_t)l2;
+    }
+    EVP_CIPHER_CTX_free(c);
+    OPENSSL_cleanse(key, sizeof key);
+    if (!ok || out_total != ct_len) {
+        if (!plain_out.empty()) OPENSSL_cleanse(plain_out.data(), plain_out.size());
+        plain_out.clear();
+        return NTE_BAD_DATA___;
+    }
+    return 0;
 }
 }
 
@@ -2930,7 +3023,7 @@ static WINAPI LONG tt_NCryptProtectSecret(void *h_desc, DWORD flags, const BYTE 
     *pcb_blob = 0;
     NCRYPT_ALLOC_PARA_ mp{};
     if (!dng_validate_alloc_para(mem_para, mp)) return NTE_INVALID_PARAMETER__;
-    if (cb_data > kDngMaxPayload || (cb_data > 0 && (!data || !tt_mem_readable(data, cb_data))))
+    if (cb_data > 0 && (!data || !tt_mem_readable(data, cb_data)))
         return NTE_INVALID_PARAMETER__;
     nc_prot_desc *d = dng_get<nc_prot_desc>(h_desc, NC_DESC_MAGIC);
     if (!d) return NTE_INVALID_HANDLE__;
@@ -2940,9 +3033,10 @@ static WINAPI LONG tt_NCryptProtectSecret(void *h_desc, DWORD flags, const BYTE 
         std::string rule = d->rule;
         dng_put(d);
         static const BYTE empty = 0;
-        if (!dng_seal(rule, cb_data ? data : &empty, cb_data, *blob)) {
+        LONG src = dng_seal(rule, cb_data ? data : &empty, cb_data, *blob, true);
+        if (src != 0) {
             dng_drop_secret_vec(blob);
-            return NTE_FAIL__;
+            return src;
         }
     }
     BYTE *out = nullptr;
@@ -2989,11 +3083,12 @@ static WINAPI LONG tt_NCryptUnprotectSecret(void **ph_desc, DWORD flags, const B
     if (ph_desc) *ph_desc = nullptr;
     NCRYPT_ALLOC_PARA_ mp{};
     if (!dng_validate_alloc_para(mem_para, mp)) return NTE_INVALID_PARAMETER__;
-    if (!blob || cb_blob == 0 || cb_blob > kDngMaxPayload || !tt_mem_readable(blob, cb_blob))
+    if (!blob || cb_blob == 0 || !tt_mem_readable(blob, cb_blob))
         return NTE_INVALID_PARAMETER__;
     if (no_decrypt) {
         std::string rule;
-        if (!dng_parse_header(blob, cb_blob, rule, nullptr)) return NTE_BAD_DATA___;
+        LONG hrc = dng_parse_header(blob, cb_blob, rule, nullptr);
+        if (hrc != 0) return hrc;
         if (ph_desc) {
             auto *d = new (std::nothrow) nc_prot_desc();
             if (!d) return NTE_NO_MEMORY__;
@@ -3019,10 +3114,11 @@ static WINAPI LONG tt_NCryptUnprotectSecret(void **ph_desc, DWORD flags, const B
     }
     {
         std::string rule;
-        if (!dng_unseal(blob, cb_blob, rule, *plain)) {
+        LONG urc = dng_unseal(blob, cb_blob, rule, *plain);
+        if (urc != 0) {
             delete desc_out;
             dng_drop_secret_vec(plain);
-            return NTE_BAD_DATA___;
+            return urc;
         }
         if (desc_out) desc_out->rule = std::move(rule);
     }
@@ -3188,12 +3284,10 @@ static WINAPI LONG tt_NCryptStreamUpdate(void *h_stream, const BYTE *data, SIZE_
                     static const BYTE empty = 0;
                     const BYTE *ap = s->accum.size() ? reinterpret_cast<const BYTE *>(s->accum.data()) : &empty;
                     if (s->protect) {
-                        if (!dng_seal(s->rule, ap, s->accum.size(), *out_buf))
-                            rc = NTE_FAIL__;
+                        rc = dng_seal(s->rule, ap, s->accum.size(), *out_buf, false);
                     } else {
                         std::string rule;
-                        if (!dng_unseal(reinterpret_cast<const BYTE *>(s->accum.data()), s->accum.size(), rule, *out_buf))
-                            rc = NTE_BAD_DATA___;
+                        rc = dng_unseal(reinterpret_cast<const BYTE *>(s->accum.data()), s->accum.size(), rule, *out_buf);
                     }
                     if (s->accum.size()) OPENSSL_cleanse(const_cast<char *>(s->accum.data()), s->accum.size());
                     s->accum = tt::TryBuf{};
@@ -3291,13 +3385,14 @@ static WINAPI LONG tt_NCryptProtectKey(void *h_kp, const BYTE *pb_key, ULONG cb_
 {
     (void)flags; (void)reserved;
     if (!pcb_res || !tt_mem_writable(pcb_res, sizeof(*pcb_res))) return NTE_INVALID_PARAMETER__;
-    if (!pb_key || cb_key == 0 || cb_key > kDngMaxPayload || !tt_mem_readable(pb_key, cb_key)) return NTE_INVALID_PARAMETER__;
+    if (!pb_key || cb_key == 0 || !tt_mem_readable(pb_key, cb_key)) return NTE_INVALID_PARAMETER__;
     nc_key_prot *kp = dng_get<nc_key_prot>(h_kp, NC_KP_MAGIC);
     if (!kp) return NTE_INVALID_HANDLE__;
     std::string desc = kp->desc;
     dng_put(kp);
     std::vector<BYTE> sealed;
-    if (!dng_seal(desc, pb_key, cb_key, sealed)) return NTE_FAIL__;
+    LONG src = dng_seal(desc, pb_key, cb_key, sealed, true);
+    if (src != 0) return src;
     *pcb_res = (ULONG)sealed.size();
     if (!pb_out) return 0;
     if (cb_out < sealed.size()) return NTE_BUFFER_TOO_SMALL__;
@@ -3311,13 +3406,14 @@ static WINAPI LONG tt_NCryptUnprotectKey(void *h_kp, const BYTE *pb_in, ULONG cb
 {
     (void)flags;
     if (!pcb_res || !tt_mem_writable(pcb_res, sizeof(*pcb_res))) return NTE_INVALID_PARAMETER__;
-    if (!pb_in || cb_in == 0 || cb_in > kDngMaxPayload || !tt_mem_readable(pb_in, cb_in)) return NTE_INVALID_PARAMETER__;
+    if (!pb_in || cb_in == 0 || !tt_mem_readable(pb_in, cb_in)) return NTE_INVALID_PARAMETER__;
     nc_key_prot *kp = dng_get<nc_key_prot>(h_kp, NC_KP_MAGIC);
     if (!kp) return NTE_INVALID_HANDLE__;
     dng_put(kp);
     std::string rule;
     std::vector<BYTE> plain;
-    if (!dng_unseal(pb_in, cb_in, rule, plain)) return NTE_BAD_DATA___;
+    LONG urc = dng_unseal(pb_in, cb_in, rule, plain);
+    if (urc != 0) return urc;
     *pcb_res = (ULONG)plain.size();
     LONG rc = 0;
     if (pb_out) {

@@ -132,19 +132,50 @@ void *heap_alloc(size_t n);   /* CryptMemAlloc memory (LocalAlloc) */
 
 /* building CryptoAPI structures in the caller's buffer: a size pass (base NULL), then a fill pass */
 struct packer {
-    BYTE *base; size_t cap, pos = 0;
+    BYTE *base; size_t cap, pos = 0; bool overflow = false;
     void *take(size_t n, size_t align)
     {
-        pos = (pos + align - 1) & ~(align - 1);
-        void *p = base && pos + n <= cap ? base + pos : nullptr;
-        pos += n;
+        if (overflow) return nullptr;
+        size_t aligned = pos;
+        if (align > 1) {
+            size_t rem = align - 1;
+            if (!tt::checked_add(pos, rem, &aligned)) { overflow = true; return nullptr; }
+            aligned &= ~rem;
+        }
+        size_t end = 0;
+        if (!tt::checked_add(aligned, n, &end)) { overflow = true; return nullptr; }
+        pos = end;
+        return base && aligned <= cap && n <= cap - aligned ? base + aligned : nullptr;
+    }
+    template <class T> T *alloc(size_t count = 1)
+    {
+        size_t bytes = 0;
+        if (!tt::checked_mul(sizeof(T), count, &bytes)) { overflow = true; return nullptr; }
+        T *p = (T *)take(bytes, alignof(T) > sizeof(void *) ? sizeof(void *) : alignof(T));
+        if (p && bytes) memset((void *)p, 0, bytes);
+        return count ? p : nullptr;
+    }
+    BYTE *bytes(const void *d, size_t n) { if (!n) return nullptr; BYTE *p = (BYTE *)take(n, 1); if (p) memcpy(p, d, n); return p; }
+    char *str(const std::string &s)
+    {
+        size_t n = 0;
+        if (!tt::checked_add(s.size(), (size_t)1, &n)) { overflow = true; return nullptr; }
+        return (char *)bytes(s.c_str(), n);
+    }
+    WCHAR *wstr(const std::vector<WCHAR> &w)
+    {
+        size_t n = 0;
+        if (!tt::checked_mul(w.size(), (size_t)2, &n)) { overflow = true; return nullptr; }
+        WCHAR *p = (WCHAR *)take(n, 2);
+        if (p && n) memcpy(p, w.data(), n);
         return p;
     }
-    template <class T> T *alloc(size_t count = 1) { T *p = (T *)take(sizeof(T) * (count ? count : 0), alignof(T) > sizeof(void *) ? sizeof(void *) : alignof(T)); if (p) memset((void *)p, 0, sizeof(T) * count); return count ? p : nullptr; }
-    BYTE *bytes(const void *d, size_t n) { if (!n) return nullptr; BYTE *p = (BYTE *)take(n, 1); if (p) memcpy(p, d, n); return p; }
-    char *str(const std::string &s) { return (char *)bytes(s.c_str(), s.size() + 1); }
-    WCHAR *wstr(const std::vector<WCHAR> &w) { WCHAR *p = (WCHAR *)take(w.size() * 2, 2); if (p) memcpy(p, w.data(), w.size() * 2); return p; }
-    void blob(BLOB *b, const void *d, size_t n) { BYTE *p = bytes(d, n); if (b) { b->cbData = (DWORD)n; b->pbData = p; } }
+    void blob(BLOB *b, const void *d, size_t n)
+    {
+        if (n > 0xFFFFFFFFu) { overflow = true; if (b) { b->cbData = 0; b->pbData = nullptr; } return; }
+        BYTE *p = bytes(d, n);
+        if (b) { b->cbData = (DWORD)n; b->pbData = p; }
+    }
 };
 /* the (pv, pcb) protocol: size, ERROR_MORE_DATA, fill */
 template <class F> BOOL fill_out(void *buf, DWORD *len, F build)
@@ -153,12 +184,14 @@ template <class F> BOOL fill_out(void *buf, DWORD *len, F build)
     if (!tt_mem_writable(len, sizeof *len)) return fail(E_ACCESS_VIOLATION);
     packer sz{ nullptr, 0 };
     size_t need = build(sz);
+    if (sz.overflow || need > 0xFFFFFFFFu) return fail(ERROR_NOT_ENOUGH_MEMORY);
     if (!buf) { *len = (DWORD)need; return TRUE; }
     if (*len < need) { *len = (DWORD)need; return fail(ERROR_MORE_DATA); }
     if (need && !tt_mem_writable(buf, need)) return fail(E_ACCESS_VIOLATION);
     memset(buf, 0, need);
     packer pk{ (BYTE *)buf, *len };
     build(pk);
+    if (pk.overflow) return fail(ERROR_NOT_ENOUGH_MEMORY);
     *len = (DWORD)need;
     return TRUE;
 }
@@ -370,7 +403,6 @@ private:
     bool owns_fd_ = false;
     tt::Ref hold_;
 };
-constexpr size_t MAX_CAT_FILE_BYTES = 16 * 1024 * 1024;   /* catalogs larger than this are not read */
 bool is_pe_file(Bytes f);
 bool is_pe_fd(int fd, uint64_t fsize);
 bool pe_sec_dir_offset(Bytes f, size_t *pe_out, size_t *cks_out, size_t *dir_out);

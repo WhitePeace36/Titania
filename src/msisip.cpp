@@ -115,10 +115,10 @@ struct SubjectFd {
     ~SubjectFd() { if (owned && fd >= 0) close(fd); }
 
     static bool u16_to_utf8_trybuf(const WCHAR *w, size_t wlen, tt::TryBuf &out) {
-        char tmp[2048];
+        char tmp[1024];
         size_t pos = 0;
         while (pos < wlen) {
-            size_t take = std::min<size_t>(512u, wlen - pos);
+            size_t take = std::min<size_t>(256u, wlen - pos);
             if (pos + take < wlen && w[pos + take - 1] >= 0xD800u && w[pos + take - 1] <= 0xDBFFu) take--;
             if (!take) take = 1;
             int got = tt_utf16_to_utf8(w + pos, (int)take, tmp, (int)sizeof(tmp));
@@ -135,7 +135,7 @@ struct SubjectFd {
         if (!wname || !tt_peek_len(wname, &wlen) || !wlen || !tt::checked_mul(wlen, sizeof(WCHAR), &wbytes))
             return false;
         tt::TryBuf wbuf;
-        uint8_t chunk[2048];
+        uint8_t chunk[512];
         size_t done = 0;
         while (done < wbytes) {
             size_t take = std::min(sizeof(chunk), wbytes - done);
