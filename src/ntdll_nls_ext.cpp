@@ -1572,10 +1572,9 @@ static WINAPI const WCHAR *tt_RtlGetNtSystemRoot(void)
     return kSysRoot;
 }
 
-static WINAPI NTSTATUS tt_RtlReplaceSystemDirectoryInPath(UNICODE_STRING *path, USHORT machine, USHORT native_machine,
-                                                         ULONG flags)
+static WINAPI NTSTATUS tt_RtlReplaceSystemDirectoryInPath(UNICODE_STRING *path, USHORT machine, USHORT target_machine,
+                                                         ULONG include_sep)
 {
-    (void)flags;
     NTSTATUS pst = ST_SUCCESS;
     if (!path) return ST_INVALID_PARAMETER;
     UNICODE_STRING u{};
@@ -1586,6 +1585,26 @@ static WINAPI NTSTATUS tt_RtlReplaceSystemDirectoryInPath(UNICODE_STRING *path, 
     if (!u.Length) return ST_SUCCESS;
     if (!u.Buffer) return ST_INVALID_PARAMETER;
     if (!tt_probe_read_range(u.Buffer, u.Length, &pst)) return pst;
+
+    /* Win11 26100 RtlReplaceSystemDirectoryInPath(Destination, Machine, TargetMachine, IncludePathSeparator):
+     * Machine selects the source directory to match; TargetMachine selects the replacement directory. */
+    static const WCHAR kSys32[] = { 'S','y','s','t','e','m','3','2',0 };
+    static const WCHAR kSysWow[] = { 'S','y','s','W','O','W','6','4',0 };
+    static const WCHAR kSysArm[] = { 'S','y','s','A','r','m','3','2',0 };
+    auto machine_dir = [](USHORT m) -> const WCHAR * {
+        switch (m) {
+        case 0x014Cu /* IMAGE_FILE_MACHINE_I386 */:        return kSysWow;
+        case 0x01C4u /* IMAGE_FILE_MACHINE_ARMNT */:       return kSysArm;
+        case 0x8664u /* IMAGE_FILE_MACHINE_AMD64 */:
+        case 0xAA64u /* IMAGE_FILE_MACHINE_ARM64 */:
+        case 0x0001u /* IMAGE_FILE_MACHINE_TARGET_HOST */:
+        case 0x0000u /* IMAGE_FILE_MACHINE_UNKNOWN */:     return kSys32;
+        default:                                           return nullptr;
+        }
+    };
+    const WCHAR *src_dir = machine_dir(machine);
+    const WCHAR *rep = machine_dir(target_machine);
+    if (!src_dir || !rep || src_dir == rep) return ST_SUCCESS;
 
     size_t n = u.Length / 2u;
     NlsScratch<WCHAR, 260> cur;
@@ -1624,27 +1643,15 @@ static WINAPI NTSTATUS tt_RtlReplaceSystemDirectoryInPath(UNICODE_STRING *path, 
     }
     if (dir_pos == (size_t)-1) return ST_SUCCESS;
 
-    /* Match existing system directory component (System32 / SysWOW64 / SysArm32) at component boundary */
-    static const WCHAR kSys32[] = { 'S','y','s','t','e','m','3','2',0 };
-    static const WCHAR kSysWow[] = { 'S','y','s','W','O','W','6','4',0 };
-    static const WCHAR kSysArm[] = { 'S','y','s','A','r','m','3','2',0 };
-    size_t old_len = 0;
-    if ((ieq_at(dir_pos, kSys32, 8) || ieq_at(dir_pos, kSysWow, 8) || ieq_at(dir_pos, kSysArm, 8)) &&
-        (dir_pos + 8 == n || is_sep(cur.ptr[dir_pos + 8]))) {
-        old_len = 8;
+    /* Match only Machine's system directory component at component boundary */
+    constexpr size_t old_len = 8, rep_len = 8;
+    if (!ieq_at(dir_pos, src_dir, old_len)) return ST_SUCCESS;
+    bool req_sep = (include_sep & 0xFFu) != 0;
+    if (req_sep) {
+        if (dir_pos + old_len >= n || !is_sep(cur.ptr[dir_pos + old_len])) return ST_SUCCESS;
     } else {
-        return ST_SUCCESS;
+        if (dir_pos + old_len < n && !is_sep(cur.ptr[dir_pos + old_len])) return ST_SUCCESS;
     }
-
-    /* Choose replacement directory for (machine, native_machine) */
-    const WCHAR *rep = kSys32;
-    size_t rep_len = 8;
-    if (machine == 0x014Cu /* I386 */ && (native_machine == 0x8664u /* AMD64 */ || native_machine == 0xAA64u /* ARM64 */)) {
-        rep = kSysWow;
-    } else if (machine == 0x01C4u /* ARMNT */ && native_machine == 0xAA64u /* ARM64 */) {
-        rep = kSysArm;
-    }
-    if (old_len == rep_len && ieq_at(dir_pos, rep, rep_len)) return ST_SUCCESS;
 
     size_t tail_len = n - (dir_pos + old_len);
     size_t new_chars = dir_pos + rep_len + tail_len;

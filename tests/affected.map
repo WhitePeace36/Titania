@@ -18429,3 +18429,8 @@ src/tdh.cpp                          ^test_s149_w3_1440\b
 src/winscard.cpp                     ^test_s149_w3_1440\b
 src/mpr.cpp                          ^test_s149_w3_1440\b
 tests/test_s149_w3_1440.c            ^test_s149_w3_1440\b
+# Pass-1 Win11 26100 Differential Fuzzer Wave F1
+src/ntdll.cpp                        ^test_fuzz_f1_1440\b
+src/kernelbase_nls_ext.cpp           ^test_fuzz_f1_1440\b
+src/ntdll_nls_ext.cpp                ^test_fuzz_f1_1440\b
+tests/test_fuzz_f1_1440.c            ^test_fuzz_f1_1440\b

@@ -1607,7 +1607,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         /* 18 */ { 100, 8, 1, 0x80u }, /* All */
         /* 19 */ {   0, 4, 0, 0 }, {   0, 4, 0, 0 },
         /* 21 */ {   8, 4, 1, 0 },     /* AlternateName */
-        /* 22 */ {  24, 8, 1, 0 },     /* Stream */
+        /* 22 */ {  32, 8, 1, 0 },     /* Stream: sizeof(FILE_STREAM_INFORMATION) == 32 (Win11 26100) */
         /* 23 */ {   8, 4, 1, 0x80u }, /* Pipe */
         /* 24 */ {  40, 4, 1, 0x80u }, /* PipeLocal */
         /* 25 */ {  16, 8, 2, 0 },     /* PipeRemote */

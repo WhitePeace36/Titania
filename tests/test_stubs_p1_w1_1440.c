@@ -40,6 +40,9 @@ typedef struct _UNICODE_STRING_T {
 #ifndef DIRECTORY_FLAGS_DISALLOW_PATH_REDIRECTS
 #define DIRECTORY_FLAGS_DISALLOW_PATH_REDIRECTS 0x1u
 #endif
+#ifndef CREATE_DIRECTORY2_DISALLOW_PATH_REDIRECTS
+#define CREATE_DIRECTORY2_DISALLOW_PATH_REDIRECTS 0x2u /* Win11 26100 CreateDirectory2: 0x1 -> GLE=87, 0x2 -> valid */
+#endif
 #ifndef FILE_FLAG_DISALLOW_PATH_REDIRECTS
 #define FILE_FLAG_DISALLOW_PATH_REDIRECTS 0x00010000u
 #endif
@@ -72,12 +75,12 @@ static void test_file2_apis(void)
     swprintf(base, MAX_PATH, L"%lsstub_p1_w1_%lu", tmp, (unsigned long)GetCurrentProcessId());
     CreateDirectoryW(base, NULL);
 
-    /* CreateDirectory2W invalid flags rejected with ERROR_INVALID_PARAMETER */
+    /* Win11 26100 CreateDirectory2W rejects 0x1 with ERROR_INVALID_PARAMETER (0x2 is valid) */
     swprintf(path, MAX_PATH, L"%ls\\badflag_dir", base);
     SetLastError(0);
-    HANDLE hBad = fnCD2W(path, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE, 0x2u, NULL);
+    HANDLE hBad = fnCD2W(path, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE, 0x1u, NULL);
     CHECK(hBad == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER,
-          "CreateDirectory2W invalid flag 0x2: h=%p err=%lu", hBad, (unsigned long)GetLastError());
+          "CreateDirectory2W invalid flag 0x1: h=%p err=%lu", hBad, (unsigned long)GetLastError());
 
     /* Win11 26100 S137-RP-02: read-only file fails ERROR_ACCESS_DENIED even with flag 0x2 */
     swprintf(path, MAX_PATH, L"%ls\\ro.txt", base);
@@ -93,7 +96,7 @@ static void test_file2_apis(void)
     swprintf(realdir, MAX_PATH, L"%ls\\real", base);
     HANDLE hd = fnCD2W(realdir, FILE_LIST_DIRECTORY | SYNCHRONIZE,
                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                       DIRECTORY_FLAGS_DISALLOW_PATH_REDIRECTS, NULL);
+                       CREATE_DIRECTORY2_DISALLOW_PATH_REDIRECTS, NULL);
     CHECK(hd != INVALID_HANDLE_VALUE, "CreateDirectory2W direct DISALLOW_PATH_REDIRECTS err=%lu",
           (unsigned long)GetLastError());
     if (hd != INVALID_HANDLE_VALUE) CloseHandle(hd);
@@ -132,7 +135,7 @@ static void test_file2_apis(void)
         swprintf(vianew, MAX_PATH, L"%ls\\sub_via_link", linkdir);
         SetLastError(0);
         HANDLE hRedir = fnCD2W(vianew, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                               DIRECTORY_FLAGS_DISALLOW_PATH_REDIRECTS, NULL);
+                               CREATE_DIRECTORY2_DISALLOW_PATH_REDIRECTS, NULL);
         CHECK(hRedir == INVALID_HANDLE_VALUE && GetLastError() != ERROR_SUCCESS,
               "CreateDirectory2W blocks symlink redirect: h=%p err=%lu", hRedir, (unsigned long)GetLastError());
         if (hRedir != INVALID_HANDLE_VALUE) CloseHandle(hRedir);
@@ -162,7 +165,7 @@ static void test_file2_apis(void)
     snprintf(fileA, sizeof(fileA), "%s\\ansi_dir\\f.txt", baseA);
     HANDLE hdA = fnCD2A(dirA, FILE_LIST_DIRECTORY | SYNCHRONIZE,
                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                        DIRECTORY_FLAGS_DISALLOW_PATH_REDIRECTS, NULL);
+                        CREATE_DIRECTORY2_DISALLOW_PATH_REDIRECTS, NULL);
     CHECK(hdA != INVALID_HANDLE_VALUE, "CreateDirectory2A err=%lu", (unsigned long)GetLastError());
     if (hdA != INVALID_HANDLE_VALUE) CloseHandle(hdA);
     hf = CreateFileA(fileA, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -632,31 +635,31 @@ static void test_replace_sysdir(void)
 
     CHECK(fn(NULL, 0x014c, 0x8664, 0) == (NTSTATUS)0xC000000D, "NULL path -> INVALID_PARAMETER");
 
-    /* System32 -> SysWOW64 */
+    /* Win11 26100: (Machine=0x8664, TargetMachine=0x014c) maps System32 -> SysWOW64 */
     WCHAR buf[128];
     wcscpy(buf, L"C:\\Windows\\System32\\kernel32.dll");
     UNICODE_STRING_T us = { (USHORT)(wcslen(buf) * 2), sizeof(buf), buf };
-    NTSTATUS st = fn(&us, 0x014c /* I386 */, 0x8664 /* AMD64 */, 0);
+    NTSTATUS st = fn(&us, 0x8664 /* AMD64 */, 0x014c /* I386 */, 0);
     CHECK(st == 0, "System32->SysWOW64 st=0x%lx", (unsigned long)st);
     CHECK(_wcsicmp(buf, L"C:\\Windows\\SysWOW64\\kernel32.dll") == 0,
           "expected SysWOW64, got %ls", buf);
 
-    /* SysWOW64 -> System32 */
-    st = fn(&us, 0x8664, 0x8664, 0);
+    /* Win11 26100: (Machine=0x014c, TargetMachine=0x8664) maps SysWOW64 -> System32 */
+    st = fn(&us, 0x014c, 0x8664, 0);
     CHECK(st == 0 && _wcsicmp(buf, L"C:\\Windows\\System32\\kernel32.dll") == 0,
           "SysWOW64->System32 got %ls", buf);
 
     /* NT prefix \??\C:\Windows\System32\ntdll.dll */
     wcscpy(buf, L"\\??\\C:\\Windows\\System32\\ntdll.dll");
     us.Length = (USHORT)(wcslen(buf) * 2);
-    st = fn(&us, 0x014c, 0x8664, 0);
+    st = fn(&us, 0x8664, 0x014c, 0);
     CHECK(st == 0 && _wcsicmp(buf, L"\\??\\C:\\Windows\\SysWOW64\\ntdll.dll") == 0,
           "NT prefix got %ls", buf);
 
     /* Non-matching prefix left untouched */
     wcscpy(buf, L"C:\\Windows\\System32Extra\\foo.dll");
     us.Length = (USHORT)(wcslen(buf) * 2);
-    st = fn(&us, 0x014c, 0x8664, 0);
+    st = fn(&us, 0x8664, 0x014c, 0);
     CHECK(st == 0 && _wcsicmp(buf, L"C:\\Windows\\System32Extra\\foo.dll") == 0,
           "System32Extra untouched got %ls", buf);
 
@@ -669,6 +672,8 @@ static void test_replace_sysdir(void)
         UNICODE_STRING_T roUs = { (USHORT)(wcslen(roBuf) * 2), (USHORT)((wcslen(roBuf) + 1) * 2), roBuf };
         st = fn(&roUs, 0x8664, 0x8664, 0);
         CHECK(st == 0, "No-op on PAGE_READONLY buffer st=0x%lx", (unsigned long)st);
+        st = fn(&roUs, 0x014c, 0x8664, 0);
+        CHECK(st == 0, "Non-matching Machine on PAGE_READONLY buffer st=0x%lx", (unsigned long)st);
         VirtualFree(roBuf, 0, MEM_RELEASE);
     }
 }

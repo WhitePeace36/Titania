@@ -3285,8 +3285,8 @@ static bool kb_copy_astr_to_guest_wstr(const char *path, WCHAR **out_buf)
 
 static HANDLE kb_create_directory2_w(const WCHAR *path, DWORD desiredAccess, DWORD shareMode, DWORD dirFlags, void *sa)
 {
-    /* Win11 26100 DIRECTORY_FLAGS: 0 = NONE, 1 = DIRECTORY_FLAGS_DISALLOW_PATH_REDIRECTS */
-    if (dirFlags & ~1u) {
+    /* Win11 26100 CreateDirectory2 DIRECTORY_FLAGS: 0 = NONE, 0x2 = DISALLOW_PATH_REDIRECTS (0x1 fails ERROR_INVALID_PARAMETER) */
+    if (dirFlags & ~2u) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return (HANDLE)(uintptr_t)-1;
     }
@@ -3331,7 +3331,7 @@ static HANDLE kb_create_directory2_w(const WCHAR *path, DWORD desiredAccess, DWO
     sc->oa.ObjectName = &sc->nt_path;
     sc->oa.Attributes = 0x40u /* OBJ_CASE_INSENSITIVE */ |
                         ((has_sa && sa_copy.bInheritHandle) ? 0x2u /* OBJ_INHERIT */ : 0u) |
-                        ((dirFlags & 1u) ? 0x1000u /* OBJ_DONT_REPARSE */ : 0u);
+                        ((dirFlags & 2u) ? 0x1000u /* OBJ_DONT_REPARSE */ : 0u);
     sc->oa.SecurityDescriptor = has_sa ? sa_copy.lpSecurityDescriptor : nullptr;
     sc->oa.SecurityQualityOfService = nullptr;
     sc->h = nullptr;
@@ -3409,7 +3409,7 @@ static BOOL kb_delete_no_redirect_w(const WCHAR *path, bool is_dir)
 
 static WINAPI HANDLE tt_CreateDirectory2A(const char *path, DWORD desiredAccess, DWORD shareMode, DWORD dirFlags, void *sa)
 {
-    if (dirFlags & ~1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (HANDLE)(uintptr_t)-1; }
+    if (dirFlags & ~2u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (HANDLE)(uintptr_t)-1; }
     WCHAR *w = nullptr;
     if (!kb_copy_astr_to_guest_wstr(path, &w)) return (HANDLE)(uintptr_t)-1;
     HANDLE h = kb_create_directory2_w(w, desiredAccess, shareMode, dirFlags, sa);
