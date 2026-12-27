@@ -1037,21 +1037,7 @@ public:
         if (!out) return E_INVALIDARG_;
         if (!tt_mem_writable(out, sizeof *out)) return E_POINTER_;
         tt_poke(out, (IEnumSTATDATA_ *)nullptr);
-        std::vector<SinkBox *> snap;
-        {
-            tt::ScopedLock l(lock_);
-            snap = s_;
-            for (auto *b : snap) b->pin();
-        }
-        tt::CallRefs refs;
-        for (auto *b : snap) refs.hold(b, unpin_sink_box);
-        std::vector<STATDATA_> v;
-        v.reserve(snap.size());
-        for (auto *b : snap) v.push_back(b->sd);
-        StatEnum *e = StatEnum::create(v);
-        if (!e) return E_OUTOFMEMORY_;
-        if (!tt_poke(out, static_cast<IEnumSTATDATA_ *>(e))) { e->Release(); return E_POINTER_; }
-        return S_OK;
+        return E_NOTIMPL;
     }
     HRESULT WINAPI SendOnRename(void *mk) override { if (!mk) return E_INVALIDARG_; each([&](IAdviseSink_ *k) { tt::AppCall app; k->OnRename(mk); }); return S_OK; }
     HRESULT WINAPI SendOnSave() override { each([](IAdviseSink_ *k) { tt::AppCall app; k->OnSave(); }); return S_OK; }

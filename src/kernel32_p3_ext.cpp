@@ -1894,10 +1894,14 @@ static WINAPI BOOL tt_BackupSeek(HANDLE hfile, DWORD low, DWORD high, DWORD *low
     {
         tt::ScopedLock op_lk(ctx->op_lock);
         uint64_t want = ((uint64_t)high << 32) | (uint64_t)low;
-        uint64_t rem = (ctx->data_pos < ctx->total_file_size) ? (ctx->total_file_size - ctx->data_pos) : 0;
-        actual = std::min(want, rem);
-        ctx->data_pos += actual;
-        short_seek = (actual < want);
+        if (want == 0) {
+            ok = FALSE; /* Win11 26100 (S133-RP-01): 0-byte seek returns FALSE with LastError preserved */
+        } else {
+            uint64_t rem = (ctx->data_pos < ctx->total_file_size) ? (ctx->total_file_size - ctx->data_pos) : 0;
+            actual = std::min(want, rem);
+            ctx->data_pos += actual;
+            short_seek = (actual < want);
+        }
     }
     backup_ctx_release(ctx);
     *low_seeked = (DWORD)(actual & 0xFFFFFFFFull);

@@ -17622,3 +17622,12 @@ src/d3drm.cpp                        ^test_s131_s132_golden_1440\b
 src/d2d1_target.cpp                  ^test_s131_s132_golden_1440\b
 src/d2d1_list.cpp                    ^test_s131_s132_golden_1440\b
 tests/test_s131_s132_golden_1440.c   ^test_s131_s132_golden_1440\b
+# Sweep 132/133 closure + Hunt 21 Slice 2 P2 (wsprintf, CertStrToName, BackupSeek, OleAdviseHolder, d3dkmt, directml, xps)
+src/shlwapi.cpp                      ^test_s132_s133_close_1440\b
+src/crypt_asn1.cpp                   ^test_s132_s133_close_1440\b
+src/kernel32_p3_ext.cpp              ^test_s132_s133_close_1440\b
+src/ole32_ole.cpp                    ^test_s132_s133_close_1440\b
+src/d3dkmt.cpp                       ^test_s132_s133_close_1440\b
+src/directml.cpp                     ^test_s132_s133_close_1440\b
+src/xps.cpp                          ^test_s132_s133_close_1440\b
+tests/test_s132_s133_close_1440.c    ^test_s132_s133_close_1440\b

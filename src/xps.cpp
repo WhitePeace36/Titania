@@ -10,6 +10,8 @@
 #include "com.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
@@ -910,18 +912,24 @@ static HRESULT open_xps_job_state(const WCHAR *printerName, const WCHAR *jobName
     size_t jname_len = 0;
     if (jobName && !tt_safe_wcsnlen(jobName, 1024, &jname_len)) return E_INVALIDARG;
 
-    size_t out_len = 0;
-    if (outputFileName && !tt_safe_cwcsnlen(outputFileName, 2048, &out_len)) return E_INVALIDARG;
+    std::basic_string<WCHAR> out_copy;
+    if (outputFileName) {
+        size_t out_len = 0;
+        if (!tt_peek_len(outputFileName, &out_len)) return E_INVALIDARG;
+        if (out_len > 0) {
+            if (!tt_probe_try_resize_str(out_copy, out_len)) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(out_copy.data(), outputFileName, out_len * sizeof(WCHAR))) return E_INVALIDARG;
+        }
+    }
 
     HANDLE h_file = nullptr;
     HANDLE h_printer = nullptr;
     UINT32 job_id = 0;
     bool doc_started = false;
 
-    if (outputFileName && out_len > 0) {
+    if (!out_copy.empty()) {
         auto cfw = XPS_API("kernel32", CreateFileW, HANDLE, const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
         if (!cfw) return E_FAIL;
-        std::basic_string<WCHAR> out_copy(outputFileName, out_len);
         HANDLE hf = cfw(out_copy.c_str(), 0x40000000u /* GENERIC_WRITE */, 1u /* FILE_SHARE_READ */,
                         nullptr, 2u /* CREATE_ALWAYS */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
         if (!hf || hf == (HANDLE)(intptr_t)-1) return hr_from_win32(tt_get_last_error());

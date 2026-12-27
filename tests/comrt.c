@@ -702,9 +702,10 @@ static void test_ole_document_helpers(void)
         CHECK_HR(IOleAdviseHolder_Unadvise(oah, c1), S_OK);
         CHECK_HR(IOleAdviseHolder_Unadvise(oah, c1), OLE_E_NOCONNECTION);
         CHECK_HR(IOleAdviseHolder_SendOnClose(oah), S_OK); CHECK(sink.close == 1);
-        IEnumSTATDATA *es = NULL; STATDATA sd; ULONG n = 0;
-        CHECK_HR(IOleAdviseHolder_EnumAdvise(oah, &es), S_OK);
-        if (es) { CHECK(IEnumSTATDATA_Next(es, 1, &sd, &n) == S_OK && n == 1 && sd.dwConnection == c2 && sd.pAdvSink == &sink.iface); if (n) IAdviseSink_Release(sd.pAdvSink); IEnumSTATDATA_Release(es); }
+        IEnumSTATDATA *es = (IEnumSTATDATA *)(uintptr_t)1;
+        CHECK_HR(IOleAdviseHolder_EnumAdvise(oah, &es), E_NOTIMPL);
+        CHECK(es == NULL);
+        CHECK_HR(IOleAdviseHolder_EnumAdvise(oah, NULL), E_INVALIDARG);
         CHECK_HR(IOleAdviseHolder_Advise(oah, NULL, &c1), E_INVALIDARG);
         /* objects without IRunnableObject count as running */
         CHECK_HR(OleRun((IUnknown *)oah), S_OK);

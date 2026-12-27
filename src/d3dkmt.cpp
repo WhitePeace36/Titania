@@ -3244,11 +3244,16 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
                         fn_close(hk);
                         return finish_out(rtype, nullptr, rsz);
                     }
-                    std::vector<BYTE> rbuf(rsz ? rsz : 1);
+                    size_t alloc_sz = rsz ? rsz : 1;
+                    std::unique_ptr<BYTE, decltype(&free)> rbuf((BYTE *)malloc(alloc_sz), &free);
+                    if (!rbuf) {
+                        fn_close(hk);
+                        return KMT_STATUS_NO_MEMORY;
+                    }
                     DWORD rsz2 = rsz;
-                    rc = fn_query(hk, vname, nullptr, &rtype, rbuf.data(), &rsz2);
+                    rc = fn_query(hk, vname, nullptr, &rtype, rbuf.get(), &rsz2);
                     fn_close(hk);
-                    if (rc == 0) return finish_out(rtype, rbuf.data(), rsz2);
+                    if (rc == 0) return finish_out(rtype, rbuf.get(), rsz2);
                     continue;
                 }
                 fn_close(hk);
@@ -3727,23 +3732,28 @@ static NTSTATUS kmt_parse_oa(const void *oa_ptr, bool need_name, KMT_OBJECT_ATTR
         if (st) return st;
     } else {
         size_t n = us.Length / sizeof(WCHAR);
-        std::vector<WCHAR> raw(n);
-        if (n) memcpy(raw.data(), us.Buffer, us.Length);
-        const WCHAR *s = raw.data();
+        tt::guest_array<WCHAR, 256> raw(n);
+        if (n && !raw.p) return KMT_STATUS_NO_MEMORY;
+        if (n && !raw.read(us.Buffer, n)) return KMT_STATUS_ACCESS_VIOLATION;
+        const WCHAR *s = raw.p;
         bool is_global = false;
         size_t plen = 0;
         if (kmt_prefix_ci(s, n, "Global\\", &plen)) { is_global = true; s += plen; n -= plen; }
         else if (kmt_prefix_ci(s, n, "Local\\", &plen)) { s += plen; n -= plen; }
         if (!n) return KMT_STATUS_OBJECT_NAME_INVALID;
+        size_t extra = 0;
         for (size_t i = 0; i < n; i++) {
             if (s[i] == (WCHAR)'\\') return KMT_STATUS_OBJECT_PATH_NOT_FOUND;
+            if (!s[i] || s[i] == 0xFFFF) extra++;
         }
-        u16 = is_global ? u"Global\\" : u"Session\\1\\";
-        size_t from = u16.size();
-        u16.append((const char16_t *)s, n);
-        for (size_t i = from; i < u16.size(); i++) {
-            if (!u16[i]) { u16[i] = 0xFFFF; u16.insert(++i, 1, (char16_t)1); }
-            else if (u16[i] == 0xFFFF) u16.insert(++i, 1, (char16_t)0xFFFF);
+        const char16_t *pre = is_global ? u"Global\\" : u"Session\\1\\";
+        size_t pre_len = is_global ? 7u : 10u;
+        if (!tt::try_str_reserve(u16, pre_len + n + extra)) return KMT_STATUS_NO_MEMORY;
+        u16.assign(pre, pre_len);
+        for (size_t i = 0; i < n; i++) {
+            if (!s[i]) { u16.push_back((char16_t)0xFFFF); u16.push_back((char16_t)1); }
+            else if (s[i] == 0xFFFF) { u16.push_back((char16_t)0xFFFF); u16.push_back((char16_t)0xFFFF); }
+            else u16.push_back((char16_t)s[i]);
         }
     }
 
@@ -4649,6 +4659,17 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_sync_slow(const 
         return (!wait_any && any_dead) || (wait_any && !any_alive);
     };
     if (async_ev) {
+        size_t obytes = 0, tbytes = 0;
+        if (__builtin_mul_overflow(count, sizeof(std::weak_ptr<kmt_sync_obj>), &obytes) ||
+            __builtin_mul_overflow(count, sizeof(uint64_t), &tbytes) ||
+            !tt::try_alloc_probe(obytes) || !tt::try_alloc_probe(tbytes))
+            return KMT_STATUS_NO_MEMORY;
+        kmt_async_waiter w;
+        w.objs.reserve(count);
+        for (size_t i = 0; i < count; i++) w.objs.push_back(objs[i]);
+        w.targets.assign(targets, targets + count);
+        w.wait_any = wait_any;
+
         bool met = false;
         struct WaitEnterGuard : tt_unwind_entry {
             uint32_t *cnt;
@@ -4672,11 +4693,14 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_sync_slow(const 
             met = kmt_sync_condition_met(objs, targets, count, wait_any);
             if (!met) {
                 if (is_dead()) return KMT_STATUS_INVALID_HANDLE;
-                kmt_async_waiter w;
-                w.objs.reserve(count);
-                for (size_t i = 0; i < count; i++) w.objs.push_back(objs[i]);
-                w.targets.assign(targets, targets + count);
-                w.wait_any = wait_any;
+                if (st->async_waiters.size() == st->async_waiters.capacity()) {
+                    size_t next_cap = st->async_waiters.capacity() ? st->async_waiters.capacity() * 2u : 1u;
+                    size_t wbytes = 0;
+                    if (next_cap < st->async_waiters.size() + 1u ||
+                        __builtin_mul_overflow(next_cap, sizeof(kmt_async_waiter), &wbytes) ||
+                        !tt::try_alloc_probe(wbytes))
+                        return KMT_STATUS_NO_MEMORY;
+                }
                 w.event = async_ev.release();
                 st->async_waiters.push_back(std::move(w));
                 __atomic_store_n(&st->async_waiters_n, (uint32_t)st->async_waiters.size(), __ATOMIC_SEQ_CST);

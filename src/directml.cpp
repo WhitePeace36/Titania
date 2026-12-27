@@ -489,7 +489,9 @@ public:
 
         bool found = false;
         bool is_iface = false;
-        std::vector<uint8_t> copy_bytes;
+        bool oom = false;
+        UINT32 need = 0;
+        tt::TryBuf copy_bytes;
         tt::ComBoxNode<tt::IUnknown> *copy_node = nullptr;
         {
             tt::ScopedLock lk(lock_);
@@ -497,15 +499,23 @@ public:
                 if (memcmp(&e.guid, &g, sizeof(GUID)) == 0) {
                     found = true;
                     is_iface = e.is_iface;
-                    if (is_iface) { copy_node = e.iface; if (copy_node) copy_node->pin(); }
-                    else copy_bytes = e.bytes;
+                    if (is_iface) {
+                        need = (UINT32)sizeof(void *);
+                        copy_node = e.iface;
+                        if (copy_node) copy_node->pin();
+                    } else {
+                        need = (UINT32)e.bytes.size();
+                        if (data && cap >= need && need > 0) {
+                            if (!copy_bytes.append(e.bytes.data(), need)) oom = true;
+                        }
+                    }
                     break;
                 }
             }
         }
         if (!found) return DXGI_ERROR_NOT_FOUND_;
+        if (oom) return E_OUTOFMEMORY;
 
-        UINT32 need = is_iface ? (UINT32)sizeof(void *) : (UINT32)copy_bytes.size();
         if (!data) {
             dml_release_com_node(copy_node);
             return tt_poke(dataSize, need) ? S_OK : E_POINTER;
@@ -536,24 +546,23 @@ public:
             dml_release_com_node(copy_node);
             return S_OK;
         } else if (need > 0) {
-            memcpy(data, copy_bytes.data(), need);
+            if (!tt_poke_copy(data, copy_bytes.data(), need)) return E_POINTER;
         }
-        memcpy(dataSize, &need, sizeof(need));
-        return S_OK;
+        return tt_poke(dataSize, need) ? S_OK : E_POINTER;
     }
 
     HRESULT set(const GUID &guid_ref, UINT32 dataSize, const void *data)
     {
         GUID g = {};
         if (!tt_probe_guid_ref(guid_ref, &g)) return E_POINTER;
-        if (dataSize > (16u * 1024u * 1024u)) return E_INVALIDARG;
         if (dataSize > 0 && (!data || !tt_mem_readable(data, dataSize))) return E_POINTER;
 
         tt::ComBoxNode<tt::IUnknown> *old_iface = nullptr;
         std::vector<uint8_t> buf;
         if (data && dataSize > 0) {
+            if (!tt::try_alloc_probe(dataSize)) return E_OUTOFMEMORY;
             buf.resize(dataSize);
-            memcpy(buf.data(), data, dataSize);
+            if (!tt_peek_copy(buf.data(), data, dataSize)) return E_POINTER;
         }
         {
             tt::ScopedLock lk(lock_);
@@ -573,6 +582,14 @@ public:
                 }
             }
             if (!matched && data && dataSize > 0) {
+                if (entries_.size() == entries_.capacity()) {
+                    size_t next_cap = entries_.capacity() ? entries_.capacity() * 2u : 1u;
+                    size_t ebytes = 0;
+                    if (next_cap < entries_.size() + 1u ||
+                        __builtin_mul_overflow(next_cap, sizeof(PrivateDataEntry), &ebytes) ||
+                        !tt::try_alloc_probe(ebytes))
+                        return E_OUTOFMEMORY;
+                }
                 PrivateDataEntry e = {};
                 e.guid = g;
                 e.is_iface = false;

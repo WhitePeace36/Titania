@@ -3280,7 +3280,9 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
     for (auto &r : rdns) {
         std::vector<std::vector<BYTE>> atvs;
         for (auto &it : r) {
-            std::vector<BYTE> v = der_oid(it.oid.c_str());
+            std::vector<BYTE> ob;
+            if (!oid_encode(it.oid.c_str(), ob)) return fail(E_ASN1_BADARGS);
+            std::vector<BYTE> v = der_wrap(T_OID, ob);
             std::vector<BYTE> raw;
             if (!it.quoted && hex_value(it.val, raw)) {   /* "#0403..": the bytes as an OCTET STRING (Win11 26100) */
                 append(v, der_wrap(T_OCTETS, raw));
