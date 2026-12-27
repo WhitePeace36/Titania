@@ -256,6 +256,7 @@ struct FallibleBytes {
         return true;
     }
     void clear() { n_ = 0; }
+    uint8_t *release() { uint8_t *p = p_; p_ = nullptr; n_ = cap_ = 0; return p; }
     void free_now() { free(p_); p_ = nullptr; n_ = 0; cap_ = 0; }
 };
 static bool custom_yuv_unpack(CustomYuvKind k, const BYTE *src, size_t src_len, int w, int h,
@@ -3353,15 +3354,11 @@ public:
                                 if (dst_buf->GetMaxLength(&dst_cap) < 0 || !dst_cap) dst_2d->GetContiguousLength(&dst_cap);
                             }
                             bool copy_ok = true;
-                            HRESULT copy_err = MF_E_BUFFERTOOSMALL;
-                            const BYTE *dst_lo = nullptr; uint64_t dst_span = 0;
                             if (!splanes[1]) {
                                 int row_bytes = slines[0];
                                 if (conv_h <= 0 || row_bytes <= 0 ||
-                                    !buf_2d_bounds_ok(dst_scan0, dst_pitch, conv_h, (uint64_t)row_bytes, 0, dst_2d_has_bounds, dst_2d_start, dst_cap, &dst_lo, &dst_span)) {
+                                    !buf_2d_bounds_ok(dst_scan0, dst_pitch, conv_h, (uint64_t)row_bytes, 0, dst_2d_has_bounds, dst_2d_start, dst_cap, nullptr, nullptr)) {
                                     copy_ok = false;
-                                } else if (!tt_mem_writable((void *)dst_lo, (size_t)dst_span)) {
-                                    copy_ok = false; copy_err = E_POINTER;
                                 } else {
                                     int64_t abs_pitch = dst_pitch >= 0 ? (int64_t)dst_pitch : -(int64_t)dst_pitch;
                                     int bpp = conv_w > 0 ? row_bytes / conv_w : 0;
@@ -3387,10 +3384,8 @@ public:
                                     ? (uint64_t)dst_pitch * (uint64_t)(conv_h + ch)
                                     : (uint64_t)dst_pitch * (uint64_t)conv_h + (uint64_t)(dst_pitch / 2) * (uint64_t)ch * 2ull) : 0;
                                 if (conv_w <= 0 || conv_h <= 0 || dst_pitch <= 0 ||
-                                    !buf_2d_bounds_ok(dst_scan0, dst_pitch, conv_h, (uint64_t)cw * 2ull, needed, dst_2d_has_bounds, dst_2d_start, dst_cap, &dst_lo, &dst_span)) {
+                                    !buf_2d_bounds_ok(dst_scan0, dst_pitch, conv_h, (uint64_t)cw * 2ull, needed, dst_2d_has_bounds, dst_2d_start, dst_cap, nullptr, nullptr)) {
                                     copy_ok = false;
-                                } else if (!tt_mem_writable((void *)dst_lo, (size_t)dst_span)) {
-                                    copy_ok = false; copy_err = E_POINTER;
                                 } else {
                                     for (int y = 0; y < conv_h; y++)
                                         memcpy(dst_scan0 + (ptrdiff_t)y * dst_pitch, splanes[0] + (ptrdiff_t)y * slines[0], (size_t)conv_w);
@@ -3411,7 +3406,7 @@ public:
                             refs.undo(src);
                             refs.undo(dst_2d);
                             if (!copy_ok) {
-                                res = copy_err;
+                                res = MF_E_BUFFERTOOSMALL;
                             } else {
                                 LONGLONG t = 0, d = 0;
                                 s->GetSampleTime(&t);
@@ -3461,8 +3456,8 @@ public:
                                     refs.hold(db, guest_unlock_buf);
                                     res = dmax < slen ? MF_E_BUFFERTOOSMALL : S_OK;
                                     if (res >= 0 && slen) {
-                                        if (!sp || !tt_mem_readable(sp, slen) || !dp || !tt_mem_writable(dp, slen)) res = E_POINTER;
-                                        else if (!tt_poke_copy(dp, sp, slen)) res = E_POINTER;
+                                        if (!sp || !dp) res = E_POINTER;
+                                        else memcpy(dp, sp, slen);
                                     }
                                     refs.undo(db); refs.undo(src);
                                     if (res >= 0) {
@@ -3566,7 +3561,7 @@ public:
                         empty_fifo = (cur_avail == 0);
                         peek_take = std::min<size_t>(cur_avail, dmax / align * align);
                     }
-                    if (peek_take && (!dp || !tt_mem_writable(dp, peek_take))) {
+                    if (peek_take && !dp) {
                         bad_ptr = true;
                     } else if (peek_take) {
                         tt::ScopedLock l(lock_);
@@ -3602,7 +3597,16 @@ public:
                         }
                     }
                     if (take && !bad_ptr) {
-                        if (!dp || !tt_poke_copy(dp, out_bytes.data(), take)) bad_ptr = true;
+                        if (!dp) {
+                            bad_ptr = true;
+                        } else {
+                            uint8_t *out_p = out_bytes.release();
+                            {
+                                tt::UnwindUndo out_u(out_p, free);
+                                memcpy(dp, out_p, take);
+                            }
+                            free(out_p);
+                        }
                     }
                     out_bytes.free_now();   /* freed before guest Unlock/SetCurrentLength (SEH-safe) */
                     refs.undo(db);

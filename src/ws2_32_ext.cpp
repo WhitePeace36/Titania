@@ -916,7 +916,8 @@ static WINAPI int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_
         set_wsa(WSAEINVAL);
         return SOCKET_ERROR;
     }
-    if (r.s->deferred_reenable) flush_deferred_locked(r.s);
+    bool flushed = r.s->deferred_reenable != 0;
+    if (flushed) flush_deferred_locked(r.s);
     LONG got = r.s->ev ? r.s->recorded & r.s->mask : 0;   /* recorded events outside the mask stay for a later selection */
     if (__builtin_expect(tt_debug > 1, 0) && got) {
         static unsigned enum_ne_n;
@@ -925,6 +926,7 @@ static WINAPI int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_
     }
     for (int i = 0; i < 10; i++) if ((got >> i) & 1) errs[i] = r.s->errs[i];
     __atomic_store_n(&r.s->recorded, r.s->recorded & ~got, __ATOMIC_RELAXED);
+    if (flushed && ev) reset_ev(ev);   /* flush_deferred_locked may have re-signaled ev for events just consumed above */
     pthread_mutex_unlock(&r.s->m);
     ne->lNetworkEvents = got;
     for (int i = 0; i < 10; i++) if ((got >> i) & 1) ne->iErrorCode[i] = errs[i];   /* the codes of events not reported stay as the caller left them (Windows) */

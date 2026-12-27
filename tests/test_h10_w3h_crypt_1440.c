@@ -297,20 +297,24 @@ typedef BOOL (WINAPI *pfn_AddScardCert)(HCERTSTORE, const CRYPT_DATA_BLOB *, LPC
 
 static void test_h10s9_crypt32_caps(void)
 {
-    /* 1. Key identifier cap (> 65536 rejected with ERROR_INVALID_PARAMETER, 65536 allowed -> NOT_FOUND) */
-    BYTE *kid_buf = (BYTE *)VirtualAlloc(NULL, 65537 + 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    /* 1. Key identifier >64 KiB readable returns Win11 ERROR_FILE_NOT_FOUND (no artificial 65536 B cap);
+     *    unreadable tail returns ERROR_INVALID_PARAMETER without crashing. */
+    BYTE *kid_buf = (BYTE *)VirtualAlloc(NULL, 65536 + 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     CHECK(kid_buf != NULL, "VirtualAlloc kid_buf");
     if (kid_buf) {
         memset(kid_buf, 0x42, 65537);
+        DWORD oldp = 0;
+        VirtualProtect(kid_buf + 65536 + 4096, 4096, PAGE_NOACCESS, &oldp);
         CRYPT_HASH_BLOB over_kid = { 65537u, kid_buf };
         CRYPT_HASH_BLOB edge_kid = { 65536u, kid_buf };
+        CRYPT_HASH_BLOB bad_kid  = { 65536u + 8192u, kid_buf };
         DWORD cb = 0;
 
         SetLastError(0);
         BOOL ok = CryptGetKeyIdentifierProperty(&over_kid, CERT_FRIENDLY_NAME_PROP_ID, 0, NULL, NULL, NULL, &cb);
         DWORD err = GetLastError();
-        CHECK(!ok && err == ERROR_INVALID_PARAMETER,
-              "CryptGetKeyIdentifierProperty cb=65537 ok=%d err=%lu (want 87)", ok, (unsigned long)err);
+        CHECK(!ok && err == ERROR_FILE_NOT_FOUND,
+              "CryptGetKeyIdentifierProperty cb=65537 ok=%d err=%lu (want 2)", ok, (unsigned long)err);
 
         SetLastError(0);
         ok = CryptGetKeyIdentifierProperty(&edge_kid, CERT_FRIENDLY_NAME_PROP_ID, 0, NULL, NULL, NULL, &cb);
@@ -319,10 +323,16 @@ static void test_h10s9_crypt32_caps(void)
               "CryptGetKeyIdentifierProperty cb=65536 ok=%d err=%lu (want 2)", ok, (unsigned long)err);
 
         SetLastError(0);
-        ok = CryptEnumKeyIdentifierProperties(&over_kid, 0, 0, NULL, NULL, NULL, dummy_kid_enum_cb);
+        ok = CryptGetKeyIdentifierProperty(&bad_kid, CERT_FRIENDLY_NAME_PROP_ID, 0, NULL, NULL, NULL, &cb);
         err = GetLastError();
         CHECK(!ok && err == ERROR_INVALID_PARAMETER,
-              "CryptEnumKeyIdentifierProperties cb=65537 ok=%d err=%lu (want 87)", ok, (unsigned long)err);
+              "CryptGetKeyIdentifierProperty unreadable tail ok=%d err=%lu (want 87)", ok, (unsigned long)err);
+
+        SetLastError(0);
+        ok = CryptEnumKeyIdentifierProperties(&over_kid, 0, 0, NULL, NULL, NULL, dummy_kid_enum_cb);
+        err = GetLastError();
+        CHECK(!ok && err == ERROR_FILE_NOT_FOUND,
+              "CryptEnumKeyIdentifierProperties cb=65537 ok=%d err=%lu (want 2)", ok, (unsigned long)err);
 
         SetLastError(0);
         ok = CryptEnumKeyIdentifierProperties(&edge_kid, 0, 0, NULL, NULL, NULL, dummy_kid_enum_cb);
@@ -330,10 +340,16 @@ static void test_h10s9_crypt32_caps(void)
         CHECK(!ok && err == ERROR_FILE_NOT_FOUND,
               "CryptEnumKeyIdentifierProperties cb=65536 ok=%d err=%lu (want 2)", ok, (unsigned long)err);
 
+        SetLastError(0);
+        ok = CryptEnumKeyIdentifierProperties(&bad_kid, 0, 0, NULL, NULL, NULL, dummy_kid_enum_cb);
+        err = GetLastError();
+        CHECK(!ok && err == ERROR_INVALID_PARAMETER,
+              "CryptEnumKeyIdentifierProperties unreadable tail ok=%d err=%lu (want 87)", ok, (unsigned long)err);
+
         VirtualFree(kid_buf, 0, MEM_RELEASE);
     }
 
-    /* 2. CTL / smart-card cert cap (> 64 MiB rejected immediately before allocating) */
+    /* 2. CTL / smart-card cert >64 MiB readable returns real Win11 semantic errors (no artificial 64 MiB cap) */
     const DWORD over_64m = (64u << 20) + 4096u;
     BYTE *big_buf = (BYTE *)VirtualAlloc(NULL, over_64m, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     CHECK(big_buf != NULL, "VirtualAlloc 64MiB+4KiB");
@@ -352,8 +368,8 @@ static void test_h10s9_crypt32_caps(void)
         SetLastError(0);
         BOOL ok = CertFindSubjectInSortedCTL(&big_subj, &ctl_ctx, 0, NULL, NULL);
         DWORD err = GetLastError();
-        CHECK(!ok && err == ERROR_INVALID_PARAMETER,
-              "CertFindSubjectInSortedCTL cb>64M ok=%d err=0x%08lx (want 87)", ok, (unsigned long)err);
+        CHECK(!ok && err == (DWORD)CRYPT_E_NOT_FOUND,
+              "CertFindSubjectInSortedCTL cb>64M ok=%d err=0x%08lx (want CRYPT_E_NOT_FOUND)", ok, (unsigned long)err);
 
         CTL_ANY_SUBJECT_INFO any_subj;
         memset(&any_subj, 0, sizeof(any_subj));
@@ -362,8 +378,8 @@ static void test_h10s9_crypt32_caps(void)
         SetLastError(0);
         PCTL_ENTRY found = CertFindSubjectInCTL(X509_ASN_ENCODING, CTL_ANY_SUBJECT_TYPE, &any_subj, &ctl_ctx, 0);
         err = GetLastError();
-        CHECK(found == NULL && err == (DWORD)E_INVALIDARG,
-              "CertFindSubjectInCTL cb>64M found=%p err=0x%08lx (want E_INVALIDARG)", (void *)found, (unsigned long)err);
+        CHECK(found == NULL && err == (DWORD)CRYPT_E_NOT_FOUND,
+              "CertFindSubjectInCTL cb>64M found=%p err=0x%08lx (want CRYPT_E_NOT_FOUND)", (void *)found, (unsigned long)err);
 
         HMODULE hcrypt = GetModuleHandleA("crypt32.dll");
         pfn_AddScardCert pAddSc = hcrypt ? (pfn_AddScardCert)GetProcAddress(hcrypt, "I_CryptAddSmartCardCertToStore") : NULL;
@@ -374,8 +390,8 @@ static void test_h10s9_crypt32_caps(void)
             SetLastError(0);
             ok = pAddSc(store, &big_subj, L"c", L"p", 1);
             err = GetLastError();
-            CHECK(!ok && err == ERROR_INVALID_PARAMETER,
-                  "I_CryptAddSmartCardCertToStore cb>64M ok=%d err=0x%08lx (want 87)", ok, (unsigned long)err);
+            CHECK(!ok && err == (DWORD)CRYPT_E_ASN1_EOD,
+                  "I_CryptAddSmartCardCertToStore cb>64M ok=%d err=0x%08lx (want CRYPT_E_ASN1_EOD)", ok, (unsigned long)err);
         }
         if (store) CertCloseStore(store, 0);
 

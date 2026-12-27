@@ -3140,27 +3140,31 @@ static WINAPI LONG tt_NCryptStreamUpdate(void *h_stream, const BYTE *data, SIZE_
     if (cb_data > 0 && (!data || !tt_mem_readable(data, cb_data))) return NTE_INVALID_PARAMETER__;
     nc_stream *s = dng_get<nc_stream>(h_stream, NC_STREAM_MAGIC);
     if (!s) return NTE_INVALID_HANDLE__;
-    /* Stage guest data off-lock into a temporary TryBuf so mid-copy fault/OOM leaves s->accum intact. */
-    tt::TryBuf staged_in;
+    /* Stage guest data off-lock with direct memcpy so mid-call PAGE_NOACCESS dispatches AV cleanly
+     * while UnwindUndo releases s and cleanses/frees staged memory (leaving s->accum intact). */
+    struct nc_stage_buf {
+        size_t n;
+        BYTE *p;
+    };
+    auto drop_stage = [](void *x) {
+        auto *b = static_cast<nc_stage_buf *>(x);
+        if (b->p) { OPENSSL_cleanse(b->p, b->n); free(b->p); }
+        delete b;
+    };
+    nc_stage_buf *staged = nullptr;
     if (cb_data > 0) {
-        BYTE chunk[2048];
-        for (size_t off = 0; off < cb_data; ) {
-            size_t take = cb_data - off < sizeof(chunk) ? cb_data - off : sizeof(chunk);
-            if (!tt_peek_copy(chunk, data + off, take)) {
-                OPENSSL_cleanse(chunk, sizeof(chunk));
-                if (staged_in.size()) OPENSSL_cleanse(const_cast<char *>(staged_in.data()), staged_in.size());
-                dng_put(s);
-                return NTE_INVALID_PARAMETER__;
-            }
-            if (!staged_in.append(chunk, take)) {
-                OPENSSL_cleanse(chunk, sizeof(chunk));
-                if (staged_in.size()) OPENSSL_cleanse(const_cast<char *>(staged_in.data()), staged_in.size());
-                dng_put(s);
-                return NTE_NO_MEMORY__;
-            }
-            off += take;
+        BYTE *raw = static_cast<BYTE *>(malloc(cb_data));
+        staged = raw ? new (std::nothrow) nc_stage_buf{ cb_data, raw } : nullptr;
+        if (!staged) {
+            free(raw);
+            dng_put(s);
+            return NTE_NO_MEMORY__;
         }
-        OPENSSL_cleanse(chunk, sizeof(chunk));
+        {
+            tt::UnwindUndo s_u(s, [](void *x) { dng_put(static_cast<nc_stream *>(x)); });
+            tt::UnwindUndo b_u(staged, drop_stage);
+            memcpy(staged->p, data, cb_data);
+        }
     }
     LONG rc = 0;
     std::vector<BYTE> *out_buf = nullptr;
@@ -3172,12 +3176,8 @@ static WINAPI LONG tt_NCryptStreamUpdate(void *h_stream, const BYTE *data, SIZE_
         if (s->finalized) {
             rc = NTE_BAD_KEY_STATE___;
         } else {
-            if (staged_in.size() > 0) {
-                if (!s->accum.size()) {
-                    s->accum = std::move(staged_in);
-                } else if (!s->accum.append(staged_in.data(), staged_in.size())) {
-                    rc = NTE_NO_MEMORY__;
-                }
+            if (staged && !s->accum.append(staged->p, staged->n)) {
+                rc = NTE_NO_MEMORY__;
             }
             if (rc == 0 && is_final) {
                 out_buf = new (std::nothrow) std::vector<BYTE>();
@@ -3206,7 +3206,7 @@ static WINAPI LONG tt_NCryptStreamUpdate(void *h_stream, const BYTE *data, SIZE_
             }
         }
     }
-    if (staged_in.size()) OPENSSL_cleanse(const_cast<char *>(staged_in.data()), staged_in.size());
+    if (staged) drop_stage(staged);
     dng_put(s);
     if (invoke && cb) {
         if (!tt_code_callable((const void *)cb)) {

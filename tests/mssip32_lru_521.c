@@ -489,7 +489,6 @@ static void test_crypt32_lru(void)
     void *hTmp = (void *)(ULONG_PTR)0xBEEF;
     CRYPT_DATA_BLOB kA = { 4, (BYTE *)"keyA" };
     CRYPT_DATA_BLOB badBlobNull = { 4, NULL };
-    CRYPT_DATA_BLOB badBlobHuge = { 70000, (BYTE *)"x" };
 
     CHECK(!pCreateEnt(NULL, &kA, NULL, &hTmp) && hTmp == NULL, "CreateLruEntry(NULL cache) zeroes *phEntry");
     CHECK(!pCreateEnt(NULL, &kA, NULL, NULL), "CreateLruEntry(NULL phEntry)");
@@ -517,7 +516,41 @@ static void test_crypt32_lru(void)
     hTmp = (void *)(ULONG_PTR)0xBEEF;
     CHECK(!pCreateEnt(cache, NULL, NULL, &hTmp) && hTmp == NULL, "CreateLruEntry(NULL BLOB) rejected");
     CHECK(!pCreateEnt(cache, &badBlobNull, NULL, &hTmp) && hTmp == NULL, "CreateLruEntry(pbData=NULL, cbData=4) rejected");
-    CHECK(!pCreateEnt(cache, &badBlobHuge, NULL, &hTmp) && hTmp == NULL, "CreateLruEntry(cbData>65536) rejected");
+    /* Unreadable page-straddling BLOB rejected; readable >64 KiB BLOB succeeds (no artificial 65536 B cap) */
+    {
+        BYTE *pg = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(pg != NULL, "VirtualAlloc 2 pages for guard BLOB");
+        if (pg) {
+            DWORD oldp = 0;
+            VirtualProtect(pg + 4096, 4096, PAGE_NOACCESS, &oldp);
+            CRYPT_DATA_BLOB badBlobGuard = { 8192, pg };
+            hTmp = (void *)(ULONG_PTR)0xBEEF;
+            CHECK(!pCreateEnt(cache, &badBlobGuard, NULL, &hTmp) && hTmp == NULL,
+                  "CreateLruEntry(page-straddling unreadable BLOB) rejected");
+            CHECK(pFindEnt(cache, &badBlobGuard) == NULL, "FindLruEntry(unreadable BLOB) returns NULL");
+            VirtualFree(pg, 0, MEM_RELEASE);
+        }
+        BYTE *bigKey = (BYTE *)VirtualAlloc(NULL, 70000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(bigKey != NULL, "VirtualAlloc 70000 B key");
+        if (bigKey) {
+            memset(bigKey, 0x5A, 70000);
+            CRYPT_DATA_BLOB kLarge = { 70000, bigKey };
+            void *hLarge = NULL;
+            void *dLarge = (void *)(ULONG_PTR)0xA700;
+            CHECK(pCreateEnt(cache, &kLarge, dLarge, &hLarge) && hLarge != NULL,
+                  "CreateLruEntry(cbData=70000 > 65536) succeeds");
+            if (hLarge) {
+                CHECK(pInsert(hLarge, NULL), "InsertLruEntry(cbData=70000)");
+                void *hFound = pFindEnt(cache, &kLarge);
+                CHECK(hFound != NULL && pGetData(hFound) == dLarge, "FindLruEntry(cbData=70000)");
+                if (hFound) pRelease(hFound);
+                pRemove(hLarge, 0, NULL);
+                pRelease(hLarge);
+            }
+            VirtualFree(bigKey, 0, MEM_RELEASE);
+            reset_cb_log();
+        }
+    }
     CHECK(pFindEnt(cache, NULL) == NULL, "FindLruEntry(NULL BLOB) returns NULL");
     CHECK(pFindEnt(cache, &badBlobNull) == NULL, "FindLruEntry(bad BLOB) returns NULL");
     CHECK(pFindData(cache, NULL, NULL) == NULL, "FindLruEntryData(NULL BLOB) returns NULL");

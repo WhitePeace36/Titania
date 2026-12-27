@@ -932,11 +932,12 @@ static void test_h15c17_mft_processoutput(void)
         IMFTransform_ProcessInput(res, 0, in_s, 0);
         IMFSample_Release(in_s);
 
-        BadMFBuf bbuf = { { &g_bmb_vtbl }, 1, 0, (BYTE *)(uintptr_t)0x1, 4096, 0 };
-        IMFSample *out_s = NULL;
-        MFCreateSample(&out_s);
-        IMFSample_AddBuffer(out_s, &bbuf.iface);
-        MFT_OUTPUT_DATA_BUFFER ob = { 0, out_s, 0, NULL };
+        /* 17a-1: NULL dp -> E_POINTER (no AV) + Unlock + FIFO preserved */
+        BadMFBuf bbuf_null = { { &g_bmb_vtbl }, 1, 0, NULL, 4096, 0 };
+        IMFSample *out_s_null = NULL;
+        MFCreateSample(&out_s_null);
+        IMFSample_AddBuffer(out_s_null, &bbuf_null.iface);
+        MFT_OUTPUT_DATA_BUFFER ob = { 0, out_s_null, 0, NULL };
         DWORD st = 0;
         HRESULT phr = S_OK;
         g_seh_tid = GetCurrentThreadId();
@@ -947,8 +948,27 @@ static void test_h15c17_mft_processoutput(void)
         }
         g_catch_av = 0;
         g_seh_tid = 0;
-        CHECK(g_av_caught == 0, "H15C-17a audio ProcessOutput faulted on bad dp!");
-        CHECK(phr == E_POINTER, "H15C-17a audio ProcessOutput bad dp expected E_POINTER, got 0x%08lx", (unsigned long)phr);
+        CHECK(g_av_caught == 0, "H15C-17a audio ProcessOutput faulted on NULL dp!");
+        CHECK(phr == E_POINTER, "H15C-17a audio ProcessOutput NULL dp expected E_POINTER, got 0x%08lx", (unsigned long)phr);
+        CHECK(bbuf_null.lock_count == 0, "H15C-17a audio ProcessOutput NULL dp leaked lock_count=%ld", (long)bbuf_null.lock_count);
+        IMFSample_Release(out_s_null);
+
+        /* 17a-2: non-NULL unwritable dp -> Win11 EXCEPTION_ACCESS_VIOLATION + clean Unlock */
+        BadMFBuf bbuf = { { &g_bmb_vtbl }, 1, 0, (BYTE *)(uintptr_t)0x1, 4096, 0 };
+        IMFSample *out_s = NULL;
+        MFCreateSample(&out_s);
+        IMFSample_AddBuffer(out_s, &bbuf.iface);
+        ob.pSample = out_s; ob.dwStatus = 0; ob.pEvents = NULL;
+        st = 0;
+        g_seh_tid = GetCurrentThreadId();
+        g_av_caught = 0;
+        g_catch_av = 1;
+        if (setjmp(g_seh_jmp) == 0) {
+            IMFTransform_ProcessOutput(res, 0, 1, &ob, &st);
+        }
+        g_catch_av = 0;
+        g_seh_tid = 0;
+        CHECK(g_av_caught == 1, "H15C-17a audio ProcessOutput bad dp expected AV, caught=%ld", (long)g_av_caught);
         CHECK(bbuf.lock_count == 0, "H15C-17a audio ProcessOutput leaked lock_count=%ld", (long)bbuf.lock_count);
         IMFSample_Release(out_s);
 
@@ -1008,11 +1028,12 @@ static void test_h15c17_mft_processoutput(void)
         IMFSample *in_s = make_sample(px, sizeof(px), 0, 333333);
         IMFTransform_ProcessInput(cc, 0, in_s, 0);
         IMFSample_Release(in_s);
-        BadMFBuf bbuf = { { &g_bmb_vtbl }, 1, 0, (BYTE *)(uintptr_t)0x1, 4096, 0 };
-        IMFSample *out_s = NULL;
-        MFCreateSample(&out_s);
-        IMFSample_AddBuffer(out_s, &bbuf.iface);
-        MFT_OUTPUT_DATA_BUFFER ob = { 0, out_s, 0, NULL };
+        /* 17c-1: NULL dp -> E_POINTER (no AV) + Unlock */
+        BadMFBuf bbuf_null = { { &g_bmb_vtbl }, 1, 0, NULL, 4096, 0 };
+        IMFSample *out_s_null = NULL;
+        MFCreateSample(&out_s_null);
+        IMFSample_AddBuffer(out_s_null, &bbuf_null.iface);
+        MFT_OUTPUT_DATA_BUFFER ob = { 0, out_s_null, 0, NULL };
         DWORD st = 0;
         HRESULT phr = S_OK;
         g_seh_tid = GetCurrentThreadId();
@@ -1023,8 +1044,30 @@ static void test_h15c17_mft_processoutput(void)
         }
         g_catch_av = 0;
         g_seh_tid = 0;
-        CHECK(g_av_caught == 0, "H15C-17c video ProcessOutput faulted on bad dp!");
-        CHECK(phr == E_POINTER, "H15C-17c video ProcessOutput bad dp expected E_POINTER, got 0x%08lx", (unsigned long)phr);
+        CHECK(g_av_caught == 0, "H15C-17c video ProcessOutput faulted on NULL dp!");
+        CHECK(phr == E_POINTER, "H15C-17c video ProcessOutput NULL dp expected E_POINTER, got 0x%08lx", (unsigned long)phr);
+        CHECK(bbuf_null.lock_count == 0, "H15C-17c video ProcessOutput NULL dp leaked lock_count=%ld", (long)bbuf_null.lock_count);
+        IMFSample_Release(out_s_null);
+
+        /* 17c-2: non-NULL unwritable dp -> Win11 EXCEPTION_ACCESS_VIOLATION + clean Unlock */
+        in_s = make_sample(px, sizeof(px), 0, 333333);
+        IMFTransform_ProcessInput(cc, 0, in_s, 0);
+        IMFSample_Release(in_s);
+        BadMFBuf bbuf = { { &g_bmb_vtbl }, 1, 0, (BYTE *)(uintptr_t)0x1, 4096, 0 };
+        IMFSample *out_s = NULL;
+        MFCreateSample(&out_s);
+        IMFSample_AddBuffer(out_s, &bbuf.iface);
+        ob.pSample = out_s; ob.dwStatus = 0; ob.pEvents = NULL;
+        st = 0;
+        g_seh_tid = GetCurrentThreadId();
+        g_av_caught = 0;
+        g_catch_av = 1;
+        if (setjmp(g_seh_jmp) == 0) {
+            IMFTransform_ProcessOutput(cc, 0, 1, &ob, &st);
+        }
+        g_catch_av = 0;
+        g_seh_tid = 0;
+        CHECK(g_av_caught == 1, "H15C-17c video ProcessOutput bad dp expected AV, caught=%ld", (long)g_av_caught);
         CHECK(bbuf.lock_count == 0, "H15C-17c video ProcessOutput leaked lock_count=%ld", (long)bbuf.lock_count);
         IMFSample_Release(out_s);
         IMFMediaType_Release(in_mt);

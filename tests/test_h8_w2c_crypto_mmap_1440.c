@@ -146,7 +146,7 @@ static void test_h8p4_cmsg(void *noacc)
         if (bad_m) pClose(bad_m);
     }
 
-    /* Cumulative streamed decode buffer cap (5 x 16 MiB = 80 MiB > 64 MiB cap) -> ERROR_NOT_ENOUGH_MEMORY */
+    /* Cumulative streamed decode >64 MiB (5 x 16 MiB = 80 MiB) succeeds without artificial 64 MiB cap */
     {
         MY_CMSG_STREAM_INFO si;
         si.cbContent = 0xFFFFFFFFu;
@@ -162,21 +162,23 @@ static void test_h8p4_cmsg(void *noacc)
                 /* Start with indefinite ContentInfo + incomplete 80 MiB OID so walker buffers across updates */
                 chunk[0] = 0x30; chunk[1] = 0x80;
                 chunk[2] = 0x06; chunk[3] = 0x84; chunk[4] = 0x05; chunk[5] = 0x00; chunk[6] = 0x00; chunk[7] = 0x00;
-                BOOL hit_oom = FALSE;
+                int ok_chunks = 0;
+                DWORD last_gle = 0;
                 for (int i = 0; i < 5; i++) {
                     SetLastError(0);
                     BOOL ok = pUpdate(dm, chunk, chunk_sz, FALSE);
                     if (!ok) {
-                        DWORD gle = GetLastError();
-                        if (gle == ERROR_NOT_ENOUGH_MEMORY) hit_oom = TRUE;
+                        last_gle = GetLastError();
                         break;
                     }
+                    ok_chunks++;
                     memset(chunk, 0x01, 8);
                 }
-                CHECK(hit_oom, "CryptMsgUpdate cumulative >64MiB cap returns ERROR_NOT_ENOUGH_MEMORY");
+                CHECK(ok_chunks == 5, "CryptMsgUpdate cumulative 80MiB (>64MiB) succeeds (ok=%d gle=%lu)",
+                      ok_chunks, (unsigned long)last_gle);
 
-                /* Detached CMSG_ENVELOPED decode (m->st == S_DATA_FINAL, !m->cx) cumulative >64MiB cap
-                 * in both non-streamed and streamed modes -> m->encrypted bounded (ERROR_NOT_ENOUGH_MEMORY) */
+                /* Detached CMSG_ENVELOPED decode (m->st == S_DATA_FINAL, !m->cx) cumulative >64MiB
+                 * in both non-streamed and streamed modes succeeds without artificial 64 MiB cap */
                 CMSG_ENVELOPED_ENCODE_INFO ei;
                 memset(&ei, 0, sizeof(ei));
                 ei.cbSize = sizeof(ei);
@@ -197,15 +199,18 @@ static void test_h8p4_cmsg(void *noacc)
                             CHECK(edm != NULL, "OpenToDecode detached ENVELOPED streamed=%d", streamed);
                             if (edm) {
                                 CHECK(pUpdate(edm, env_der, env_len, TRUE), "feed detached ENVELOPED header streamed=%d", streamed);
-                                BOOL env_oom = FALSE;
+                                int env_ok = 0;
+                                DWORD env_gle = 0;
                                 for (int i = 0; i < 5; i++) {
                                     SetLastError(0);
                                     if (!pUpdate(edm, chunk, chunk_sz, FALSE)) {
-                                        if (GetLastError() == ERROR_NOT_ENOUGH_MEMORY) env_oom = TRUE;
+                                        env_gle = GetLastError();
                                         break;
                                     }
+                                    env_ok++;
                                 }
-                                CHECK(env_oom, "detached ENVELOPED >64MiB cap streamed=%d returns ERROR_NOT_ENOUGH_MEMORY", streamed);
+                                CHECK(env_ok == 5, "detached ENVELOPED 80MiB (>64MiB) streamed=%d succeeds (ok=%d gle=%lu)",
+                                      streamed, env_ok, (unsigned long)env_gle);
                                 pClose(edm);
                             }
                         }
