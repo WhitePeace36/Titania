@@ -17147,3 +17147,11 @@ src/urlmon.cpp                       ^test_h20_s4_p2b_1440\b
 src/taskschd_model.cpp               ^test_h20_s4_p2b_1440\b
 src/p4_com_classes.cpp               ^test_h20_s4_p2b_1440\b
 tests/test_h20_s4_p2b_1440.c         ^test_h20_s4_p2b_1440\b
+# Sweep 125 Wave 1: S125-OPEN-4/5/7/24/25..32 GDI/Metafile/User32 Draw Win11 26100 parity
+src/gdi_misc.cpp                     ^test_s125_w1_gdi_1440\b
+src/metafile.cpp                     ^test_s125_w1_gdi_1440\b
+src/gdi_text.cpp                     ^test_s125_w1_gdi_1440\b
+src/gdi_dc.cpp                       ^test_s125_w1_gdi_1440\b
+src/gdi_draw.cpp                     ^test_s125_w1_gdi_1440\b
+src/gdi.cpp                          ^test_s125_w1_gdi_1440\b
+tests/test_s125_w1_gdi_1440.c        ^test_s125_w1_gdi_1440\b

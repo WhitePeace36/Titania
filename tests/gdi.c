@@ -335,7 +335,7 @@ static void test_metafile_edges(void)
     int del = 0;
     for (UINT off = 18; off + 6 <= wn; ) { DWORD sz = *(DWORD *)(wb + off) * 2; if (*(WORD *)(wb + off + 4) == META_DELETEOBJECT) del++; if (!sz) break; off += sz; }
     CHECK(del == 1);
-    CHECK(GetMetaFileBitsEx(m, 4, wb) == 4);                                /* a small buffer gets the start */
+    { BYTE p[8]; memset(p, 0xCC, sizeof p); SetLastError(0xdeadbeef); CHECK(GetMetaFileBitsEx(m, 4, p) == 0 && p[0] == 0xCC && GetLastError() == 0xdeadbeef); }
     free(wb); DeleteMetaFile(m);
     DeleteDC(dc);
 }

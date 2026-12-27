@@ -142,7 +142,10 @@ static void test_resource_and_text(void)
     INT min_tabs[2] = { (INT)0x80000000u, 80 };
     DWORD ext2 = GetTabbedTextExtentW(dc, L"a\tb", 3, 2, min_tabs);
     CHECK(LOWORD(ext2) > 0 && HIWORD(ext2) > 0, "GetTabbedTextExtentW INT_MIN tab got %u x %u", LOWORD(ext2), HIWORD(ext2));
-    CHECK(GetTabbedTextExtentW(dc, L"abc", 0, 0, NULL) == 0, "GetTabbedTextExtentW(len=0) == 0");
+    TEXTMETRICW tm0 = { 0 };
+    CHECK(GetTextMetricsW(dc, &tm0) &&
+          GetTabbedTextExtentW(dc, L"abc", 0, 0, NULL) == (DWORD)MAKELONG(0, tm0.tmHeight),
+          "GetTabbedTextExtentW(len=0) == MAKELONG(0, tmHeight)");
 
     WCHAR dts[32] = L"hello world test";
     RECT r = { 0, 0, 20, 20 };

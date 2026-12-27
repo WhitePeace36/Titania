@@ -1369,7 +1369,7 @@ static WINAPI int tt_GetPath(HDC h, POINT *pts, BYTE *types, int n)
     if (!dc->path.closed) { path_state_err(); return -1; }   /* also while the path is still open (Win11 26100) */
     int total = (int)dc->path.type.size();
     if (!n) return total;
-    if (n < total || !pts || !types) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    if (n < total || !pts || !types) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
     size_t pts_bytes = 0;
     bool ok = total <= 0 || (tt::checked_mul((size_t)total, sizeof *pts, &pts_bytes) && tt_mem_writable(pts, pts_bytes) && tt_mem_writable(types, (size_t)total));
     for (int i = 0; ok && i < total; i++) {

@@ -710,8 +710,9 @@ static WINAPI HGDIOBJ tt_ExtCreatePen(DWORD style, DWORD width, const LOGBRUSH_ 
     case 5: return stock[8];   /* PS_NULL */
     case 0: case 1: case 2: case 3: case 4: break;
     case 7:
+        if (!ustyle) return invalid();
         if ((int)nstyle <= 0) return nullptr;   /* no error code, as on Windows */
-        if (nstyle > 16 || !ustyle || !tt_mem_readable(ustyle, (size_t)nstyle * sizeof(DWORD))) return invalid();
+        if (nstyle > 16 || !tt_mem_readable(ustyle, (size_t)nstyle * sizeof(DWORD))) return invalid();
         if (geometric) {
             bool all_zero = true;
             for (DWORD i = 0; i < nstyle; i++) { if ((int)ustyle[i] < 0) return invalid(); if (ustyle[i]) all_zero = false; }

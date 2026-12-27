@@ -7692,6 +7692,7 @@ run "test_h20_s1_core_c_1440 vdf (Bug Hunt 20 Slice 1 Batch C: H20-S1-45 SteamVi
 run "test_h20_s3_ui_p2_1440 (Bug Hunt 20 Slice 3 P1+P2: H20-S3-08,13..24 shell_ext/joy/imm/dwm/u32/shlwapi/shfileop/print/shortcuts/cursoricon/tray)" "TEST_H20_S3_UI_P2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h20_s3_ui_p2_1440.exe
 run "test_h20_s6_p1b_1440 (Bug Hunt 20 Slice 6: H20-S6-28/29/30/34/35/36/37 dbghelp CV, version >16M, session caps, MF stack GUIDs, <4KiB frames)" "TEST_H20_S6_P1B_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h20_s6_p1b_1440.exe
 run "test_h20_s4_p2b_1440 (Bug Hunt 20 Slice 4 Final P2: H20-S4-16 PointerMoniker probes + H20-S4-23..28 atl/fusion/hlink caps & <4K stack frames)" "TEST_H20_S4_P2B_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h20_s4_p2b_1440.exe
+run "test_s125_w1_gdi_1440 (Sweep-125 Wave 1: S125-OPEN-4/5/7/24/25..32 GDI/Metafile/User32 Draw Win11 26100 parity)" "TEST_S125_W1_GDI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s125_w1_gdi_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

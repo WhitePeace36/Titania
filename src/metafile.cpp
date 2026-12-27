@@ -1553,8 +1553,11 @@ static UINT get_bits(HGDIOBJ h, int type, UINT n, BYTE *out)
     mf_obj *m = get_mf(h, type);
     if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!out) return (UINT)m->data.size();
-    if (type == G_ENHMETAFILE && (size_t)n < m->data.size()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    UINT c = (size_t)n < m->data.size() ? n : (UINT)m->data.size();
+    if ((size_t)n < m->data.size()) {
+        if (type == G_ENHMETAFILE) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    UINT c = (UINT)m->data.size();
     if (c && (!tt_mem_writable(out, c) || !tt_poke_copy(out, m->data.data(), c))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return c;
 }
@@ -1588,7 +1591,8 @@ static WINAPI UINT tt_GetEnhMetaFileHeader(HGDIOBJ h, UINT n, void *out)
     if (!out) return hs;
     UINT min_hdr = hs < 88u ? hs : 88u;                      /* Win11: reject < ENHMETAHEADER v1 (88B); allow 88/100/108B callers */
     if (n < min_hdr) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    UINT c = n < hs ? n : hs;
+    UINT cap = n >= 108u ? 108u : (n >= 100u ? 100u : (n >= 88u ? 88u : n));
+    UINT c = cap < hs ? cap : hs;
     if (c && (!tt_mem_writable(out, c) || !tt_poke_copy(out, m->data.data(), c))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return c;
 }

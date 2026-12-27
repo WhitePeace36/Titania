@@ -838,10 +838,10 @@ static WINAPI BOOL tt_SetColorAdjustment(HDC h, const void *ca)
 }
 
 /* user32 drawing that needs DC internals */
-static WINAPI BOOL tt_DrawEdge(HDC h, RECT *r, UINT edge, UINT flags)
+static bool draw_edge_local(HDC h, RECT &rc, UINT edge, UINT flags)
 {
-    RECT rc = rect_arg(r);   /* NULL is the program's access violation (sweep112) */
-    if ((flags & 0x2000 /* BF_ADJUST */) && !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    bool valid_dc = false;
+    { gdi_guard g; valid_dc = gdi_get_dc(h) != nullptr; }
     typedef DWORD (WINAPI *gsc_t)(int);
     static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
     /* COLOR_3DHILIGHT 20, COLOR_3DLIGHT 22, COLOR_3DSHADOW 16, COLOR_3DDKSHADOW 21 */
@@ -849,7 +849,7 @@ static WINAPI BOOL tt_DrawEdge(HDC h, RECT *r, UINT edge, UINT flags)
     bool raised_out = edge & 1, sunken_out = edge & 2, raised_in = edge & 4, sunken_in = edge & 8;
     outer_tl = raised_out ? gsc(22) : gsc(16); outer_br = raised_out ? gsc(21) : gsc(20);
     inner_tl = raised_in ? gsc(20) : gsc(21); inner_br = raised_in ? gsc(16) : gsc(22);
-    auto line = [&](COLORREF c, int l, int t, int rr, int b) { HGDIOBJ br = tt_CreateSolidBrush(c); RECT x = { l, t, rr, b }; tt_FillRect(h, &x, br); tt_DeleteObject(br); };
+    auto line = [&](COLORREF c, int l, int t, int rr, int b) { if (!valid_dc) return; HGDIOBJ br = tt_CreateSolidBrush(c); RECT x = { l, t, rr, b }; tt_FillRect(h, &x, br); tt_DeleteObject(br); };
     auto ring = [&](bool on, COLORREF tl, COLORREF bri) {
         if (!on) return;
         if (flags & 2 /* BF_TOP */) line(tl, rc.left, rc.top, rc.right, rc.top + 1);
@@ -864,9 +864,17 @@ static WINAPI BOOL tt_DrawEdge(HDC h, RECT *r, UINT edge, UINT flags)
     ring(raised_out || sunken_out, outer_tl, outer_br);
     ring(raised_in || sunken_in, inner_tl, inner_br);
     if (flags & 0x800 /* BF_MIDDLE */) line(gsc(15), rc.left, rc.top, rc.right, rc.bottom);
+    return valid_dc;
+}
+static WINAPI BOOL tt_DrawEdge(HDC h, RECT *r, UINT edge, UINT flags)
+{
+    RECT rc = rect_arg(r);   /* NULL is the program's access violation (sweep112) */
+    if ((flags & 0x2000 /* BF_ADJUST */) && !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    bool valid_dc = draw_edge_local(h, rc, edge, flags);
     if (flags & 0x2000 /* BF_ADJUST */) {
         if (!tt_mem_writable(r, sizeof *r) || !tt_poke_copy(r, &rc, sizeof rc)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     }
+    if (!valid_dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     return TRUE;
 }
 /* a filled triangle pointing up (0), down (1), left (2) or right (3), `n` rows deep, its tip at the
@@ -1011,16 +1019,20 @@ static WINAPI BOOL tt_DrawFrameControl(HDC h, RECT *r, UINT type, UINT state)
         }
         return TRUE;
     }
+    bool adjust = (state & 0x2000 /* DFCS_ADJUSTRECT */) != 0;
+    if (adjust && !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (pushed && flat) {   /* a pressed scroll bar arrow: flat, a shadow frame */
         HGDIOBJ face = tt_CreateSolidBrush(gsc(15)), sh = tt_CreateSolidBrush(gsc(16));
         tt_FillRect(h, &rc, face); tt_FrameRect(h, &rc, sh);
         tt_DeleteObject(face); tt_DeleteObject(sh);
-    } else tt_DrawEdge(h, &rc, pushed ? 0xA /* EDGE_SUNKEN */ : 0x5 /* EDGE_RAISED */, 0x80F /* BF_RECT | BF_MIDDLE */);
+        if (adjust) { rc.left++; rc.top++; rc.right--; rc.bottom--; }
+    } else draw_edge_local(h, rc, pushed ? 0xA /* EDGE_SUNKEN */ : 0x5 /* EDGE_RAISED */, 0x80F /* BF_RECT | BF_MIDDLE */);
     if (type == 3 && (kind <= 3 || kind == 5)) {
         int dir = kind == 5 ? 1 : (int)kind, n = s / 4 > 1 ? s / 4 : 1, off = pushed ? 1 : 0;
         if (inactive) { draw_arrow(h, rc, dir, n, gsc(20), off + 1, off + 1); draw_arrow(h, rc, dir, n, gsc(16), off, off); }
         else draw_arrow(h, rc, dir, n, gsc(18) /* COLOR_BTNTEXT */, off, off);
     }
+    if (adjust && (!tt_mem_writable(r, sizeof *r) || !tt_poke_copy(r, &rc, sizeof rc))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 /* DefWindowProc's WM_ERASEBKGND: the class background brush */
@@ -1042,7 +1054,7 @@ static COLORREF sys_colors[31] = {
     0xE3E3E3, 0x000000, 0xE1FFFF, 0x000000, 0xCC6600, 0xEAD1B9, 0xF2E4D7, 0xD47800, 0xF0F0F0,
 };
 static HGDIOBJ sys_brushes[31];
-static WINAPI DWORD tt_GetSysColor(int i) { return i >= 0 && i < 31 ? sys_colors[i] : 0; }
+static WINAPI DWORD tt_GetSysColor(int i) { if (i < 0 || i >= 31) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; } return sys_colors[i]; }
 static WINAPI HGDIOBJ tt_GetSysColorBrush(int i)
 {
     if (i < 0 || i >= 31) return nullptr;

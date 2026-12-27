@@ -974,13 +974,13 @@ static WINAPI BOOL tt_SetMiterLimit(HDC h, float l, float *old)
     if (old && !tt_mem_writable(old, sizeof *old)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!(l >= 1.0f) || !std::isfinite(l)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!(l >= 1.0f) || !std::isfinite(l)) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (old) tt_poke_struct(old, dc->s.miter);
     dc->s.miter = l;
     if (dc->mf && dc->type == G_ENHMETADC) tt_mf_miter(dc, l);
     return TRUE;
 }
-static WINAPI BOOL tt_GetMiterLimit(HDC h, float *l) { if (l && !tt_mem_writable(l, sizeof *l)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || !l) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return tt_poke_struct(l, dc->s.miter); }
+static WINAPI BOOL tt_GetMiterLimit(HDC h, float *l) { if (!l) return FALSE; if (!tt_mem_writable(l, sizeof *l)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return tt_poke_struct(l, dc->s.miter); }
 static WINAPI BOOL tt_GetBrushOrgEx(HDC h, POINT *p) { if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; return tt_poke_struct(p, dc->s.brush_org); }
 static WINAPI BOOL tt_SetBrushOrgEx(HDC h, int x, int y, POINT *old) { if (old && !tt_mem_writable(old, sizeof *old)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (old) tt_poke_struct(old, dc->s.brush_org); dc->s.brush_org = { x, y }; return TRUE; }
 static WINAPI BOOL tt_SetTextJustification(HDC h, int extra, int count) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; dc->s.break_extra = extra; dc->s.break_count = count; return TRUE; }
@@ -1106,10 +1106,13 @@ static WINAPI BOOL tt_LPtoDP(HDC h, POINT *pts, int n)
     if (n == 0) return TRUE;
     if (n > 0) {
         size_t bytes = 0;
-        if (!pts || !tt::checked_mul((size_t)n, sizeof *pts, &bytes) || !tt_mem_writable(pts, bytes)) return FALSE;
+        if (!pts || !tt::checked_mul((size_t)n, sizeof *pts, &bytes) || !tt_mem_writable(pts, bytes)) {
+            tt_set_last_error(pts ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
     }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !pts) return FALSE;
+    if (!dc || !pts) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return map_points(pts, n, [dc](POINT p) { double x, y; gdi_lp_to_dp(dc, p.x, p.y, &x, &y); return POINT{ (LONG)rnd(x), (LONG)rnd(y) }; });
 }
 static WINAPI BOOL tt_DPtoLP(HDC h, POINT *pts, int n)

@@ -2018,7 +2018,7 @@ static BOOL extent(HDC h, const WCHAR *s, int n, bool gi, int max_extent, int *f
 {
     if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!gdi_get_shared(h, G_DC)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (n < 0) return FALSE;
+    if (n < 0) { if (user && !raster) tt_set_last_error(0); return FALSE; }
     size_t sbytes = 0;
     if (!tt::checked_mul((size_t)n, sizeof *s, &sbytes) || !tt_mem_readable(s, sbytes)) { if (user) tt_raise_av(false, s); return FALSE; }
     tt::guest_array<WCHAR> str((size_t)n); tt::guest_array<int> ldx(dx ? (size_t)n : 0);
@@ -2337,7 +2337,7 @@ static BOOL get_char_abc_widths_w(HDC h, UINT first, UINT last, ABC_ *out)
     {
         gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
         if (!dc_font(h, &dc, &font, &f)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!n) { if (!out || last < first) tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         double sx = gdi_scale_x(dc);
         face_pin pin(f);
         for (size_t i = 0; i < n; i++) { FT_UInt gi; gdi_face_impl *fi = char_face(f, first + (UINT)i, &gi, true); abc_of(sx, f, *fi, gi, &w.p[i]); }
@@ -2897,7 +2897,7 @@ static WINAPI UINT tt_GetOutlineTextMetricsW(HDC h, UINT n, OTM_ *out)
         } else { o.otmAscent = o.otmTextMetrics.tmAscent; o.otmDescent = -o.otmTextMetrics.tmDescent; }
         o.otmsCharSlopeRise = 1; o.otmsCharSlopeRun = 0;
         if (post) { o.otmItalicAngle = (int)(post->italicAngle >> 16) * 10; o.otmsUnderscoreSize = L(post->underlineThickness); o.otmsUnderscorePosition = L(post->underlinePosition); }
-        o.otmEMSquare = m.face->units_per_EM;
+        o.otmEMSquare = is_sys ? (UINT)std::max<LONG>(1, o.otmTextMetrics.tmHeight - o.otmTextMetrics.tmInternalLeading) : m.face->units_per_EM;
         o.otmrcFontBox = { L(m.face->bbox.xMin), L(m.face->bbox.yMax), L(m.face->bbox.xMax), L(m.face->bbox.yMin) };
         if (hh) { o.otmMacAscent = L(hh->Ascender); o.otmMacDescent = L(hh->Descender); o.otmMacLineGap = (UINT)L(hh->Line_Gap); }
     }
@@ -5251,7 +5251,7 @@ static LONG tabbed_text_out_w(HDC h, int x, int y, LPCWSTR s, int n, int ntabs, 
 }
 static DWORD get_tabbed_text_extent_w(HDC h, LPCWSTR s, int n, int ntabs, const INT *tabs)
 {
-    if (!s || n <= 0) return 0;
+    if (n < 0 || (!s && n > 0)) return 0;
     TEXTMETRICW_ tm;
     if (!get_text_metrics_w(h, &tm)) return 0;
     int w = tab_extent(h, 0, 0, s, n, ntabs, tabs, 0, false);
