@@ -318,23 +318,33 @@ static void test_h20_s6_08_09_mfwriter(void)
         typedef HRESULT (WINAPI *fin_fn)(ComObj *);
         typedef ULONG (WINAPI *rel_fn)(ComObj *);
 
-        ComObj *mt = NULL;
-        pMFCreateMediaType(&mt);
-        if (mt) {
+        ComObj *mt_out = NULL, *mt_in = NULL;
+        pMFCreateMediaType(&mt_out);
+        pMFCreateMediaType(&mt_in);
+        if (mt_out && mt_in) {
+            /* Target 48 kHz PCM vs Input 192 kHz PCM forces Stream::ENCODE -> SinkWriter::audio_sample() */
             /* IMFAttributes: slot 21 SetUINT32, slot 24 SetGUID */
-            ((set_guid_fn)mt->vtbl[24])(mt, &G_MF_MT_MAJOR_TYPE, &G_MFMediaType_Audio);
-            ((set_guid_fn)mt->vtbl[24])(mt, &G_MF_MT_SUBTYPE, &G_MFAudioFormat_PCM);
-            ((set_u32_fn)mt->vtbl[21])(mt, &G_MF_MT_AUDIO_NUM_CHANNELS, 2);
-            ((set_u32_fn)mt->vtbl[21])(mt, &G_MF_MT_AUDIO_SAMPLES_PER_SECOND, 192000);
-            ((set_u32_fn)mt->vtbl[21])(mt, &G_MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-            ((set_u32_fn)mt->vtbl[21])(mt, &G_MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
-            ((set_u32_fn)mt->vtbl[21])(mt, &G_MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 192000 * 4);
+            ((set_guid_fn)mt_out->vtbl[24])(mt_out, &G_MF_MT_MAJOR_TYPE, &G_MFMediaType_Audio);
+            ((set_guid_fn)mt_out->vtbl[24])(mt_out, &G_MF_MT_SUBTYPE, &G_MFAudioFormat_PCM);
+            ((set_u32_fn)mt_out->vtbl[21])(mt_out, &G_MF_MT_AUDIO_NUM_CHANNELS, 2);
+            ((set_u32_fn)mt_out->vtbl[21])(mt_out, &G_MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000);
+            ((set_u32_fn)mt_out->vtbl[21])(mt_out, &G_MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+            ((set_u32_fn)mt_out->vtbl[21])(mt_out, &G_MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+            ((set_u32_fn)mt_out->vtbl[21])(mt_out, &G_MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 48000 * 4);
+
+            ((set_guid_fn)mt_in->vtbl[24])(mt_in, &G_MF_MT_MAJOR_TYPE, &G_MFMediaType_Audio);
+            ((set_guid_fn)mt_in->vtbl[24])(mt_in, &G_MF_MT_SUBTYPE, &G_MFAudioFormat_PCM);
+            ((set_u32_fn)mt_in->vtbl[21])(mt_in, &G_MF_MT_AUDIO_NUM_CHANNELS, 2);
+            ((set_u32_fn)mt_in->vtbl[21])(mt_in, &G_MF_MT_AUDIO_SAMPLES_PER_SECOND, 192000);
+            ((set_u32_fn)mt_in->vtbl[21])(mt_in, &G_MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+            ((set_u32_fn)mt_in->vtbl[21])(mt_in, &G_MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+            ((set_u32_fn)mt_in->vtbl[21])(mt_in, &G_MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 192000 * 4);
 
             DWORD idx = 0;
             /* IMFSinkWriter: 3 AddStream, 4 SetInputMediaType, 5 BeginWriting, 6 WriteSample, 11 Finalize */
-            hr = ((add_stream_fn)sw->vtbl[3])(sw, mt, &idx);
+            hr = ((add_stream_fn)sw->vtbl[3])(sw, mt_out, &idx);
             if (hr == S_OK) {
-                hr = ((set_in_fn)sw->vtbl[4])(sw, idx, mt, NULL);
+                hr = ((set_in_fn)sw->vtbl[4])(sw, idx, mt_in, NULL);
                 CHECK(hr == S_OK, "SinkWriter SetInputMediaType hr=0x%lx", hr);
                 hr = ((begin_fn)sw->vtbl[5])(sw);
                 CHECK(hr == S_OK, "SinkWriter BeginWriting hr=0x%lx", hr);
@@ -344,7 +354,7 @@ static void test_h20_s6_08_09_mfwriter(void)
                     int wakes = thread_wakes_most(300);
                     CHECK(wakes >= 0 && wakes <= 2, "H20-S6-08 SinkWriter idle wakes=%d (want <= 2, no 50ms poll)", wakes);
 
-                    /* H20-S6-09: WriteSample at t=1.0s then t=INT64_MIN and t=-9e14 must not overflow or crash */
+                    /* H20-S6-09: WriteSample at t=1.0s then extreme early timestamps in audio_sample() */
                     typedef HRESULT (WINAPI *lock_fn)(ComObj *, BYTE **, DWORD *, DWORD *);
                     typedef HRESULT (WINAPI *unlock_fn)(ComObj *);
                     typedef HRESULT (WINAPI *set_len_fn)(ComObj *, DWORD);
@@ -377,8 +387,9 @@ static void test_h20_s6_08_09_mfwriter(void)
                     CHECK(hr == S_OK, "SinkWriter Finalize hr=0x%lx", hr);
                 }
             }
-            ((rel_fn)mt->vtbl[2])(mt);
         }
+        if (mt_in) ((rel_fn)mt_in->vtbl[2])(mt_in);
+        if (mt_out) ((rel_fn)mt_out->vtbl[2])(mt_out);
         ((rel_fn)sw->vtbl[2])(sw);
     }
     DeleteFileW(path);
@@ -632,8 +643,9 @@ static void test_h20_s6_16_mftransform_reg(void)
     static const GUID kTestClsid =
         { 0x77144020, 0x0616, 0x4abc, { 0x99, 0x01, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77 } };
     const WCHAR *key_path = L"Software\\Classes\\MediaFoundation\\Transforms\\{77144020-0616-4ABC-9901-223344556677}";
+    const WCHAR *cat_path = L"Software\\Classes\\MediaFoundation\\Transforms\\Categories\\{90175D57-B7EA-4901-AEB3-933A8747756F}\\{77144020-0616-4ABC-9901-223344556677}";
 
-    HKEY hk = NULL;
+    HKEY hk = NULL, hcat = NULL;
     LONG r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, key_path, 0, NULL, 0, KEY_WRITE, NULL, &hk, NULL);
     CHECK(r == ERROR_SUCCESS && hk != NULL, "RegCreateKeyExW test MFT r=%ld", r);
     if (r != ERROR_SUCCESS || !hk) return;
@@ -654,11 +666,16 @@ static void test_h20_s6_16_mftransform_reg(void)
     CHECK(r == ERROR_SUCCESS, "RegSetValueExW 5120B InputTypes r=%ld", r);
     RegCloseKey(hk);
 
+    /* Register under MFT_CATEGORY_OTHER so MFTGetInfo/enumerate hits registry_mfts() directly */
+    r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, cat_path, 0, NULL, 0, KEY_WRITE, NULL, &hcat, NULL);
+    CHECK(r == ERROR_SUCCESS && hcat != NULL, "RegCreateKeyExW test MFT category r=%ld", r);
+    if (hcat) RegCloseKey(hcat);
+
     WCHAR *name = NULL;
     TEST_MFT_TYPE_INFO *in_t = NULL, *out_t = NULL;
     UINT32 nin = 0, nout = 0;
     HRESULT hr = pMFTGetInfo(kTestClsid, &name, &in_t, &nin, &out_t, &nout, NULL);
-    CHECK(hr == S_OK, "H20-S6-16 MFTGetInfo hr=0x%lx", hr);
+    CHECK(hr == S_OK, "H20-S6-16 MFTGetInfo (via registry_mfts) hr=0x%lx", hr);
     CHECK(name != NULL && wcscmp(name, L"NoNulMftName") == 0, "H20-S6-16 non-NUL REG_SZ name clean");
     CHECK(nin == 160 && in_t != NULL && in_t[159].guidSubtype.Data1 == 0x109Fu,
           "H20-S6-16 InputTypes > 4KiB nin=%u", nin);
@@ -666,6 +683,7 @@ static void test_h20_s6_16_mftransform_reg(void)
     if (name) CoTaskMemFree(name);
     if (in_t) CoTaskMemFree(in_t);
     if (out_t) CoTaskMemFree(out_t);
+    RegDeleteKeyW(HKEY_LOCAL_MACHINE, cat_path);
     RegDeleteKeyW(HKEY_LOCAL_MACHINE, key_path);
 }
 

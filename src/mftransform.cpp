@@ -5269,7 +5269,7 @@ void registry_mfts(const GUID &category, std::vector<Candidate> *out)
             size_t wbytes = (rb.size / sizeof(WCHAR)) * sizeof(WCHAR);
             rb.p[wbytes] = 0; rb.p[wbytes + 1] = 0;
             char *s = tt_w2u((WCHAR *)rb.p, -1);
-            if (s) { c.name = s; free(s); }
+            if (s) { if (tt::try_alloc_probe(strlen(s) + 1)) c.name = s; free(s); }
         }
         static const WCHAR in_types[] = { 'I', 'n', 'p', 'u', 't', 'T', 'y', 'p', 'e', 's', 0 }, out_types[] = { 'O', 'u', 't', 'p', 'u', 't', 'T', 'y', 'p', 'e', 's', 0 },
                            flagsv[] = { 'M', 'F', 'T', 'F', 'l', 'a', 'g', 's', 0 };
@@ -5412,7 +5412,7 @@ static bool registry_mft_by_clsid(const GUID &clsid, Candidate *out)
         size_t wbytes = (rb.size / sizeof(WCHAR)) * sizeof(WCHAR);
         rb.p[wbytes] = 0; rb.p[wbytes + 1] = 0;
         char *s = tt_w2u((WCHAR *)rb.p, -1);
-        if (s) { c.name = s; free(s); }
+        if (s) { if (tt::try_alloc_probe(strlen(s) + 1)) c.name = s; free(s); }
     }
     static const WCHAR in_types[] = { 'I', 'n', 'p', 'u', 't', 'T', 'y', 'p', 'e', 's', 0 };
     static const WCHAR out_types[] = { 'O', 'u', 't', 'p', 'u', 't', 'T', 'y', 'p', 'e', 's', 0 };
