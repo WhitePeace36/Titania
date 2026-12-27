@@ -317,8 +317,33 @@ static void test_s124_open_17_get_process_memory_info(void)
     memset(&pm2, 0xA5, sizeof pm2);
     CHECK(GetProcessMemoryInfo(self, (PROCESS_MEMORY_COUNTERS *)&pm2, sz_ex2) &&
           pm2.cb == sz_ex2 && pm2.WorkingSetSize > 0 &&
-          pm2.PrivateWorkingSetSize > 0 && pm2.PrivateWorkingSetSize <= pm2.WorkingSetSize,
-          "PMC_EX2 cb=%lu ws=%zu pws=%zu", pm2.cb, (size_t)pm2.WorkingSetSize, (size_t)pm2.PrivateWorkingSetSize);
+          pm2.PrivateWorkingSetSize > 0 && pm2.PrivateWorkingSetSize <= pm2.WorkingSetSize &&
+          pm2.PrivateUsage >= pm2.PrivateWorkingSetSize &&
+          pm2.SharedCommitUsage != 0xA5A5A5A5A5A5A5A5ULL,
+          "PMC_EX2 cb=%lu ws=%zu pws=%zu priv=%zu sh=%llu",
+          pm2.cb, (size_t)pm2.WorkingSetSize, (size_t)pm2.PrivateWorkingSetSize,
+          (size_t)pm2.PrivateUsage, (unsigned long long)pm2.SharedCommitUsage);
+
+    /* Touching a pagefile-backed mapping (memfd/RssShmem) must be reflected in SharedCommitUsage */
+    HANDLE hmap = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 256 * 1024, NULL);
+    CHECK(hmap != NULL, "CreateFileMappingW failed err=%lu", GetLastError());
+    if (hmap) {
+        unsigned char *mv = (unsigned char *)MapViewOfFile(hmap, FILE_MAP_WRITE, 0, 0, 256 * 1024);
+        CHECK(mv != NULL, "MapViewOfFile failed err=%lu", GetLastError());
+        if (mv) {
+            for (size_t off = 0; off < 256 * 1024; off += 4096) mv[off] = (unsigned char)(off >> 12);
+            PMC_EX2_ pm2_after;
+            memset(&pm2_after, 0xA5, sizeof pm2_after);
+            CHECK(GetProcessMemoryInfo(self, (PROCESS_MEMORY_COUNTERS *)&pm2_after, sz_ex2) &&
+                  pm2_after.SharedCommitUsage > pm2.SharedCommitUsage &&
+                  pm2_after.PrivateUsage >= pm2_after.PrivateWorkingSetSize,
+                  "PMC_EX2 shmem before=%llu after=%llu priv=%zu pws=%zu",
+                  (unsigned long long)pm2.SharedCommitUsage, (unsigned long long)pm2_after.SharedCommitUsage,
+                  (size_t)pm2_after.PrivateUsage, (size_t)pm2_after.PrivateWorkingSetSize);
+            UnmapViewOfFile(mv);
+        }
+        CloseHandle(hmap);
+    }
 
     /* Intermediate cb = sz_pmc + 4: clamps to sz_pmc on x64 (72), equals sz_ex on x86 (44) */
     unsigned char raw[128];
@@ -377,8 +402,9 @@ static void test_s124_open_37_userenv_profile_dir(void)
     gupw_t pW = (gupw_t)(void *)GetProcAddress(uenv, "GetUserProfileDirectoryW");
     gupa_t pA = (gupa_t)(void *)GetProcAddress(uenv, "GetUserProfileDirectoryA");
     gaupa_t pAllA = (gaupa_t)(void *)GetProcAddress(uenv, "GetAllUsersProfileDirectoryA");
-    CHECK(pW && pA && pAllA, "userenv exports missing");
-    if (!pW || !pA || !pAllA) { FreeLibrary(uenv); return; }
+    gaupa_t pDefA = (gaupa_t)(void *)GetProcAddress(uenv, "GetDefaultUserProfileDirectoryA");
+    CHECK(pW && pA && pAllA && pDefA, "userenv exports missing");
+    if (!pW || !pA || !pAllA || !pDefA) { FreeLibrary(uenv); return; }
 
     HANDLE tok = NULL;
     CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) && tok, "OpenProcessToken failed");
@@ -431,6 +457,24 @@ static void test_s124_open_37_userenv_profile_dir(void)
     CHECK(rall == (BOOL)acap && acap == asz && strlen(allbuf) + 1 == acap && rall > 3,
           "GetAllUsersProfileDirectoryA ret=%d acap=%lu asz=%lu len+1=%zu",
           rall, acap, asz, strlen(allbuf) + 1);
+
+    /* Sibling GetDefaultUserProfileDirectoryA */
+    DWORD dsz = 42;
+    SetLastError(SENTINEL_ERR);
+    CHECK(!pDefA(NULL, &dsz) && GetLastError() == ERROR_INVALID_PARAMETER && dsz == 42,
+          "GetDefaultUserProfileDirectoryA(NULL,42) err=%lu dsz=%lu", GetLastError(), dsz);
+
+    char defbuf[MAX_PATH] = { 0 };
+    dsz = 2;
+    SetLastError(SENTINEL_ERR);
+    CHECK(!pDefA(defbuf, &dsz) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && dsz > 2,
+          "GetDefaultUserProfileDirectoryA(small) err=%lu dsz=%lu", GetLastError(), dsz);
+
+    DWORD dcap = sizeof defbuf;
+    BOOL rdef = pDefA(defbuf, &dcap);
+    CHECK(rdef == (BOOL)dcap && dcap == dsz && strlen(defbuf) + 1 == dcap && rdef > 3,
+          "GetDefaultUserProfileDirectoryA ret=%d dcap=%lu dsz=%lu len+1=%zu",
+          rdef, dcap, dsz, strlen(defbuf) + 1);
 
     FreeLibrary(uenv);
 }

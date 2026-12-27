@@ -2950,16 +2950,16 @@ static WINAPI BOOL tt_K32GetProcessMemoryInfo(HANDLE p, PROCESS_MEMORY_COUNTERS_
     m.cb = cb >= sz_ex2 ? sz_ex2 : (cb >= sz_ex ? sz_ex : sz_pmc);
     if (!tt_mem_writable(c, m.cb)) return set_error_ret(ERROR_NOACCESS, FALSE);
     m.PageFaultCount = proc_page_faults(pid);
-    static constexpr std::string_view names[] = { "VmHWM:", "VmRSS:", "RssAnon:", "VmSwap:", "RssShmem:" };
+    static constexpr std::string_view names[] = { "VmHWM:", "VmRSS:", "RssAnon:", "RssShmem:", "VmSwap:" };
     SIZE_T v[5];
     status_kb_pid(pid, names, v);
     m.WorkingSetSize = v[1]; m.PeakWorkingSetSize = v[0];
-    m.PagefileUsage = m.PrivateUsage = v[2] + v[3];
+    m.PagefileUsage = m.PrivateUsage = v[2] + v[4];
     /* the working set's peak was one of private memory: files do not come and go like that (bug: VmPeak, the address space:
      * 138 TB for every x64 program) */
     m.PeakPagefileUsage = (SIZE_T)private_peak(!pid, m.PagefileUsage + (v[0] > v[1] ? v[0] - v[1] : 0));
     m.PrivateWorkingSetSize = v[2];
-    m.SharedCommitUsage = (uint64_t)v[4];
+    m.SharedCommitUsage = (uint64_t)v[3];
     memcpy(c, &m, m.cb);
     return TRUE;
 }
@@ -6193,17 +6193,19 @@ static bool userenv_copy_wdir(const WCHAR *src, WCHAR *dst, DWORD *size)
     return true;
 }
 
-static bool userenv_copy_adir(const WCHAR *src, char *dst, DWORD *size)
+static BOOL userenv_copy_adir(const WCHAR *src, char *dst, DWORD *size)
 {
-    if (!size || !tt_mem_writable(size, sizeof(*size))) return set_error_ret(ERROR_INVALID_PARAMETER, false);
-    if (*size > 0x7FFF0000u) return false;
+    if (!size || !tt_mem_writable(size, sizeof(*size)) || !dst) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    DWORD cap = *size;
+    if (cap > 0x7FFF0000u) return FALSE;
     int need = tt_utf16_to_acp(src, -1, nullptr, 0);
-    if (need <= 0) return set_error_ret(ERROR_INVALID_DATA, false);
-    if (!dst || *size < (DWORD)need) { *size = (DWORD)need; tt_set_last_nt_error((NTSTATUS)0); return set_error_ret(ERROR_INSUFFICIENT_BUFFER, false); }
-    if (!tt_mem_writable(dst, (DWORD)need)) return set_error_ret(ERROR_INVALID_PARAMETER, false);
-    tt_utf16_to_acp(src, -1, dst, (int)*size);
+    if (need <= 0) return set_error_ret(ERROR_INVALID_DATA, FALSE);
+    if (cap < (DWORD)need) { *size = (DWORD)need; tt_set_last_nt_error((NTSTATUS)0); return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
+    if (!tt_mem_writable(dst, (DWORD)need)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    tt_utf16_to_acp(src, -1, dst, need);
     *size = (DWORD)need;
-    return true;
+    /* Win11 ANSI profile-directory APIs return the stored byte count (including NUL), not 1. */
+    return (BOOL)need;
 }
 
 static std::u16string userenv_env_or(const WCHAR *var, const char16_t *fallback)
@@ -6219,12 +6221,11 @@ static WINAPI BOOL tt_GetUserProfileDirectoryA(HANDLE token, char *buf, DWORD *s
     if (*size > 0x7FFF0000u) return FALSE;
     WCHAR tmp[MAX_PATH] = {};
     DWORD wlen = MAX_PATH;
-    /* Win11 GetUserProfileDirectoryA returns the stored byte count (including NUL), not 1. */
-    if (tt_GetUserProfileDirectoryW(token, tmp, &wlen)) return userenv_copy_adir(tmp, buf, size) ? (BOOL)*size : FALSE;
+    if (tt_GetUserProfileDirectoryW(token, tmp, &wlen)) return userenv_copy_adir(tmp, buf, size);
     if (tt_get_last_error() != ERROR_INSUFFICIENT_BUFFER || !wlen || wlen > 32768u) return FALSE;
     std::vector<WCHAR> dyn(wlen);
     if (!tt_GetUserProfileDirectoryW(token, dyn.data(), &wlen)) return FALSE;
-    return userenv_copy_adir(dyn.data(), buf, size) ? (BOOL)*size : FALSE;
+    return userenv_copy_adir(dyn.data(), buf, size);
 }
 
 static WINAPI BOOL tt_GetAllUsersProfileDirectoryW(WCHAR *buf, DWORD *size)
@@ -6236,11 +6237,9 @@ static WINAPI BOOL tt_GetAllUsersProfileDirectoryW(WCHAR *buf, DWORD *size)
 
 static WINAPI BOOL tt_GetAllUsersProfileDirectoryA(char *buf, DWORD *size)
 {
-    if (!size || !tt_mem_writable(size, sizeof(*size)) || !buf) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     static const WCHAR var[] = { 'A','L','L','U','S','E','R','S','P','R','O','F','I','L','E',0 };
     std::u16string d = userenv_env_or(var, u"C:\\ProgramData");
-    /* Win11 GetAllUsersProfileDirectoryA returns the stored byte count (including NUL), not 1. */
-    return userenv_copy_adir((const WCHAR *)d.c_str(), buf, size) ? (BOOL)*size : FALSE;
+    return userenv_copy_adir((const WCHAR *)d.c_str(), buf, size);
 }
 
 static WINAPI BOOL tt_GetDefaultUserProfileDirectoryW(WCHAR *buf, DWORD *size)
@@ -6252,7 +6251,7 @@ static WINAPI BOOL tt_GetDefaultUserProfileDirectoryW(WCHAR *buf, DWORD *size)
 static WINAPI BOOL tt_GetDefaultUserProfileDirectoryA(char *buf, DWORD *size)
 {
     static const char16_t def[] = u"C:\\Users\\Default";
-    return userenv_copy_adir((const WCHAR *)def, buf, size) ? TRUE : FALSE;
+    return userenv_copy_adir((const WCHAR *)def, buf, size);
 }
 
 static std::u16string userenv_profiles_root()
@@ -6273,11 +6272,8 @@ static WINAPI BOOL tt_GetProfilesDirectoryW(WCHAR *buf, DWORD *size)
 
 static WINAPI BOOL tt_GetProfilesDirectoryA(char *buf, DWORD *size)
 {
-    if (!size || !tt_mem_writable(size, sizeof(*size)) || !buf) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     std::u16string d = userenv_profiles_root();
-    if (!userenv_copy_adir((const WCHAR *)d.c_str(), buf, size)) return FALSE;
-    /* Win11 GetProfilesDirectoryA returns the stored character count (including NUL), not 1. */
-    return (BOOL)*size;
+    return userenv_copy_adir((const WCHAR *)d.c_str(), buf, size);
 }
 
 struct USERENV_PROFILEINFOW_ {
