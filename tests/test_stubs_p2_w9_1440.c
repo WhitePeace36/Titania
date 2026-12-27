@@ -482,19 +482,20 @@ static void test_propset_settimes(void)
         hr = pss->lpVtbl->Create(pss, &W9_FMTID_1, NULL, PROPSETFLAG_DEFAULT, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, &ps);
         CHECK(hr == S_OK && ps != NULL, "Create simple ps hr=0x%08lx", (unsigned long)hr);
         if (ps) {
+            /* Win11 26100 (S150-RP-22): simple property set SetTimes returns S_OK as a no-op without mutating Stat */
             CHECK(ps->lpVtbl->SetTimes(ps, &ct, &at, &mt) == S_OK, "SetTimes all");
             STATPROPSETSTG sp;
             memset(&sp, 0, sizeof sp);
             CHECK(ps->lpVtbl->Stat(ps, &sp) == S_OK, "Stat after SetTimes");
-            CHECK(sp.ctime.dwLowDateTime == ct.dwLowDateTime && sp.ctime.dwHighDateTime == ct.dwHighDateTime, "Stat ctime");
-            CHECK(sp.atime.dwLowDateTime == at.dwLowDateTime && sp.atime.dwHighDateTime == at.dwHighDateTime, "Stat atime");
-            CHECK(sp.mtime.dwLowDateTime == mt.dwLowDateTime && sp.mtime.dwHighDateTime == mt.dwHighDateTime, "Stat mtime");
+            CHECK(sp.ctime.dwLowDateTime == 0 && sp.ctime.dwHighDateTime == 0, "simple Stat ctime unchanged");
+            CHECK(sp.atime.dwLowDateTime == 0 && sp.atime.dwHighDateTime == 0, "simple Stat atime unchanged");
+            CHECK(sp.mtime.dwLowDateTime == 0 && sp.mtime.dwHighDateTime == 0, "simple Stat mtime unchanged");
 
             CHECK(ps->lpVtbl->SetTimes(ps, NULL, NULL, NULL) == S_OK, "SetTimes all NULL");
             CHECK(ps->lpVtbl->SetTimes(ps, NULL, NULL, &mt2) == S_OK, "SetTimes partial mt2");
             memset(&sp, 0, sizeof sp);
             CHECK(ps->lpVtbl->Stat(ps, &sp) == S_OK, "Stat after partial SetTimes");
-            CHECK(sp.ctime.dwLowDateTime == ct.dwLowDateTime && sp.mtime.dwLowDateTime == mt2.dwLowDateTime, "partial Stat preserved ctime & updated mtime");
+            CHECK(sp.ctime.dwLowDateTime == 0 && sp.mtime.dwLowDateTime == 0, "simple partial Stat unchanged");
 
             CHECK(ps->lpVtbl->SetTimes(ps, (const FILETIME *)(uintptr_t)0x1, NULL, NULL) == E_POINTER, "SetTimes bad ptr");
             CHECK(ps->lpVtbl->Commit(ps, STGC_DEFAULT) == S_OK, "Commit simple ps");
@@ -522,7 +523,7 @@ static void test_propset_settimes(void)
             memset(&sp, 0, sizeof sp);
             CHECK(ps_ro->lpVtbl->Stat(ps_ro, &sp) == S_OK, "RO Stat");
             CHECK(sp.ctime.dwLowDateTime == ct.dwLowDateTime && sp.ctime.dwHighDateTime == ct.dwHighDateTime, "RO persisted ctime");
-            CHECK(sp.mtime.dwLowDateTime == mt.dwLowDateTime && sp.mtime.dwHighDateTime == mt.dwHighDateTime, "RO persisted mtime");
+            CHECK(sp.mtime.dwLowDateTime != mt.dwLowDateTime || sp.mtime.dwHighDateTime != mt.dwHighDateTime, "RO Commit updated mtime");
             CHECK(ps_ro->lpVtbl->SetTimes(ps_ro, &ct, &at, &mt) == STG_E_ACCESSDENIED, "RO SetTimes non-NULL");
             CHECK(ps_ro->lpVtbl->SetTimes(ps_ro, NULL, NULL, NULL) == STG_E_ACCESSDENIED, "RO SetTimes NULL");
             ps_ro->lpVtbl->Release(ps_ro);

@@ -1194,7 +1194,12 @@ static WINAPI BOOL tt_PlgBlt(HDC hd, const POINT *pts, HDC hs, int sx, int sy, i
     gdi_bitmap *m = nullptr;
     if (mask) {
         m = static_cast<gdi_bitmap *>(gdi_get(mask, G_BITMAP));
+        /* Win11 26100 (Pass-1 F2): non-1bpp/invalid mask sets ERROR_INVALID_HANDLE; negative src dims with mask fail ERROR_INVALID_PARAMETER. */
         if (!m || m->bpp != 1 || !m->top) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
+        }
+        if (w < 0 || h < 0) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }

@@ -851,7 +851,7 @@ static void test_metafiles(void)
     DWORD e[27] = { 1, 88 };
     LONG *fr = (LONG *)&e[6];
     fr[0] = fr[1] = -2000000000; fr[2] = fr[3] = 2000000000;
-    e[10] = 0x464d4520; e[11] = 0x10000; e[12] = 108; e[13] = 2;
+    e[10] = 0x464d4520; e[11] = 0x10000; e[12] = 108; e[13] = 2; e[14] = 1; /* sHandles >= 1 */
     e[18] = e[19] = 960; e[20] = e[21] = 254;   /* szlDevice, szlMillimeters: 96 dpi */
     DWORD eof[5] = { 14, 20, 0, 16, 20 };
     memcpy(&e[22], eof, sizeof eof);

@@ -413,9 +413,9 @@ static void test_plgblt(void)
     CHECK((dpx[12 * 48 + 20] & 0xFFFFFFu) == 0x0000FFu, "rot90 mask=1 BLUE got=%06x", dpx[12 * 48 + 20] & 0xFFFFFFu);
     CHECK((dpx[20 * 48 + 20] & 0xFFFFFFu) == 0x445566u, "rot90 mask=0 BR kept bg got=%06x", dpx[20 * 48 + 20] & 0xFFFFFFu);
 
-    /* Non-monochrome mask must fail with ERROR_INVALID_PARAMETER */
+    /* Win11 26100 (Pass-1 F2): non-monochrome mask fails with ERROR_INVALID_HANDLE */
     SetLastError(0);
-    CHECK(!PlgBlt(ddc, rot90, sdc, 0, 0, 16, 16, sbm, 0, 0) && GetLastError() == ERROR_INVALID_PARAMETER,
+    CHECK(!PlgBlt(ddc, rot90, sdc, 0, 0, 16, 16, sbm, 0, 0) && GetLastError() == ERROR_INVALID_HANDLE,
           "PlgBlt non-mono mask gle=%lu", (unsigned long)GetLastError());
 
     /* Degenerate collinear parallelogram: returns TRUE without modifying dst */
@@ -431,7 +431,10 @@ static void test_plgblt(void)
     CHECK(PlgBlt(ddc, rot90, sdc, 16, 0, -16, 16, NULL, 0, 0), "PlgBlt rot90 neg w");
     CHECK((dpx[12 * 48 + 28] & 0xFFFFFFu) == 0x00FF00u, "rot90 neg w TR->GREEN got=%06x", dpx[12 * 48 + 28] & 0xFFFFFFu);
     CHECK((dpx[20 * 48 + 28] & 0xFFFFFFu) == 0xFF0000u, "rot90 neg w TL->RED got=%06x", dpx[20 * 48 + 28] & 0xFFFFFFu);
-    CHECK(PlgBlt(ddc, rot90, sdc, 16, 0, -16, 16, mask, 16, 0), "PlgBlt rot90 neg w with mask");
+    /* Win11 26100 (Pass-1 F2): negative src width with 1-bpp mask fails with ERROR_INVALID_PARAMETER */
+    SetLastError(0);
+    CHECK(!PlgBlt(ddc, rot90, sdc, 16, 0, -16, 16, mask, 16, 0) && GetLastError() == ERROR_INVALID_PARAMETER,
+          "PlgBlt rot90 neg w with mask gle=%lu", (unsigned long)GetLastError());
 
     /* Self-overlap (hd == hs) rotated 90deg in-place */
     POINT self90[3] = { { 16, 0 }, { 16, 16 }, { 0, 0 } };

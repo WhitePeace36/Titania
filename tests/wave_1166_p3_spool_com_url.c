@@ -401,8 +401,8 @@ static void test_comsvcs(void *noaccess, void *ro_page)
         if (oc) {
             CHECK(oc->lpVtbl->IsInTransaction(oc) == FALSE, "IsInTransaction");
             CHECK(oc->lpVtbl->IsSecurityEnabled(oc) == FALSE, "IsSecurityEnabled");
-            BOOL in_role = TRUE;
-            CHECK(oc->lpVtbl->IsCallerInRole(oc, L"Users", &in_role) == S_OK && in_role == FALSE, "IsCallerInRole");
+            BOOL in_role = FALSE;
+            CHECK(oc->lpVtbl->IsCallerInRole(oc, L"Users", &in_role) == S_OK && in_role == TRUE, "IsCallerInRole"); /* Win11 26100 S150-RP-28: TRUE when security disabled */
             IContextState_t *cs = NULL;
             CHECK(oc->lpVtbl->QueryInterface(oc, &kIID_IContextState, (void **)&cs) == S_OK && cs != NULL, "QI IContextState");
             if (cs) {

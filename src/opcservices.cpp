@@ -3062,13 +3062,15 @@ public:
 
     HRESULT WINAPI SetSignatureOriginPartName(IOpcPartUri *signatureOriginPartName) override
     {
-        if (!signatureOriginPartName) return E_POINTER;
-        if (!tt_probe_com_iface(signatureOriginPartName, 34, true)) return E_INVALIDARG;
+        if (signatureOriginPartName && !tt_probe_com_iface(signatureOriginPartName, 34, true)) return E_INVALIDARG;
         IOpcPartUri *existing = nullptr;
         HRESULT hr = find_origin_uri(&existing);
         if (existing) tt::com_release_safe(existing);
         if (hr == S_OK) return OPC_E_DS_SIGNATURE_ORIGIN_EXISTS_;
-        tt::ComBox<IOpcPartUri> next(tt::ComBoxNode<IOpcPartUri>::retain(signatureOriginPartName));
+        /* Win11 26100 (S150-RP-18): NULL resets to default signature origin part name and returns S_OK. */
+        tt::ComBox<IOpcPartUri> next;
+        if (signatureOriginPartName)
+            next = tt::ComBox<IOpcPartUri>(tt::ComBoxNode<IOpcPartUri>::retain(signatureOriginPartName));
         tt::ComBox<IOpcPartUri> old;
         {
             tt::ScopedLock l(lock_);
@@ -3247,10 +3249,12 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI Sign(const void *, IOpcSigningOptions *signingOptions, IOpcDigitalSignature **digitalSignature) override
+    HRESULT WINAPI Sign(const void *certificate, IOpcSigningOptions *signingOptions, IOpcDigitalSignature **digitalSignature) override
     {
         if (digitalSignature && !probe_out(digitalSignature)) return E_POINTER;
-        if (!signingOptions) return E_POINTER;
+        /* Win11 26100 (S150-RP-18): NULL certificate returns E_POINTER. */
+        if (!certificate || !signingOptions) return E_POINTER;
+        if (!tt_mem_readable(certificate, sizeof(DWORD))) return E_POINTER;
         if (!tt_probe_com_slots(signingOptions, { 3, 5, 7, 18 })) return E_INVALIDARG;
         WCHAR *sm_w = nullptr, *dm_w = nullptr, *id_w = nullptr;
         IOpcPartUri *sig_uri = nullptr;

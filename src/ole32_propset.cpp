@@ -15,6 +15,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
@@ -1565,6 +1566,21 @@ public:
             hr = dirty ? save() : S_OK;
         }
         if (hr >= 0 && holder) {
+            /* Win11 26100 (S150-RP-22): non-simple Commit updates backing storage mtime. */
+            if (tt_probe_com_slots(holder, {14}, false)) {
+                FILETIME_ *gft = (FILETIME_ *)tt_heap_alloc(sizeof(FILETIME_), false);
+                if (gft) {
+                    uint64_t now = tt_now_ft100();
+                    gft->lo = (DWORD)now;
+                    gft->hi = (DWORD)(now >> 32);
+                    tt::UnwindUndo gft_u(gft, tt_heap_free);
+                    { tt::CallOut app; holder->SetElementTimes(nullptr, nullptr, nullptr, gft); }
+                    gft_u.end();
+                    tt_heap_free(gft);
+                    tt::CallLock l(&lock);
+                    have_mtime = false;
+                }
+            }
             if (!tt_probe_com_slots(holder, {9}, false)) return E_POINTER;
             tt::AppCall app;
             hr = holder->Commit(f);
@@ -1617,7 +1633,9 @@ public:
         tt::CallLock l(&lock);
         if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;
-        if (holder && (c || a || m)) {
+        /* Win11 26100 (S150-RP-22): simple property sets have no timestamps; SetTimes is a no-op returning S_OK. */
+        if (!holder) return S_OK;
+        if (c || a || m) {
             if (!tt_probe_com_slots(holder, {14}, false)) return E_POINTER;
             FILETIME_ *gft = (FILETIME_ *)tt_heap_alloc(3 * sizeof(FILETIME_), false);
             if (!gft) return E_OUTOFMEMORY;

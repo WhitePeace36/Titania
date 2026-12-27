@@ -1459,7 +1459,7 @@ HGDIOBJ close_recording(HDC h, bool emf)
     return add_mf(emf ? G_ENHMETAFILE : G_METAFILE, std::move(d), ro_fh);
 }
 bool valid_wmf(const uint8_t *p, size_t n) { return n >= 18 && !(n & 1) && (get16(p) == 1 || get16(p) == 2) && get16(p + 2) == 9 && (get16(p + 4) == 0x300 || get16(p + 4) == 0x100); }
-bool valid_emf(const uint8_t *p, size_t n) { return n >= 88 && !(n & 3) && get32(p) == 1 && get32(p + 40) == 0x464D4520 && !(get32(p + 48) & 3); }
+bool valid_emf(const uint8_t *p, size_t n) { return n >= 88 && !(n & 3) && get32(p) == 1 && get32(p + 40) == 0x464D4520 && !(get32(p + 48) & 3) && get16(p + 56) >= 1; }
 HANDLE open_mf_write(const WCHAR *file)
 {
     auto cf = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");

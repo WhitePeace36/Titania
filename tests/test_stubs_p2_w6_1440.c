@@ -1209,8 +1209,8 @@ static void test_dinput(void)
             WriteFile(cfh, hdr12, sizeof hdr12, &wr, NULL);
             CloseHandle(cfh);
             struct FfeCheck fc_max = { 0, 0 };
-            CHECK(IDirectInputDevice8_EnumEffectsInFile(kb, ffe_path, ffe_enum_cb, &fc_max, 0) == DI_OK && fc_max.count == 0,
-                  "EnumEffectsInFile(riff_sz=0xFFFFFFFF) safe on i386");
+            CHECK(IDirectInputDevice8_EnumEffectsInFile(kb, ffe_path, ffe_enum_cb, &fc_max, 0) == (HRESULT)0x8007001Bu && fc_max.count == 0,
+                  "EnumEffectsInFile(riff_sz=0xFFFFFFFF) -> 0x8007001B (S150-RP-09)");
             DeleteFileW(ffe_path);
         }
         IDirectInputDevice8_Release(kb);

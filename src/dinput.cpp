@@ -2331,7 +2331,8 @@ public:
                         nullptr, 3u /* OPEN_EXISTING */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
         if (fh == INVALID_HANDLE_VALUE) {
             DWORD e = tt_get_last_error();
-            return (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) ? DIERR_NOTFOUND : (HRESULT)(0x80070000u | (e & 0xFFFFu));
+            /* Win11 26100 (S150-RP-09): preserve ERROR_PATH_NOT_FOUND (0x80070003) vs ERROR_FILE_NOT_FOUND (DIERR_NOTFOUND = 0x80070002). */
+            return e ? (HRESULT)(0x80070000u | (e & 0xFFFFu)) : DIERR_GENERIC;
         }
         std::vector<uint8_t> raw;
         auto *chunk = (uint8_t *)malloc(65536u);
@@ -2351,8 +2352,10 @@ public:
         if (!is_riff || memcmp(raw.data() + 8, "FORC", 4) != 0) return DIERR_INVALIDPARAM;
         uint32_t riff_sz = tt_rd32_le(raw.data() + 4);
         uint64_t riff_end = (uint64_t)riff_sz + 8ull;
-        size_t file_end = (riff_end < (uint64_t)raw.size()) ? (size_t)riff_end : raw.size();
-        if (file_end < 12) return DIERR_INVALIDPARAM;
+        /* Win11 26100 (S150-RP-09): truncated RIFF payload extending past EOF returns 0x8007001B. */
+        if (riff_sz < 4) return DIERR_INVALIDPARAM;
+        if (riff_end > (uint64_t)raw.size()) return (HRESULT)0x8007001Bu;
+        size_t file_end = (size_t)riff_end;
 
         struct ParsedEff {
             GUID guid{};

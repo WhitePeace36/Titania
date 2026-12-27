@@ -313,6 +313,7 @@ static void test_cms52_53_metafile(void)
     d = 0x10000; memcpy(emf88 + 44, &d, 4);    /* nVersion */
     d = 108; memcpy(emf88 + 48, &d, 4);        /* nBytes */
     d = 2; memcpy(emf88 + 52, &d, 4);          /* nRecords */
+    { WORD sh = 1; memcpy(emf88 + 56, &sh, 2); } /* sHandles >= 1 (Win11 26100) */
     d = 14; memcpy(emf88 + 88, &d, 4);         /* EMR_EOF */
     d = 20; memcpy(emf88 + 92, &d, 4);         /* nSize */
     d = 20; memcpy(emf88 + 104, &d, 4);        /* nSizeLast */

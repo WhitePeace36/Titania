@@ -792,9 +792,10 @@ static void test_h13q_11_rometadata(void)
     CHECKHR(((def_sc_t)((ComObj *)disp)->vt[3])(disp, &GUID_NULL, 0, &IID_IUnknown, (void **)(uintptr_t)0x1000), E_POINTER);
     CHECKHR(((set_opt_t)((ComObj *)disp)->vt[6])(disp, &opt, (const VARIANT *)(uintptr_t)0x1000), E_POINTER);
     CHECKHR(((get_opt_t)((ComObj *)disp)->vt[7])(disp, &opt, (VARIANT *)(uintptr_t)0x1000), E_POINTER);
-    CHECKHR(((open_ti_t)((ComObj *)disp)->vt[8])(disp, NULL, 0, &IID_IUnknown, (void **)(uintptr_t)0x1000), E_POINTER);
-    CHECKHR(((get_cor_t)((ComObj *)disp)->vt[9])(disp, (WCHAR *)(uintptr_t)0x1000, 64, NULL), E_POINTER);
-    CHECKHR(((get_cor_t)((ComObj *)disp)->vt[9])(disp, wbuf, 64, (DWORD *)(uintptr_t)0x1000), E_POINTER);
+    /* Win11 26100 rometadata.dll returns E_NOTIMPL for OpenScopeOnITypeInfo (S150-RP-20) and GetCORSystemDirectory (S146-RP-16) without faulting on bad pointers. */
+    CHECKHR(((open_ti_t)((ComObj *)disp)->vt[8])(disp, NULL, 0, &IID_IUnknown, (void **)(uintptr_t)0x1000), E_NOTIMPL);
+    CHECKHR(((get_cor_t)((ComObj *)disp)->vt[9])(disp, (WCHAR *)(uintptr_t)0x1000, 64, NULL), E_NOTIMPL);
+    CHECKHR(((get_cor_t)((ComObj *)disp)->vt[9])(disp, wbuf, 64, (DWORD *)(uintptr_t)0x1000), E_NOTIMPL);
 
     /* RoOptSlot SEH unwind in SetOption and GetOption */
     void *unk_vt[3] = { (void *)mock_qi_generic, (void *)mock_addref, (void *)mock_release };

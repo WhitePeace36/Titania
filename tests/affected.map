@@ -18391,3 +18391,15 @@ src/user32_geom.cpp                  ^test_nh_d3_clip_1440\b
 src/user32_rawinput.cpp              ^test_nh_d3_clip_1440\b
 src/dinput.cpp                       ^test_nh_d3_clip_1440\b
 tests/test_nh_d3_clip_1440.c         ^test_nh_d3_clip_1440\b
+src/comsvcs.cpp                      ^test_s150_w23_f2_1440\b
+src/dinput.cpp                       ^test_s150_w23_f2_1440\b
+src/opcservices.cpp                  ^test_s150_w23_f2_1440\b
+src/p3_com_sat.cpp                   ^test_s150_w23_f2_1440\b
+src/ole32_propset.cpp                ^test_s150_w23_f2_1440\b
+src/atl.cpp                          ^test_s150_w23_f2_1440\b
+src/p123_com_classes.cpp             ^test_s150_w23_f2_1440\b
+src/webauthn.cpp                     ^test_s150_w23_f2_1440\b
+src/shfileinfo.cpp                   ^test_s150_w23_f2_1440\b
+src/gdi_blit.cpp                     ^test_s150_w23_f2_1440\b
+src/metafile.cpp                     ^test_s150_w23_f2_1440\b
+tests/test_s150_w23_f2_1440.c        ^test_s150_w23_f2_1440\b

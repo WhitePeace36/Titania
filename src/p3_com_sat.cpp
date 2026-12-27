@@ -5228,116 +5228,10 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
         return false;
     }
 
-    static uint8_t *build_bsjb_from_typeinfo(const std::string &type_name, const GUID &guid, size_t *out_sz)
+    HRESULT WINAPI OpenScopeOnITypeInfo(ITypeInfo *, DWORD, const GUID &, tt::IUnknown **) override
     {
-        std::vector<uint8_t> strs(1, 0), blobs(1, 0), guids(16, 0), tbls;
-        auto push16 = [](std::vector<uint8_t> &v, uint16_t x) {
-            v.push_back((uint8_t)(x & 0xFFu)); v.push_back((uint8_t)(x >> 8));
-        };
-        auto push32 = [](std::vector<uint8_t> &v, uint32_t x) {
-            for (int i = 0; i < 4; ++i) v.push_back((uint8_t)((x >> (8 * i)) & 0xFFu));
-        };
-        auto push64 = [&](std::vector<uint8_t> &v, uint64_t x) {
-            push32(v, (uint32_t)x); push32(v, (uint32_t)(x >> 32));
-        };
-        auto add_str = [&](const std::string &s) -> uint16_t {
-            uint16_t off = (uint16_t)strs.size();
-            strs.insert(strs.end(), (const uint8_t *)s.c_str(), (const uint8_t *)s.c_str() + s.size() + 1);
-            return off;
-        };
-        memcpy(guids.data(), &guid, 16);
-        std::string safe_nm = type_name.empty() ? "TypeInfoScope" : type_name;
-        if (safe_nm.size() > 4096) safe_nm.resize(4096);
-        uint16_t s_mod = add_str(safe_nm + ".dll");
-        uint16_t s_gmod = add_str("<Module>");
-        uint16_t s_type = add_str(safe_nm);
-        while (strs.size() & 3u) strs.push_back(0);
-        while (blobs.size() & 3u) blobs.push_back(0);
-        const uint64_t valid = (1ULL << 0) | (1ULL << 2); /* Module + TypeDef */
-        push32(tbls, 0);
-        tbls.push_back(2); tbls.push_back(0); tbls.push_back(0); tbls.push_back(1);
-        push64(tbls, valid);
-        push64(tbls, valid);
-        push32(tbls, 1); /* Module */
-        push32(tbls, 2); /* TypeDef */
-        /* Module row 1 */
-        push16(tbls, 0); push16(tbls, s_mod); push16(tbls, 1); push16(tbls, 0); push16(tbls, 0);
-        /* TypeDef row 1 (<Module>) + row 2 (type_name) */
-        push32(tbls, 0); push16(tbls, s_gmod); push16(tbls, 0); push16(tbls, 0); push16(tbls, 1); push16(tbls, 1);
-        push32(tbls, 0x00000001u /* tdPublic */); push16(tbls, s_type); push16(tbls, 0); push16(tbls, 0); push16(tbls, 1); push16(tbls, 1);
-        while (tbls.size() & 3u) tbls.push_back(0);
-
-        std::vector<uint8_t> img;
-        push32(img, 0x424A5342u);
-        push16(img, 1); push16(img, 1); push32(img, 0);
-        static const char kVer[] = "v4.0.30319\0"; /* 12 bytes */
-        push32(img, 12);
-        img.insert(img.end(), (const uint8_t *)kVer, (const uint8_t *)kVer + 12);
-        push16(img, 0); push16(img, 4);
-        struct Stm { const char *name; const std::vector<uint8_t> *data; } stms[4] = {
-            { "#~", &tbls }, { "#Strings", &strs }, { "#GUID", &guids }, { "#Blob", &blobs }
-        };
-        size_t hdr_sz = img.size();
-        for (const auto &st : stms) hdr_sz += 8 + ((strlen(st.name) + 1 + 3) & ~size_t(3));
-        uint32_t cur_off = (uint32_t)hdr_sz;
-        for (const auto &st : stms) {
-            push32(img, cur_off);
-            push32(img, (uint32_t)st.data->size());
-            size_t n = strlen(st.name) + 1;
-            img.insert(img.end(), (const uint8_t *)st.name, (const uint8_t *)st.name + n);
-            while (img.size() & 3u) img.push_back(0);
-            cur_off += (uint32_t)st.data->size();
-        }
-        for (const auto &st : stms) img.insert(img.end(), st.data->begin(), st.data->end());
-        uint8_t *raw = (uint8_t *)malloc(img.size());
-        if (!raw) return nullptr;
-        memcpy(raw, img.data(), img.size());
-        *out_sz = img.size();
-        return raw;
-    }
-
-    HRESULT WINAPI OpenScopeOnITypeInfo(ITypeInfo *pITI, DWORD, const GUID &riid, tt::IUnknown **ppIUnk) override
-    {
-        if (!ppIUnk || !tt_mem_writable(ppIUnk, sizeof(*ppIUnk))) return E_POINTER;
-        *ppIUnk = nullptr;
-        const GUID *piid = tt_refiid_ptr(riid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        GUID want_iid = *piid;
-        if (!pITI || !tt_probe_com_slots(pITI, { 3, 12, 19 })) return E_INVALIDARG;
-
-        GUID tguid{};
-        TYPEATTR *ta = nullptr;
-        HRESULT hr;
-        { tt::AppCall app; hr = pITI->GetTypeAttr(&ta); }
-        if (hr < 0 || !ta) return hr < 0 ? hr : E_FAIL;
-        TYPEATTR copy{};
-        if (tt_peek_copy(&copy, ta, sizeof copy)) tguid = copy.guid;
-        { tt::AppCall app; pITI->ReleaseTypeAttr(ta); }
-
-        BSTR bname = nullptr;
-        std::string tname;
-        { tt::AppCall app; hr = pITI->GetDocumentation(-1 /* MEMBERID_NIL */, &bname, nullptr, nullptr, nullptr); }
-        if (hr >= 0 && bname) {
-            size_t blen = 0;
-            if (tt_peek_len(bname, &blen) && blen) {
-                char *u = tt_w2u(bname, (int)blen);
-                if (u) { tname = u; free(u); }
-            }
-            tt_SysFreeString(bname);
-        }
-
-        size_t sz = 0;
-        uint8_t *buf = build_bsjb_from_typeinfo(tname, tguid, &sz);
-        if (!buf) return E_OUTOFMEMORY;
-        MetaDataImportImpl *m = new (std::nothrow) MetaDataImportImpl();
-        if (!m) { free(buf); return E_OUTOFMEMORY; }
-        m->image = buf;
-        m->image_size = sz;
-        m->mvid = tguid;
-        if (!m->meta.parse(buf, sz)) { m->Release(); return CLDB_E_FILE_CORRUPT_; }
-        hr = m->QueryInterface(want_iid, (void **)ppIUnk);
-        m->Release();
-        return hr;
+        /* Win11 26100 rometadata.dll returns E_NOTIMPL even on NULL (S150-RP-20). */
+        return E_NOTIMPL;
     }
     HRESULT WINAPI GetCORSystemDirectory(WCHAR *szBuffer, DWORD cchBuffer, DWORD *pchBuffer) override
     {
@@ -5345,66 +5239,18 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
         /* Win11 26100 rometadata.dll returns E_NOTIMPL (S146-RP-16). */
         return E_NOTIMPL;
     }
-    HRESULT WINAPI FindAssembly(const WCHAR *szAppBase, const WCHAR *szPrivateBin, const WCHAR *szGlobalBin,
-                                const WCHAR *szAssemblyName, WCHAR *szName, ULONG cchName, ULONG *pcName) override
+    HRESULT WINAPI FindAssembly(const WCHAR *, const WCHAR *, const WCHAR *,
+                                const WCHAR *, WCHAR *, ULONG, ULONG *) override
     {
-        if (pcName && !tt_mem_writable(pcName, sizeof(*pcName))) return E_POINTER;
-        if (pcName) *pcName = 0;
-        std::basic_string<WCHAR> app_base, priv_bin, glob_bin, asm_name;
-        if (!szAssemblyName || !read_opt_wstr_md(szAssemblyName, asm_name) || asm_name.empty()) return E_INVALIDARG;
-        if (!read_opt_wstr_md(szAppBase, app_base) || !read_opt_wstr_md(szPrivateBin, priv_bin) ||
-            !read_opt_wstr_md(szGlobalBin, glob_bin))
-            return E_INVALIDARG;
-        std::basic_string<WCHAR> found;
-        if (!find_assembly_file_md(app_base, priv_bin, glob_bin, asm_name, found))
-            return (HRESULT)0x80070002; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
-        ULONG need = (ULONG)found.size() + 1;
-        if (pcName) *pcName = need;
-        if (!szName || cchName < need) return (HRESULT)0x8007007A; /* ERROR_INSUFFICIENT_BUFFER */
-        if (!tt_mem_writable(szName, (size_t)need * sizeof(WCHAR))) return E_POINTER;
-        memcpy(szName, found.c_str(), (size_t)need * sizeof(WCHAR));
-        return S_OK;
+        /* Win11 26100 rometadata.dll returns E_NOTIMPL (S150-RP-20). */
+        return E_NOTIMPL;
     }
-    HRESULT WINAPI FindAssemblyModule(const WCHAR *szAppBase, const WCHAR *szPrivateBin, const WCHAR *szGlobalBin,
-                                      const WCHAR *szAssemblyName, const WCHAR *szModuleName,
-                                      WCHAR *szName, ULONG cchName, ULONG *pcName) override
+    HRESULT WINAPI FindAssemblyModule(const WCHAR *, const WCHAR *, const WCHAR *,
+                                      const WCHAR *, const WCHAR *,
+                                      WCHAR *, ULONG, ULONG *) override
     {
-        if (pcName && !tt_mem_writable(pcName, sizeof(*pcName))) return E_POINTER;
-        if (pcName) *pcName = 0;
-        std::basic_string<WCHAR> app_base, priv_bin, glob_bin, asm_name, mod_name;
-        if (!szModuleName || !read_opt_wstr_md(szModuleName, mod_name) || mod_name.empty()) return E_INVALIDARG;
-        if (!read_opt_wstr_md(szAppBase, app_base) || !read_opt_wstr_md(szPrivateBin, priv_bin) ||
-            !read_opt_wstr_md(szGlobalBin, glob_bin) || !read_opt_wstr_md(szAssemblyName, asm_name))
-            return E_INVALIDARG;
-        std::basic_string<WCHAR> found;
-        if (is_abs_win_md(mod_name) && file_exists_win_md(mod_name)) {
-            found = mod_name;
-        } else {
-            std::basic_string<WCHAR> asm_path;
-            if (!asm_name.empty() && find_assembly_file_md(app_base, priv_bin, glob_bin, asm_name, asm_path)) {
-                size_t sl = asm_path.find_last_of((WCHAR)'\\');
-                if (sl == std::basic_string<WCHAR>::npos) sl = asm_path.find_last_of((WCHAR)'/');
-                if (sl != std::basic_string<WCHAR>::npos) {
-                    std::basic_string<WCHAR> cand = join_path_md(asm_path.substr(0, sl), mod_name);
-                    if (file_exists_win_md(cand)) found = std::move(cand);
-                }
-            }
-            if (found.empty()) {
-                std::vector<std::basic_string<WCHAR>> dirs;
-                collect_search_dirs_md(app_base, priv_bin, glob_bin, dirs);
-                for (const auto &d : dirs) {
-                    std::basic_string<WCHAR> cand = join_path_md(d, mod_name);
-                    if (file_exists_win_md(cand)) { found = std::move(cand); break; }
-                }
-            }
-        }
-        if (found.empty()) return (HRESULT)0x80070002;
-        ULONG need = (ULONG)found.size() + 1;
-        if (pcName) *pcName = need;
-        if (!szName || cchName < need) return (HRESULT)0x8007007A;
-        if (!tt_mem_writable(szName, (size_t)need * sizeof(WCHAR))) return E_POINTER;
-        memcpy(szName, found.c_str(), (size_t)need * sizeof(WCHAR));
-        return S_OK;
+        /* Win11 26100 rometadata.dll returns E_NOTIMPL (S150-RP-20). */
+        return E_NOTIMPL;
     }
 };
 

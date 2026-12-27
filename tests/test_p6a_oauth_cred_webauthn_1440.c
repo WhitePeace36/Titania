@@ -746,9 +746,9 @@ static void test_webauthn_default(void)
     mopts.pCancellationId = &cid2;
     CHECK(pMake(NULL, &rp, &user, &cps, &cd, &mopts, &att) == (HRESULT)0x80090029u && att == NULL,
           "MakeCredential headless default -> NTE_NOT_SUPPORTED");
-    /* Bad struct version & bad pointers */
+    /* Bad struct version & bad pointers (Win11 26100 S150-RP-29: NTE_INVALID_PARAMETER = 0x80090027) */
     mopts.dwVersion = 99;
-    CHECK(pMake(NULL, &rp, &user, &cps, &cd, &mopts, &att) == E_INVALIDARG, "MakeCredential bad dwVersion");
+    CHECK(pMake(NULL, &rp, &user, &cps, &cd, &mopts, &att) == (HRESULT)0x80090027u, "MakeCredential bad dwVersion");
     CHECK(pMake(NULL, (WA_RP_INFO *)(uintptr_t)0x1000, &user, &cps, &cd, NULL, &att) == (HRESULT)0x800703E6u,
           "MakeCredential bad rp ptr");
     CHECK(pMake(NULL, &rp, &user, &cps, &cd, NULL, (WA_CRED_ATTESTATION **)(uintptr_t)0x1000) == (HRESULT)0x800703E6u,

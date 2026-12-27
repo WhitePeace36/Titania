@@ -213,6 +213,7 @@ static void test_metafiles(void)
         d = 0x10000; memcpy(buf + 44, &d, 4); /* nVersion */
         d = 108; memcpy(buf + 48, &d, 4);     /* nBytes */
         d = 2; memcpy(buf + 52, &d, 4);       /* nRecords */
+        { WORD sh = 1; memcpy(buf + 56, &sh, 2); } /* sHandles >= 1 (Win11 26100) */
         d = 1; memcpy(buf + 68, &d, 4);       /* nPalEntries */
         d = 14; memcpy(buf + 88, &d, 4);      /* EMR_EOF */
         d = 20; memcpy(buf + 92, &d, 4);      /* nSize */

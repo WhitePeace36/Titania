@@ -228,17 +228,17 @@ static void test_atl_request_layout(void)
             CHECK(hr == S_OK && ctrl.site != NULL, "AtlAxAttachControl hr=0x%08lx site=%p", (unsigned long)hr, (void *)ctrl.site);
             if (ctrl.site) {
                 IMoniker *mk = (IMoniker *)(uintptr_t)0xdead;
-                CHECK(IOleClientSite_GetMoniker(ctrl.site, 1, 1, &mk) == E_NOTIMPL && mk == NULL,
-                      "ClientSite::GetMoniker -> E_NOTIMPL + NULL");
+                /* Win11 26100 (S150-RP-25): GetMoniker & RequestNewObjectLayout return E_NOTIMPL; GetExtent called on attach */
+                CHECK(IOleClientSite_GetMoniker(ctrl.site, 1, 1, &mk) == E_NOTIMPL && mk == (IMoniker *)(uintptr_t)0xdead,
+                      "ClientSite::GetMoniker -> E_NOTIMPL");
                 hr = IOleClientSite_RequestNewObjectLayout(ctrl.site);
-                CHECK(hr == S_OK, "ClientSite::RequestNewObjectLayout hr=0x%08lx", (unsigned long)hr);
-                CHECK(ctrl.get_extent_calls == 1, "GetExtent called (%d)", ctrl.get_extent_calls);
-                CHECK(ctrl.set_rects_calls == 1 && ctrl.last_pos.right > 0 && ctrl.last_pos.bottom > ctrl.last_pos.right,
-                      "SetObjectRects called (%d) pos=(%ld,%ld,%ld,%ld)",
-                      ctrl.set_rects_calls, ctrl.last_pos.left, ctrl.last_pos.top, ctrl.last_pos.right, ctrl.last_pos.bottom);
+                CHECK(hr == E_NOTIMPL, "ClientSite::RequestNewObjectLayout hr=0x%08lx", (unsigned long)hr);
+                CHECK(ctrl.get_extent_calls == 1, "GetExtent called on attach (%d)", ctrl.get_extent_calls);
+                CHECK(ctrl.set_rects_calls == 0, "SetObjectRects not called (%d)", ctrl.set_rects_calls);
             }
             if (host_unk) IUnknown_Release(host_unk);
             DestroyWindow(hw);
+            CHECK(ctrl.site == NULL, "DestroyWindow called SetClientSite(NULL)");
             if (ctrl.site) { IOleClientSite_Release(ctrl.site); ctrl.site = NULL; }
         }
     }
@@ -331,8 +331,8 @@ static void test_p123_com_classes(void)
         IStream *stm = NULL;
         CHECK(CreateStreamOnHGlobal(NULL, TRUE, &stm) == S_OK && stm, "CreateStreamOnHGlobal");
         if (stm) {
-            /* Empty stream Load succeeds */
-            CHECK(IMoniker_Load(pm1, stm) == S_OK, "PackagerMoniker Load(empty)");
+            /* Win11 26100 (S150-RP-27): Empty stream Load fails with STG_E_READFAULT */
+            CHECK(IMoniker_Load(pm1, stm) == STG_E_READFAULT, "PackagerMoniker Load(empty) -> STG_E_READFAULT");
             CHECK(IMoniker_Load(pm1, NULL) == E_INVALIDARG, "PackagerMoniker Load(NULL)");
             CHECK(IMoniker_Save(pm1, NULL, TRUE) == E_INVALIDARG, "PackagerMoniker Save(NULL)");
             /* Write custom moniker name into stream, Load into pm1, Save, Load into pm2 */
@@ -349,7 +349,7 @@ static void test_p123_com_classes(void)
                   "PackagerMoniker GetDisplayName after Load");
             if (dn1) CoTaskMemFree(dn1);
             ULARGE_INTEGER smax = {0};
-            CHECK(IMoniker_GetSizeMax(pm1, &smax) == S_OK && smax.QuadPart == 4 + wchars * 2,
+            CHECK(IMoniker_GetSizeMax(pm1, &smax) == S_OK && smax.QuadPart == 57 + wchars * 2,
                   "PackagerMoniker GetSizeMax=%llu", (unsigned long long)smax.QuadPart);
             IStream *stm2 = NULL;
             CHECK(CreateStreamOnHGlobal(NULL, TRUE, &stm2) == S_OK && stm2, "CreateStreamOnHGlobal 2");
@@ -394,7 +394,8 @@ static void test_p123_com_classes(void)
           "CoCreateInstance(StdOleLink)");
     if (ol) {
         IUnknown *bound = (IUnknown *)(uintptr_t)0xdead;
-        CHECK(IOleLink_BindToSource(ol, 0, NULL) == OLE_E_CANT_BINDTOSOURCE, "BindToSource without moniker");
+        /* Win11 26100 (S150-RP-26): BindToSource without moniker returns E_FAIL */
+        CHECK(IOleLink_BindToSource(ol, 0, NULL) == E_FAIL, "BindToSource without moniker");
         CHECK(IOleLink_GetBoundSource(ol, &bound) == E_FAIL && bound == NULL, "GetBoundSource unbound");
 
         MockTarget tgt = { &g_mt_vtbl, 1 };
@@ -411,7 +412,8 @@ static void test_p123_com_classes(void)
         CHECK(IOleLink_GetBoundSource(ol, &bound) == S_OK && bound == (IUnknown *)&tgt, "GetBoundSource after BindIfRunning");
         if (bound) IUnknown_Release(bound);
         CHECK(IOleLink_UnbindSource(ol) == S_OK, "UnbindSource 2");
-        CHECK(IOleLink_Update(ol, NULL) == S_OK && mk.bind_calls == 3, "Update binds unbound source");
+        /* Win11 26100 (S150-RP-26): Update on non-IOleObject target returns OLE_E_NOTRUNNING after binding */
+        CHECK(IOleLink_Update(ol, NULL) == OLE_E_NOTRUNNING && mk.bind_calls == 3, "Update non-IOleObject -> OLE_E_NOTRUNNING");
         CHECK(IOleLink_SetSourceMoniker(ol, NULL, &CLSID_NULL) == S_OK, "clear source moniker");
         CHECK(tgt.refs == 1 && mk.refs == 1, "StdOleLink refcounts clean tgt=%ld mk=%ld", tgt.refs, mk.refs);
 
@@ -465,8 +467,9 @@ static void test_p123_com_classes(void)
                     DWORD opt = 0;
                     CHECK(IOleLink_GetUpdateOptions(ol2, &opt) == S_OK && opt == 3, "loaded update_opt=%lu", (unsigned long)opt);
                     LPOLESTR disp = NULL;
-                    CHECK(IOleLink_GetSourceDisplayName(ol2, &disp) == S_OK && disp && wcscmp(disp, L"Sheet1!R1C1") == 0,
-                          "loaded src_display");
+                    /* Win11 26100 (S150-RP-26): GetSourceDisplayName derives from source moniker */
+                    CHECK(IOleLink_GetSourceDisplayName(ol2, &disp) == S_OK && disp && wcscmp(disp, L"!Sheet1") == 0,
+                          "loaded src_display from moniker");
                     if (disp) CoTaskMemFree(disp);
                     IMoniker *lmk = NULL;
                     CHECK(IOleLink_GetSourceMoniker(ol2, &lmk) == S_OK && lmk != NULL, "loaded src_moniker");
@@ -474,9 +477,11 @@ static void test_p123_com_classes(void)
                         CHECK(IMoniker_IsEqual(lmk, item_mk) == S_OK, "loaded moniker equals saved item moniker");
                         IMoniker_Release(lmk);
                     }
-                    CHECK(IPersistStorage_InitNew(ps2, stg) == S_OK, "StdOleLink InitNew");
-                    lmk = (IMoniker *)(uintptr_t)0xdead;
-                    CHECK(IOleLink_GetSourceMoniker(ol2, &lmk) == MK_E_UNAVAILABLE && lmk == NULL, "InitNew cleared moniker");
+                    /* Win11 26100 (S150-RP-26): InitNew after Load returns CO_E_ALREADYINITIALIZED without clearing moniker */
+                    CHECK(IPersistStorage_InitNew(ps2, stg) == CO_E_ALREADYINITIALIZED, "StdOleLink InitNew after Load");
+                    lmk = NULL;
+                    CHECK(IOleLink_GetSourceMoniker(ol2, &lmk) == S_OK && lmk != NULL, "failed InitNew kept moniker");
+                    if (lmk) IMoniker_Release(lmk);
 
                     /* R1 Must-Fix 1: \1Ole header with disp_chars = 0x7FFFFFFFu must return E_OUTOFMEMORY without wrap */
                     IStream *ole_stm = NULL;
@@ -571,8 +576,9 @@ static void test_comsvcs(void)
         if (oc) {
             CHECK(oc->lpVtbl->IsInTransaction(oc) == FALSE, "default IsInTransaction == FALSE");
             CHECK(oc->lpVtbl->IsSecurityEnabled(oc) == FALSE, "default IsSecurityEnabled == FALSE");
-            BOOL in_role = TRUE;
-            CHECK(oc->lpVtbl->IsCallerInRole(oc, L"Users", &in_role) == S_OK && in_role == FALSE, "default IsCallerInRole(Users) == FALSE");
+            BOOL in_role = FALSE;
+            /* Win11 26100 (S150-RP-28): IsCallerInRole returns TRUE when IsSecurityEnabled() == FALSE */
+            CHECK(oc->lpVtbl->IsCallerInRole(oc, L"Users", &in_role) == S_OK && in_role == TRUE, "default IsCallerInRole(Users) == TRUE");
 
             /* Enter transactional nested domain */
             CHECK(pEnter((IUnknown *)cfg_tx) == S_OK, "Enter tx domain");
@@ -583,18 +589,12 @@ static void test_comsvcs(void)
             CHECK(oc->lpVtbl->IsInTransaction(oc) == TRUE, "inherited IsInTransaction == TRUE");
             pLeave(NULL);
 
-            /* Impersonation enables security & CheckTokenMembership in IsCallerInRole */
+            /* Win11 26100 (S150-RP-28): ImpersonateSelf does not enable COM+ security; NULL out -> E_INVALIDARG */
             CHECK(ImpersonateSelf(SecurityImpersonation), "ImpersonateSelf");
-            CHECK(oc->lpVtbl->IsSecurityEnabled(oc) == TRUE, "impersonated IsSecurityEnabled == TRUE");
-            in_role = FALSE;
-            CHECK(oc->lpVtbl->IsCallerInRole(oc, L"S-1-1-0", &in_role) == S_OK && in_role == TRUE, "IsCallerInRole(S-1-1-0 Everyone) == TRUE");
-            in_role = FALSE;
-            CHECK(oc->lpVtbl->IsCallerInRole(oc, L"S-1-5-32-545", &in_role) == S_OK && in_role == TRUE, "IsCallerInRole(S-1-5-32-545 Users) == TRUE");
+            CHECK(oc->lpVtbl->IsSecurityEnabled(oc) == FALSE, "impersonated IsSecurityEnabled == FALSE");
             in_role = FALSE;
             CHECK(oc->lpVtbl->IsCallerInRole(oc, L"Everyone", &in_role) == S_OK && in_role == TRUE, "IsCallerInRole(Everyone) == TRUE");
-            in_role = TRUE;
-            CHECK(oc->lpVtbl->IsCallerInRole(oc, L"NoSuchRole_P2W8_1440", &in_role) == S_OK && in_role == FALSE, "IsCallerInRole(unknown) == FALSE");
-            CHECK(oc->lpVtbl->IsCallerInRole(oc, L"Everyone", NULL) == E_POINTER, "IsCallerInRole(NULL out) == E_POINTER");
+            CHECK(oc->lpVtbl->IsCallerInRole(oc, L"Everyone", NULL) == E_INVALIDARG, "IsCallerInRole(NULL out) == E_INVALIDARG");
             CHECK(RevertToSelf(), "RevertToSelf");
             CHECK(oc->lpVtbl->IsSecurityEnabled(oc) == FALSE, "post-RevertToSelf IsSecurityEnabled == FALSE");
 

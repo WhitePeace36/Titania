@@ -7488,11 +7488,8 @@ public:
         uint32_t wchars = 0;
         size_t got = 0;
         hr = p123_stream_read_exact(ss, &wchars, sizeof(wchars), &got);
-        if (hr >= 0 && got == 0) {
-            tt::ScopedLock lk(mu_);
-            name_.clear();
-            dirty_ = false;
-        } else if (hr >= 0 && got < sizeof(wchars)) {
+        /* Win11 26100 (S150-RP-27): empty or truncated stream fails with STG_E_READFAULT. */
+        if (hr >= 0 && got < sizeof(wchars)) {
             hr = (HRESULT)0x8003001Eu /* STG_E_READFAULT */;
         } else if (hr >= 0) {
             std::u16string nm;
@@ -7539,7 +7536,8 @@ public:
     {
         if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(uint64_t))) return E_POINTER;
         uint64_t sz = 0;
-        { tt::ScopedLock lk(mu_); sz = 4ull + (uint64_t)name_.size() * 2ull; }
+        /* Win11 26100 (S150-RP-27): PackagerMoniker base GetSizeMax is 57 bytes. */
+        { tt::ScopedLock lk(mu_); sz = 57ull + (uint64_t)name_.size() * 2ull; }
         *pcbSize = sz;
         return S_OK;
     }
@@ -7737,8 +7735,49 @@ class StdOleLinkObj final : public IOleObject_ {
         {
             if (!ppszDisplayName || !tt_mem_writable(ppszDisplayName, sizeof(WCHAR *))) return E_POINTER;
             *ppszDisplayName = nullptr;
+            SelfPin pin(owner_);
+            GuestRef<IUnknown> *mk_ref = nullptr;
             std::u16string s;
-            { tt::ScopedLock lk(owner_->mu_); s = owner_->src_display_; }
+            {
+                tt::ScopedLock lk(owner_->mu_);
+                mk_ref = owner_->src_moniker_;
+                if (mk_ref) mk_ref->grab();
+                else s = owner_->src_display_;
+            }
+            /* Win11 26100 (S150-RP-26): derive display name from the source moniker when present. */
+            if (mk_ref) {
+                GuestRefPin mk_pin(mk_ref);
+                IMoniker_ *mk = nullptr;
+                HRESULT hr = p123_qi_guest(mk_ref->ptr_, IID_IMoniker_, &mk);
+                if (hr < 0 || !mk) return E_FAIL;
+                if (!tt_probe_com_slots(mk, {20}, true)) { tt::com_release_safe(mk); return E_FAIL; }
+                tt::UnwindUndo mk_undo(mk, [](void *p) { tt::com_release_safe(static_cast<IMoniker_ *>(p)); });
+                IUnknown *bc = nullptr;
+                auto cbc = api_fn<HRESULT (WINAPI *)(DWORD, IUnknown **)>("ole32", "CreateBindCtx");
+                if (cbc && cbc(0, &bc) < 0) bc = nullptr;
+                tt::UnwindUndo bc_undo(bc, [](void *p) { if (p) tt::com_release_safe(static_cast<IUnknown *>(p)); });
+                auto *out_slot = (WCHAR **)tt_heap_alloc(sizeof(WCHAR *), true);
+                if (!out_slot) {
+                    bc_undo.end(); if (bc) tt::com_release_safe(bc);
+                    mk_undo.end(); tt::com_release_safe(mk);
+                    return E_OUTOFMEMORY;
+                }
+                tt::UnwindUndo slot_undo(out_slot, tt_heap_free);
+                { tt::AppCall app; hr = mk->GetDisplayName(bc, nullptr, out_slot); }
+                WCHAR *dn = *out_slot;
+                slot_undo.end();
+                tt_heap_free(out_slot);
+                bc_undo.end();
+                if (bc) tt::com_release_safe(bc);
+                mk_undo.end();
+                tt::com_release_safe(mk);
+                if (hr < 0) return hr;
+                if (!tt_poke(ppszDisplayName, dn)) {
+                    if (dn) tt_CoTaskMemFree(dn);
+                    return E_POINTER;
+                }
+                return S_OK;
+            }
             if (s.empty()) return E_FAIL;
             *ppszDisplayName = alloc_co_wstr(s);
             return *ppszDisplayName ? S_OK : E_OUTOFMEMORY;
@@ -7755,7 +7794,8 @@ class StdOleLinkObj final : public IOleObject_ {
                 mk_ref = owner_->src_moniker_;
                 if (mk_ref) mk_ref->grab();
             }
-            if (!mk_ref) return OLE_E_CANT_BINDTOSOURCE_;
+            /* Win11 26100 (S150-RP-26): BindToSource without a source moniker returns E_FAIL. */
+            if (!mk_ref) return E_FAIL;
             GuestRefPin mk_pin(mk_ref);
 
             IMonikerBind_p123_ *mk = nullptr;
@@ -7890,8 +7930,32 @@ class StdOleLinkObj final : public IOleObject_ {
                 has_mk = owner_->src_moniker_ != nullptr;
                 has_bound = owner_->bound_src_ != nullptr;
             }
-            if (!has_bound && has_mk) return BindToSource(0, pbc);
-            return S_OK;
+            if (!has_bound && has_mk) {
+                HRESULT bhr = BindToSource(0, pbc);
+                if (bhr < 0) return bhr;
+            }
+            GuestRef<IUnknown> *bound = nullptr;
+            {
+                tt::ScopedLock lk(owner_->mu_);
+                bound = owner_->bound_src_;
+                if (bound) bound->grab();
+            }
+            /* Win11 26100 (S150-RP-26): Update on unbound or non-IOleObject target returns OLE_E_NOTRUNNING. */
+            if (!bound) return OLE_E_NOTRUNNING_;
+            GuestRefPin b_pin(bound);
+            IOleObject_ *ole = nullptr;
+            HRESULT qhr = p123_qi_guest(bound->ptr_, IID_IOleObject_, &ole);
+            if (qhr < 0 || !ole) return OLE_E_NOTRUNNING_;
+            if (!tt_probe_com_slots(ole, {13}, true)) {
+                tt::com_release_safe(ole);
+                return OLE_E_NOTRUNNING_;
+            }
+            tt::UnwindUndo ole_u(ole, [](void *p) { tt::com_release_safe(static_cast<IOleObject_ *>(p)); });
+            HRESULT uhr;
+            { tt::AppCall app; uhr = ole->Update(); }
+            ole_u.end();
+            tt::com_release_safe(ole);
+            return uhr;
         }
     };
 
@@ -7919,6 +7983,9 @@ class StdOleLinkObj final : public IOleObject_ {
             GuestRef<IUnknown> *old_mk = nullptr, *old_bound = nullptr;
             {
                 tt::ScopedLock lk(owner_->mu_);
+                /* Win11 26100 (S150-RP-26): InitNew after Load/InitNew returns CO_E_ALREADYINITIALIZED without clearing state. */
+                if (owner_->initialized_) return (HRESULT)0x800401F1u /* CO_E_ALREADYINITIALIZED */;
+                owner_->initialized_ = true;
                 old_mk = owner_->src_moniker_; owner_->src_moniker_ = nullptr;
                 old_bound = owner_->bound_src_; owner_->bound_src_ = nullptr;
                 owner_->src_clsid_ = CLSID_NULL_;
@@ -7955,7 +8022,11 @@ class StdOleLinkObj final : public IOleObject_ {
             tt_heap_free(os);
             stg_undo.end();
             tt::com_release_safe(stg);
-            if (hr < 0 || !stm_raw) return S_OK; /* empty storage without \1Ole */
+            if (hr < 0 || !stm_raw) {
+                tt::ScopedLock lk(owner_->mu_);
+                owner_->initialized_ = true;
+                return S_OK; /* empty storage without \1Ole */
+            }
             if (!tt_probe_com_iface(stm_raw, 5, true)) { tt::com_release_safe(reinterpret_cast<IUnknown *>(stm_raw)); return E_INVALIDARG; }
             auto *stm = reinterpret_cast<ISequentialStream_ *>(stm_raw);
             tt::UnwindUndo stm_undo(static_cast<void *>(stm), [](void *p) { tt::com_release_safe(static_cast<ISequentialStream_ *>(p)); });
@@ -7971,6 +8042,7 @@ class StdOleLinkObj final : public IOleObject_ {
             if (hr < 0 || got < sizeof(hdr) || hdr.ver != 0x02000001u) {
                 stm_undo.end();
                 tt::com_release_safe(stm);
+                if (hr >= 0) { tt::ScopedLock lk(owner_->mu_); owner_->initialized_ = true; }
                 return hr < 0 ? hr : S_OK;
             }
             std::u16string disp;
@@ -8016,6 +8088,7 @@ class StdOleLinkObj final : public IOleObject_ {
                 old_mk = owner_->src_moniker_; owner_->src_moniker_ = nb;
                 old_bound = owner_->bound_src_; owner_->bound_src_ = nullptr;
                 owner_->dirty_ = false;
+                owner_->initialized_ = true;
             }
             if (old_bound) old_bound->drop();
             if (old_mk) old_mk->drop();
@@ -8120,6 +8193,7 @@ class StdOleLinkObj final : public IOleObject_ {
     std::u16string src_display_;
     DWORD update_opt_ = 1; /* OLEUPDATE_ALWAYS */
     bool dirty_ = false;
+    bool initialized_ = false;
     GuestRef<IOleAdviseHolder_p123_> *adv_holder_ = nullptr;
     SIZEL_p123_ extent_ = { 0, 0 };
     bool has_extent_ = false;

@@ -929,9 +929,9 @@ class AxHostWindow final : public tt::Com<AxHostWindow, IAxWinHostWindow_> {
         ULONG WINAPI AddRef() override { return owner_->AddRef(); }
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI SaveObject() override { return S_OK; }
-        HRESULT WINAPI GetMoniker(DWORD, DWORD, void **ppmk) override
+        HRESULT WINAPI GetMoniker(DWORD, DWORD, void **) override
         {
-            if (ppmk && tt_mem_writable(ppmk, sizeof(*ppmk))) *ppmk = nullptr;
+            /* Win11 26100 (S150-RP-25): CAxHostWindow::GetMoniker returns E_NOTIMPL without modifying *ppmk. */
             return E_NOTIMPL;
         }
         HRESULT WINAPI GetContainer(void **ppContainer) override
@@ -944,7 +944,8 @@ class AxHostWindow final : public tt::Com<AxHostWindow, IAxWinHostWindow_> {
         HRESULT WINAPI OnShowWindow(BOOL) override { return S_OK; }
         HRESULT WINAPI RequestNewObjectLayout() override
         {
-            return owner_->request_new_object_layout();
+            /* Win11 26100 (S150-RP-25): CAxHostWindow::RequestNewObjectLayout returns E_NOTIMPL. */
+            return E_NOTIMPL;
         }
     };
 
@@ -984,82 +985,6 @@ public:
         tt::ComBoxNode<tt::IUnknown> *old = nullptr;
         { tt::ScopedLock lk(mu_); old = control_; control_ = next; }
         if (old) old->release();
-        return S_OK;
-    }
-    HRESULT request_new_object_layout()
-    {
-        AddRef();
-        SelfRef self_ref{this};
-        tt::UnwindUndo self_u(this, release_host);
-        tt::ComBoxNode<tt::IUnknown> *c = nullptr;
-        HWND hwnd = nullptr;
-        {
-            tt::ScopedLock lk(mu_);
-            c = control_;
-            hwnd = hwnd_;
-            if (c) c->pin();
-        }
-        if (!c) return S_OK;
-        tt::UnwindUndo c_u(c, release_ax_node);
-
-        struct LayoutStage {
-            SIZEL_ hm;
-            SIZEL_ px;
-            RECT_  pos;
-            RECT_  clip;
-        };
-        auto *st = (LayoutStage *)tt_heap_alloc(sizeof(LayoutStage), true);
-        if (!st) { c_u.end(); c->release(); return E_OUTOFMEMORY; }
-        tt::UnwindUndo st_u(st, tt_heap_free);
-
-        bool have_extent = false;
-        if (tt_probe_com_iface(c->ptr, 3, true)) {
-            IOleObject_ *ole = nullptr;
-            HRESULT qhr = E_NOINTERFACE;
-            { tt::AppCall app; qhr = c->ptr->QueryInterface(StackGuid(IID_IOleObject_), (void **)&ole); }
-            if (qhr == S_OK && ole) {
-                tt::UnwindUndo ole_u(ole, [](void *x) { tt::com_release_safe(static_cast<IOleObject_ *>(x)); });
-                if (tt_probe_com_slots(ole, {18}, true)) {
-                    HRESULT ehr = E_FAIL;
-                    { tt::AppCall app; ehr = ole->GetExtent(1 /* DVASPECT_CONTENT */, &st->hm); }
-                    if (ehr >= 0 && st->hm.cx > 0 && st->hm.cy > 0) {
-                        himetric_to_pixel(&st->hm, &st->px);
-                        st->pos = { 0, 0, st->px.cx, st->px.cy };
-                        have_extent = true;
-                    }
-                }
-                ole_u.end();
-                tt::com_release_safe(ole);
-            }
-        }
-
-        typedef BOOL (WINAPI *gcr_t)(HWND, RECT_ *);
-        static void *gcr_s;
-        auto gcr = (gcr_t)tt_cached_builtin(&gcr_s, "user32", "GetClientRect");
-        bool have_client = hwnd && gcr && gcr(hwnd, &st->clip);
-        if (!have_extent && have_client) st->pos = st->clip;
-        if (!have_client || (st->clip.right <= st->clip.left && st->clip.bottom <= st->clip.top))
-            st->clip = st->pos;
-
-        if (tt_probe_com_iface(c->ptr, 3, true)) {
-            IOleInPlaceObject_ *ipo = nullptr;
-            HRESULT qhr = E_NOINTERFACE;
-            { tt::AppCall app; qhr = c->ptr->QueryInterface(StackGuid(IID_IOleInPlaceObject_), (void **)&ipo); }
-            if (qhr == S_OK && ipo) {
-                tt::UnwindUndo ipo_u(ipo, [](void *x) { tt::com_release_safe(static_cast<IOleInPlaceObject_ *>(x)); });
-                if (tt_probe_com_slots(ipo, {7}, true)) {
-                    tt::AppCall app;
-                    ipo->SetObjectRects(&st->pos, &st->clip);
-                }
-                ipo_u.end();
-                tt::com_release_safe(ipo);
-            }
-        }
-
-        st_u.end();
-        tt_heap_free(st);
-        c_u.end();
-        c->release();
         return S_OK;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1134,6 +1059,16 @@ public:
         if (qhr == S_OK && ole) {
             tt::UnwindUndo ole_u(ole, [](void *x) { tt::com_release_safe(static_cast<IOleObject_ *>(x)); });
             if (tt_probe_com_iface(ole, 4, true)) { tt::AppCall app; ole->SetClientSite(static_cast<IOleClientSite_ *>(&client_site_)); }
+            /* Win11 26100 (S150-RP-25): AtlAxAttachControl queries IOleObject::GetExtent(DVASPECT_CONTENT). */
+            if (tt_probe_com_slots(ole, {18}, true)) {
+                auto *hm = (SIZEL_ *)tt_heap_alloc(sizeof(SIZEL_), true);
+                if (hm) {
+                    tt::UnwindUndo hm_u(hm, tt_heap_free);
+                    { tt::AppCall app; ole->GetExtent(1 /* DVASPECT_CONTENT */, hm); }
+                    hm_u.end();
+                    tt_heap_free(hm);
+                }
+            }
             ole_u.end();
             tt::com_release_safe(ole);
         }
@@ -1361,6 +1296,20 @@ static WINAPI LRESULT atl_ax_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 /* this helper window's procedure as a program reads it (GetWindowLongPtr): a thunk in the owning DLL's image */
 TT_IMAGE_PROCS("atl", wndproc_atlax, (void *)atl_ax_wndproc)
 
+static void detach_ax_control_site(tt::ComBoxNode<tt::IUnknown> *ctrl)
+{
+    if (!ctrl || !tt_probe_com_iface(ctrl->ptr, 3, true)) return;
+    IOleObject_ *ole = nullptr;
+    HRESULT qhr = E_NOINTERFACE;
+    { tt::AppCall app; qhr = ctrl->ptr->QueryInterface(StackGuid(IID_IOleObject_), (void **)&ole); }
+    if (qhr == S_OK && ole) {
+        tt::UnwindUndo ole_u(ole, [](void *x) { tt::com_release_safe(static_cast<IOleObject_ *>(x)); });
+        if (tt_probe_com_iface(ole, 4, true)) { tt::AppCall app; ole->SetClientSite(nullptr); }
+        ole_u.end();
+        tt::com_release_safe(ole);
+    }
+}
+
 } /* anonymous namespace */
 
 extern "C" void tt_atl_window_destroyed(HWND h)
@@ -1377,6 +1326,10 @@ extern "C" void tt_atl_window_destroyed(HWND h)
         }
     }
     tt::UnwindUndo host_u(drop.host, release_ax_node);
+    tt::UnwindUndo ctrl_u(drop.control, release_ax_node);
+    /* Win11 26100 (S150-RP-25): DestroyWindow detaches the control's client site even on non-AtlAxWin HWNDs. */
+    detach_ax_control_site(drop.control);
+    ctrl_u.end();
     if (drop.control) drop.control->release();
     host_u.end();
     if (drop.host) drop.host->release();

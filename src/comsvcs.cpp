@@ -8,13 +8,11 @@
 #include "com.h"
 #include "util/com_slots.h"
 #include "util/guest_probe.h"
-#include "util/sid.h"
 #include "util/unwind_undo.h"
 #include <cstring>
 #include <new>
 #include <string>
 #include <unordered_set>
-#include <vector>
 
 #define COMSVCS_API(dll, name, ret, ...) TT_BUILTIN_FN(dll, name, ret __VA_OPT__(,) __VA_ARGS__)
 
@@ -294,70 +292,22 @@ struct ObjectContextObj final : tt::Com<ObjectContextObj, IObjectContext_> {
         return in_tx ? TRUE : FALSE;
     }
 
-    static HANDLE open_impersonation_token()
-    {
-        DWORD saved = tt_get_last_error();
-        auto gct = COMSVCS_API("kernel32", GetCurrentThread, HANDLE);
-        auto ott = COMSVCS_API("advapi32", OpenThreadToken, BOOL, HANDLE, DWORD, BOOL, HANDLE *);
-        HANDLE htok = nullptr;
-        if (gct && ott) {
-            if (!ott(gct(), 0x8u /* TOKEN_QUERY */, TRUE, &htok)) htok = nullptr;
-        }
-        tt_set_last_error(saved);
-        return htok;
-    }
-
     BOOL WINAPI IsSecurityEnabled() override
     {
-        HANDLE htok = open_impersonation_token();
-        if (!htok) return FALSE;
-        DWORD saved = tt_get_last_error();
-        auto ch = COMSVCS_API("kernel32", CloseHandle, BOOL, HANDLE);
-        if (ch) ch(htok);
-        tt_set_last_error(saved);
-        return TRUE;
+        /* Win11 26100 (S150-RP-28): plain thread ImpersonateSelf does not enable COM+ declarative security. */
+        return FALSE;
     }
 
     HRESULT WINAPI IsCallerInRole(WCHAR *bstrRole, BOOL *pfIsInRole) override
     {
-        if (!pfIsInRole || !tt_mem_writable(pfIsInRole, sizeof(*pfIsInRole))) return E_POINTER;
-        *pfIsInRole = FALSE;
-        std::u16string role;
+        /* Win11 26100 (S150-RP-28): NULL pfIsInRole returns E_INVALIDARG; when security is disabled, *pfIsInRole = TRUE. */
+        if (!pfIsInRole) return E_INVALIDARG;
+        if (!tt_mem_writable(pfIsInRole, sizeof(*pfIsInRole))) return E_POINTER;
         if (bstrRole) {
+            std::u16string role;
             if (!tt_probe_copy_wstr(bstrRole, role)) return E_INVALIDARG;
         }
-        if (role.empty()) return S_OK;
-        /* Only evaluate caller token membership when COM+ / thread impersonation security is active. */
-        HANDLE htok = open_impersonation_token();
-        if (!htok) return S_OK;
-        DWORD saved = tt_get_last_error();
-        auto ch = COMSVCS_API("kernel32", CloseHandle, BOOL, HANDLE);
-        auto ctm = COMSVCS_API("advapi32", CheckTokenMembership, BOOL, HANDLE, const void *, BOOL *);
-        auto lan = COMSVCS_API("advapi32", LookupAccountNameW, BOOL, const WCHAR *, const WCHAR *,
-                               void *, DWORD *, WCHAR *, DWORD *, DWORD *);
-        uint8_t parsed_sid[68] = {};
-        size_t parsed_len = 0;
-        const void *sid_ptr = nullptr;
-        std::vector<uint8_t> looked_sid;
-        if (tt_sid_parse_w(role.data(), role.size(), parsed_sid, &parsed_len)) {
-            sid_ptr = parsed_sid;
-        } else if (lan) {
-            DWORD sid_sz = 0, dom_sz = 0, use = 0;
-            lan(nullptr, reinterpret_cast<const WCHAR *>(role.c_str()), nullptr, &sid_sz, nullptr, &dom_sz, &use);
-            if (sid_sz > 0) {
-                looked_sid.resize(sid_sz);
-                std::vector<WCHAR> dom(dom_sz ? dom_sz : 1u);
-                DWORD ds = dom_sz ? dom_sz : 1u;
-                if (lan(nullptr, reinterpret_cast<const WCHAR *>(role.c_str()), looked_sid.data(), &sid_sz, dom.data(), &ds, &use))
-                    sid_ptr = looked_sid.data();
-            }
-        }
-        if (sid_ptr && ctm) {
-            BOOL member = FALSE;
-            if (ctm(htok, sid_ptr, &member)) *pfIsInRole = member ? TRUE : FALSE;
-        }
-        if (ch) ch(htok);
-        tt_set_last_error(saved);
+        *pfIsInRole = TRUE;
         return S_OK;
     }
 };

@@ -1083,7 +1083,11 @@ static void test_opcservices(void)
         CHECK(opts->lpVtbl->SetSignatureMethod(opts, L"http://www.w3.org/2000/09/xmldsig#rsa-sha256") == S_OK);
         CHECK(opts->lpVtbl->SetDefaultDigestMethod(opts, L"http://www.w3.org/2001/04/xmlenc#sha256") == S_OK);
         IOpcSig_t *sig = NULL;
-        CHECK(dsm->lpVtbl->Sign(dsm, NULL, opts, &sig) == S_OK && sig != NULL);
+        DWORD dummy_cert[10] = { 1 };
+        /* Win11 26100 (S150-RP-18): SetSignatureOriginPartName(NULL) -> S_OK; Sign(NULL cert) -> E_POINTER */
+        CHECK(dsm->lpVtbl->SetSignatureOriginPartName(dsm, NULL) == S_OK);
+        CHECK(dsm->lpVtbl->Sign(dsm, NULL, opts, &sig) == E_POINTER && sig == NULL);
+        CHECK(dsm->lpVtbl->Sign(dsm, dummy_cert, opts, &sig) == S_OK && sig != NULL);
         opts->lpVtbl->Release(opts);
         if (sig) {
             LPWSTR sid = NULL, smeth = NULL;
@@ -1136,15 +1140,16 @@ static void test_opcservices(void)
             CHECK(o2->lpVtbl->SetSignatureMethod(o2, L"http://www.w3.org/2000/09/xmldsig#rsa-sha256") == S_OK);
             CHECK(o2->lpVtbl->SetDefaultDigestMethod(o2, L"http://www.w3.org/2001/04/xmlenc#sha256") == S_OK);
             IOpcSig_t *sa = NULL, *sb = NULL, *sc = NULL;
-            CHECK(dsm->lpVtbl->SetSignatureOriginPartName(dsm, NULL) == E_POINTER);
+            /* Package already has a signature origin part, so SetSignatureOriginPartName returns OPC_E_DS_SIGNATURE_ORIGIN_EXISTS */
+            CHECK(dsm->lpVtbl->SetSignatureOriginPartName(dsm, NULL) == (HRESULT)0x80510054u);
             CHECK(o2->lpVtbl->SetSignatureId(o2, L"idA") == S_OK);
-            CHECK(dsm->lpVtbl->Sign(dsm, NULL, o2, &sa) == S_OK && sa);
+            CHECK(dsm->lpVtbl->Sign(dsm, dummy_cert, o2, &sa) == S_OK && sa);
             CHECK(o2->lpVtbl->SetSignatureId(o2, L"idB") == S_OK);
-            CHECK(dsm->lpVtbl->Sign(dsm, NULL, o2, &sb) == S_OK && sb);
+            CHECK(dsm->lpVtbl->Sign(dsm, dummy_cert, o2, &sb) == S_OK && sb);
             IUnknown *uri_a = NULL;
             CHECK(sa->lpVtbl->GetSignaturePartName(sa, &uri_a) == S_OK && uri_a);
             CHECK(o2->lpVtbl->SetSignaturePartName(o2, uri_a) == S_OK);
-            CHECK(dsm->lpVtbl->Sign(dsm, NULL, o2, &sc) == S_OK && sc);
+            CHECK(dsm->lpVtbl->Sign(dsm, dummy_cert, o2, &sc) == S_OK && sc);
             en = NULL; int sig_cnt = 0;
             CHECK(dsm->lpVtbl->GetSignatureEnumerator(dsm, &en) == S_OK && en);
             while (en->lpVtbl->MoveNext(en, &has) == S_OK && has) sig_cnt++;
@@ -1315,7 +1320,7 @@ static void test_p3_com_sat(void)
         CHECK(disp->lpVtbl->GetCORSystemDirectory(disp, cdir, 64, &cd_len) == E_NOTIMPL);
     }
 
-    /* OpenScopeOnITypeInfo */
+    /* S150-RP-20: Win11 26100 rometadata.dll returns E_NOTIMPL for OpenScopeOnITypeInfo, FindAssembly, FindAssemblyModule */
     DummyTI dti;
     memset(&dti, 0, sizeof dti);
     dti.iface.lpVtbl = &g_dti_vtbl;
@@ -1323,24 +1328,12 @@ static void test_p3_com_sat(void)
     dti.ta.guid = kRecGuid;
     dti.ta.typekind = TKIND_RECORD;
     IMDImp_t *imp = NULL;
-    CHECK(disp->lpVtbl->OpenScopeOnITypeInfo(disp, &dti.iface, 0, &kIID_IMetaDataImport, (IUnknown **)&imp) == S_OK && imp);
-    if (imp) {
-        WCHAR sname[64] = { 0 }; ULONG scch = 0; GUID mvid; memset(&mvid, 0, sizeof mvid);
-        CHECK(imp->lpVtbl->GetScopeProps(imp, sname, 64, &scch, &mvid) == S_OK);
-        CHECK(IsEqualGUID(&mvid, &kRecGuid));
-        void *he = NULL; uint32_t tds[4] = { 0 }; ULONG cnt = 0;
-        CHECK(imp->lpVtbl->EnumTypeDefs(imp, &he, tds, 4, &cnt) == S_OK && cnt >= 1);
-        imp->lpVtbl->CloseEnum(imp, he);
-        imp->lpVtbl->Release(imp);
-    }
+    CHECK(disp->lpVtbl->OpenScopeOnITypeInfo(disp, NULL, 0, &kIID_IMetaDataImport, (IUnknown **)&imp) == E_NOTIMPL);
+    CHECK(disp->lpVtbl->OpenScopeOnITypeInfo(disp, &dti.iface, 0, &kIID_IMetaDataImport, (IUnknown **)&imp) == E_NOTIMPL && !imp);
 
-    /* FindAssembly & FindAssemblyModule */
     WCHAR found[MAX_PATH] = { 0 }; ULONG fcch = 0;
-    CHECK(disp->lpVtbl->FindAssembly(disp, app_base, L"sub", NULL, L"TitaniaProbeW7", found, MAX_PATH, &fcch) == S_OK);
-    CHECK(wcsstr(found, L"TitaniaProbeW7.dll") != NULL);
-    found[0] = 0; fcch = 0;
-    CHECK(disp->lpVtbl->FindAssemblyModule(disp, app_base, L"sub", NULL, L"TitaniaProbeW7", L"TitaniaProbeW7.dll", found, MAX_PATH, &fcch) == S_OK);
-    CHECK(wcsstr(found, L"TitaniaProbeW7.dll") != NULL);
+    CHECK(disp->lpVtbl->FindAssembly(disp, app_base, L"sub", NULL, L"TitaniaProbeW7", found, MAX_PATH, &fcch) == E_NOTIMPL);
+    CHECK(disp->lpVtbl->FindAssemblyModule(disp, app_base, L"sub", NULL, L"TitaniaProbeW7", L"TitaniaProbeW7.dll", found, MAX_PATH, &fcch) == E_NOTIMPL);
 
     /* IMetaDataAssemblyImport::FindAssembliesByName */
     IMDAsm_t *asmi = NULL;

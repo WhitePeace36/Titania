@@ -332,25 +332,27 @@ bool platform_auth_enabled()
     return ok;
 }
 
-bool probe_wstr(const WCHAR *p, size_t max_chars, std::u16string &out, bool required, HRESULT *err_out)
+bool probe_wstr(const WCHAR *p, size_t max_chars, std::u16string &out, bool required, HRESULT *err_out,
+                HRESULT inv_hr = HR_E_INVALIDARG_)
 {
     out.clear();
     if (!p) {
-        if (required) { *err_out = HR_E_INVALIDARG_; return false; }
+        if (required) { *err_out = inv_hr; return false; }
         return true;
     }
     size_t len = 0;
     if (!tt_safe_cwcsnlen(p, max_chars + 1, &len)) { *err_out = HR_NOACCESS_; return false; }
-    if (len > max_chars || (required && len == 0)) { *err_out = HR_E_INVALIDARG_; return false; }
+    if (len > max_chars || (required && len == 0)) { *err_out = inv_hr; return false; }
     out.assign((const char16_t *)p, len);
     return true;
 }
 
 bool probe_cred_ids(const WA_CREDENTIALS &creds, const WA_CREDENTIAL_LIST *ext_list,
-                    std::vector<std::vector<BYTE>> &out_ids, HRESULT *err_out)
+                    std::vector<std::vector<BYTE>> &out_ids, HRESULT *err_out,
+                    HRESULT inv_hr = HR_E_INVALIDARG_)
 {
     if (creds.cCredentials > WA_MAX_LIST_ITEMS || (creds.cCredentials && !creds.pCredentials)) {
-        *err_out = HR_E_INVALIDARG_;
+        *err_out = inv_hr;
         return false;
     }
     if (creds.cCredentials) {
@@ -363,12 +365,12 @@ bool probe_cred_ids(const WA_CREDENTIALS &creds, const WA_CREDENTIAL_LIST *ext_l
             memcpy(&c, &creds.pCredentials[i], sizeof c);
             asm volatile("" : "+m"(c));
             if (c.dwVersion != 1 || c.cbId == 0 || c.cbId > WA_MAX_CRED_ID_LEN || !c.pbId) {
-                *err_out = HR_E_INVALIDARG_;
+                *err_out = inv_hr;
                 return false;
             }
             if (!tt_mem_readable(c.pbId, c.cbId)) { *err_out = HR_NOACCESS_; return false; }
             std::u16string ctype;
-            if (!probe_wstr(c.pwszCredentialType, 64, ctype, true, err_out)) return false;
+            if (!probe_wstr(c.pwszCredentialType, 64, ctype, true, err_out, inv_hr)) return false;
             out_ids.emplace_back(c.pbId, c.pbId + c.cbId);
         }
     }
@@ -378,7 +380,7 @@ bool probe_cred_ids(const WA_CREDENTIALS &creds, const WA_CREDENTIAL_LIST *ext_l
         memcpy(&lst, ext_list, sizeof lst);
         asm volatile("" : "+m"(lst));
         if (lst.cCredentials > WA_MAX_LIST_ITEMS || (lst.cCredentials && !lst.ppCredentials)) {
-            *err_out = HR_E_INVALIDARG_;
+            *err_out = inv_hr;
             return false;
         }
         if (lst.cCredentials) {
@@ -389,18 +391,18 @@ bool probe_cred_ids(const WA_CREDENTIALS &creds, const WA_CREDENTIAL_LIST *ext_l
             for (DWORD i = 0; i < lst.cCredentials; i++) {
                 WA_CREDENTIAL_EX *ep = nullptr;
                 memcpy(&ep, &lst.ppCredentials[i], sizeof ep);
-                if (!ep) { *err_out = HR_E_INVALIDARG_; return false; }
+                if (!ep) { *err_out = inv_hr; return false; }
                 if (!tt_mem_readable(ep, sizeof(WA_CREDENTIAL_EX))) { *err_out = HR_NOACCESS_; return false; }
                 WA_CREDENTIAL_EX ex = {};
                 memcpy(&ex, ep, sizeof ex);
                 asm volatile("" : "+m"(ex));
                 if (ex.dwVersion != 1 || ex.cbId == 0 || ex.cbId > WA_MAX_CRED_ID_LEN || !ex.pbId) {
-                    *err_out = HR_E_INVALIDARG_;
+                    *err_out = inv_hr;
                     return false;
                 }
                 if (!tt_mem_readable(ex.pbId, ex.cbId)) { *err_out = HR_NOACCESS_; return false; }
                 std::u16string ctype;
-                if (!probe_wstr(ex.pwszCredentialType, 64, ctype, true, err_out)) return false;
+                if (!probe_wstr(ex.pwszCredentialType, 64, ctype, true, err_out, inv_hr)) return false;
                 out_ids.emplace_back(ex.pbId, ex.pbId + ex.cbId);
             }
         }
@@ -1045,13 +1047,14 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorMakeCredential(
     WA_CRED_ATTESTATION **ppWebAuthNCredentialAttestation)
 {
     (void)hWnd;
-    if (!ppWebAuthNCredentialAttestation) return HR_E_INVALIDARG_;
+    /* Win11 26100 (S150-RP-29): invalid MakeCredential parameters return NTE_INVALID_PARAMETER (0x80090027). */
+    if (!ppWebAuthNCredentialAttestation) return HR_NTE_INVALID_PARAMETER_;
     if (!tt_mem_writable(ppWebAuthNCredentialAttestation, sizeof(*ppWebAuthNCredentialAttestation)))
         return HR_NOACCESS_;
     *ppWebAuthNCredentialAttestation = nullptr;
 
     if (!pRpInformation || !pUserInformation || !pPubKeyCredParams || !pWebAuthNClientData)
-        return HR_E_INVALIDARG_;
+        return HR_NTE_INVALID_PARAMETER_;
     if (!tt_mem_readable(pRpInformation, sizeof(*pRpInformation)) ||
         !tt_mem_readable(pUserInformation, sizeof(*pUserInformation)) ||
         !tt_mem_readable(pPubKeyCredParams, sizeof(*pPubKeyCredParams)) ||
@@ -1069,35 +1072,35 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorMakeCredential(
     asm volatile("" : "+m"(rp), "+m"(user), "+m"(params), "+m"(cd));
 
     if (rp.dwVersion != 1 || user.dwVersion != 1 || cd.dwVersion != 1)
-        return HR_E_INVALIDARG_;
+        return HR_NTE_INVALID_PARAMETER_;
 
     HRESULT err = HR_OK_;
     std::u16string rp_id, rp_name, rp_icon, user_name, user_icon, user_display, hash_alg;
-    if (!probe_wstr(rp.pwszId, 255, rp_id, true, &err) ||
-        !probe_wstr(rp.pwszName, 255, rp_name, false, &err) ||
-        !probe_wstr(rp.pwszIcon, 2048, rp_icon, false, &err) ||
-        !probe_wstr(user.pwszName, 255, user_name, false, &err) ||
-        !probe_wstr(user.pwszIcon, 2048, user_icon, false, &err) ||
-        !probe_wstr(user.pwszDisplayName, 255, user_display, false, &err) ||
-        !probe_wstr(cd.pwszHashAlgId, 32, hash_alg, true, &err))
+    if (!probe_wstr(rp.pwszId, 255, rp_id, true, &err, HR_NTE_INVALID_PARAMETER_) ||
+        !probe_wstr(rp.pwszName, 255, rp_name, false, &err, HR_NTE_INVALID_PARAMETER_) ||
+        !probe_wstr(rp.pwszIcon, 2048, rp_icon, false, &err, HR_NTE_INVALID_PARAMETER_) ||
+        !probe_wstr(user.pwszName, 255, user_name, false, &err, HR_NTE_INVALID_PARAMETER_) ||
+        !probe_wstr(user.pwszIcon, 2048, user_icon, false, &err, HR_NTE_INVALID_PARAMETER_) ||
+        !probe_wstr(user.pwszDisplayName, 255, user_display, false, &err, HR_NTE_INVALID_PARAMETER_) ||
+        !probe_wstr(cd.pwszHashAlgId, 32, hash_alg, true, &err, HR_NTE_INVALID_PARAMETER_))
         return err;
 
     if (user.cbId == 0 || user.cbId > WA_MAX_USER_ID_LEN || !user.pbId)
-        return HR_E_INVALIDARG_;
+        return HR_NTE_INVALID_PARAMETER_;
     if (!tt_mem_readable(user.pbId, user.cbId)) return HR_NOACCESS_;
     std::vector<BYTE> user_id(user.pbId, user.pbId + user.cbId);
 
     if (cd.cbClientDataJSON == 0 || cd.cbClientDataJSON > WA_MAX_CLIENT_DATA_LEN || !cd.pbClientDataJSON)
-        return HR_E_INVALIDARG_;
+        return HR_NTE_INVALID_PARAMETER_;
     if (!tt_mem_readable(cd.pbClientDataJSON, cd.cbClientDataJSON)) return HR_NOACCESS_;
     std::vector<BYTE> client_json(cd.pbClientDataJSON, cd.pbClientDataJSON + cd.cbClientDataJSON);
 
     std::vector<BYTE> client_hash;
     if (!compute_client_hash(client_json, hash_alg, client_hash))
-        return HR_E_INVALIDARG_;
+        return HR_NTE_INVALID_PARAMETER_;
 
     if (params.cCredentialParameters == 0 || params.cCredentialParameters > WA_MAX_LIST_ITEMS || !params.pCredentialParameters)
-        return HR_E_INVALIDARG_;
+        return HR_NTE_INVALID_PARAMETER_;
     if (!tt_mem_readable(params.pCredentialParameters, (size_t)params.cCredentialParameters * sizeof(WA_COSE_PARAM)))
         return HR_NOACCESS_;
     LONG chosen_alg = 0;
@@ -1105,9 +1108,9 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorMakeCredential(
         WA_COSE_PARAM cp = {};
         memcpy(&cp, &params.pCredentialParameters[i], sizeof cp);
         asm volatile("" : "+m"(cp));
-        if (cp.dwVersion != 1) return HR_E_INVALIDARG_;
+        if (cp.dwVersion != 1) return HR_NTE_INVALID_PARAMETER_;
         std::u16string ctype;
-        if (!probe_wstr(cp.pwszCredentialType, 64, ctype, true, &err)) return err;
+        if (!probe_wstr(cp.pwszCredentialType, 64, ctype, true, &err, HR_NTE_INVALID_PARAMETER_)) return err;
         if (!chosen_alg && tt_u16_ascii_ieq(ctype, "public-key") && is_supported_cose_alg(cp.lAlg))
             chosen_alg = cp.lAlg;
     }
@@ -1119,7 +1122,7 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorMakeCredential(
         if (!tt_mem_readable(pWebAuthNMakeCredentialOptions, sizeof(DWORD))) return HR_NOACCESS_;
         DWORD ver = 0;
         memcpy(&ver, pWebAuthNMakeCredentialOptions, sizeof ver);
-        if (ver < 1 || ver > 7) return HR_E_INVALIDARG_;
+        if (ver < 1 || ver > 7) return HR_NTE_INVALID_PARAMETER_;
         size_t need_sz = make_opts_size(ver);
         if (!tt_mem_readable(pWebAuthNMakeCredentialOptions, need_sz)) return HR_NOACCESS_;
         WA_MAKE_CRED_OPTS opts = {};
@@ -1134,7 +1137,7 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorMakeCredential(
             if (is_cancelled(cid)) return HR_NTE_USER_CANCELLED_;
         }
         const WA_CREDENTIAL_LIST *ex_list = (ver >= 3) ? opts.pExcludeCredentialList : nullptr;
-        if (!probe_cred_ids(opts.CredentialList, ex_list, exclude_ids, &err)) return err;
+        if (!probe_cred_ids(opts.CredentialList, ex_list, exclude_ids, &err, HR_NTE_INVALID_PARAMETER_)) return err;
     }
 
     if (!chosen_alg) return HR_NTE_NOT_SUPPORTED_;
@@ -1269,27 +1272,27 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorGetAssertion(
     WA_ASSERTION **ppWebAuthNAssertion)
 {
     (void)hWnd;
-    if (!ppWebAuthNAssertion) return HR_E_INVALIDARG_;
+    if (!ppWebAuthNAssertion) return HR_NTE_INVALID_PARAMETER_;
     if (!tt_mem_writable(ppWebAuthNAssertion, sizeof(*ppWebAuthNAssertion))) return HR_NOACCESS_;
     *ppWebAuthNAssertion = nullptr;
 
     HRESULT err = HR_OK_;
     std::u16string rp_id;
-    if (!probe_wstr(pwszRpId, 255, rp_id, true, &err)) return err;
+    if (!probe_wstr(pwszRpId, 255, rp_id, true, &err, HR_NTE_INVALID_PARAMETER_)) return err;
 
-    if (!pWebAuthNClientData) return HR_E_INVALIDARG_;
+    if (!pWebAuthNClientData) return HR_NTE_INVALID_PARAMETER_;
     if (!tt_mem_readable(pWebAuthNClientData, sizeof(*pWebAuthNClientData))) return HR_NOACCESS_;
     WA_CLIENT_DATA cd = {};
     memcpy(&cd, pWebAuthNClientData, sizeof cd);
     asm volatile("" : "+m"(cd));
     if (cd.dwVersion != 1 || cd.cbClientDataJSON == 0 || cd.cbClientDataJSON > WA_MAX_CLIENT_DATA_LEN || !cd.pbClientDataJSON)
-        return HR_E_INVALIDARG_;
+        return HR_NTE_INVALID_PARAMETER_;
     if (!tt_mem_readable(cd.pbClientDataJSON, cd.cbClientDataJSON)) return HR_NOACCESS_;
     std::u16string hash_alg;
-    if (!probe_wstr(cd.pwszHashAlgId, 32, hash_alg, true, &err)) return err;
+    if (!probe_wstr(cd.pwszHashAlgId, 32, hash_alg, true, &err, HR_NTE_INVALID_PARAMETER_)) return err;
     std::vector<BYTE> client_json(cd.pbClientDataJSON, cd.pbClientDataJSON + cd.cbClientDataJSON);
     std::vector<BYTE> client_hash;
-    if (!compute_client_hash(client_json, hash_alg, client_hash)) return HR_E_INVALIDARG_;
+    if (!compute_client_hash(client_json, hash_alg, client_hash)) return HR_NTE_INVALID_PARAMETER_;
 
     DWORD attachment = 0;
     std::vector<std::vector<BYTE>> allow_ids;
@@ -1297,7 +1300,7 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorGetAssertion(
         if (!tt_mem_readable(pWebAuthNGetAssertionOptions, sizeof(DWORD))) return HR_NOACCESS_;
         DWORD ver = 0;
         memcpy(&ver, pWebAuthNGetAssertionOptions, sizeof ver);
-        if (ver < 1 || ver > 7) return HR_E_INVALIDARG_;
+        if (ver < 1 || ver > 7) return HR_NTE_INVALID_PARAMETER_;
         size_t need_sz = assert_opts_size(ver);
         if (!tt_mem_readable(pWebAuthNGetAssertionOptions, need_sz)) return HR_NOACCESS_;
         WA_GET_ASSERT_OPTS opts = {};
@@ -1311,7 +1314,7 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorGetAssertion(
             if (is_cancelled(cid)) return HR_NTE_USER_CANCELLED_;
         }
         const WA_CREDENTIAL_LIST *al = (ver >= 4) ? opts.pAllowCredentialList : nullptr;
-        if (!probe_cred_ids(opts.CredentialList, al, allow_ids, &err)) return err;
+        if (!probe_cred_ids(opts.CredentialList, al, allow_ids, &err, HR_NTE_INVALID_PARAMETER_)) return err;
     }
 
     std::string rp_id_u8 = tt_u16_to_utf8(rp_id.data(), rp_id.size());
