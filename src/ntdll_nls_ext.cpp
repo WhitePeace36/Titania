@@ -1379,16 +1379,37 @@ static WINAPI LONG tt_RtlCompareAltitudes(const UNICODE_STRING *a1, const UNICOD
     return (f1 < f2) ? -1 : (f1 > f2 ? 1 : 0);
 }
 
+template <typename T>
+static bool nls_peek_val(const T *p, T *out, NTSTATUS *st)
+{
+    if (!tt_probe_read_range(p, sizeof(T), st)) return false;
+    if (!tt_peek_copy(out, p, sizeof(T))) { if (st) *st = ST_ACCESS_VIOLATION; return false; }
+    return true;
+}
+
+template <typename T>
+static bool nls_poke_val(T *p, const T &v, NTSTATUS *st)
+{
+    if (!tt_probe_write_range(p, sizeof(T), st)) return false;
+    if (!tt_poke_copy(p, &v, sizeof(T))) { if (st) *st = ST_ACCESS_VIOLATION; return false; }
+    return true;
+}
+
 static WINAPI NTSTATUS tt_RtlCanonicalizeDomainName(UNICODE_STRING *dst, const UNICODE_STRING *src, ULONG flags)
 {
     (void)flags;
     if (!dst || !src) return ST_INVALID_PARAMETER;
     NTSTATUS pst = ST_SUCCESS;
     UNICODE_STRING s_in = {};
-    if (!tt_probe_read_val(src, &s_in, &pst) || !tt_probe_write_range(dst, sizeof(*dst), &pst)) return pst;
+    if (!nls_peek_val(src, &s_in, &pst) || !tt_probe_write_range(dst, sizeof(*dst), &pst)) return pst;
     if (s_in.Length && (!s_in.Buffer || !tt_probe_read_range(s_in.Buffer, s_in.Length, &pst)))
         return s_in.Buffer ? pst : ST_INVALID_PARAMETER;
-    std::u16string s = s_in.Length ? std::u16string((const char16_t *)s_in.Buffer, s_in.Length / 2) : std::u16string();
+    size_t nchars = s_in.Length / 2;
+    std::u16string s;
+    if (nchars) {
+        s.resize(nchars);
+        if (!tt_peek_copy(&s[0], s_in.Buffer, nchars * 2)) return ST_ACCESS_VIOLATION;
+    }
     while (!s.empty() && s.back() == u'.') s.pop_back();
     for (auto &c : s) if (c >= u'A' && c <= u'Z') c += 32;
     size_t bytes = (s.size() + 1) * 2;
@@ -1397,34 +1418,50 @@ static WINAPI NTSTATUS tt_RtlCanonicalizeDomainName(UNICODE_STRING *dst, const U
     if (!buf) return ST_NO_MEMORY;
     if (!s.empty()) memcpy(buf, s.data(), s.size() * 2);
     buf[s.size()] = 0;
-    dst->Length = (USHORT)(s.size() * 2);
-    dst->MaximumLength = (USHORT)bytes;
-    dst->Buffer = buf;
+    UNICODE_STRING out_u = {};
+    out_u.Length = (USHORT)(s.size() * 2);
+    out_u.MaximumLength = (USHORT)bytes;
+    out_u.Buffer = buf;
+    if (!tt_poke_copy(dst, &out_u, sizeof(out_u))) { nls_heap_free(buf); return ST_ACCESS_VIOLATION; }
     return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_RtlStringFromGUIDEx(const void *guid, UNICODE_STRING *out, BOOLEAN alloc)
 {
     if (!guid || !out) return ST_INVALID_PARAMETER;
-    const uint8_t *g = (const uint8_t *)guid;
+    NTSTATUS st = ST_SUCCESS;
+    uint8_t g[16];
+    if (!tt_probe_read_range(guid, sizeof(g), &st) || !tt_peek_copy(g, guid, sizeof(g)))
+        return st ? st : ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(out, sizeof(*out), &st))
+        return st ? st : ST_ACCESS_VIOLATION;
     uint32_t d1 = 0; uint16_t d2 = 0, d3 = 0;
     memcpy(&d1, g, 4); memcpy(&d2, g + 4, 2); memcpy(&d3, g + 6, 2);
     char tmp[64];
     int n = snprintf(tmp, sizeof tmp, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
                      d1, d2, d3, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
+    if (n < 0 || n >= (int)sizeof(tmp)) return ST_INVALID_PARAMETER;
+    WCHAR wtmp[64];
+    for (int i = 0; i <= n; i++) wtmp[i] = (WCHAR)(unsigned char)tmp[i];
     size_t bytes = (size_t)(n + 1) * 2;
     if (alloc) {
         WCHAR *buf = (WCHAR *)nls_heap_alloc(bytes);
         if (!buf) return ST_NO_MEMORY;
-        for (int i = 0; i <= n; i++) buf[i] = (WCHAR)(unsigned char)tmp[i];
-        out->Length = (USHORT)(n * 2);
-        out->MaximumLength = (USHORT)bytes;
-        out->Buffer = buf;
+        memcpy(buf, wtmp, bytes);
+        UNICODE_STRING out_u = {};
+        out_u.Length = (USHORT)(n * 2);
+        out_u.MaximumLength = (USHORT)bytes;
+        out_u.Buffer = buf;
+        if (!tt_poke_copy(out, &out_u, sizeof(out_u))) { nls_heap_free(buf); return ST_ACCESS_VIOLATION; }
         return ST_SUCCESS;
     }
-    if (!out->Buffer || out->MaximumLength < bytes) return ST_BUFFER_TOO_SMALL;
-    for (int i = 0; i <= n; i++) out->Buffer[i] = (WCHAR)(unsigned char)tmp[i];
-    out->Length = (USHORT)(n * 2);
+    UNICODE_STRING pu = {};
+    if (!nls_peek_val(out, &pu, &st)) return st ? st : ST_ACCESS_VIOLATION;
+    if (!pu.Buffer || pu.MaximumLength < bytes) return ST_BUFFER_TOO_SMALL;
+    if (!tt_probe_write_range(pu.Buffer, bytes, &st)) return st ? st : ST_ACCESS_VIOLATION;
+    if (!tt_poke_copy(pu.Buffer, wtmp, bytes)) return ST_ACCESS_VIOLATION;
+    USHORT new_len = (USHORT)(n * 2);
+    if (!tt_poke_copy(&out->Length, &new_len, sizeof(new_len))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1439,31 +1476,35 @@ static WINAPI NTSTATUS tt_RtlLengthSidAsUnicodeString(const void *sid, ULONG *le
     char tmp[256];
     int n = tt_sid_format_a(sid, tmp, sizeof tmp);
     if (n < 0) return (NTSTATUS)0xC0000078;
-    *len_bytes = (ULONG)(n * 2);
+    ULONG v = (ULONG)(n * 2);
+    if (!tt_poke_copy(len_bytes, &v, sizeof(v))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
 static WINAPI BOOLEAN tt_RtlGetIntegerAtom(const WCHAR *name, USHORT *atom)
 {
     if (!name) return FALSE;
+    NTSTATUS st = ST_SUCCESS;
     uintptr_t raw = (uintptr_t)name;
     if ((raw >> 16) == 0) {
         if (raw == 0 || raw >= 0xC000u) return FALSE;
-        if (atom) *atom = (USHORT)raw;
+        if (atom && !nls_poke_val(atom, (USHORT)raw, &st)) return FALSE;
         return TRUE;
     }
-    if (name[0] != u'#') return FALSE;
+    WCHAR ch = 0;
+    if (!nls_peek_val(name, &ch, &st) || ch != u'#') return FALSE;
     uint32_t v = 0;
     const WCHAR *p = name + 1;
-    if (!*p) return FALSE;
-    while (*p) {
-        if (*p < u'0' || *p > u'9') return FALSE;
-        v = v * 10u + (uint32_t)(*p - u'0');
+    if (!nls_peek_val(p, &ch, &st) || !ch) return FALSE;
+    while (ch) {
+        if (ch < u'0' || ch > u'9') return FALSE;
+        v = v * 10u + (uint32_t)(ch - u'0');
         if (v >= 0xC000u) return FALSE;
         p++;
+        if (!nls_peek_val(p, &ch, &st)) return FALSE;
     }
     if (v == 0) return FALSE;
-    if (atom) *atom = (USHORT)v;
+    if (atom && !nls_poke_val(atom, (USHORT)v, &st)) return FALSE;
     return TRUE;
 }
 
@@ -1675,17 +1716,26 @@ static WINAPI NTSTATUS tt_RtlGetMultiTimePrecise(ULONG64 *ret_buf, ULONG types, 
     for (ULONG b = 0; b < 3; b++) {
         if (out & (1u << b)) tmp[idx++] = vals[b];
     }
-    if (cnt) memcpy(ret_buf, tmp, (size_t)cnt * sizeof(ULONG64));
-    if (ret_types) memcpy(ret_types, &out, sizeof(out));
+    if (cnt && !tt_poke_copy(ret_buf, tmp, (size_t)cnt * sizeof(ULONG64))) return ST_ACCESS_VIOLATION;
+    if (ret_types && !tt_poke_copy(ret_types, &out, sizeof(out))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_RtlGetSystemTimeAndBias(ULONG64 *sys_time, ULONG64 *bias, ULONG *bias_type)
 {
+    NTSTATUS st = ST_SUCCESS;
+    if (sys_time && !tt_probe_write_range(sys_time, sizeof(*sys_time), &st))
+        return st ? st : ST_ACCESS_VIOLATION;
+    if (bias && !tt_probe_write_range(bias, sizeof(*bias), &st))
+        return st ? st : ST_ACCESS_VIOLATION;
+    if (bias_type && !tt_probe_write_range(bias_type, sizeof(*bias_type), &st))
+        return st ? st : ST_ACCESS_VIOLATION;
     ULONG64 ft = tt_now_ft100();
-    if (sys_time) *sys_time = ft;
-    if (bias) *bias = 0;
-    if (bias_type) *bias_type = 0;
+    ULONG64 zero64 = 0;
+    ULONG zero32 = 0;
+    if (sys_time && !tt_poke_copy(sys_time, &ft, sizeof(ft))) return ST_ACCESS_VIOLATION;
+    if (bias && !tt_poke_copy(bias, &zero64, sizeof(zero64))) return ST_ACCESS_VIOLATION;
+    if (bias_type && !tt_poke_copy(bias_type, &zero32, sizeof(zero32))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1733,7 +1783,12 @@ static WINAPI NTSTATUS tt_RtlConvertLCIDToString(ULONG lcid, ULONG base, ULONG p
     int n = (base == 16) ? snprintf(tmp, sizeof tmp, "%0*X", (int)pad, lcid)
                          : snprintf(tmp, sizeof tmp, "%0*u", (int)pad, lcid);
     if (n < 0 || n >= (int)sizeof(tmp) || (ULONG)n + 1u > out_chars) return ST_BUFFER_TOO_SMALL;
-    for (int i = 0; i <= n; i++) out[i] = (WCHAR)(unsigned char)tmp[i];
+    WCHAR wtmp[32];
+    for (int i = 0; i <= n; i++) wtmp[i] = (WCHAR)(unsigned char)tmp[i];
+    size_t bytes = (size_t)(n + 1) * sizeof(WCHAR);
+    NTSTATUS st = ST_SUCCESS;
+    if (!tt_probe_write_range(out, bytes, &st)) return st ? st : ST_ACCESS_VIOLATION;
+    if (!tt_poke_copy(out, wtmp, bytes)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1760,25 +1815,44 @@ static WINAPI NTSTATUS tt_RtlGetParentLocaleName(const WCHAR *locale_name, UNICO
 {
     (void)flags;
     if (!locale_name || !parent) return ST_INVALID_PARAMETER;
-    std::u16string s;
-    for (size_t i = 0; i < 85 && locale_name[i]; i++) s.push_back(locale_name[i]);
-    size_t dash = s.rfind(u'-');
-    std::u16string p = (dash != std::u16string::npos) ? s.substr(0, dash) : std::u16string();
-    size_t bytes = (p.size() + 1) * 2;
+    NTSTATUS st = ST_SUCCESS;
+    WCHAR loc[85];
+    size_t loc_len = 0;
+    for (; loc_len < 85; loc_len++) {
+        WCHAR ch = 0;
+        if (!nls_peek_val(locale_name + loc_len, &ch, &st)) return st ? st : ST_ACCESS_VIOLATION;
+        if (!ch) break;
+        loc[loc_len] = ch;
+    }
+    size_t dash = (size_t)-1;
+    for (size_t i = loc_len; i--;) {
+        if (loc[i] == u'-') { dash = i; break; }
+    }
+    size_t plen = (dash != (size_t)-1) ? dash : 0;
+    WCHAR pbuf[86];
+    if (plen) memcpy(pbuf, loc, plen * sizeof(WCHAR));
+    pbuf[plen] = 0;
+    size_t bytes = (plen + 1) * sizeof(WCHAR);
     if (alloc) {
+        if (!tt_probe_write_range(parent, sizeof(*parent), &st)) return st ? st : ST_ACCESS_VIOLATION;
         WCHAR *buf = (WCHAR *)nls_heap_alloc(bytes);
         if (!buf) return ST_NO_MEMORY;
-        memcpy(buf, p.data(), p.size() * 2);
-        buf[p.size()] = 0;
-        parent->Length = (USHORT)(p.size() * 2);
-        parent->MaximumLength = (USHORT)bytes;
-        parent->Buffer = buf;
+        memcpy(buf, pbuf, bytes);
+        UNICODE_STRING out_u = {};
+        out_u.Length = (USHORT)(plen * 2);
+        out_u.MaximumLength = (USHORT)bytes;
+        out_u.Buffer = buf;
+        if (!tt_poke_copy(parent, &out_u, sizeof(out_u))) { nls_heap_free(buf); return ST_ACCESS_VIOLATION; }
         return ST_SUCCESS;
     }
-    if (!parent->Buffer || parent->MaximumLength < bytes) return ST_BUFFER_TOO_SMALL;
-    memcpy(parent->Buffer, p.data(), p.size() * 2);
-    parent->Buffer[p.size()] = 0;
-    parent->Length = (USHORT)(p.size() * 2);
+    UNICODE_STRING pu = {};
+    if (!nls_peek_val(parent, &pu, &st)) return st ? st : ST_ACCESS_VIOLATION;
+    if (!pu.Buffer || pu.MaximumLength < bytes) return ST_BUFFER_TOO_SMALL;
+    if (!tt_probe_write_range(parent, sizeof(*parent), &st)) return st ? st : ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(pu.Buffer, bytes, &st)) return st ? st : ST_ACCESS_VIOLATION;
+    if (!tt_poke_copy(pu.Buffer, pbuf, bytes)) return ST_ACCESS_VIOLATION;
+    USHORT new_len = (USHORT)(plen * 2);
+    if (!tt_poke_copy(&parent->Length, &new_len, sizeof(new_len))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1805,8 +1879,15 @@ static WINAPI NTSTATUS tt_RtlGetUILanguageInfo(ULONG flags, const WCHAR *langs, 
                                                ULONG *fallback_chars, ULONG *attrs)
 {
     (void)flags; (void)langs; (void)fallback;
-    if (fallback_chars) *fallback_chars = 0;
-    if (attrs) *attrs = 0x171u; /* recorded for en-US (CONST-174); GetUILanguageInfo gives 0x61 of it */
+    NTSTATUS st = ST_SUCCESS;
+    if (fallback_chars && !tt_probe_write_range(fallback_chars, sizeof(*fallback_chars), &st))
+        return st ? st : ST_ACCESS_VIOLATION;
+    if (attrs && !tt_probe_write_range(attrs, sizeof(*attrs), &st))
+        return st ? st : ST_ACCESS_VIOLATION;
+    ULONG zero = 0;
+    ULONG a = 0x171u; /* recorded for en-US (CONST-174); GetUILanguageInfo gives 0x61 of it */
+    if (fallback_chars && !tt_poke_copy(fallback_chars, &zero, sizeof(zero))) return ST_ACCESS_VIOLATION;
+    if (attrs && !tt_poke_copy(attrs, &a, sizeof(a))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1815,7 +1896,9 @@ static WINAPI NTSTATUS tt_RtlGetThreadLangIdByIndex(void *teb_lang, USHORT idx, 
     (void)teb_lang; (void)flags;
     if (!lang_id) return ST_INVALID_PARAMETER;
     if (idx > 0) return (NTSTATUS)0x8000001A;
-    *lang_id = (USHORT)(tt_nls_lcid(tt_nls_ui()) & 0xFFFFu);
+    USHORT id = (USHORT)(tt_nls_lcid(tt_nls_ui()) & 0xFFFFu);
+    NTSTATUS st = ST_SUCCESS;
+    if (!nls_poke_val(lang_id, id, &st)) return st ? st : ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1835,20 +1918,33 @@ static WINAPI NTSTATUS tt_RtlpConvertLCIDsToCultureNames(const ULONG *lcids, WCH
 }
 static WINAPI NTSTATUS tt_RtlpCreateProcessRegistryInfo(void **info)
 {
-    if (info) *info = nullptr;
+    if (info) {
+        void *z = nullptr;
+        NTSTATUS st = ST_SUCCESS;
+        if (!nls_poke_val(info, z, &st)) return st ? st : ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 static WINAPI void tt_RtlpGetDeviceFamilyInfoEnum(ULONG64 *os_ver, ULONG *dev_family, ULONG *dev_form)
 {
-    if (os_ver) *os_ver = ((ULONG64)TT_WIN_MAJOR << 48) | ((ULONG64)TT_WIN_MINOR << 32) | ((ULONG64)TT_WIN_BUILD << 16) | (ULONG64)TT_WIN_UBR;
-    if (dev_family) *dev_family = 3; /* DEVICEFAMILYINFOENUM_DESKTOP */
-    if (dev_form) *dev_form = 0;
+    NTSTATUS st = ST_SUCCESS;
+    if (os_ver && !tt_probe_write_range(os_ver, sizeof(*os_ver), &st)) return;
+    if (dev_family && !tt_probe_write_range(dev_family, sizeof(*dev_family), &st)) return;
+    if (dev_form && !tt_probe_write_range(dev_form, sizeof(*dev_form), &st)) return;
+    ULONG64 v = ((ULONG64)TT_WIN_MAJOR << 48) | ((ULONG64)TT_WIN_MINOR << 32) | ((ULONG64)TT_WIN_BUILD << 16) | (ULONG64)TT_WIN_UBR;
+    ULONG fam = 3; /* DEVICEFAMILYINFOENUM_DESKTOP */
+    ULONG form = 0;
+    if (os_ver) (void)tt_poke_copy(os_ver, &v, sizeof(v));
+    if (dev_family) (void)tt_poke_copy(dev_family, &fam, sizeof(fam));
+    if (dev_form) (void)tt_poke_copy(dev_form, &form, sizeof(form));
 }
 static WINAPI NTSTATUS tt_RtlpGetLCIDFromLangInfoNode(const void *node, ULONG *lcid, void *r)
 {
     (void)node; (void)r;
     if (!lcid) return ST_INVALID_PARAMETER;
-    *lcid = tt_nls_lcid(tt_nls_ui());
+    ULONG v = tt_nls_lcid(tt_nls_ui());
+    NTSTATUS st = ST_SUCCESS;
+    if (!nls_poke_val(lcid, v, &st)) return st ? st : ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlpGetNameFromLangInfoNode(const void *node, const WCHAR *tbl, UNICODE_STRING *name)
@@ -1865,25 +1961,50 @@ static WINAPI NTSTATUS tt_RtlpGetUserOrMachineUILanguage4NLS(BOOLEAN machine, UL
 {
     (void)machine; (void)flags;
     if (!lang) return ST_INVALID_PARAMETER;
-    *lang = tt_nls_lcid(tt_nls_ui());
+    ULONG v = tt_nls_lcid(tt_nls_ui());
+    NTSTATUS st = ST_SUCCESS;
+    if (!nls_poke_val(lang, v, &st)) return st ? st : ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlpInitializeLangRegistryInfo(void **info)
 {
-    if (info) *info = nullptr;
+    if (info) {
+        void *z = nullptr;
+        NTSTATUS st = ST_SUCCESS;
+        if (!nls_poke_val(info, z, &st)) return st ? st : ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 static WINAPI BOOLEAN tt_RtlpIsQualifiedLanguage(const void *reg, const WCHAR *lang, BOOLEAN *qualified)
 {
     (void)reg;
-    BOOLEAN ok = (lang && lang[0]) ? TRUE : FALSE;
-    if (qualified) *qualified = ok;
+    NTSTATUS st = ST_SUCCESS;
+    WCHAR c0 = 0;
+    if (lang && !nls_peek_val(lang, &c0, &st)) return FALSE;
+    BOOLEAN ok = (lang && c0 != 0) ? TRUE : FALSE;
+    if (qualified && !nls_poke_val(qualified, ok, &st)) return FALSE;
     return ok;
 }
 static WINAPI NTSTATUS tt_RtlpLoadMachineUIByPolicy(void *reg, ULONG flags, void **out)
-{ (void)reg; (void)flags; if (out) *out = nullptr; return ST_SUCCESS; }
+{
+    (void)reg; (void)flags;
+    if (out) {
+        void *z = nullptr;
+        NTSTATUS st = ST_SUCCESS;
+        if (!nls_poke_val(out, z, &st)) return st ? st : ST_ACCESS_VIOLATION;
+    }
+    return ST_SUCCESS;
+}
 static WINAPI NTSTATUS tt_RtlpLoadUserUIByPolicy(void *reg, ULONG flags, void **out)
-{ (void)reg; (void)flags; if (out) *out = nullptr; return ST_SUCCESS; }
+{
+    (void)reg; (void)flags;
+    if (out) {
+        void *z = nullptr;
+        NTSTATUS st = ST_SUCCESS;
+        if (!nls_poke_val(out, z, &st)) return st ? st : ST_ACCESS_VIOLATION;
+    }
+    return ST_SUCCESS;
+}
 static WINAPI void tt_RtlpMuiFreeLangRegistryInfo(void *info) { (void)info; }
 static WINAPI void *tt_RtlpMuiRegCreateRegistryInfo(void) { return nullptr; }
 static WINAPI void tt_RtlpMuiRegFreeRegistryInfo(void *info, ULONG flags) { (void)info; (void)flags; }
@@ -1891,9 +2012,25 @@ static WINAPI NTSTATUS tt_RtlpMuiRegLoadRegistryInfo(ULONG flags, void *info) { 
 static WINAPI NTSTATUS tt_RtlpRefreshCachedUILanguage(const WCHAR *lang, ULONG flags) { (void)lang; (void)flags; return ST_SUCCESS; }
 static WINAPI NTSTATUS tt_RtlpSetInstallLanguage(USHORT lang, ULONG flags) { (void)lang; (void)flags; return ST_SUCCESS; }
 static WINAPI NTSTATUS tt_RtlpSetPreferredUILanguages(ULONG flags, const WCHAR *buf, ULONG *num_langs)
-{ (void)flags; (void)buf; if (num_langs) *num_langs = 1; return ST_SUCCESS; }
+{
+    (void)flags; (void)buf;
+    if (num_langs) {
+        ULONG one = 1;
+        NTSTATUS st = ST_SUCCESS;
+        if (!nls_poke_val(num_langs, one, &st)) return st ? st : ST_ACCESS_VIOLATION;
+    }
+    return ST_SUCCESS;
+}
 static WINAPI NTSTATUS tt_RtlpSetUserPreferredUILanguages(ULONG flags, const WCHAR *buf, ULONG *num_langs)
-{ (void)flags; (void)buf; if (num_langs) *num_langs = 1; return ST_SUCCESS; }
+{
+    (void)flags; (void)buf;
+    if (num_langs) {
+        ULONG one = 1;
+        NTSTATUS st = ST_SUCCESS;
+        if (!nls_poke_val(num_langs, one, &st)) return st ? st : ST_ACCESS_VIOLATION;
+    }
+    return ST_SUCCESS;
+}
 static WINAPI NTSTATUS tt_RtlpVerifyAndCommitUILanguageSettings(void *ctx) { (void)ctx; return ST_SUCCESS; }
 
 TT_EXPORTS("ntdll", ntdll_nls_ext,

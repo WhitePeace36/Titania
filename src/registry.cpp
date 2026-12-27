@@ -33,6 +33,8 @@
 #include "util/ascii.h"
 #include "util/crc32.h"
 #include "util/drive_links.h"
+#include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/display_guid.h"
 #include "util/gpu_name.h"
 #include "util/fd_io.h"
@@ -2404,14 +2406,15 @@ static bool is_service_host();
  * processes that never load the registry (and service hosts before service_marker) never hold LOCK_SH. */
 void map_gen(bool take_session_lock = true)
 {
-    char path[PATH_MAX];
-    if ((size_t)snprintf(path, sizeof path, "%s/registry.gen", tt_prefix) >= sizeof path) {
+    std::unique_ptr<char[]> path(new (std::nothrow) char[PATH_MAX]);
+    if (!path) return;
+    if ((size_t)snprintf(path.get(), PATH_MAX, "%s/registry.gen", tt_prefix) >= (size_t)PATH_MAX) {
         if (!reg.gen) reg.gen_shut = true;
         return;
     }
     const bool already = reg.gen != nullptr;
     if (already && (!take_session_lock || reg.gen_fd >= 0 || is_service_host())) return;
-    int fd = (int)TEMP_FAILURE_RETRY(open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644));
+    int fd = (int)TEMP_FAILURE_RETRY(open(path.get(), O_RDWR | O_CREAT | O_CLOEXEC, 0644));
     /* (a user who may never open it compacts: a log of an earlier boot needs that. Shortcut: killed between the renames he leaves
      * no mark, and what processes with registry.gen write until one without, or a new one, finishes it is lost) */
     if (!already) reg.gen_shut = fd < 0 && errno != EACCES && errno != EPERM;
@@ -3302,6 +3305,7 @@ void seed_volatile(Key *m)
             return s;
         };
         std::vector<std::string> seen_real;
+        std::unique_ptr<char[]> real(new (std::nothrow) char[PATH_MAX]);
         for (const auto &c : cards) {
             std::string dev = droot + "/" + c + "/device";
             std::string cls_s = read_sys(dev + "/class"), ven_s = read_sys(dev + "/vendor"), dev_s = read_sys(dev + "/device");
@@ -3310,8 +3314,7 @@ void seed_volatile(Key *m)
             if ((cls >> 16) != 0x03) continue;
             uint16_t ven = (uint16_t)strtoul(ven_s.c_str(), nullptr, 16);
             if (!tt_drm_card_reachable(c, dev, ven)) continue;
-            char real[PATH_MAX] = {};
-            const char *rp = realpath(dev.c_str(), real);
+            const char *rp = real ? realpath(dev.c_str(), real.get()) : nullptr;
             std::string key = rp ? rp : dev;
             if (std::find(seen_real.begin(), seen_real.end(), key) != seen_real.end()) continue;
             seen_real.push_back(key);
@@ -5433,48 +5436,48 @@ std::vector<uint8_t> to_ansi(const std::vector<uint8_t> &w)
     tt_utf16_to_acp((const WCHAR *)w.data(), (int)n, (char *)out.data(), need);
     return out;
 }
-bool from_ansi_try(const BYTE *d, DWORD len, std::vector<uint8_t> &out)
+LONG from_ansi_try(const BYTE *d, DWORD len, std::vector<uint8_t> &out)
 {
     out.clear();
-    if (!len) return true;
+    if (!len) return ERROR_SUCCESS;
+    std::unique_ptr<char[]> snap(new (std::nothrow) char[len]);
+    if (!snap) return ERROR_NO_SYSTEM_RESOURCES;
+    if (!tt_peek_copy(snap.get(), d, len)) return ERROR_NOACCESS;
+    const char *src = snap.get();
     size_t total_u16 = 0;
     if (len <= (DWORD)INT_MAX) {
-        int need = tt_acp_to_utf16((const char *)d, (int)len, nullptr, 0);
-        if (need < 0) return false;
+        int need = tt_acp_to_utf16(src, (int)len, nullptr, 0);
+        if (need < 0) return ERROR_NO_SYSTEM_RESOURCES;
         total_u16 = (size_t)need;
     } else {
         constexpr DWORD CHUNK = 16u << 20;
         for (DWORD off = 0; off < len; ) {
             DWORD take = (len - off) < CHUNK ? (len - off) : CHUNK;
-            int need = tt_acp_to_utf16((const char *)d + off, (int)take, nullptr, 0);
-            if (need < 0 || !tt::checked_add<size_t>(total_u16, (size_t)need, &total_u16)) return false;
+            int need = tt_acp_to_utf16(src + off, (int)take, nullptr, 0);
+            if (need < 0 || !tt::checked_add<size_t>(total_u16, (size_t)need, &total_u16)) return ERROR_NO_SYSTEM_RESOURCES;
             off += take;
         }
     }
     size_t bytes = 0;
-    if (!tt::checked_mul<size_t>(total_u16, 2u, &bytes)) return false;
-    if (bytes >= (1u << 20)) {
-        void *volatile probe = malloc(bytes);
-        if (!probe) return false;
-        free(probe);
-    }
+    if (!tt::checked_mul<size_t>(total_u16, 2u, &bytes)) return ERROR_NO_SYSTEM_RESOURCES;
+    if (bytes > out.max_size() || !tt::try_alloc_probe(bytes)) return ERROR_NO_SYSTEM_RESOURCES;
     out.resize(bytes);
     if (len <= (DWORD)INT_MAX) {
-        tt_acp_to_utf16((const char *)d, (int)len, (WCHAR *)out.data(), (int)total_u16);
+        tt_acp_to_utf16(src, (int)len, (WCHAR *)out.data(), (int)total_u16);
     } else {
         constexpr DWORD CHUNK = 16u << 20;
         size_t wpos = 0;
         for (DWORD off = 0; off < len; ) {
             DWORD take = (len - off) < CHUNK ? (len - off) : CHUNK;
             size_t rem = total_u16 - wpos;
-            int need = tt_acp_to_utf16((const char *)d + off, (int)take, (WCHAR *)(out.data() + wpos * 2),
+            int need = tt_acp_to_utf16(src + off, (int)take, (WCHAR *)(out.data() + wpos * 2),
                                        (int)(rem < (size_t)INT_MAX ? rem : (size_t)INT_MAX));
-            if (need < 0) { out.clear(); return false; }
+            if (need < 0) { out.clear(); return ERROR_NO_SYSTEM_RESOURCES; }
             wpos += (size_t)need;
             off += take;
         }
     }
-    return true;
+    return ERROR_SUCCESS;
 }
 
 /* copy value data out with Windows' size semantics; ansi: for an A function (data converted already) */
@@ -6024,17 +6027,20 @@ static void fonts_open(HANDLE parent, const char16_t *sub)
     if (!path_has_comp(sub, u"fonts")) return;
     tt::ScopedLock fl(mu);
     if (__atomic_load_n(&done, __ATOMIC_RELAXED)) return;
-    char dir[4096] = {};
-    tt_prefix_path(dir, sizeof dir, nullptr, "drive_c/windows/Fonts");
+    std::unique_ptr<char[]> dir(new (std::nothrow) char[4096]);
     std::vector<std::string> files;
-    if (*dir) {
-        if (DIR *d = opendir(dir)) {
-            while (dirent *e = readdir(d)) {
-                const char *ext = strrchr(e->d_name, '.');
-                if (!ext || (strcasecmp(ext, ".ttf") && strcasecmp(ext, ".otf") && strcasecmp(ext, ".ttc"))) continue;
-                files.emplace_back(e->d_name);
+    if (dir) {
+        dir[0] = 0;
+        tt_prefix_path(dir.get(), 4096, nullptr, "drive_c/windows/Fonts");
+        if (dir[0]) {
+            if (DIR *d = opendir(dir.get())) {
+                while (dirent *e = readdir(d)) {
+                    const char *ext = strrchr(e->d_name, '.');
+                    if (!ext || (strcasecmp(ext, ".ttf") && strcasecmp(ext, ".otf") && strcasecmp(ext, ".ttc"))) continue;
+                    files.emplace_back(e->d_name);
+                }
+                closedir(d);
             }
-            closedir(d);
         }
     }
     std::sort(files.begin(), files.end());
@@ -6341,14 +6347,11 @@ LONG set_value(HANDLE h, const char16_t *name, DWORD type, const BYTE *data, DWO
     Value v; v.name = name ? name_of(name) : u16(); v.type = type;
     if (v.name.size() > 16383) return ERROR_INVALID_PARAMETER;
     if (ansi && is_string_type(type)) {
-        if (!from_ansi_try(data, len, v.data)) return ERROR_NO_SYSTEM_RESOURCES;
+        if (LONG err = from_ansi_try(data, len, v.data)) return err;
     } else if (len) {
-        if (len >= (1u << 20)) {
-            void *volatile probe = malloc(len);
-            if (!probe) return ERROR_NO_SYSTEM_RESOURCES;
-            free(probe);
-        }
-        v.data.assign(data, data + len);
+        if (len > v.data.max_size() || !tt::try_alloc_probe(len)) return ERROR_NO_SYSTEM_RESOURCES;
+        v.data.resize(len);
+        if (!tt_peek_copy(v.data.data(), data, len)) return ERROR_NOACCESS;
     }
     u16 ln = lower(v.name);
     RegLock l;
@@ -6405,9 +6408,8 @@ LONG set_value_sz(HANDLE h, const char16_t *name, DWORD type, const BYTE *data, 
     size_t unit = ansi ? 1 : 2;
     if (is_string_type(type) && len >= unit && len <= UINT32_MAX - (DWORD)unit && len % unit == 0) {
         uint16_t last = 0, next = 1;
-        memcpy(&last, data + len - unit, unit);
-        if (last && mem_in(data + len, unit)) { next = 0; memcpy(&next, data + len, unit); }
-        if (last && !next) len += (DWORD)unit;
+        if (!tt_peek_copy(&last, data + len - unit, unit)) return ERROR_NOACCESS;
+        if (last && mem_in(data + len, unit) && tt_peek_copy(&next, data + len, unit) && !next) len += (DWORD)unit;
     }
     return set_value(h, name, type, data, len, ansi);
 }

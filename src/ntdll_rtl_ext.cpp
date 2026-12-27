@@ -25,6 +25,7 @@
 #include "util/pe_view.h"
 #include "util/win_id.h"
 #include "util/unwind_undo.h"
+#include "util/guest_copy.h"
 #include "nt_internal.h"
 #include "stack_room.h"
 #include "nls.h"
@@ -33,6 +34,11 @@
 #include "cab.h"
 #include <algorithm>
 #include <cpuid.h>
+#include <new>
+
+/* Out-of-line fault-safe copy entry points for src/util/guest_probe.h (avoids COMDAT tt_peek_table refs). */
+bool tt_probe_peek_copy(void *dst, const void *src, size_t n) { return tt_peek_copy(dst, src, n); }
+bool tt_probe_poke_copy(void *dst, const void *src, size_t n) { return tt_poke_copy(dst, src, n); }
 #include <atomic>
 #include <memory>
 #include <map>
@@ -146,15 +152,19 @@ static NTSTATUS lznt1_compress(const BYTE *src, ULONG src_size, BYTE *dst, ULONG
                                ULONG *final_size, bool max_effort)
 {
     ULONG sp = 0, dp = 0;
-    BYTE tmp[4096];
+    std::unique_ptr<BYTE[]> tmp;
+    if (src_size) {
+        tmp.reset(new (std::nothrow) BYTE[4096]);
+        if (!tmp) return ST_NO_MEMORY;
+    }
     while (sp < src_size) {
         ULONG block = (src_size - sp) > 4096u ? 4096u : (src_size - sp);
-        ULONG comp_len = lznt1_compress_chunk(src + sp, block, tmp, block, max_effort);
+        ULONG comp_len = lznt1_compress_chunk(src + sp, block, tmp.get(), block, max_effort);
         if (comp_len != ~0u && comp_len < block) {
             if (dst_size - dp < 2u || dst_size - dp - 2u < comp_len) return ST_BUFFER_TOO_SMALL;
             WORD hdr = (WORD)(0xB000u | (comp_len - 1u));
             memcpy(dst + dp, &hdr, 2);
-            memcpy(dst + dp + 2, tmp, comp_len);
+            memcpy(dst + dp + 2, tmp.get(), comp_len);
             dp += 2u + comp_len;
         } else {
             if (dst_size - dp < 2u || dst_size - dp - 2u < block) return ST_BUFFER_TOO_SMALL;
@@ -231,13 +241,14 @@ static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULO
         if (is_fragment && !(hdr & 0x8000u) && csz != 0x1000u) return ST_BAD_COMPRESSION_BUFFER;
         if (dc >= de) goto done;
         if (hdr & 0x8000u) {
-            BYTE tmp[4096];
-            BYTE *end = lznt1_decompress_chunk(tmp, sizeof(tmp), sc, csz, false);
+            std::unique_ptr<BYTE[]> tmp(new (std::nothrow) BYTE[4096]);
+            if (!tmp) return ST_NO_MEMORY;
+            BYTE *end = lznt1_decompress_chunk(tmp.get(), 4096, sc, csz, false);
             if (!end) return ST_BAD_COMPRESSION_BUFFER;
-            ULONG got = (ULONG)(end - tmp);
+            ULONG got = (ULONG)(end - tmp.get());
             if (got >= offset) {
                 ULONG cp = (got - offset) < (ULONG)(de - dc) ? (got - offset) : (ULONG)(de - dc);
-                if (cp) { memcpy(dc, tmp + offset, cp); dc += cp; }
+                if (cp) { memcpy(dc, tmp.get() + offset, cp); dc += cp; }
             } else {
                 ULONG z = (0x1000u - offset) < (ULONG)(de - dc) ? (0x1000u - offset) : (ULONG)(de - dc);
                 if (z) { memset(dc, 0, z); dc += z; }
@@ -2642,13 +2653,17 @@ static WINAPI NTSTATUS tt_NtAlertMultipleThreadByThreadId(HANDLE *tids, ULONG co
     (void)unk1; (void)unk2;
     NTSTATUS st = ST_SUCCESS;
     if (!count) return ST_SUCCESS;
-    if ((size_t)count > SIZE_MAX / sizeof(HANDLE) || count > 65536u) return ST_INVALID_PARAMETER;   /* (a NULL array: the probe's access violation) */
-    if (!tt_probe_read_range(tids, (size_t)count * sizeof(HANDLE), &st)) return st;
+    size_t bytes = 0;
+    if (!tt::checked_mul<size_t>(count, sizeof(HANDLE), &bytes)) return ST_INVALID_PARAMETER;   /* (a NULL array: the probe's access violation) */
+    if (!tt_probe_read_range(tids, bytes, &st)) return st;
     /* Validate all thread IDs first before alerting any (atomic validation like Windows/Wine) */
-    std::vector<HANDLE> copy(tids, tids + count);
+    std::unique_ptr<HANDLE[]> copy(new (std::nothrow) HANDLE[count]);
+    if (!copy) return ST_NO_MEMORY;
+    if (!tt_peek_copy(copy.get(), tids, bytes)) return ST_ACCESS_VIOLATION;
     {
         tt::ScopedRdLock rlk(tt_threads_lock);
-        for (HANDLE tid : copy) {
+        for (ULONG i = 0; i < count; i++) {
+            HANDLE tid = copy[i];
             pid_t want = tt_linux_id((DWORD)(ULONG_PTR)tid);
             bool found = false;
             for (tt_thread *t = tt_threads; t; t = t->next) {

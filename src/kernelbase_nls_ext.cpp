@@ -26,6 +26,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <new>
 #include "codepage.h"
@@ -182,10 +183,20 @@ static bool probe_copy_wstr_n(const WCHAR *p, int cch, std::u16string &out, size
     if (cch < 0) return probe_copy_wstr(p, out, max_chars, err);
     if ((size_t)cch > max_chars) { if (err) *err = ERROR_INVALID_PARAMETER; return false; }
     if (cch == 0) return true;
-    size_t bytes = (size_t)cch * sizeof(WCHAR);
-    if (!tt_probe_read(p, bytes)) { if (err) *err = ERROR_NOACCESS; return false; }
-    out.resize((size_t)cch);
-    memcpy(&out[0], p, bytes);
+    size_t bytes = 0;
+    if (!tt::checked_mul<size_t>((size_t)cch, sizeof(WCHAR), &bytes) || !tt_probe_read(p, bytes)) {
+        if (err) *err = ERROR_NOACCESS;
+        return false;
+    }
+    if (!tt_probe_try_resize_str(out, (size_t)cch)) {
+        if (err) *err = ERROR_NOT_ENOUGH_MEMORY;
+        return false;
+    }
+    if (!tt_peek_copy(&out[0], p, bytes)) {
+        out.clear();
+        if (err) *err = ERROR_NOACCESS;
+        return false;
+    }
     return true;
 }
 
@@ -220,29 +231,38 @@ static bool reg_read_sz_guest(HKEY root, const char16_t *subkey, const char16_t 
 
     size_t sub_len = 0; while (subkey[sub_len]) sub_len++;
     size_t val_len = 0; while (value[val_len]) val_len++;
-    constexpr size_t kMaxOutChars = 1024;
     size_t sub_off = 0;
     size_t val_off = ((sub_len + 1) * sizeof(WCHAR) + 7) & ~(size_t)7;
     size_t cb_off  = (val_off + (val_len + 1) * sizeof(WCHAR) + 7) & ~(size_t)7;
     size_t buf_off = cb_off + 8;
-    size_t total   = buf_off + kMaxOutChars * sizeof(WCHAR);
+    size_t out_bytes = 2048;
 
-    GuestScratch sc(total);
-    if (!sc) return false;
-    WCHAR *g_sub = (WCHAR *)(sc.ptr + sub_off);
-    WCHAR *g_val = (WCHAR *)(sc.ptr + val_off);
-    DWORD *g_cb  = (DWORD *)(sc.ptr + cb_off);
-    WCHAR *g_buf = (WCHAR *)(sc.ptr + buf_off);
-    memcpy(g_sub, subkey, (sub_len + 1) * sizeof(WCHAR));
-    memcpy(g_val, value, (val_len + 1) * sizeof(WCHAR));
-    *g_cb = (DWORD)(kMaxOutChars * sizeof(WCHAR));
+    for (;;) {
+        size_t total = 0;
+        if (!tt::checked_add<size_t>(buf_off, out_bytes, &total)) return false;
+        GuestScratch sc(total);
+        if (!sc) return false;
+        WCHAR *g_sub = (WCHAR *)(sc.ptr + sub_off);
+        WCHAR *g_val = (WCHAR *)(sc.ptr + val_off);
+        DWORD *g_cb  = (DWORD *)(sc.ptr + cb_off);
+        WCHAR *g_buf = (WCHAR *)(sc.ptr + buf_off);
+        memcpy(g_sub, subkey, (sub_len + 1) * sizeof(WCHAR));
+        memcpy(g_val, value, (val_len + 1) * sizeof(WCHAR));
+        *g_cb = (DWORD)(out_bytes > 0xFFFFFFFFu ? 0xFFFFFFFFu : out_bytes);
 
-    LONG r = pGet(root, g_sub, g_val, RRF_RT_REG_SZ_KB4, nullptr, g_buf, g_cb);
-    if (r != ERROR_SUCCESS) return false;
-    size_t chars = *g_cb / sizeof(WCHAR);
-    while (chars > 0 && g_buf[chars - 1] == 0) chars--;
-    out.assign(reinterpret_cast<const char16_t *>(g_buf), chars);
-    return true;
+        LONG r = pGet(root, g_sub, g_val, RRF_RT_REG_SZ_KB4, nullptr, g_buf, g_cb);
+        if (r == 234 /* ERROR_MORE_DATA */ && *g_cb > out_bytes) {
+            out_bytes = *g_cb;
+            continue;
+        }
+        if (r != ERROR_SUCCESS) return false;
+        size_t got_bytes = (*g_cb < out_bytes) ? (size_t)*g_cb : out_bytes;
+        size_t chars = got_bytes / sizeof(WCHAR);
+        while (chars > 0 && g_buf[chars - 1] == 0) chars--;
+        if (!tt_probe_try_resize_str(out, chars)) return false;
+        if (chars) memcpy(&out[0], g_buf, chars * sizeof(WCHAR));
+        return true;
+    }
 }
 
 static bool reg_read_dword_guest(HKEY root, const char16_t *subkey, const char16_t *value, DWORD *out)
@@ -2987,23 +3007,36 @@ static WINAPI HRESULT_W705 tt_BuildIoRingCancelRequest(HANDLE h, IORING_HANDLE_R
     return ioring_push_sqe(h, std::move(s));
 }
 
+template <typename T>
+static HRESULT_W705 ioring_copy_guest_array(const T *src, UINT32 count, std::vector<T> &dst)
+{
+    if (!count) return 0;
+    size_t bytes = 0;
+    if (!src || !tt::checked_mul<size_t>(count, sizeof(T), &bytes) || !tt_mem_readable(src, bytes))
+        return (HRESULT_W705)0x80070057; /* E_INVALIDARG */
+    if (count > dst.max_size() || !tt::try_alloc_probe(bytes))
+        return (HRESULT_W705)0x8007000E; /* E_OUTOFMEMORY */
+    dst.resize(count);
+    if (!tt_peek_copy(dst.data(), src, bytes)) {
+        dst.clear();
+        return (HRESULT_W705)0x80070057; /* E_INVALIDARG */
+    }
+    return 0;
+}
+
 static WINAPI HRESULT_W705 tt_BuildIoRingRegisterFileHandles(HANDLE h, UINT32 count, const HANDLE *handles, UINT_PTR userData)
 {
-    if (count > 65536u || (count && (!handles || !tt_mem_readable(handles, (size_t)count * sizeof(HANDLE)))))
-        return (HRESULT_W705)0x80070057;
     IoRingSqe s{};
     s.op = IoRingSqe::OP_REG_FILES; s.user_data = userData;
-    if (count) s.reg_files.assign(handles, handles + count);
+    if (HRESULT_W705 hr = ioring_copy_guest_array(handles, count, s.reg_files)) return hr;
     return ioring_push_sqe(h, std::move(s));
 }
 
 static WINAPI HRESULT_W705 tt_BuildIoRingRegisterBuffers(HANDLE h, UINT32 count, const IORING_BUFFER_INFO_W *bufs, UINT_PTR userData)
 {
-    if (count > 65536u || (count && (!bufs || !tt_mem_readable(bufs, (size_t)count * sizeof(IORING_BUFFER_INFO_W)))))
-        return (HRESULT_W705)0x80070057;
     IoRingSqe s{};
     s.op = IoRingSqe::OP_REG_BUFS; s.user_data = userData;
-    if (count) s.reg_bufs.assign(bufs, bufs + count);
+    if (HRESULT_W705 hr = ioring_copy_guest_array(bufs, count, s.reg_bufs)) return hr;
     return ioring_push_sqe(h, std::move(s));
 }
 
@@ -3011,12 +3044,10 @@ static WINAPI HRESULT_W705 tt_BuildIoRingReadFileScatter(HANDLE h, IORING_HANDLE
                                                          const uint64_t *segs, UINT32 nbytes, UINT64 offset,
                                                          UINT_PTR userData, DWORD sqeFlags)
 {
-    if (segCount > 65536u || (segCount && (!segs || !tt_mem_readable(segs, (size_t)segCount * sizeof(uint64_t)))))
-        return (HRESULT_W705)0x80070057;
     IoRingSqe s{};
     s.op = IoRingSqe::OP_READ_SCATTER; s.user_data = userData; s.file_ref = fileRef;
     s.nbytes = nbytes; s.offset = offset; s.flags = sqeFlags;
-    if (segCount) s.segs.assign(segs, segs + segCount);
+    if (HRESULT_W705 hr = ioring_copy_guest_array(segs, segCount, s.segs)) return hr;
     return ioring_push_sqe(h, std::move(s));
 }
 
@@ -3025,12 +3056,10 @@ static WINAPI HRESULT_W705 tt_BuildIoRingWriteFileGather(HANDLE h, IORING_HANDLE
                                                          DWORD writeFlags, UINT_PTR userData, DWORD sqeFlags)
 {
     (void)writeFlags;
-    if (segCount > 65536u || (segCount && (!segs || !tt_mem_readable(segs, (size_t)segCount * sizeof(uint64_t)))))
-        return (HRESULT_W705)0x80070057;
     IoRingSqe s{};
     s.op = IoRingSqe::OP_WRITE_GATHER; s.user_data = userData; s.file_ref = fileRef;
     s.nbytes = nbytes; s.offset = offset; s.flags = sqeFlags;
-    if (segCount) s.segs.assign(segs, segs + segCount);
+    if (HRESULT_W705 hr = ioring_copy_guest_array(segs, segCount, s.segs)) return hr;
     return ioring_push_sqe(h, std::move(s));
 }
 

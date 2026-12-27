@@ -2,6 +2,9 @@
 #pragma once
 #include "titania.h"
 #include "unwind_lock.h"
+#include <new>
+#include <stdlib.h>
+#include <string.h>
 #include <vector>
 
 namespace tt {
@@ -12,31 +15,61 @@ namespace tt {
  * it runs no code of the program any more. */
 class CallRefs {
     struct Ref { void *obj; void (*undo)(void *obj); };
-    typedef std::vector<Ref> Refs;
+    struct Refs {
+        Ref inline_buf[4];
+        Ref *heap = nullptr;
+        size_t n = 0, cap = 0;
+        ~Refs() { free(heap); }
+        Ref *buf() { return heap ? heap : inline_buf; }
+        void push(Ref x)
+        {
+            if (n < 4 && !heap) { inline_buf[n++] = x; return; }
+            if (n >= cap) {
+                size_t nc = cap ? cap * 2 : 8;
+                if (nc < cap || nc > SIZE_MAX / sizeof(Ref)) return;
+                Ref *p = (Ref *)realloc(heap, nc * sizeof(Ref));
+                if (!p) return;
+                if (!heap) memcpy(p, inline_buf, n * sizeof(Ref));
+                heap = p;
+                cap = nc;
+            }
+            heap[n++] = x;
+        }
+        void erase_at(size_t i)
+        {
+            Ref *b = buf();
+            if (i + 1 < n) memmove(b + i, b + i + 1, (n - i - 1) * sizeof(Ref));
+            n--;
+        }
+    };
     Refs *refs_;   /* on the heap: tt_unwind_entry keeps no stack address */
     tt_unwind_entry on_unwind_;
     static void undo_all(void *p)
     {
-        if (tt_unwind_ending) return;
         Refs *r = (Refs *)p;
-        while (!r->empty()) { Ref x = r->back(); r->pop_back(); x.undo(x.obj); }
+        if (!r) return;
+        if (tt_unwind_ending) { delete r; return; }
+        while (r->n) { Ref x = r->buf()[--r->n]; x.undo(x.obj); }
         delete r;
     }
     bool take(void *obj, Ref *out)
     {
-        for (size_t i = refs_->size(); i--;)
-            if ((*refs_)[i].obj == obj) { *out = (*refs_)[i]; refs_->erase(refs_->begin() + (ptrdiff_t)i); return true; }
+        if (!refs_) return false;
+        Ref *b = refs_->buf();
+        for (size_t i = refs_->n; i--;)
+            if (b[i].obj == obj) { *out = b[i]; refs_->erase_at(i); return true; }
         return false;
     }
 public:
-    __attribute__((always_inline)) CallRefs() : refs_(new Refs), on_unwind_(refs_, undo_all) {}
+    __attribute__((always_inline)) CallRefs() : refs_(new (std::nothrow) Refs), on_unwind_(refs_, undo_all) {}
     ~CallRefs() { undo_all(refs_); }
     CallRefs(const CallRefs &) = delete;
     CallRefs &operator=(const CallRefs &) = delete;
 
     void hold(void *obj, void (*undo)(void *obj))
     {
-        refs_->push_back({ obj, undo });
+        if (!refs_) return;
+        refs_->push({ obj, undo });
         __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* it is there before the next load can fault */
     }
     template <class T> void hold(T *obj) { hold(obj, [](void *p) { ((T *)p)->Release(); }); }   /* takes over a reference */

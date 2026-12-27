@@ -22,11 +22,14 @@
 #include "util/unwind_undo.h"
 #include "util/code_ptr.h"
 #include "util/win_id.h"
+#include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include <linux/futex.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 #include <new>
@@ -370,7 +373,10 @@ static WINAPI NTSTATUS_ tt_NtQueryWnfStateData(const uint64_t *state, const void
             const wnf_state_entry &e = it->second;
             st = e.stamp;
             need = (ULONG)e.data.size();
-            if (need > 0 && buf && have >= need) staged = e.data;
+            if (need > 0 && buf && have >= need) {
+                if (!tt::try_alloc_probe(need)) return ST_NO_MEMORY;
+                staged = e.data;
+            }
         }
         if (!tt_poke_copy(stamp, &st, sizeof st) || !tt_poke_copy(size, &need, sizeof need))
             return ST_ACCESS_VIOLATION;
@@ -503,7 +509,7 @@ static WINAPI NTSTATUS_ tt_NtQueryWnfStateNameInformation(const uint64_t *state,
     else if (!known) return ST_OBJECT_NAME_NOT_FOUND;
     else if (cls == 1) v = has_subscriber((uint64_t)state_val) ? 1u : 0u;
     else v = 1;
-    memcpy(buf, &v, sizeof v);
+    if (!tt_poke_copy(buf, &v, sizeof v)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS_ tt_NtUpdateWnfStateData(const uint64_t *state, const void *buf, ULONG len, const void *type,
@@ -514,8 +520,15 @@ static WINAPI NTSTATUS_ tt_NtUpdateWnfStateData(const uint64_t *state, const voi
     int64_t state_val = 0;
     if (!tt_probe_read_i64((const LONGLONG *)state, &state_val, &pst)) return (NTSTATUS_)pst;
     if (len > 4096 /* WNF_MAXIMUM_DATA_SIZE */) return ST_INVALID_PARAMETER;
-    uint8_t staged_buf[4096];
-    if (len && (!tt_probe_read_range(buf, len, &pst) || !tt_peek_copy(staged_buf, buf, len)))
+    uint8_t staged_small[512];
+    std::unique_ptr<uint8_t[]> staged_heap;
+    uint8_t *staged = staged_small;
+    if (len > sizeof(staged_small)) {
+        staged_heap.reset(new (std::nothrow) uint8_t[len]);
+        if (!staged_heap) return ST_NO_MEMORY;
+        staged = staged_heap.get();
+    }
+    if (len && (!tt_probe_read_range(buf, len, &pst) || !tt_peek_copy(staged, buf, len)))
         return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
     uint8_t staged_type[16];
     if (type && (!tt_probe_read_range(type, 16 /* WNF_TYPE_ID: a GUID */, &pst) || !tt_peek_copy(staged_type, type, 16)))
@@ -532,8 +545,9 @@ static WINAPI NTSTATUS_ tt_NtUpdateWnfStateData(const uint64_t *state, const voi
         if (len > e.max_size) return ST_INVALID_PARAMETER;
         if (e.has_type && type && memcmp(e.type_id, staged_type, 16) != 0) return ST_INVALID_PARAMETER;
         if (check_stamp && e.stamp != match_stamp) return ST_UNSUCCESSFUL;
+        if (len > e.data.capacity() && !tt::try_alloc_probe(len)) return ST_NO_MEMORY;
         e.data.resize(len);
-        if (len) memcpy(e.data.data(), staged_buf, len);
+        if (len) memcpy(e.data.data(), staged, len);
         e.stamp++;
         if (e.stamp == 0) e.stamp = 1;
         bool any_sub = false;
@@ -776,7 +790,10 @@ static WINAPI NTSTATUS_ tt_NtGetCompleteWnfStateSubscription(const uint64_t *old
                 too_small = true;
                 break;
             }
-            if (payload_sz && payload) staged_payload.assign(payload, payload + payload_sz);
+            if (payload_sz && payload) {
+                if (!tt::try_alloc_probe(payload_sz)) return ST_NO_MEMORY;
+                staged_payload.assign(payload, payload + payload_sz);
+            }
             k.seen_stamp = desc.ChangeStamp;
             k.pending = false;
             break;

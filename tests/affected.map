@@ -17068,3 +17068,14 @@ src/netapi32.cpp                     ^test_h20_s5_net_p2_1440\b
 src/netapi32_ext.cpp                 ^test_h20_s5_net_p2_1440\b
 src/winscard.cpp                     ^test_h20_s5_net_p2_1440\b
 tests/test_h20_s5_net_p2_1440.c      ^test_h20_s5_net_p2_1440\b
+# Bug Hunt 20 Slice 1 Batch B
+src/ntdll_nls_ext.cpp                ^test_h20_s1_core_b_1440\b
+src/util/call_refs.h                 ^test_h20_s1_core_b_1440\b
+src/util/guest_probe.h               ^test_h20_s1_core_b_1440\b
+src/ntdll_vm.cpp                     ^test_h20_s1_core_b_1440\b
+src/msvcrt_io.cpp                    ^test_h20_s1_core_b_1440\b
+src/wnf.cpp                          ^test_h20_s1_core_b_1440\b
+src/ntdll_rtl_ext.cpp                ^test_h20_s1_core_b_1440\b
+src/registry.cpp                     ^test_h20_s1_core_b_1440\b
+src/kernelbase_nls_ext.cpp           ^test_h20_s1_core_b_1440\b
+tests/test_h20_s1_core_b_1440.c      ^test_h20_s1_core_b_1440\b

@@ -41,6 +41,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 
@@ -233,12 +234,15 @@ uintptr_t find_gap_once(uintptr_t lo, uintptr_t hi, SIZE_T size, SIZE_T align, b
     int fd;
     do { fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return 0;
-    char buf[8192]; size_t have = 0; ssize_t r;
+    constexpr size_t kBufSz = 8192;
+    std::unique_ptr<char[]> buf(new (std::nothrow) char[kBufSz]);
+    if (!buf) { close(fd); return 0; }
+    size_t have = 0; ssize_t r;
     while (!done) {
-        do { r = read(fd, buf + have, sizeof buf - have); } while (r < 0 && errno == EINTR);
+        do { r = read(fd, buf.get() + have, kBufSz - have); } while (r < 0 && errno == EINTR);
         if (r <= 0) break;
         have += (size_t)r;
-        char *l = buf, *end = buf + have, *nl;
+        char *l = buf.get(), *end = buf.get() + have, *nl;
         while ((nl = (char *)memchr(l, '\n', (size_t)(end - l)))) {   /* "start-end perms ..." */
             uintptr_t a = 0, b = 0; const char *c = l;
             auto hex = [&](uintptr_t *v) { for (;; c++) { unsigned d = *c >= '0' && *c <= '9' ? *c - '0' : *c >= 'a' && *c <= 'f' ? *c - 'a' + 10 : 16; if (d > 15) break; *v = *v << 4 | d; } };
@@ -250,8 +254,8 @@ uintptr_t find_gap_once(uintptr_t lo, uintptr_t hi, SIZE_T size, SIZE_T align, b
             if (cur > hi || cur < b) { done = true; break; }
         }
         have = (size_t)(end - l);
-        memmove(buf, l, have);
-        if (have == sizeof buf) break;   /* a line longer than the buffer: not a maps file */
+        memmove(buf.get(), l, have);
+        if (have == kBufSz) break;   /* a line longer than the buffer: not a maps file */
     }
     close(fd);
     if (!done && fits(~(uintptr_t)0)) found = cur;   /* above the last mapping */
@@ -696,23 +700,30 @@ NTSTATUS unmap_view(HANDLE process, void *addr)
  * maps but the subvolume's in stat */
 bool mapped_file_of(const void *addr, dev_t *dev, ino_t *ino)
 {
-    char pbuf[4096] = "";
+    constexpr size_t kPbufSz = 4096;
+    std::unique_ptr<char[]> pbuf(new (std::nothrow) char[kPbufSz]);
+    if (!pbuf) return false;
+    pbuf[0] = 0;
     uint64_t qino = 0;
-    int pr = tt_procmap_query_path((uintptr_t)addr, pbuf, sizeof pbuf, &qino);
+    int pr = tt_procmap_query_path((uintptr_t)addr, pbuf.get(), kPbufSz, &qino);
     if (pr >= 0) {
         if (pr == 0 || !qino || pbuf[0] != '/') return false;
         struct stat st;
-        if (!stat(pbuf, &st) && (uint64_t)st.st_ino == qino) { *dev = st.st_dev; *ino = st.st_ino; return true; }
+        if (!stat(pbuf.get(), &st) && (uint64_t)st.st_ino == qino) { *dev = st.st_dev; *ino = st.st_ino; return true; }
         return false;
     }
+    pbuf.reset();
     FILE *f = fopen("/proc/self/maps", "re");
     if (!f) return false;
-    char line[4352]; bool ok = false;
-    while (fgets(line, sizeof line, f)) {
+    constexpr size_t kLineSz = 4352;
+    std::unique_ptr<char[]> line(new (std::nothrow) char[kLineSz]);
+    if (!line) { fclose(f); return false; }
+    bool ok = false;
+    while (fgets(line.get(), (int)kLineSz, f)) {
         unsigned long a, b, off, ma, mi; char perms[8]; unsigned long long in; int path_at = 0;
-        if (sscanf(line, "%lx-%lx %7s %lx %lx:%lx %llu %n", &a, &b, perms, &off, &ma, &mi, &in, &path_at) < 7) continue;
+        if (sscanf(line.get(), "%lx-%lx %7s %lx %lx:%lx %llu %n", &a, &b, perms, &off, &ma, &mi, &in, &path_at) < 7) continue;
         if ((uintptr_t)addr < a || (uintptr_t)addr >= b) continue;
-        char *path = path_at ? line + path_at : NULL;
+        char *path = path_at ? line.get() + path_at : NULL;
         if (path) path[strcspn(path, "\n")] = 0;
         struct stat st;
         if (in && path && *path == '/' && !stat(path, &st) && (unsigned long long)st.st_ino == in) { *dev = st.st_dev; *ino = st.st_ino; ok = true; }
@@ -833,10 +844,10 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
             if (e == ERROR_ALREADY_EXISTS) return finish(ST_OBJECT_NAME_COLLISION);
             if (!in.empty() && e == ERROR_INVALID_HANDLE) return finish(ST_OBJECT_TYPE_MISMATCH);
             if (e == ERROR_NOT_ENOUGH_MEMORY && img_req > 0) {
-                uint8_t hdr[4096] = {};
-                ssize_t nr = tt_pread_some(f->u.file.fd, hdr, sizeof hdr, 0);
+                std::unique_ptr<uint8_t[]> hdr(new (std::nothrow) uint8_t[4096]());
+                ssize_t nr = hdr ? tt_pread_some(f->u.file.fd, hdr.get(), 4096, 0) : -1;
                 tt_pe_view pev{};
-                if (nr >= 0x40 && tt_pe_parse(hdr, (size_t)nr, &pev, false) && pev.size_of_image) {
+                if (nr >= 0x40 && tt_pe_parse(hdr.get(), (size_t)nr, &pev, false) && pev.size_of_image) {
                     uint64_t img_aligned = ((uint64_t)pev.size_of_image + 0xFFF) & ~(uint64_t)0xFFF;
                     if (img_req > img_aligned) return finish(ST_SECTION_TOO_BIG);
                 }
@@ -974,9 +985,11 @@ static WINAPI NTSTATUS tt_NtExtendSection(HANDLE sec, LARGE_INTEGER *new_size)
 }
 static int open_ci_in_dir(const char *dir, const char *name)
 {
-    char path[4096];
-    if ((size_t)snprintf(path, sizeof path, "%s/%s", dir, name) < sizeof path) {
-        int fd = tt_open_regular_ro(path);
+    constexpr size_t kPathSz = 4096;
+    std::unique_ptr<char[]> path(new (std::nothrow) char[kPathSz]);
+    if (!path) return -1;
+    if ((size_t)snprintf(path.get(), kPathSz, "%s/%s", dir, name) < kPathSz) {
+        int fd = tt_open_regular_ro(path.get());
         if (fd >= 0) return fd;
     }
     DIR *d = opendir(dir);
@@ -984,8 +997,8 @@ static int open_ci_in_dir(const char *dir, const char *name)
     int fd = -1;
     while (struct dirent *de = readdir(d)) {
         if (tt_name_eq(de->d_name, strlen(de->d_name), name, strlen(name))) {
-            if ((size_t)snprintf(path, sizeof path, "%s/%s", dir, de->d_name) < sizeof path)
-                fd = tt_open_regular_ro(path);
+            if ((size_t)snprintf(path.get(), kPathSz, "%s/%s", dir, de->d_name) < kPathSz)
+                fd = tt_open_regular_ro(path.get());
             break;
         }
     }
@@ -1040,10 +1053,11 @@ static NTSTATUS open_known_dll_section(HANDLE *out, DWORD access, bool inherit, 
 
     HANDLE h = NULL;
     if (!synth_builtin && tt_prefix && *tt_prefix) {
-        char sys[4096];
+        constexpr size_t kSysSz = 4096;
+        std::unique_ptr<char[]> sys(new (std::nothrow) char[kSysSz]);
         const char *rel = (TT_64 && !wow64) ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64";
-        if (*tt_prefix_path(sys, sizeof sys, tt_prefix, rel)) {
-            int fd = open_ci_in_dir(sys, dll.c_str());
+        if (sys && *tt_prefix_path(sys.get(), kSysSz, tt_prefix, rel)) {
+            int fd = open_ci_in_dir(sys.get(), dll.c_str());
             if (fd >= 0) h = tt_section_from_pe_fd(fd, granted, inherit);
         }
     }
