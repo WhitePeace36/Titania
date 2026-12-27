@@ -9189,7 +9189,7 @@ public:
     /* lock_ held: copies received audio into the queued samples; `rel` gets the used-up media samples */
     void process_audio_locked(std::vector<IMediaSample_ *> &rel)
     {
-        BYTE bounce[4096];
+        BYTE bounce[2048];
         while (!updates_.empty() && !recvs_.empty()) {
             AMQueuedSample *s = updates_.front();
             Recv &r = recvs_.front();
@@ -14342,7 +14342,7 @@ public:
         IAMCopyCapProg_ds *cb = nullptr;
         if (pCallback && tt_probe_com_iface(pCallback, 4, true))
             cb = static_cast<IAMCopyCapProg_ds *>(pCallback);
-        BYTE buf[4096];
+        BYTE buf[2048];
         LONGLONG copied = 0;
         HRESULT hr = S_OK;
         for (;;) {
@@ -17649,7 +17649,7 @@ public:
         DWORD wr = 0;
         BOOL ok = wf(h, &bfh, sizeof(bfh), &wr, nullptr) && wr == sizeof(bfh) &&
                   wf(h, &bih, sizeof(bih), &wr, nullptr) && wr == sizeof(bih);
-        BYTE zeros[4096] = {};
+        BYTE zeros[2048] = {};
         uint64_t rem = img_sz;
         while (ok && rem > 0) {
             DWORD chunk = rem > sizeof(zeros) ? (DWORD)sizeof(zeros) : (DWORD)rem;

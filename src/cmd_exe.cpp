@@ -2242,7 +2242,7 @@ int run_simple(ws text, IO io, int &el_policy)
                 files.push_back(unquote(w));
             }
             if (files.empty()) {
-                char buf[4096];
+                char buf[2048];
                 DWORD got = 0;
                 bool any = false;
                 while (io.in && io.in != BAD && read_in(io.in, buf, sizeof buf, &got) && got) {
@@ -2575,7 +2575,9 @@ int run_body(const ws &body, IO io);
 /* FOR /F: the lines of the source, split into tokens */
 HANDLE open_temp_file(ws &path_out)
 {
-    WCHAR tdir[1024], tfile[1024];
+    tt::Malloc<WCHAR> tbuf((WCHAR *)malloc(2048 * sizeof(WCHAR)));
+    if (!tbuf) return BAD;
+    WCHAR *tdir = tbuf.get(), *tfile = tbuf.get() + 1024;
     DWORD tdl = GetTempPathW_()(1024, tdir);
     if (!tdl || tdl >= 1024 || !GetTempFileNameW_()(tdir, (const WCHAR *)u"cmd", 0, tfile)) return BAD;
     SecAttr sa = { sizeof sa, nullptr, TRUE };

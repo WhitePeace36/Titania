@@ -909,7 +909,7 @@ bool pump_locked(Read *r, bool there = false)   /* there: tt_tty_look said so al
         ssize_t n = -1;
         bool failed = false;                   /* EIO: in the background, and no shell is there that could continue the process */
         if (pf[0].revents & POLLIN) {
-            char buf[4096];   /* (a line of a terminal is never longer) */
+            char buf[2048];   /* (a line of a terminal is never longer) */
             for (;;) {
                 bool rest;                     /* (of a message) */
                 n = tt_pipe_raw_read(rfd, buf, sizeof buf, &rest);

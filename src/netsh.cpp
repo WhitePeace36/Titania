@@ -778,17 +778,16 @@ int netsh_main()
             struct stat st{};
             FILE *f = nullptr;
             if (fd >= 0) {
-                if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 && (uint64_t)st.st_size <= (4ull << 20))
+                if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
                     f = fdopen(fd, "rb");
                 if (!f) close(fd);
             }
             if (!f) { say("The system cannot find the file specified.\n\n"); flush_out(); return 1; }
             a.clear();
             /* a script: one command per line */
-            char line[4096]; int rc = 0;
-            uint64_t seen = 0;
-            while (seen < (4ull << 20) && fgets(line, sizeof line, f)) {
-                seen += strlen(line);
+            char *line = nullptr; size_t lcap = 0;
+            int rc = 0;
+            while (getline(&line, &lcap, f) >= 0) {
                 std::vector<str> words; str cur; bool q = false;
                 for (char *p = line; *p && *p != '\r' && *p != '\n'; p++) {
                     if (*p == '"') q = !q;
@@ -800,6 +799,7 @@ int netsh_main()
                 std::vector<str> full = prefix; full.insert(full.end(), words.begin(), words.end());
                 rc = run(full);
             }
+            free(line);
             fclose(f);
             flush_out();
             return rc;

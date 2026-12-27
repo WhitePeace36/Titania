@@ -907,7 +907,7 @@ static bool bits_read_job_file(const std::string &full, const GUID &id, JobData 
     }
     if (st.st_size <= 0) { close(fd); return false; }
     tt::TryBuf content;
-    uint8_t chunk[4096];
+    uint8_t chunk[2048];
     for (;;) {
         ssize_t r = tt_read_some_fd(fd, chunk, sizeof(chunk));
         if (r < 0) { close(fd); return false; }

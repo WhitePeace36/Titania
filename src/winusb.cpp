@@ -665,7 +665,7 @@ void read_sysfs_descriptors(const std::string &syspath, std::vector<uint8_t> &ou
     do { fd = open((syspath + "/descriptors").c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return;
     constexpr size_t MAX_DESC = 65536;
-    uint8_t buf[4096];
+    uint8_t buf[2048];
     while (out.size() < MAX_DESC) {
         size_t want = std::min<size_t>(sizeof buf, MAX_DESC - out.size());
         ssize_t r;

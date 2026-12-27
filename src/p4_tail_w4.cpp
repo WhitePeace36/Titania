@@ -5486,7 +5486,7 @@ static WINAPI HRESULT tt_MimeOleOpenFileStream(LPCSTR pszFilePath, DWORD dwCreat
     HRESULT hr = tt_MimeOleCreateByteStream((void **)&stm);
     if (FAILED(hr) || !stm) return FAILED(hr) ? hr : E_OUTOFMEMORY;
     w4_hold_com(refs, stm);
-    BYTE buf[4096];
+    BYTE buf[2048];
     HRESULT io_hr = S_OK;
     for (;;) {
         DWORD got = 0;

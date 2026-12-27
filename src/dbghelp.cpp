@@ -6711,7 +6711,46 @@ void read_stack(thread_dump &t, ULONG64 sp, ULONG64 base)
         ok += chunk;
     }
 }
-struct module_dump { ULONG64 base; ULONG32 size, checksum, stamp; std::string name; std::vector<uint8_t> cv; };
+struct module_dump { ULONG64 base; ULONG32 size, checksum, stamp; std::string name; tt::TryBuf cv; };
+
+template <class ReadFn>
+void read_codeview_from_dir(ReadFn &&read_at, ULONG64 base, uint32_t drva, uint32_t dsz, tt::TryBuf &cv_out)
+{
+    ULONG64 dd_base = 0;
+    DWORD total = dsz / (DWORD)sizeof(IMAGE_DEBUG_DIRECTORY);
+    if (!drva || !total || __builtin_add_overflow(base, (ULONG64)drva, &dd_base)) return;
+    IMAGE_DEBUG_DIRECTORY dd[32];
+    for (DWORD idx = 0; idx < total; ) {
+        DWORD batch = std::min<DWORD>(total - idx, 32u);
+        ULONG64 ent_addr = 0;
+        if (__builtin_add_overflow(dd_base, (ULONG64)idx * sizeof(IMAGE_DEBUG_DIRECTORY), &ent_addr) ||
+            !read_at(ent_addr, dd, (size_t)batch * sizeof(IMAGE_DEBUG_DIRECTORY)))
+            break;
+        for (DWORD k = 0; k < batch; k++) {
+            if (dd[k].Type == 2 /* CODEVIEW */ && dd[k].AddressOfRawData && dd[k].SizeOfData > 0) {
+                ULONG64 cv_addr = 0, cv_end = 0;
+                if (__builtin_add_overflow(base, (ULONG64)dd[k].AddressOfRawData, &cv_addr) ||
+                    __builtin_add_overflow(cv_addr, (ULONG64)dd[k].SizeOfData, &cv_end))
+                    return;
+                const size_t chunk_cap = std::min<size_t>(dd[k].SizeOfData, 65536u);
+                tt::Malloc<uint8_t> chunk((uint8_t *)malloc(chunk_cap));
+                if (!chunk) return;
+                cv_out.drop_front(cv_out.size());
+                uint32_t off = 0;
+                while (off < dd[k].SizeOfData) {
+                    size_t want = std::min<size_t>(dd[k].SizeOfData - off, chunk_cap);
+                    if (!read_at(cv_addr + off, chunk.get(), want) || !cv_out.append(chunk.get(), want)) {
+                        cv_out.drop_front(cv_out.size());
+                        return;
+                    }
+                    off += (uint32_t)want;
+                }
+                return;
+            }
+        }
+        idx += batch;
+    }
+}
 
 /* ---- another process (a debugger dumping its debuggee): everything through tt_vm_read(..., false), its threads by id */
 bool rread(HANDLE p, ULONG64 a, void *buf, size_t n)
@@ -6795,20 +6834,32 @@ void remote_modules(HANDLE p, std::vector<module_dump> &out)
     for (const tt_ldr_mod &f : found) {
         module_dump m = {}; m.base = f.base; m.size = f.size;
         if (char *u = f.full.empty() ? nullptr : tt_w2u((const WCHAR *)f.full.c_str(), -1)) { m.name = u; free(u); }
-        IMAGE_DOS_HEADER dos; IMAGE_NT_HEADERS nt;
-        if (rread(p, m.base, &dos, sizeof dos) && dos.e_magic == 0x5A4D && rread(p, m.base + (ULONG64)dos.e_lfanew, &nt, sizeof nt) && nt.Signature == 0x4550) {
-            m.checksum = nt.OptionalHeader.CheckSum; m.stamp = nt.FileHeader.TimeDateStamp;
-            if (!m.size) m.size = nt.OptionalHeader.SizeOfImage;
-            const IMAGE_DATA_DIRECTORY &d = nt.OptionalHeader.DataDirectory[6 /* DEBUG */];
-            IMAGE_DEBUG_DIRECTORY dd[16];
-            DWORD cnt = d.Size / sizeof *dd; if (cnt > 16) cnt = 16;
-            if (d.VirtualAddress && cnt && rread(p, m.base + d.VirtualAddress, dd, cnt * sizeof *dd))
-                for (DWORD k = 0; k < cnt; k++)
-                    if (dd[k].Type == 2 /* CODEVIEW */ && dd[k].AddressOfRawData && dd[k].SizeOfData < 4096) {
-                        m.cv.resize(dd[k].SizeOfData);
-                        if (!rread(p, m.base + dd[k].AddressOfRawData, m.cv.data(), m.cv.size())) m.cv.clear();
-                        break;
-                    }
+        IMAGE_DOS_HEADER dos{};
+        ULONG64 nt_addr = 0;
+        DWORD sig = 0;
+        IMAGE_FILE_HEADER fh{};
+        WORD magic = 0;
+        if (rread(p, m.base, &dos, sizeof dos) && dos.e_magic == 0x5A4Du && dos.e_lfanew >= 0x40 &&
+            !__builtin_add_overflow(m.base, (ULONG64)(uint32_t)dos.e_lfanew, &nt_addr) &&
+            rread(p, nt_addr, &sig, sizeof sig) && sig == 0x00004550u &&
+            rread(p, nt_addr + 4u, &fh, sizeof fh) && fh.SizeOfOptionalHeader >= 2u &&
+            rread(p, nt_addr + 24u, &magic, sizeof magic) && (magic == 0x10Bu || magic == 0x20Bu)) {
+            m.stamp = fh.TimeDateStamp;
+            if (fh.SizeOfOptionalHeader >= 68u) {
+                DWORD pe_sz = 0, pe_cs = 0;
+                if (!m.size && rread(p, nt_addr + 24u + 56u, &pe_sz, sizeof pe_sz)) m.size = pe_sz;
+                if (rread(p, nt_addr + 24u + 64u, &pe_cs, sizeof pe_cs)) m.checksum = pe_cs;
+            }
+            const uint32_t dd_off = (magic == 0x20Bu) ? 112u : 96u;
+            DWORD num_dirs = 0;
+            IMAGE_DATA_DIRECTORY d{};
+            if (fh.SizeOfOptionalHeader >= dd_off + 7u * 8u &&
+                rread(p, nt_addr + 24u + dd_off - 4u, &num_dirs, sizeof num_dirs) && num_dirs > 6u &&
+                rread(p, nt_addr + 24u + dd_off + 6u * 8u, &d, sizeof d) && d.VirtualAddress && d.Size) {
+                read_codeview_from_dir(
+                    [&](ULONG64 a, void *dst, size_t n) { return rread(p, a, dst, n); },
+                    m.base, d.VirtualAddress, d.Size, m.cv);
+            }
         }
         out.push_back(std::move(m));
     }
@@ -6920,7 +6971,6 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
         alignas(16) CONTEXT tmp_ctx = {};
         EXCEPTION_RECORD exc_rec = {};
         thread_dump tmp_thr = {};
-        uint8_t cv_buf[4096];
         user_stream_snap *user_streams = nullptr;
         size_t user_stream_cnt = 0;
         std::vector<thread_dump> threads;
@@ -7094,26 +7144,14 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
             if (peek_pe_hdr_fields((const void *)b, &r.stamp, &r.checksum, &pe_sz) && !r.size) r.size = pe_sz;
             if (mod_builtin[i]) continue;
             uint32_t drva = 0, dsz = 0;
-            uintptr_t dd_addr = 0;
-            if (peek_pe_dir((const void *)b, 6 /* DEBUG */, &drva, &dsz) &&
-                tt::checked_add<uintptr_t>(b, drva, &dd_addr)) {
-                DWORD count = std::min<DWORD>(dsz / (DWORD)sizeof(IMAGE_DEBUG_DIRECTORY), 64u);
-                for (DWORD k = 0; k < count; k++) {
-                    uintptr_t ent_addr = 0;
-                    IMAGE_DEBUG_DIRECTORY dd{};
-                    if (!tt::checked_add<uintptr_t>(dd_addr, (size_t)k * sizeof dd, &ent_addr) ||
-                        !tt_peek_copy(&dd, (const void *)ent_addr, sizeof dd)) break;
-                    if (dd.Type == 2 /* CODEVIEW */ && dd.AddressOfRawData && dd.SizeOfData > 0 && dd.SizeOfData < 4096) {
-                        uintptr_t cv_addr = 0, cv_end = 0;
-                        uint8_t *cv = md_box->cv_buf;
-                        if (tt::checked_add<uintptr_t>(b, dd.AddressOfRawData, &cv_addr) &&
-                            tt::checked_add<uintptr_t>(cv_addr, dd.SizeOfData, &cv_end) &&
-                            tt_peek_copy(cv, (const void *)cv_addr, dd.SizeOfData)) {
-                            r.cv.assign(cv, cv + dd.SizeOfData);
-                            break;
-                        }
-                    }
-                }
+            if (peek_pe_dir((const void *)b, 6 /* DEBUG */, &drva, &dsz)) {
+                read_codeview_from_dir(
+                    [](ULONG64 a, void *dst, size_t n) {
+                        uintptr_t end = 0;
+                        if (a > (ULONG64)(uintptr_t)-1 || tt::checked_add<uintptr_t>((uintptr_t)a, n, &end) == false) return false;
+                        return tt_peek_copy(dst, (const void *)(uintptr_t)a, n);
+                    },
+                    (ULONG64)b, drva, dsz, r.cv);
             }
         }
     }
@@ -7135,7 +7173,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
             WCHAR *g_fp = g_fullpath.copy_w(md_box->tmp_wname.c_str());
             if (!g_fp) return fail(ERROR_NOT_ENOUGH_MEMORY);
             void *g_cvp = nullptr;
-            if (!m.cv.empty()) {
+            if (m.cv.size()) {
                 g_cvp = g_cv.copy_bytes(m.cv.data(), m.cv.size());
                 if (!g_cvp) return fail(ERROR_NOT_ENOUGH_MEMORY);
             }
@@ -7231,7 +7269,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
             memset(&r, 0, sizeof r);
             r.BaseOfImage = m.base; r.SizeOfImage = m.size; r.CheckSum = m.checksum; r.TimeDateStamp = m.stamp;
             r.ModuleNameRva = w.add_string(m.name);
-            if (!m.cv.empty()) { r.CvRecord.Rva = w.add(m.cv.data(), m.cv.size()); r.CvRecord.DataSize = (ULONG32)m.cv.size(); }
+            if (m.cv.size()) { r.CvRecord.Rva = w.add(m.cv.data(), m.cv.size()); r.CvRecord.DataSize = (ULONG32)m.cv.size(); }
         }
         ULONG32 count = (ULONG32)recs.size();
         ULONG32 rva = w.add(&count, 4);

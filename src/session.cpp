@@ -9,6 +9,7 @@
 #include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include "util/random.h"
 #include "util/win_id.h"
 #include "proclist.h"
@@ -372,8 +373,6 @@ enum : ULONG {
 };
 static bool lsa_valid_pkg(ULONG pkg) { return pkg == LSA_PKG_NEGOTIATE || (pkg >= LSA_PKG_MSV1_0 && pkg <= LSA_PKG_CLOUDAP); }
 
-constexpr size_t MAX_SESSION_HANDLES_ = 65536;
-
 struct LsaConn {
     bool trusted;
     std::string proc_name;
@@ -381,7 +380,7 @@ struct LsaConn {
 pthread_mutex_t lsa_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<uintptr_t, LsaConn> lsa_handles;
 std::unordered_set<void *> lsa_return_bufs;
-uint32_t lsa_next_id = 1;
+uintptr_t lsa_next_id = 1;
 
 struct LsaPolicyNotif { int cls; HANDLE evt; };
 std::vector<LsaPolicyNotif> lsa_policy_notifs;
@@ -389,13 +388,18 @@ std::vector<LsaPolicyNotif> lsa_policy_notifs;
 HANDLE lsa_alloc_handle(bool trusted, const std::string &name)
 {
     tt::ScopedLock l(lsa_lock);
-    if (lsa_handles.size() >= MAX_SESSION_HANDLES_) return nullptr;
+    constexpr uintptr_t kMaxIds = (UINTPTR_MAX >> 2) - 2u;
+    if (lsa_handles.size() >= kMaxIds) return nullptr;
+    size_t probe_bytes = sizeof(LsaConn) + name.size() + 64u;
+    if (lsa_handles.size() + 1 >= lsa_handles.bucket_count())
+        probe_bytes += lsa_handles.bucket_count() * 2u * sizeof(void *) + 128u;
+    if (!tt::try_alloc_probe(probe_bytes)) return nullptr;
     uintptr_t h = 0;
     do {
-        uint32_t id = lsa_next_id++;
-        if (lsa_next_id > 0x00FFFFFFu) lsa_next_id = 1;
-        h = (uintptr_t)0x4C530000u + ((uintptr_t)id << 2);
-    } while (lsa_handles.count(h));
+        uintptr_t id = lsa_next_id++;
+        if (lsa_next_id > kMaxIds || lsa_next_id == 0) lsa_next_id = 1;
+        h = (uintptr_t)0x4C530000u + (id << 2);
+    } while (!h || h == (uintptr_t)-1 || lsa_handles.count(h));
     lsa_handles[h] = { trusted, name };
     return (HANDLE)h;
 }
@@ -802,7 +806,12 @@ static WINAPI LONG tt_LsaRegisterPolicyChangeNotification(int cls, HANDLE evt)
     }
     for (const auto &e : lsa_policy_notifs)
         if (e.cls == cls && e.evt == evt) return ST_SUCCESS_;
-    if (lsa_policy_notifs.size() >= MAX_SESSION_HANDLES_) return ST_NO_MEMORY_;
+    if (lsa_policy_notifs.size() == lsa_policy_notifs.capacity()) {
+        size_t next_cap = lsa_policy_notifs.capacity() ? lsa_policy_notifs.capacity() * 2u : 16u;
+        size_t bytes = 0;
+        if (!tt::checked_mul(next_cap, sizeof(LsaPolicyNotif), &bytes) || !tt::try_alloc_probe(bytes))
+            return ST_NO_MEMORY_;
+    }
     lsa_policy_notifs.push_back({ cls, evt });
     return ST_SUCCESS_;
 }
@@ -1094,7 +1103,7 @@ struct WtsServer { std::string name; bool is_ex; };
 std::unordered_map<uintptr_t, WtsServer> wts_srv_handles;
 enum class WtsAllocKind : uint8_t { Generic, ProcessInfoLevel0, ProcessInfoLevel1, SessionInfoLevel1 };
 std::unordered_map<void *, WtsAllocKind> wts_allocs;
-uint32_t wts_srv_next_id = 1;
+uintptr_t wts_srv_next_id = 1;
 bool wts_child_sessions_enabled = false;
 
 void *wts_alloc(size_t n, WtsAllocKind kind = WtsAllocKind::Generic)
@@ -1163,17 +1172,22 @@ HANDLE wts_open_server_impl(const std::string &name, bool has_name, bool is_ex)
         return nullptr;
     }
     tt::ScopedLock l(wts_srv_lock);
-    if (wts_srv_handles.size() >= MAX_SESSION_HANDLES_) {
+    constexpr uintptr_t kMaxIds = (UINTPTR_MAX >> 2) - 2u;
+    std::string srv_name = has_name ? name : computer_name();
+    size_t probe_bytes = sizeof(WtsServer) + srv_name.size() + 64u;
+    if (wts_srv_handles.size() + 1 >= wts_srv_handles.bucket_count())
+        probe_bytes += wts_srv_handles.bucket_count() * 2u * sizeof(void *) + 128u;
+    if (wts_srv_handles.size() >= kMaxIds || !tt::try_alloc_probe(probe_bytes)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
     uintptr_t h = 0;
     do {
-        uint32_t id = wts_srv_next_id++;
-        if (wts_srv_next_id > 0x00FFFFFFu) wts_srv_next_id = 1;
-        h = (uintptr_t)0x57540000u + ((uintptr_t)id << 2);
-    } while (wts_srv_handles.count(h));
-    wts_srv_handles[h] = { has_name ? name : computer_name(), is_ex };
+        uintptr_t id = wts_srv_next_id++;
+        if (wts_srv_next_id > kMaxIds || wts_srv_next_id == 0) wts_srv_next_id = 1;
+        h = (uintptr_t)0x57540000u + (id << 2);
+    } while (!h || h == (uintptr_t)-1 || wts_srv_handles.count(h));
+    wts_srv_handles[h] = { std::move(srv_name), is_ex };
     tt_set_last_error(0);
     return (HANDLE)h;
 }
@@ -1695,12 +1709,18 @@ static WINAPI BOOL tt_WTSSetSessionInformationA(HANDLE srv, DWORD session, int c
  * once its time ran out (at once without a limit: nobody can ever answer). A session that does not exist fails with
  * ERROR_CTX_WINSTATION_NOT_FOUND, a server other than the local one with ERROR_INVALID_HANDLE. */
 namespace {
-struct wts_msg { std::u16string title, text; DWORD style, ms; };
+struct wts_msg {
+    WCHAR *title = nullptr;
+    WCHAR *text = nullptr;
+    DWORD style = 0, ms = 0;
+    ~wts_msg() { free(title); free(text); }
+};
 typedef int (WINAPI *mbt_t)(HWND, LPCWSTR, LPCWSTR, UINT, WORD, DWORD);
 int wts_show(const wts_msg &m)
 {
+    static const WCHAR empty[1] = { 0 };
     mbt_t box = (mbt_t)tt_builtin_lookup("user32", "MessageBoxTimeoutW");
-    return box(nullptr, (LPCWSTR)m.text.c_str(), (LPCWSTR)m.title.c_str(), m.style | 0x40000 /* MB_TOPMOST */, 0, m.ms);
+    return box(nullptr, m.text ? m.text : empty, m.title ? m.title : empty, m.style | 0x40000 /* MB_TOPMOST */, 0, m.ms);
 }
 WINAPI DWORD wts_box_thread(void *p)
 {
@@ -1713,10 +1733,8 @@ WINAPI DWORD wts_box_thread(void *p)
 static WINAPI BOOL tt_WTSSendMessageW(HANDLE srv, DWORD session, LPWSTR title, DWORD title_len, LPWSTR msg, DWORD msg_len,
                                       DWORD style, DWORD timeout, DWORD *response, BOOL wait)
 {
-    constexpr DWORD kMaxWtsMsgBytes = 16u * 1024u * 1024u;
     if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!response || !tt_mem_writable(response, sizeof *response) ||
-        title_len > kMaxWtsMsgBytes || msg_len > kMaxWtsMsgBytes ||
         (title_len && (!title || !tt_mem_readable(title, title_len))) ||
         (msg_len && (!msg || !tt_mem_readable(msg, msg_len)))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
@@ -1727,24 +1745,25 @@ static WINAPI BOOL tt_WTSSendMessageW(HANDLE srv, DWORD session, LPWSTR title, D
         if (!tt_poke_copy(response, &resp, sizeof resp)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         return TRUE;
     }
-    std::u16string title_s, msg_s;
-    if (title_len >= 2) {
-        title_s.resize(title_len / 2);
-        if (!tt_peek_copy(title_s.data(), title, title_s.size() * sizeof(WCHAR))) {
-            tt_set_last_error(ERROR_NOACCESS); return FALSE;
-        }
-    }
-    if (msg_len >= 2) {
-        msg_s.resize(msg_len / 2);
-        if (!tt_peek_copy(msg_s.data(), msg, msg_s.size() * sizeof(WCHAR))) {
-            tt_set_last_error(ERROR_NOACCESS); return FALSE;
-        }
-    }
-    wts_msg *m = new (std::nothrow) wts_msg{ std::move(title_s), std::move(msg_s),
-                              style, timeout ? (timeout > 0xFFFFFFFEu / 1000 ? 0xFFFFFFFEu : timeout * 1000) : 0xFFFFFFFFu };
+    auto copy_w = [](LPWSTR src, DWORD len, WCHAR **dst) -> DWORD {
+        size_t nchars = (size_t)(len / 2u);
+        if (!nchars) return 0;
+        size_t bytes = 0;
+        if (!tt::checked_mul(nchars + 1u, sizeof(WCHAR), &bytes)) return ERROR_NOT_ENOUGH_MEMORY;
+        WCHAR *buf = (WCHAR *)malloc(bytes);
+        if (!buf) return ERROR_NOT_ENOUGH_MEMORY;
+        if (!tt_peek_copy(buf, src, nchars * sizeof(WCHAR))) { free(buf); return ERROR_NOACCESS; }
+        buf[nchars] = 0;
+        *dst = buf;
+        return 0;
+    };
+    wts_msg *m = new (std::nothrow) wts_msg{};
     if (!m) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    m->style = style;
+    m->ms = timeout ? (timeout > 0xFFFFFFFEu / 1000 ? 0xFFFFFFFEu : timeout * 1000) : 0xFFFFFFFFu;
     tt::UnwindUndo m_undo(m, [](void *p) { delete static_cast<wts_msg *>(p); });
-    for (std::u16string *s : { &m->title, &m->text }) { size_t z = s->find(u'\0'); if (z != std::u16string::npos) s->resize(z); }
+    if (DWORD err = copy_w(title, title_len, &m->title)) { m_undo.end(); delete m; tt_set_last_error(err); return FALSE; }
+    if (DWORD err = copy_w(msg, msg_len, &m->text)) { m_undo.end(); delete m; tt_set_last_error(err); return FALSE; }
     if (wait) {
         int r = wts_show(*m);
         m_undo.end();
@@ -1766,12 +1785,13 @@ static WINAPI BOOL tt_WTSSendMessageW(HANDLE srv, DWORD session, LPWSTR title, D
 static WINAPI BOOL tt_WTSSendMessageA(HANDLE srv, DWORD session, LPSTR title, DWORD title_len, LPSTR msg, DWORD msg_len,
                                       DWORD style, DWORD timeout, DWORD *response, BOOL wait)
 {
-    constexpr DWORD kMaxWtsMsgBytes = 16u * 1024u * 1024u;
     /* checked before the buffers below are sized from the lengths */
-    if (title_len > kMaxWtsMsgBytes || msg_len > kMaxWtsMsgBytes ||
-        (title_len && (!title || !tt_mem_readable(title, title_len))) ||
+    if ((title_len && (!title || !tt_mem_readable(title, title_len))) ||
         (msg_len && (!msg || !tt_mem_readable(msg, msg_len)))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    if (title_len > (DWORD)INT_MAX || msg_len > (DWORD)INT_MAX) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
     }
     /* the ANSI code page, as Windows converts */
     typedef int (WINAPI *mb_t)(UINT, DWORD, LPCSTR, int, LPWSTR, int);
@@ -1784,7 +1804,12 @@ static WINAPI BOOL tt_WTSSendMessageA(HANDLE srv, DWORD session, LPSTR title, DW
     tt::UnwindUndo wx_undo(wx, free);
     int nt = title_len ? mb(0 /* CP_ACP */, 0, title, (int)title_len, wt, (int)title_len) : 0;
     int nx = msg_len ? mb(0, 0, msg, (int)msg_len, wx, (int)msg_len) : 0;
-    BOOL ok = tt_WTSSendMessageW(srv, session, wt, (DWORD)nt * 2, wx, (DWORD)nx * 2, style, timeout, response, wait);
+    BOOL ok = FALSE;
+    if (nt < 0 || nx < 0 || (uint64_t)(unsigned)nt * 2u > UINT32_MAX || (uint64_t)(unsigned)nx * 2u > UINT32_MAX) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    } else {
+        ok = tt_WTSSendMessageW(srv, session, wt, (DWORD)nt * 2, wx, (DWORD)nx * 2, style, timeout, response, wait);
+    }
     wx_undo.end(); free(wx);
     wt_undo.end(); free(wt);
     return ok;

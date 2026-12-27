@@ -245,7 +245,7 @@ static bool read_all_eintr(const char *path, std::string &out, size_t max_bytes 
         fd = open(path, O_RDONLY | O_CLOEXEC);
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
-    char buf[4096];
+    char buf[2048];
     while (out.size() < max_bytes) {
         size_t want = std::min(sizeof(buf), max_bytes - out.size());
         ssize_t r;
@@ -575,12 +575,12 @@ static void discover_affected_apps(const SessionSnapshot &snap, std::vector<Disc
             target_inodes.insert({ st.st_dev, st.st_ino });
         }
         if (!up.empty()) {
-            char resolved[PATH_MAX];
-            if (realpath(up.c_str(), resolved)) {
+            if (char *resolved = realpath(up.c_str(), nullptr)) {
                 struct stat rst = {};
                 if (stat(resolved, &rst) == 0) {
                     target_inodes.insert({ rst.st_dev, rst.st_ino });
                 }
+                free(resolved);
             }
         }
     }

@@ -18,6 +18,7 @@
 #include "util/pe_view.h"
 #include "util/res_lang.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <wctype.h>
@@ -39,10 +40,12 @@ bool pread_all(int fd, void *buf, size_t n, uint64_t off)
 }
 
 /* no_type: a resource directory without RT_VERSION (Windows: ERROR_RESOURCE_TYPE_NOT_FOUND, not _DATA_) */
-bool read_version_resource(const char *path, std::vector<uint8_t> &out, bool *have_file = nullptr, bool *no_type = nullptr)
+bool read_version_resource(const char *path, tt::TryBuf &out, bool *have_file = nullptr, bool *no_type = nullptr, bool *oom = nullptr)
 {
     if (have_file) *have_file = false;
     if (no_type) *no_type = false;
+    if (oom) *oom = false;
+    out.drop_front(out.size());
     if (!path) return false;
     /* O_NONBLOCK: a FIFO with the name must not block; pread only headers and RT_VERSION (never
      * mapping or loading multi-GiB installers into RAM under -fno-exceptions). */
@@ -67,12 +70,13 @@ bool read_version_resource(const char *path, std::vector<uint8_t> &out, bool *ha
 
     uint64_t sec_off = (uint64_t)pe + 24u + (uint64_t)optsize;
     uint64_t sec_bytes = (uint64_t)nsec * 40u;
-    if (!nsec || nsec > 4096 || sec_off > fsize || sec_bytes > fsize - sec_off) { close(fd); return false; }
-    std::vector<uint8_t> sec_raw((size_t)sec_bytes);
-    if (!pread_all(fd, sec_raw.data(), sec_raw.size(), sec_off)) { close(fd); return false; }
+    if (!nsec || sec_off > fsize || sec_bytes > fsize - sec_off) { close(fd); return false; }
+    tt::Malloc<uint8_t> sec_raw((uint8_t *)malloc((size_t)sec_bytes));
+    if (!sec_raw) { close(fd); if (oom) *oom = true; return false; }
+    if (!pread_all(fd, sec_raw.get(), (size_t)sec_bytes, sec_off)) { close(fd); return false; }
 
     uint64_t root = 0;
-    if (!tt_pe_rva_to_off_raw_sections(sec_raw.data(), nsec, fsize, res_rva, &root)) { close(fd); return false; }
+    if (!tt_pe_rva_to_off_raw_sections(sec_raw.get(), nsec, fsize, res_rva, &root)) { close(fd); return false; }
 
     /* type 16 (RT_VERSION) -> first name -> the language FindResource takes */
     auto find_entry = [&](uint64_t dir, bool by_id, uint32_t id, uint64_t *child) -> bool {
@@ -126,9 +130,11 @@ bool read_version_resource(const char *path, std::vector<uint8_t> &out, bool *ha
     uint16_t count[2];   /* names and numbers: more than one language */
     if (pread_all(fd, count, sizeof count, n + 12) && count[0] + count[1] > 1 && (count[0] + count[1]) * 8ull <= fsize - n - 16) {
         struct entry { uint32_t Name, OffsetToData; };
-        std::vector<entry> e((size_t)count[0] + count[1]);
-        if (pread_all(fd, e.data(), e.size() * sizeof(entry), n + 16)) {
-            uint32_t rel = tt::res_pick_language(e.data(), (uint32_t)e.size(), 0)->OffsetToData & 0x7FFFFFFFu;
+        size_t n_ent = (size_t)count[0] + count[1];
+        tt::Malloc<entry> e((entry *)malloc(n_ent * sizeof(entry)));
+        if (!e) { close(fd); if (oom) *oom = true; return false; }
+        if (pread_all(fd, e.get(), n_ent * sizeof(entry), n + 16)) {
+            uint32_t rel = tt::res_pick_language(e.get(), (uint32_t)n_ent, 0)->OffsetToData & 0x7FFFFFFFu;
             if (rel <= fsize - root) l = root + rel;
         }
     }
@@ -137,20 +143,37 @@ bool read_version_resource(const char *path, std::vector<uint8_t> &out, bool *ha
     if (!pread_all(fd, data_hdr, sizeof data_hdr, l)) { close(fd); return false; }
     uint32_t data_rva = data_hdr[0], data_size = data_hdr[1];
     uint64_t data_off = 0;
-    constexpr uint32_t MAX_VERSION_RES = 16u << 20;
-    if (!data_size || data_size > MAX_VERSION_RES || !tt_pe_rva_to_off_raw_sections(sec_raw.data(), nsec, fsize, data_rva, &data_off) ||
+    if (data_size < 6 || !tt_pe_rva_to_off_raw_sections(sec_raw.get(), nsec, fsize, data_rva, &data_off) ||
         data_off > fsize || data_size > fsize - data_off) {
         close(fd);
         return false;
     }
-    out.resize(data_size);
-    bool ok = pread_all(fd, out.data(), data_size, data_off) && data_size >= 6;   /* (less than a node header: none) */
+    const size_t chunk_cap = std::min<size_t>(data_size, 65536u);
+    tt::Malloc<uint8_t> chunk((uint8_t *)malloc(chunk_cap));
+    if (!chunk) { close(fd); if (oom) *oom = true; return false; }
+    uint32_t done = 0;
+    while (done < data_size) {
+        size_t want = std::min<size_t>(data_size - done, chunk_cap);
+        if (!pread_all(fd, chunk.get(), want, data_off + done)) {
+            close(fd);
+            out.drop_front(out.size());
+            return false;
+        }
+        if (done == 0) {
+            /* the tree is walked by its own wLength: never past the resource's data, whatever the file claims */
+            uint16_t total;
+            memcpy(&total, chunk.get(), 2);
+            if (total > data_size) { total = (uint16_t)data_size; memcpy(chunk.get(), &total, 2); }
+        }
+        if (!out.append(chunk.get(), want)) {
+            close(fd);
+            out.drop_front(out.size());
+            if (oom) *oom = true;
+            return false;
+        }
+        done += (uint32_t)want;
+    }
     close(fd);
-    if (!ok) { out.clear(); return false; }
-    /* the tree is walked by its own wLength: never past the resource's data, whatever the file claims */
-    uint16_t total;
-    memcpy(&total, out.data(), 2);
-    if (total > out.size()) { total = (uint16_t)out.size(); memcpy(out.data(), &total, 2); }
     return true;
 }
 
@@ -320,8 +343,9 @@ std::vector<uint8_t> synth(const std::string &file)
 }
 
 /* the version block of a file, or false with the error set */
-bool block_of(LPCWSTR file, std::vector<uint8_t> &out, bool allow_loaded = true)
+bool block_of(LPCWSTR file, tt::TryBuf &out, bool allow_loaded = true)
 {
+    out.drop_front(out.size());
     if (!file || !*file) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return false; }
     tt::U8 name(file);
     std::string n = name.c_str();
@@ -356,15 +380,19 @@ bool block_of(LPCWSTR file, std::vector<uint8_t> &out, bool allow_loaded = true)
             HANDLE hg = hr && lr ? lr(hm, hr) : nullptr;
             const void *ptr = hg && lkr ? lkr(hg) : nullptr;
             DWORD rsz = hr && sr ? sr(hm, hr) : 0;
-            bool ok = false;
-            if (ptr && rsz >= 6 && rsz <= (16u << 20) && tt_mem_readable(ptr, rsz)) {
-                out.assign((const uint8_t *)ptr, (const uint8_t *)ptr + rsz);
-                uint16_t total = 0;
-                memcpy(&total, out.data(), 2);
-                if (total > out.size()) { total = (uint16_t)out.size(); memcpy(out.data(), &total, 2); }
-                ok = true;
+            bool ok = false, oom = false;
+            if (ptr && rsz >= 6 && tt_mem_readable(ptr, rsz)) {
+                if (out.append(ptr, rsz)) {
+                    uint16_t total = 0;
+                    memcpy(&total, out.data(), 2);
+                    if (total > out.size()) { total = (uint16_t)out.size(); memcpy(const_cast<char *>(out.data()), &total, 2); }
+                    ok = true;
+                } else {
+                    oom = true;
+                }
             }
             if (fl) fl(hm);
+            if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
             if (ok) { tt_set_last_error(0); return true; }
         }
     }
@@ -373,24 +401,33 @@ bool block_of(LPCWSTR file, std::vector<uint8_t> &out, bool allow_loaded = true)
     char *u = tt_win_to_unix(n.c_str());
     /* a builtin's system32 file (review 216 L2: a base DLL's is 2 MB of mostly zeros, read per call): no resources,
      * the synthesised block without reading it */
-    if (u && tt_builtin_image_at(u) && tt_is_builtin_dll(stem.c_str())) { free(u); out = synth(base); tt_set_last_error(0); return true; }
-    bool have_file = false, no_type = false;
-    bool have_res = u && read_version_resource(u, out, &have_file, &no_type);
+    auto set_synth = [&]() {
+        std::vector<uint8_t> s = synth(base);
+        out.drop_front(out.size());
+        if (!out.append(s.data(), s.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+        tt_set_last_error(0);
+        return true;
+    };
+    if (u && tt_builtin_image_at(u) && tt_is_builtin_dll(stem.c_str())) { free(u); return set_synth(); }
+    bool have_file = false, no_type = false, oom = false;
+    bool have_res = u && read_version_resource(u, out, &have_file, &no_type, &oom);
     free(u);
+    if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     if (!have_file && slash == std::string::npos) {   /* a bare name: the module search path */
         typedef DWORD (WINAPI *sp_t)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPWSTR, LPWSTR *);
         WCHAR full[1024];
         if (((sp_t)tt_builtin_lookup("kernel32", "SearchPathW"))(nullptr, file, nullptr, 1024, full, nullptr)) {
             tt::U8 fu(full); char *uu = tt_win_to_unix(fu.c_str());
-            have_res = uu && read_version_resource(uu, out, &have_file, &no_type);
+            have_res = uu && read_version_resource(uu, out, &have_file, &no_type, &oom);
             free(uu);
+            if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
         }
     }
     if (have_res) { tt_set_last_error(0); return true; }
     /* a game's amd_ags DLL the builtin stands in for (src/amd_ags.cpp) is the game's file: without a version
      * resource (AGS 4.0.3, 6.0) it has none, as on Windows (bug: it got Titania's synthesised block) */
     bool ags_file = have_file && (stem == "amd_ags_x64" || stem == "amd_ags_x86");
-    if (tt_is_builtin_dll(stem.c_str()) && !ags_file) { out = synth(base); tt_set_last_error(0); return true; }
+    if (tt_is_builtin_dll(stem.c_str()) && !ags_file) return set_synth();
     tt_set_last_error(!have_file ? 2 : no_type ? 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */ : 1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */);
     return false;
 }
@@ -542,14 +579,15 @@ bool query(const uint8_t *block, const std::u16string &path, const uint8_t **val
 bool tt_pe_version_string(const char *unix_path, const char16_t *key, std::string &out)
 {
     out.clear();
-    std::vector<uint8_t> block;
+    tt::TryBuf block;
     bool ok = read_version_resource(unix_path, block);
     uint16_t total = 0;
     if (ok && block.size() >= 6) memcpy(&total, block.data(), 2);
     if (!ok || total < 6 || total > block.size()) return false;
     view root, sfi, table, str;
-    const uint8_t *end = block.data() + total;
-    if (!parse(block.data(), end, &root)) return false;
+    const uint8_t *bp = (const uint8_t *)block.data();
+    const uint8_t *end = bp + total;
+    if (!parse(bp, end, &root)) return false;
     auto child = [](const view &parent, const char16_t *want, view *found) {   /* want NULL: the first child */
         const uint8_t *c = parent.children, *cend = parent.p + parent.len;
         while (c <= cend && (size_t)(cend - c) >= 6) {
@@ -581,19 +619,19 @@ bool tt_pe_version_string(const char *unix_path, const char16_t *key, std::strin
  * matching 32-bit modules loaded in the caller process (the Windows Installer service runs out-of-process). */
 uint64_t tt_version_disk_fixed(LPCWSTR file)
 {
-    std::vector<uint8_t> b;
+    tt::TryBuf b;
     if (!block_of(file, b, /*allow_loaded=*/false) || b.size() < 6) return 0;
     const uint8_t *val = nullptr;
     UINT len = 0;
     bool text = false;
-    if (!query(b.data(), u"\\", &val, &len, &text) || text || !val || len < 16) return 0;
+    if (!query((const uint8_t *)b.data(), u"\\", &val, &len, &text) || text || !val || len < 16) return 0;
     DWORD ms = 0, ls = 0;
     memcpy(&ms, val + 8, 4);
     memcpy(&ls, val + 12, 4);
     return ((uint64_t)ms << 32) | ls;
 }
 
-static size_t version_raw_len(const std::vector<uint8_t> &b)
+static size_t version_raw_len(const tt::TryBuf &b)
 {
     uint16_t total = 0;
     if (b.size() >= 6) memcpy(&total, b.data(), 2);
@@ -622,10 +660,11 @@ static DWORD version_info_size(LPCWSTR file, DWORD *handle)
         tt_set_last_error(file ? (DWORD)ERROR_NOACCESS : 1812u /* ERROR_RESOURCE_DATA_NOT_FOUND */);
         return 0;
     }
-    std::vector<uint8_t> b;
+    tt::TryBuf b;
     if (!block_of((LPCWSTR)wf.c_str(), b)) return 0;
     /* Windows Win2k+: (wLength * 2) + 4 (raw VS_VERSIONINFO + 4-byte "FE2X" tag + wLength ANSI scratch tail) */
     size_t raw = version_raw_len(b);
+    if (raw > (UINT32_MAX - 4u) / 2u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     return (DWORD)(raw * 2 + 4);
 }
 static WINAPI DWORD tt_GetFileVersionInfoSizeW(LPCWSTR file, DWORD *handle) { return TT_TRACED(version_info_size, trace_version_size, file, handle); }
@@ -668,19 +707,20 @@ static bool file_of_windows(LPCWSTR file)
     return yes;
 }
 /* 10.0 as the file version becomes the told one; build, product version and strings stay (RUN18 CE b6, RUN16, q1440vers) */
-static void told_file_version(LPCWSTR file, std::vector<uint8_t> &b, const tt_version3 *told)
+static void told_file_version(LPCWSTR file, tt::TryBuf &b, const tt_version3 *told)
 {
     const uint8_t *val = nullptr;
     UINT len = 0;
     bool text = false;
-    if (b.size() < 6 || !query(b.data(), u"\\", &val, &len, &text) || text || !val || len < 16) return;
-    const size_t at = (size_t)(val - b.data()) + 8;   /* dwFileVersionMS */
+    const uint8_t *bp = (const uint8_t *)b.data();
+    if (b.size() < 6 || !query(bp, u"\\", &val, &len, &text) || text || !val || len < 16) return;
+    const size_t at = (size_t)(val - bp) + 8;   /* dwFileVersionMS */
     uint32_t ms;
     if (at + sizeof ms > b.size()) return;
-    memcpy(&ms, &b[at], sizeof ms);
+    memcpy(&ms, bp + at, sizeof ms);
     if (ms != (TT_WIN_MAJOR << 16 | TT_WIN_MINOR) || !file_of_windows(file)) return;
     ms = told->major << 16 | told->minor;
-    memcpy(&b[at], &ms, sizeof ms);
+    memcpy(const_cast<char *>(b.data()) + at, &ms, sizeof ms);
 }
 static BOOL version_info(LPCWSTR file, DWORD n, void *data, const tt_version3 *told)
 {
@@ -697,7 +737,7 @@ static BOOL version_info(LPCWSTR file, DWORD n, void *data, const tt_version3 *t
         tt_set_last_error(file ? (DWORD)ERROR_NOACCESS : 1812u /* ERROR_RESOURCE_DATA_NOT_FOUND */);
         return FALSE;
     }
-    std::vector<uint8_t> b;
+    tt::TryBuf b;
     if (!block_of((LPCWSTR)wf.c_str(), b)) return FALSE;
     if (told) told_file_version((LPCWSTR)wf.c_str(), b, told);
     memset(data, 0, n);
@@ -750,12 +790,21 @@ static WINAPI BOOL tt_GetFileVersionInfoByHandle(DWORD, HANDLE file, void **bloc
         tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */);
         return FALSE;
     }
-    char fdlink[48], target[4096];
+    char fdlink[48];
     snprintf(fdlink, sizeof fdlink, "/proc/self/fd/%d", f->u.file.fd);
-    ssize_t ln = readlink(fdlink, target, sizeof target - 1);
     std::string unix_path;
-    if (ln > 0 && target[0] == '/') { target[ln] = 0; unix_path = target; }
-    else { tt::Malloc<char> fp(tt_file_path_dup(f.get())); if (fp) unix_path = fp.get(); }
+    for (size_t cap = 4096; ; cap *= 2) {
+        tt::Malloc<char> target((char *)malloc(cap));
+        if (!target) break;
+        ssize_t ln = readlink(fdlink, target.get(), cap);
+        if (ln <= 0) break;
+        if ((size_t)ln < cap) {
+            if (target.get()[0] == '/') unix_path.assign(target.get(), (size_t)ln);
+            break;
+        }
+        if (cap > SIZE_MAX / 2) break;
+    }
+    if (unix_path.empty()) { tt::Malloc<char> fp(tt_file_path_dup(f.get())); if (fp) unix_path = fp.get(); }
     tt::Malloc<char> win_u8(!unix_path.empty() ? tt_unix_to_win(unix_path.c_str()) : nullptr);
     tt::Malloc<WCHAR> win_w(win_u8 ? tt_u2w(win_u8.get(), -1) : nullptr);
     if (!win_w || !win_w[0] || tt_wcslen(win_w.get()) >= 1020) {
@@ -1134,10 +1183,11 @@ struct VerInstallMeta {
 };
 static bool read_ver_install_meta(const char *unix_path, VerInstallMeta &out)
 {
-    std::vector<uint8_t> block;
+    tt::TryBuf block;
     if (!unix_path || !read_version_resource(unix_path, block) || block.size() < 6) return false;
+    const uint8_t *bp = (const uint8_t *)block.data();
     const uint8_t *v = nullptr; UINT len = 0; bool text = false;
-    if (!query(block.data(), u"\\", &v, &len, &text) || !v || len < 44) return false;
+    if (!query(bp, u"\\", &v, &len, &text) || !v || len < 44) return false;
     uint32_t sig = 0; memcpy(&sig, v, 4);
     if (sig != 0xFEEF04BDu) return false;
     memcpy(&out.ms,      v + 8,  4);
@@ -1146,7 +1196,7 @@ static bool read_ver_install_meta(const char *unix_path, VerInstallMeta &out)
     memcpy(&out.type,    v + 36, 4);
     memcpy(&out.subtype, v + 40, 4);
     const uint8_t *tr = nullptr; UINT tr_len = 0; bool tr_text = false;
-    if (query(block.data(), u"\\VarFileInfo\\Translation", &tr, &tr_len, &tr_text) && tr && tr_len >= 4) {
+    if (query(bp, u"\\VarFileInfo\\Translation", &tr, &tr_len, &tr_text) && tr && tr_len >= 4) {
         size_t cnt = tr_len / 4;
         out.langs.resize(cnt);
         memcpy(out.langs.data(), tr, cnt * 4);
@@ -1395,10 +1445,10 @@ std::vector<uint8_t> tt_version_synth(const char *file) { return synth(file); }
  * never a synthesised one: false when the file has none */
 bool tt_pe_file_version(const char *unix_path, uint32_t *ms, uint32_t *ls)
 {
-    std::vector<uint8_t> block;
+    tt::TryBuf block;
     if (!unix_path || !read_version_resource(unix_path, block) || block.size() < 6) return false;
     const uint8_t *v; UINT len; bool text;
-    if (!query(block.data(), u"\\", &v, &len, &text) || !v || len < 16) return false;
+    if (!query((const uint8_t *)block.data(), u"\\", &v, &len, &text) || !v || len < 16) return false;
     uint32_t sig; memcpy(&sig, v, 4);
     if (sig != 0xFEEF04BD) return false;
     memcpy(ms, v + 8, 4); memcpy(ls, v + 12, 4);

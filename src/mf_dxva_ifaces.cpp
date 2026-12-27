@@ -999,8 +999,10 @@ public:
         auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
         IMFAsyncResult_ *res = nullptr;
         if (pRemoteResult) {
+            GUID iid_ar = IID_IMFAsyncResult;
+            asm volatile("" : "+m"(iid_ar));
             HRESULT qhr;
-            { tt::AppCall app; qhr = pRemoteResult->QueryInterface(IID_IMFAsyncResult, (void **)&res); }
+            { tt::AppCall app; qhr = pRemoteResult->QueryInterface(iid_ar, (void **)&res); }
             if (qhr < 0) res = nullptr;
             else if (res) {
                 hold_c(res);
@@ -1999,7 +2001,7 @@ public:
         tt::CallRefs self;
         AddRef();
         self.hold(this);
-        BYTE chunk[4096];
+        BYTE chunk[2048];
         uint64_t total_read = 0;
         while (total_read < cap) {
             ULONG want = (ULONG)((cap - total_read < sizeof(chunk)) ? (cap - total_read) : sizeof(chunk));
@@ -3534,8 +3536,11 @@ HRESULT create_media_source_extension(DWORD, IMFAttributes_ *attrs, const GUID &
     IMFMediaSourceExtensionNotify_ *notify = nullptr;
     if (attrs) {
         if (!tt_probe_com_iface(attrs, 18, true)) return E_INVALIDARG;
+        GUID cb_key = MF_MEDIA_ENGINE_CALLBACK_;
+        GUID notify_iid = IID_IMFMediaSourceExtensionNotify;
+        asm volatile("" : "+m"(cb_key), "+m"(notify_iid));
         HRESULT ghr;
-        { tt::AppCall app; ghr = attrs->GetUnknown(MF_MEDIA_ENGINE_CALLBACK_, IID_IMFMediaSourceExtensionNotify, (void **)&notify); }
+        { tt::AppCall app; ghr = attrs->GetUnknown(cb_key, notify_iid, (void **)&notify); }
         if (ghr < 0) {
             notify = nullptr;
         } else if (notify) {

@@ -3212,7 +3212,7 @@ HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *t
             uint64_t body_len = 0;
             uint64_t expected_len = 0;
             bool have_hdrs = false, has_cl = false;
-            char buf[4096];
+            char buf[2048];
             bool clean_eof = false;
             HRESULT http_err = S_OK;
             for (;;) {

@@ -2120,7 +2120,7 @@ struct DeltaHashStream {
                 overlaps = true;
         }
         if (!overlaps) return update_raw(p, n);
-        uint8_t tmp[4096];
+        uint8_t tmp[2048];
         size_t off = 0;
         while (off < n) {
             size_t chunk = std::min<size_t>(n - off, sizeof tmp);

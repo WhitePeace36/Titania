@@ -196,9 +196,10 @@ static std::string host_to_win_u8(const std::string &host, bool nt_form)
 {
     std::string p = host;
     if (p.empty() || p[0] != '/') {
-        char cwd[4096];
-        if (!getcwd(cwd, sizeof cwd)) return {};
+        char *cwd = getcwd(nullptr, 0);
+        if (!cwd) return {};
         p = std::string(cwd) + "/" + p;
+        free(cwd);
     }
     char *w = tt_unix_to_win(p.c_str());
     if (!w) return {};

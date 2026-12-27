@@ -121,7 +121,7 @@ bool read_stream_all(IStream_pt *stm, std::string &out)
     if (!raw) return false;
     tt::UnwindUndo undo(raw, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); });
     auto read_fn = (HRESULT (WINAPI *)(IStream_pt *, void *, ULONG, ULONG *))fn;
-    uint8_t buf[4096];
+    uint8_t buf[2048];
     bool ok = true;
     for (;;) {
         ULONG got = 0;
