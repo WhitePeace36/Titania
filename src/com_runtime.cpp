@@ -24,6 +24,7 @@
 #include "util/guid.h"
 #include <new>
 #include "com.h"
+#include "istream.h"
 #include "orpc.h"
 #include "rpc_server_flag.h"
 #include "com_server.h"
@@ -32,9 +33,11 @@
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/com_slots.h"
+#include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
+#include "util/win_id.h"
 #include <memory>
 #include "util/memory_fault.h"
 #include "util/unwind_undo.h"
@@ -77,6 +80,7 @@ namespace {
 TT_GUID(IID_IBindCtx, 0x0000000e, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IRunningObjectTable, 0x00000010, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IEnumMoniker, 0x00000102, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IMoniker, 0x0000000f, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IEnumString, 0x00000101, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 }
@@ -372,10 +376,8 @@ static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *
         __atomic_store_n(&classes_live_count, (int)classes.size(), __ATOMIC_RELEASE);
         publish = (ctx & CLSCTX_LOCAL_SERVER) && !(flags & REGCLS_SUSPENDED) && !local_suspended;
     }
-    if (ctx & CLSCTX_LOCAL_SERVER) {
-        orpc::prepare_apartment();   /* activations from other processes run in this apartment */
-        tt_rpc_server_start();
-    }
+    if (apt > 0) orpc::prepare_apartment();   /* cross-apartment & cross-process activations run in this STA */
+    if (ctx & CLSCTX_LOCAL_SERVER) tt_rpc_server_start();
     if (publish) orpc::publish_class(local_clsid, true);
     if (!tt_poke(cookie, k)) {
         tt_CoRevokeClassObject(k);
@@ -726,8 +728,7 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
         tt::UnwindUndo reg_undo(reg, [](void *p) { tt_com_safe_release(p); });
         HRESULT hr;
         if (reg_apt != apt) {
-            extern HRESULT tt_marshal_wrap_sta_proxy(tt::IUnknown *obj, const GUID &iid, void **out);
-            hr = tt_marshal_wrap_sta_proxy(reg, iid, out);
+            hr = tt_marshal_cross_apt(reg, reg_apt, iid, out);
         } else if (!tt_probe_com_slots(reg, { 0 })) {
             hr = E_FAIL;
         } else {
@@ -1585,12 +1586,177 @@ static WINAPI HRESULT tt_CoLockObjectExternal(tt::IUnknown *obj, BOOL lock, BOOL
  * (IsEqual) within the process and by display name across processes. RegisterActiveObject /
  * GetActiveObject use the name "!{CLSID}" (Windows' item moniker) without a moniker object. */
 namespace {
-struct rot_entry { DWORD cookie; tt::IUnknown *obj; IMoniker *name; FILETIME changed; std::vector<BYTE> comp; std::string file; orpc::ObjRef ref; int in_use = 0; bool revoked = false; bool exported = false; DWORD apt_id = 0; };
+struct rot_entry {
+    DWORD cookie = 0;
+    tt::IUnknown *obj = nullptr;
+    IMoniker *name = nullptr;
+    FILETIME changed = {};
+    std::vector<BYTE> comp;
+    std::vector<BYTE> raw_obj;
+    std::vector<BYTE> raw_mk;
+    std::string file;
+    orpc::ObjRef ref = {};
+    int in_use = 0;
+    bool revoked = false;
+    bool exported = false;
+    bool irot_raw = false;
+    DWORD apt_id = 0;
+    long reg_apt = 0;
+};
 pthread_rwlock_t rot_lock = PTHREAD_RWLOCK_INITIALIZER;
+pthread_mutex_t rot_file_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<DWORD, rot_entry> rot;
 std::unordered_map<uint64_t, std::vector<DWORD>> rot_by_comp;
 std::unordered_map<IMoniker *, std::vector<DWORD>> rot_by_moniker;
 DWORD rot_next;
+
+static constexpr uint32_t ROT_FILE_MAGIC = 0x54524F32u; /* "TRO2" */
+#pragma pack(push, 4)
+struct rot_file_hdr {
+    uint32_t magic;
+    uint32_t flags; /* bit 0: has_orpc_ref */
+    orpc::ObjRef ref;
+    FILETIME changed;
+    uint32_t comp_len;
+    uint32_t mk_len;
+    uint32_t obj_len;
+};
+#pragma pack(pop)
+static_assert(sizeof(rot_file_hdr) == 60, "rot_file_hdr fixed wire layout");
+
+HRESULT rot_marshal_to_bytes(tt::IUnknown *u, const GUID &iid, DWORD ctx, DWORD flags, std::vector<BYTE> *out, long src_apt = -1)
+{
+    out->clear();
+    if (!u) return E_INVALIDARG;
+    IStream_ *st = tt_create_memory_stream();
+    if (!st) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_u(st, [](void *p) { static_cast<IStream_ *>(p)->Release(); });
+    typedef HRESULT (WINAPI *cmi_t)(IStream_ *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD);
+    typedef HRESULT (WINAPI *crmd_t)(IStream_ *);
+    HRESULT hr = (src_apt >= 0)
+        ? tt_marshal_interface_with_apt(st, iid, u, ctx, flags, src_apt)
+        : api<cmi_t>("ole32", "CoMarshalInterface")(st, &iid, u, ctx, nullptr, flags);
+    if (hr >= 0) {
+        uint64_t sz = 0;
+        if (st->Seek(0, 1, &sz) < 0 || st->Seek(0, 0, nullptr) < 0 || sz > 0x7FFFFFFFull) {
+            hr = E_FAIL;
+        } else {
+            out->resize((size_t)sz);
+            ULONG got = 0;
+            if (sz && (st->Read(out->data(), (ULONG)sz, &got) < 0 || got != (ULONG)sz)) {
+                out->clear();
+                hr = E_FAIL;
+            }
+        }
+        if (hr < 0 && st->Seek(0, 0, nullptr) >= 0) api<crmd_t>("ole32", "CoReleaseMarshalData")(st);
+    }
+    st_u.end();
+    st->Release();
+    return hr;
+}
+HRESULT rot_unmarshal_from_bytes(const BYTE *data, size_t len, const GUID &iid, void **out)
+{
+    *out = nullptr;
+    if (!data || !len || len > 0x7FFFFFFFu) return E_INVALIDARG;
+    IStream_ *st = tt_create_memory_stream();
+    if (!st) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_u(st, [](void *p) { static_cast<IStream_ *>(p)->Release(); });
+    ULONG put = 0;
+    HRESULT hr = (st->Write(data, (ULONG)len, &put) >= 0 && put == (ULONG)len && st->Seek(0, 0, nullptr) >= 0)
+        ? api<HRESULT (WINAPI *)(IStream_ *, const GUID *, void **)>("ole32", "CoUnmarshalInterface")(st, &iid, out)
+        : E_FAIL;
+    st_u.end();
+    st->Release();
+    return hr;
+}
+void rot_release_marshal_bytes(const std::vector<BYTE> &data)
+{
+    if (data.empty() || data.size() > 0x7FFFFFFFu) return;
+    IStream_ *st = tt_create_memory_stream();
+    if (!st) return;
+    tt::UnwindUndo st_u(st, [](void *p) { static_cast<IStream_ *>(p)->Release(); });
+    ULONG put = 0;
+    if (st->Write(data.data(), (ULONG)data.size(), &put) >= 0 && put == (ULONG)data.size() && st->Seek(0, 0, nullptr) >= 0)
+        api<HRESULT (WINAPI *)(IStream_ *)>("ole32", "CoReleaseMarshalData")(st);
+    st_u.end();
+    st->Release();
+}
+bool rot_write_file_locked(const std::string &path, bool has_orpc_ref, const orpc::ObjRef &ref, FILETIME changed,
+                           const std::vector<BYTE> &comp, const std::vector<BYTE> &mk, const std::vector<BYTE> &obj)
+{
+    if (comp.size() > 0x7FFFFFFFu || mk.size() > 0x7FFFFFFFu || obj.size() > 0x7FFFFFFFu) return false;
+    rot_file_hdr hdr{};
+    hdr.magic = ROT_FILE_MAGIC;
+    hdr.flags = has_orpc_ref ? 1u : 0u;
+    hdr.ref = ref;
+    hdr.changed = changed;
+    hdr.comp_len = (uint32_t)comp.size();
+    hdr.mk_len = (uint32_t)mk.size();
+    hdr.obj_len = (uint32_t)obj.size();
+    std::string tmp = path + ".tmp";
+    unlink(tmp.c_str());
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    bool ok = tt_write_all_fd(fd, &hdr, sizeof hdr) &&
+              (comp.empty() || tt_write_all_fd(fd, comp.data(), comp.size())) &&
+              (mk.empty() || tt_write_all_fd(fd, mk.data(), mk.size())) &&
+              (obj.empty() || tt_write_all_fd(fd, obj.data(), obj.size()));
+    if (close(fd) != 0 || !ok || rename(tmp.c_str(), path.c_str()) != 0) {
+        unlink(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+bool rot_write_file(const std::string &path, bool has_orpc_ref, const orpc::ObjRef &ref, FILETIME changed,
+                    const std::vector<BYTE> &comp, const std::vector<BYTE> &mk, const std::vector<BYTE> &obj)
+{
+    tt::ScopedLock fl(rot_file_lock);
+    return rot_write_file_locked(path, has_orpc_ref, ref, changed, comp, mk, obj);
+}
+bool rot_read_file(const std::string &path, rot_file_hdr *hdr, std::vector<BYTE> *comp,
+                   std::vector<BYTE> *mk, std::vector<BYTE> *obj, bool want_mk, bool want_obj)
+{
+    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st{};
+    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= (off_t)sizeof(*hdr) &&
+              tt_read_all_fd(fd, hdr, sizeof(*hdr)) && hdr->magic == ROT_FILE_MAGIC;
+    if (ok) {
+        uint64_t total = (uint64_t)sizeof(*hdr) + hdr->comp_len + hdr->mk_len + hdr->obj_len;
+        ok = total <= (uint64_t)st.st_size;
+    }
+    if (ok && comp) {
+        comp->resize(hdr->comp_len);
+        ok = hdr->comp_len == 0 || tt_read_all_fd(fd, comp->data(), hdr->comp_len);
+    } else if (ok && hdr->comp_len) {
+        ok = lseek(fd, (off_t)hdr->comp_len, SEEK_CUR) >= 0;
+    }
+    if (ok && want_mk && mk) {
+        mk->resize(hdr->mk_len);
+        ok = hdr->mk_len == 0 || tt_read_all_fd(fd, mk->data(), hdr->mk_len);
+    } else if (ok && hdr->mk_len && want_obj) {
+        ok = lseek(fd, (off_t)hdr->mk_len, SEEK_CUR) >= 0;
+    }
+    if (ok && want_obj && obj) {
+        obj->resize(hdr->obj_len);
+        ok = hdr->obj_len == 0 || tt_read_all_fd(fd, obj->data(), hdr->obj_len);
+    }
+    close(fd);
+    return ok;
+}
+bool rot_parse_fname_pid_cookie(const char *name, unsigned *pid_out, DWORD *cookie_out)
+{
+    /* Format: c<16 hex>-<pid>-<cookie> */
+    if (!name || name[0] != 'c' || strlen(name) < 20 || name[17] != '-' || strstr(name, ".tmp")) return false;
+    char *end1 = nullptr, *end2 = nullptr;
+    unsigned long pid = strtoul(name + 18, &end1, 10);
+    if (!end1 || end1 == name + 18 || *end1 != '-') return false;
+    unsigned long ck = strtoul(end1 + 1, &end2, 10);
+    if (!end2 || end2 == end1 + 1 || *end2 != '\0') return false;
+    if (pid_out) *pid_out = (unsigned)pid;
+    if (cookie_out) *cookie_out = (DWORD)ck;
+    return true;
+}
 
 uint64_t bytes_hash(const BYTE *p, size_t n)
 {
@@ -1626,7 +1792,7 @@ void rot_unpublish(rot_entry &e);
 void rot_destroy_unlocked(rot_entry &e)
 {
     rot_unpublish(e);
-    tt_com_safe_release(e.obj);
+    if (e.obj) tt_com_safe_release(e.obj);
     if (e.name) tt_com_safe_release(e.name);
 }
 /* Release in_use pins taken on cookies; destroys any entries that were revoked while pinned, outside rot_lock. */
@@ -1885,13 +2051,18 @@ DWORD rot_find_cookie(IMoniker *name, const std::vector<BYTE> *comp)
     delete pinned;
     return hit;
 }
-/* Pin and AddRef the object of entry `cookie` (or matching name/comp) outside rot_lock. */
-bool rot_lookup_obj(IMoniker *name, const std::vector<BYTE> *comp, tt::IUnknown **out)
+/* Pin and resolve the object of entry matching name/comp outside rot_lock, marshaling across apartments.
+ * Returns S_OK on hit, MK_E_UNAVAILABLE when not in local ROT, or marshal error. */
+HRESULT rot_lookup_obj(IMoniker *name, const std::vector<BYTE> *comp, tt::IUnknown **out)
 {
+    *out = nullptr;
     DWORD ck = rot_find_cookie(name, comp);
-    if (!ck) return false;
+    if (!ck) return MK_E_UNAVAILABLE;
     rot_entry *pinned_e = nullptr;
     tt::IUnknown *obj = nullptr;
+    long reg_apt = 0;
+    bool irot_raw = false;
+    std::vector<BYTE> raw_obj;
     {
         tt::ScopedRdLock l(rot_lock);
         auto it = rot.find(ck);
@@ -1899,15 +2070,37 @@ bool rot_lookup_obj(IMoniker *name, const std::vector<BYTE> *comp, tt::IUnknown 
             __atomic_add_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL);
             pinned_e = &it->second;
             obj = it->second.obj;
+            reg_apt = it->second.reg_apt;
+            irot_raw = it->second.irot_raw;
+            if (irot_raw) raw_obj = it->second.raw_obj;
         }
     }
-    if (!obj) return false;
+    if (!pinned_e) return MK_E_UNAVAILABLE;
     tt::UnwindUndo pin_u(pinned_e, [](void *p) { rot_unpin({ static_cast<rot_entry *>(p)->cookie }); }, false);
+    if (irot_raw) {
+        pin_u.end();
+        rot_unpin({ ck });
+        if (raw_obj.empty()) return MK_E_UNAVAILABLE;
+        return rot_unmarshal_from_bytes(raw_obj.data(), raw_obj.size(), IID_IUnknown, (void **)out);
+    }
+    if (!obj) {
+        pin_u.end();
+        rot_unpin({ ck });
+        return MK_E_UNAVAILABLE;
+    }
     if (tt_probe_com_iface(obj, 3, true)) { tt::AppCall app; obj->AddRef(); }
     pin_u.end();
     rot_unpin({ ck });
+    long cur_apt = tt_com_apartment();
+    if (reg_apt >= 0 && cur_apt >= 0 && reg_apt != cur_apt) {
+        tt::UnwindUndo obj_u(obj, [](void *p) { tt_com_safe_release(p); });
+        HRESULT hr = tt_marshal_cross_apt(obj, reg_apt, IID_IUnknown, (void **)out);
+        obj_u.end();
+        tt_com_safe_release(obj);
+        return hr;
+    }
     *out = obj;
-    return true;
+    return S_OK;
 }
 /* "": out-of-process COM is off (no private directory) */
 std::string rot_dir(void)
@@ -1921,64 +2114,156 @@ std::string rot_dir(void)
 /* publishes entry e for the other processes (and holds strong IExternalConnection when requested) */
 void rot_publish(rot_entry &e, bool strong)
 {
-    if (!strong && e.comp.empty()) return;
+    if (!e.irot_raw && e.name) {
+        static const GUID iid_im = { 0x00000003, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+        tt::IUnknown *im = nullptr;
+        GUID giid = iid_im;
+        HRESULT mhr = E_NOINTERFACE;
+        if (tt_probe_com_slots(e.name, { 0 })) { tt::AppCall app; mhr = e.name->QueryInterface(giid, (void **)&im); }
+        if (mhr >= 0 && im) {
+            tt_com_safe_release(im);
+            (void)rot_marshal_to_bytes(e.name, IID_IMoniker, 0 /* MSHCTX_LOCAL */, 1 /* MSHLFLAGS_TABLESTRONG */, &e.raw_mk);
+        }
+    }
+    if (!e.irot_raw && !strong && e.comp.empty()) return;
     std::string dir = rot_dir();
     if (dir.empty()) return;
-    if (orpc::export_itf(e.obj, IID_IUnknown, 0, &e.ref, strong) < 0) return;
-    e.ref.flags = orpc::REF_TABLE;
-    e.exported = true;
+    if (!e.irot_raw) {
+        if (orpc::export_itf(e.obj, IID_IUnknown, 0, &e.ref, strong, true) < 0) return;
+        e.exported = true;
+    }
     if (e.comp.empty()) return; /* keep e.exported = true so strong IExternalConnection stays held until Revoke */
     uint64_t h = bytes_hash(e.comp.data(), e.comp.size());
-    uint32_t len = (uint32_t)e.comp.size();
     char n[96]; snprintf(n, sizeof n, "/c%016llx-%u-%u", (unsigned long long)h, (unsigned)getpid(), (unsigned)e.cookie);
-    std::string f = dir + n, tmp = f + ".tmp";
-    unlink(tmp.c_str());
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);   /* never through a symlink (review 103 F6) */
-    FILE *o = fd >= 0 ? fdopen(fd, "wb") : nullptr;
-    if (!o) { if (fd >= 0) { close(fd); unlink(tmp.c_str()); } orpc::drop_ref(e.ref); e.exported = false; return; }
-    bool ok = fwrite(&e.ref, sizeof e.ref, 1, o) == 1 && fwrite(&len, 4, 1, o) == 1 && fwrite(e.comp.data(), 1, len, o) == len;
-    if (fclose(o) || !ok || rename(tmp.c_str(), f.c_str())) { unlink(tmp.c_str()); orpc::drop_ref(e.ref); e.exported = false; return; }
+    std::string f = dir + n;
+    if (!rot_write_file(f, !e.irot_raw, e.ref, e.changed, e.comp, e.raw_mk, e.irot_raw ? e.raw_obj : std::vector<BYTE>{})) {
+        if (e.exported) { orpc::drop_ref(e.ref); e.exported = false; }
+        return;
+    }
     e.file = f;
 }
 void rot_unpublish(rot_entry &e)
 {
-    if (!e.file.empty()) { unlink(e.file.c_str()); e.file.clear(); }
+    if (!e.file.empty()) {
+        tt::ScopedLock fl(rot_file_lock);
+        unlink(e.file.c_str());
+        e.file.clear();
+    }
+    if (!e.irot_raw && !e.raw_mk.empty()) {
+        rot_release_marshal_bytes(e.raw_mk);
+        e.raw_mk.clear();
+    }
     if (e.exported) { orpc::drop_ref(e.ref); e.exported = false; }
+}
+struct rot_remote_hit {
+    rot_file_hdr hdr = {};
+    DWORD cookie = 0;
+    std::vector<BYTE> mk;
+    std::vector<BYTE> obj;
+};
+/* Finds a live remote process's com/rot/ entry matching comp (optionally filtered to target_linux_pid != 0). */
+bool rot_remote_find(const BYTE *comp_data, size_t comp_len, pid_t target_linux_pid,
+                     bool want_mk, bool want_obj, rot_remote_hit *out)
+{
+    if (!comp_data || !comp_len) return false;
+    char pre[24];
+    snprintf(pre, sizeof pre, "c%016llx-", (unsigned long long)bytes_hash(comp_data, comp_len));
+    std::string dir = rot_dir();
+    if (dir.empty()) return false;
+    DIR *d = opendir(dir.c_str());
+    if (!d) return false;
+    bool hit = false;
+    while (struct dirent *de = readdir(d)) {
+        if (strncmp(de->d_name, pre, 18)) continue;
+        unsigned pid = 0;
+        DWORD ck = 0;
+        if (!rot_parse_fname_pid_cookie(de->d_name, &pid, &ck)) continue;
+        if (pid == (unsigned)getpid()) continue;
+        if (target_linux_pid && (pid_t)pid != target_linux_pid) continue;
+        std::string f = dir + "/" + de->d_name;
+        if (kill((pid_t)pid, 0) && errno == ESRCH) { unlink(f.c_str()); continue; }   /* a dead process's entry */
+        rot_file_hdr hdr{};
+        std::vector<BYTE> cbuf, mkbuf, objbuf;
+        if (!rot_read_file(f, &hdr, &cbuf, &mkbuf, &objbuf, want_mk, want_obj)) continue;
+        if (cbuf.size() != comp_len || memcmp(cbuf.data(), comp_data, comp_len) != 0) continue;
+        if (out) {
+            out->hdr = hdr;
+            out->cookie = ck;
+            out->mk = std::move(mkbuf);
+            out->obj = std::move(objbuf);
+        }
+        hit = true;
+        break;
+    }
+    closedir(d);
+    return hit;
 }
 /* another process's registration of comp: its object (referenced), or null */
 tt::IUnknown *rot_remote(const std::vector<BYTE> *comp, bool probe_only, bool *found)
 {
     *found = false;
     if (!comp || comp->empty()) return nullptr;
-    char pre[24];
-    snprintf(pre, sizeof pre, "c%016llx-", (unsigned long long)bytes_hash(comp->data(), comp->size()));
+    rot_remote_hit hit{};
+    if (!rot_remote_find(comp->data(), comp->size(), 0, false, !probe_only, &hit)) return nullptr;
+    if (probe_only) { *found = true; return nullptr; }
+    void *obj = nullptr;
+    if (hit.hdr.flags & 1u) {
+        if (orpc::import_itf(hit.hdr.ref, IID_IUnknown, &obj) >= 0 && obj) { *found = true; return (tt::IUnknown *)obj; }
+    } else if (!hit.obj.empty()) {
+        if (rot_unmarshal_from_bytes(hit.obj.data(), hit.obj.size(), IID_IUnknown, &obj) >= 0 && obj) { *found = true; return (tt::IUnknown *)obj; }
+    }
+    return nullptr;
+}
+void rot_remote_enum_mks(std::vector<std::vector<BYTE>> *out)
+{
     std::string dir = rot_dir();
-    if (dir.empty()) return nullptr;
+    if (dir.empty()) return;
     DIR *d = opendir(dir.c_str());
-    if (!d) return nullptr;
-    tt::IUnknown *res = nullptr;
+    if (!d) return;
     while (struct dirent *de = readdir(d)) {
-        if (strncmp(de->d_name, pre, 18) || strstr(de->d_name, ".tmp")) continue;
-        unsigned pid = (unsigned)strtoul(de->d_name + 18, nullptr, 10);
+        unsigned pid = 0;
+        DWORD ck = 0;
+        if (!rot_parse_fname_pid_cookie(de->d_name, &pid, &ck)) continue;
         if (pid == (unsigned)getpid()) continue;
         std::string f = dir + "/" + de->d_name;
-        if (kill((pid_t)pid, 0) && errno == ESRCH) { unlink(f.c_str()); continue; }   /* a dead process's entry */
-        FILE *in = fopen(f.c_str(), "rbe");
-        if (!in) continue;
-        orpc::ObjRef ref; uint32_t len = 0;
-        bool ok = fread(&ref, sizeof ref, 1, in) == 1 && fread(&len, 4, 1, in) == 1 && len == comp->size();
-        if (ok) {
-            std::vector<BYTE> buf(len);
-            ok = fread(buf.data(), 1, len, in) == len && memcmp(buf.data(), comp->data(), len) == 0;
-        }
-        fclose(in);
-        if (!ok) continue;
-        if (probe_only) { *found = true; break; }
-        void *obj = nullptr;
-        if (orpc::import_itf(ref, IID_IUnknown, &obj) >= 0 && obj) { res = (tt::IUnknown *)obj; *found = true; break; }
+        if (kill((pid_t)pid, 0) && errno == ESRCH) { unlink(f.c_str()); continue; }
+        rot_file_hdr hdr{};
+        std::vector<BYTE> mkbuf;
+        if (rot_read_file(f, &hdr, nullptr, &mkbuf, nullptr, true, false) && !mkbuf.empty())
+            out->push_back(std::move(mkbuf));
     }
     closedir(d);
-    return res;
+}
+HRESULT rot_note_change_time_impl(DWORD cookie, FILETIME ft)
+{
+    bool pinned = false;
+    {
+        /* Lock order: rot_file_lock -> rot_lock so concurrent NoteChangeTime disk writes stay in exact commit order. */
+        tt::ScopedLock fl(rot_file_lock);
+        std::string file;
+        bool has_orpc = false;
+        orpc::ObjRef ref{};
+        std::vector<BYTE> comp, mk, obj;
+        {
+            tt::ScopedWrLock l(rot_lock);
+            auto it = rot.find(cookie);
+            if (it == rot.end() || it->second.revoked) return E_INVALIDARG;
+            it->second.changed = ft;
+            if (!it->second.file.empty()) {
+                __atomic_add_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL);
+                pinned = true;
+                file = it->second.file;
+                has_orpc = !it->second.irot_raw;
+                ref = it->second.ref;
+                comp = it->second.comp;
+                mk = it->second.raw_mk;
+                if (it->second.irot_raw) obj = it->second.raw_obj;
+            }
+        }
+        if (pinned) rot_write_file_locked(file, has_orpc, ref, ft, comp, mk, obj);
+    }
+    if (pinned) rot_unpin({ cookie });
+    return S_OK;
 }
 HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, std::vector<BYTE> comp,
                      const FILETIME *changed, DWORD *cookie)
@@ -1986,16 +2271,26 @@ HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, std::vector
     bool dup = rot_find_cookie(name, &comp) != 0;
     if (tt_probe_com_iface(obj, 3, true)) { tt::AppCall app; obj->AddRef(); }
     if (name && tt_probe_com_iface(name, 3, true)) { tt::AppCall app; name->AddRef(); }
+    long reg_apt = tt_com_apartment();
+    if (reg_apt < 0) reg_apt = 0;
+    if (reg_apt > 0) orpc::prepare_apartment();
     auto gtid = api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
-    DWORD cur_apt = gtid ? gtid() : 0;
+    DWORD cur_apt_id = (reg_apt > 0 && gtid) ? gtid() : 0;
     rot_entry copy;
     DWORD k = 0;
     {
         tt::ScopedWrLock l(rot_lock);
         do { k = ++rot_next; } while (!k || rot.count(k));
-        rot_entry e = { k, obj, name, {}, std::move(comp), {}, {}, 1 /* pinned during rot_publish */, false, false, cur_apt };
+        rot_entry e{};
+        e.cookie = k;
+        e.obj = obj;
+        e.name = name;
         if (changed) e.changed = *changed;
         else now_filetime(&e.changed);
+        e.comp = std::move(comp);
+        e.in_use = 1; /* pinned during rot_publish */
+        e.apt_id = cur_apt_id;
+        e.reg_apt = reg_apt;
         copy = e;
         if (!e.comp.empty()) rot_by_comp[bytes_hash(e.comp.data(), e.comp.size())].push_back(k);
         if (name) rot_by_moniker[name].push_back(k);
@@ -2012,14 +2307,36 @@ HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, std::vector
     bool drop_pub = false;
     std::vector<rot_entry> dead;
     {
+        tt::ScopedLock fl(rot_file_lock);
+        bool rewrite = false;
+        FILETIME latest_ft{};
+        std::vector<BYTE> latest_mk;
+        {
+            tt::ScopedWrLock l(rot_lock);
+            auto it = rot.find(k);
+            if (it != rot.end()) {
+                if (!it->second.revoked) {
+                    it->second.file = copy.file;
+                    it->second.ref = copy.ref;
+                    it->second.exported = copy.exported;
+                    it->second.raw_mk = copy.raw_mk;
+                    if (!copy.file.empty() &&
+                        (it->second.changed.dwLowDateTime != copy.changed.dwLowDateTime ||
+                         it->second.changed.dwHighDateTime != copy.changed.dwHighDateTime)) {
+                        rewrite = true;
+                        latest_ft = it->second.changed;
+                        latest_mk = it->second.raw_mk;
+                    }
+                } else drop_pub = true;
+            }
+        }
+        if (rewrite) rot_write_file_locked(copy.file, true, copy.ref, latest_ft, copy.comp, latest_mk, {});
+    }
+    {
         tt::ScopedWrLock l(rot_lock);
         auto it = rot.find(k);
-        if (it != rot.end()) {
-            if (!it->second.revoked) { it->second.file = copy.file; it->second.ref = copy.ref; it->second.exported = copy.exported; }
-            else drop_pub = true;
-            if (__atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL) == 0 && it->second.revoked)
-                dead.push_back(rot_take_and_erase_locked(it));
-        }
+        if (it != rot.end() && __atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL) == 0 && it->second.revoked)
+            dead.push_back(rot_take_and_erase_locked(it));
     }
     if (drop_pub) rot_unpublish(copy);
     for (rot_entry &d : dead) rot_destroy_unlocked(d);
@@ -2049,7 +2366,8 @@ HRESULT rot_revoke(DWORD cookie)
 }
 HRESULT rot_get(IMoniker *name, const std::vector<BYTE> *comp, tt::IUnknown **out)
 {
-    if (rot_lookup_obj(name, comp, out)) return S_OK;
+    HRESULT hr = rot_lookup_obj(name, comp, out);
+    if (hr != MK_E_UNAVAILABLE) return hr;
     bool found;
     *out = rot_remote(comp, false, &found);
     return *out ? S_OK : MK_E_UNAVAILABLE;
@@ -2117,10 +2435,7 @@ public:
         if (!t || !tt_mem_readable(t, sizeof(FILETIME))) return E_INVALIDARG;
         FILETIME ft;
         memcpy(&ft, t, sizeof(ft));
-        tt::ScopedWrLock l(rot_lock);
-        auto it = rot.find(cookie);
-        if (it != rot.end() && !it->second.revoked) { it->second.changed = ft; return S_OK; }
-        return E_INVALIDARG;
+        return rot_note_change_time_impl(cookie, ft);
     }
     HRESULT WINAPI GetTimeOfLastChange(IMoniker *name, FILETIME *t) override
     {
@@ -2134,13 +2449,19 @@ public:
         if (reduced) refs.hold(reduced, safe_rel_unk);
         DWORD ck = rot_find_cookie(reduced, &comp);
         if (reduced) refs.undo(reduced);
-        if (!ck) return MK_E_UNAVAILABLE;
         bool ok = false;
         FILETIME ft = {};
-        {
+        if (ck) {
             tt::ScopedRdLock l(rot_lock);
             auto it = rot.find(ck);
             if (it != rot.end() && !it->second.revoked) { ft = it->second.changed; ok = true; }
+        }
+        if (!ok && !comp.empty()) {
+            rot_remote_hit hit{};
+            if (rot_remote_find(comp.data(), comp.size(), 0, false, false, &hit)) {
+                ft = hit.hdr.changed;
+                ok = true;
+            }
         }
         if (!ok) return MK_E_UNAVAILABLE;
         memcpy(t, &ft, sizeof(ft));
@@ -2152,16 +2473,20 @@ public:
         if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         std::vector<IMoniker *> names;
+        std::vector<std::vector<BYTE>> raw_mks;
         auto *pinned = new (std::nothrow) std::vector<DWORD>();
         if (!pinned) return E_OUTOFMEMORY;
         {
             tt::ScopedRdLock l(rot_lock);
             for (auto &kv : rot) {
                 rot_entry &e = kv.second;
-                if (!e.revoked && e.name) {
+                if (e.revoked) continue;
+                if (e.name) {
                     __atomic_add_fetch(&e.in_use, 1, __ATOMIC_ACQ_REL);
                     names.push_back(e.name);
                     pinned->push_back(e.cookie);
+                } else if (e.irot_raw && !e.raw_mk.empty()) {
+                    raw_mks.push_back(e.raw_mk);
                 }
             }
         }
@@ -2170,6 +2495,15 @@ public:
             rot_unpin(*v);
             delete v;
         }, false);
+        rot_remote_enum_mks(&raw_mks);
+        tt::CallRefs temp_refs;
+        for (const auto &blob : raw_mks) {
+            IMoniker *mk = nullptr;
+            if (rot_unmarshal_from_bytes(blob.data(), blob.size(), IID_IMoniker, (void **)&mk) >= 0 && mk) {
+                temp_refs.hold(mk, safe_rel_unk);
+                names.push_back(mk);
+            }
+        }
         *out = MonikerEnum::create(names);       /* AddRefs each name outside rot_lock while entries are pinned */
         pin_u.end();
         rot_unpin(*pinned);
@@ -2220,6 +2554,361 @@ void tt_rot_clean_apartment(DWORD apt_id)
         }
     }
     for (rot_entry &d : dead) rot_destroy_unlocked(d);
+}
+
+/* ---- Unified InternalIrot* helpers (shared by combase_ext.cpp & combase_internal_ext.cpp) ---- */
+namespace {
+struct IrotIfaceData_ { ULONG ulCntData; BYTE abData[1]; };
+
+IrotIfaceData_ *irot_alloc_data(const BYTE *p, size_t n)
+{
+    size_t sz = 0;
+    if (!tt::checked_add<size_t>(sizeof(ULONG), n ? n : 1u, &sz)) return nullptr;
+    IrotIfaceData_ *d = (IrotIfaceData_ *)tt_CoTaskMemAlloc(sz);
+    if (!d) return nullptr;
+    d->ulCntData = (ULONG)n;
+    if (n) memcpy(d->abData, p, n);
+    else d->abData[0] = 0;
+    return d;
+}
+DWORD rot_find_cookie_by_key_locked(const BYTE *key, size_t key_len)
+{
+    if (key_len > 0) {
+        auto cit = rot_by_comp.find(bytes_hash(key, key_len));
+        if (cit != rot_by_comp.end()) {
+            for (DWORD ck : cit->second) {
+                auto it = rot.find(ck);
+                if (it != rot.end() && !it->second.revoked &&
+                    it->second.comp.size() == key_len && memcmp(it->second.comp.data(), key, key_len) == 0)
+                    return ck;
+            }
+        }
+        return 0;
+    }
+    for (const auto &kv : rot) {
+        if (!kv.second.revoked && kv.second.irot_raw && kv.second.comp.empty())
+            return kv.first;
+    }
+    return 0;
+}
+bool rot_encode_entry_obj(const rot_entry &e, std::vector<BYTE> *out)
+{
+    out->clear();
+    if (e.irot_raw) { *out = e.raw_obj; return true; }
+    if (e.exported) {
+        BYTE buf[128];
+        size_t n = tt_marshal_encode_orpc_objref(&e.ref, e.reg_apt, buf, sizeof buf);
+        if (n) { out->assign(buf, buf + n); return true; }
+    }
+    return e.obj && rot_marshal_to_bytes(e.obj, IID_IUnknown, 3 /* MSHCTX_INPROC */, 2 /* MSHLFLAGS_TABLEWEAK */, out, e.reg_apt) >= 0;
+}
+} // namespace
+
+HRESULT tt_rot_irot_register(const BYTE *key, size_t key_len, const BYTE *obj, size_t obj_len,
+                             const BYTE *mk, size_t mk_len, const tt_irot_filetime *ft, DWORD flags,
+                             DWORD *cookie_out)
+{
+    (void)flags;
+    long reg_apt = tt_com_apartment();
+    if (reg_apt < 0) return (HRESULT)0x80080003u;
+    auto gtid = api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
+    DWORD cur_apt_id = (reg_apt > 0 && gtid) ? gtid() : 0;
+    FILETIME ch{};
+    if (ft) { ch.dwLowDateTime = ft->dwLowDateTime; ch.dwHighDateTime = ft->dwHighDateTime; }
+    else now_filetime(&ch);
+    rot_entry copy{};
+    bool dup = false;
+    DWORD k = 0;
+    {
+        tt::ScopedWrLock l(rot_lock);
+        dup = rot_find_cookie_by_key_locked(key, key_len) != 0;
+        do { k = ++rot_next; } while (!k || rot.count(k));
+        rot_entry e{};
+        e.cookie = k;
+        e.changed = ch;
+        if (key_len) e.comp.assign(key, key + key_len);
+        if (obj_len) e.raw_obj.assign(obj, obj + obj_len);
+        if (mk_len) e.raw_mk.assign(mk, mk + mk_len);
+        e.in_use = 1;
+        e.irot_raw = true;
+        e.apt_id = cur_apt_id;
+        e.reg_apt = reg_apt;
+        copy = e;
+        if (!e.comp.empty()) rot_by_comp[bytes_hash(e.comp.data(), e.comp.size())].push_back(k);
+        rot.emplace(k, std::move(e));
+    }
+    if (!dup && !copy.comp.empty()) {
+        rot_remote_hit hit{};
+        if (rot_remote_find(copy.comp.data(), copy.comp.size(), 0, false, false, &hit)) dup = true;
+    }
+    rot_publish(copy, false);
+    bool drop_pub = false;
+    std::vector<rot_entry> dead;
+    {
+        tt::ScopedLock fl(rot_file_lock);
+        bool rewrite = false;
+        FILETIME latest_ft{};
+        {
+            tt::ScopedWrLock l(rot_lock);
+            auto it = rot.find(k);
+            if (it != rot.end()) {
+                if (!it->second.revoked) {
+                    it->second.file = copy.file;
+                    if (!copy.file.empty() &&
+                        (it->second.changed.dwLowDateTime != copy.changed.dwLowDateTime ||
+                         it->second.changed.dwHighDateTime != copy.changed.dwHighDateTime)) {
+                        rewrite = true;
+                        latest_ft = it->second.changed;
+                    }
+                } else drop_pub = true;
+            }
+        }
+        if (rewrite) rot_write_file_locked(copy.file, false, {}, latest_ft, copy.comp, copy.raw_mk, copy.raw_obj);
+    }
+    {
+        tt::ScopedWrLock l(rot_lock);
+        auto it = rot.find(k);
+        if (it != rot.end() && __atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL) == 0 && it->second.revoked)
+            dead.push_back(rot_take_and_erase_locked(it));
+    }
+    if (drop_pub) rot_unpublish(copy);
+    for (rot_entry &d : dead) rot_destroy_unlocked(d);
+    *cookie_out = k;
+    return dup ? MK_S_MONIKERALREADYREGISTERED : S_OK;
+}
+
+HRESULT tt_rot_irot_revoke(DWORD cookie, BYTE **obj_out, size_t *obj_len, BYTE **mk_out, size_t *mk_len)
+{
+    if (obj_out) *obj_out = nullptr;
+    if (obj_len) *obj_len = 0;
+    if (mk_out) *mk_out = nullptr;
+    if (mk_len) *mk_len = 0;
+    rot_entry dead{};
+    bool destroy_now = false;
+    std::vector<BYTE> ob, mb;
+    bool have_obj = false, snap_exported = false;
+    orpc::ObjRef snap_ref{};
+    long snap_apt = 0;
+    rot_entry *pinned_e = nullptr;
+    tt::IUnknown *pinned_obj = nullptr;
+    {
+        tt::ScopedWrLock l(rot_lock);
+        auto it = rot.find(cookie);
+        if (it == rot.end() || it->second.revoked) return E_INVALIDARG;
+        if (obj_out) {
+            if (it->second.irot_raw) { ob = it->second.raw_obj; have_obj = true; }
+            else if (it->second.exported) { snap_exported = true; snap_ref = it->second.ref; snap_apt = it->second.reg_apt; }
+        }
+        if (mk_out) mb = it->second.raw_mk;
+        it->second.revoked = true;
+        if (__atomic_load_n(&it->second.in_use, __ATOMIC_ACQUIRE) == 0) {
+            dead = rot_take_and_erase_locked(it);
+            destroy_now = true;
+        } else if (obj_out && !have_obj && !snap_exported && it->second.obj) {
+            __atomic_add_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL);
+            pinned_e = &it->second;
+            pinned_obj = it->second.obj;
+            snap_apt = it->second.reg_apt;
+        }
+    }
+    if (obj_out && !have_obj) {
+        if (snap_exported) {
+            BYTE buf[128];
+            size_t n = tt_marshal_encode_orpc_objref(&snap_ref, snap_apt, buf, sizeof buf);
+            if (n) ob.assign(buf, buf + n);
+        } else if (pinned_e) {
+            tt::UnwindUndo pin_u(pinned_e, [](void *p) { if (p) rot_unpin({ static_cast<rot_entry *>(p)->cookie }); }, false);
+            (void)rot_marshal_to_bytes(pinned_obj, IID_IUnknown, 3 /* MSHCTX_INPROC */, 2 /* MSHLFLAGS_TABLEWEAK */, &ob, snap_apt);
+            pin_u.end();
+            rot_unpin({ cookie });
+        } else if (destroy_now) {
+            rot_encode_entry_obj(dead, &ob);
+        }
+    }
+    if (destroy_now) rot_destroy_unlocked(dead);
+    if (obj_out) {
+        IrotIfaceData_ *d = irot_alloc_data(ob.data(), ob.size());
+        if (!d) return E_OUTOFMEMORY;
+        *obj_out = (BYTE *)d;
+        if (obj_len) *obj_len = ob.size();
+    }
+    if (mk_out) {
+        IrotIfaceData_ *d = irot_alloc_data(mb.data(), mb.size());
+        if (!d) {
+            if (obj_out && *obj_out) { tt_CoTaskMemFree(*obj_out); *obj_out = nullptr; }
+            return E_OUTOFMEMORY;
+        }
+        *mk_out = (BYTE *)d;
+        if (mk_len) *mk_len = mb.size();
+    }
+    return S_OK;
+}
+
+HRESULT tt_rot_irot_is_running(DWORD win_pid, const BYTE *key, size_t key_len)
+{
+    pid_t self_pid = getpid();
+    pid_t target_pid = win_pid ? tt_linux_id(win_pid) : 0;
+    if (!target_pid || target_pid == self_pid) {
+        tt::ScopedRdLock l(rot_lock);
+        if (rot_find_cookie_by_key_locked(key, key_len) != 0) return S_OK;
+    }
+    if (!target_pid || target_pid != self_pid) {
+        if (rot_remote_find(key, key_len, target_pid, false, false, nullptr)) return S_OK;
+    }
+    return S_FALSE;
+}
+
+HRESULT tt_rot_irot_get_object(DWORD win_pid, const BYTE *key, size_t key_len,
+                               BYTE **obj_out, size_t *obj_len, DWORD *cookie_out)
+{
+    *obj_out = nullptr;
+    if (obj_len) *obj_len = 0;
+    if (cookie_out) *cookie_out = 0;
+    pid_t self_pid = getpid();
+    pid_t target_pid = win_pid ? tt_linux_id(win_pid) : 0;
+    if (!target_pid || target_pid == self_pid) {
+        rot_entry *pinned_e = nullptr;
+        DWORD ck = 0;
+        bool irot_raw = false, exported = false;
+        orpc::ObjRef ref{};
+        long reg_apt = 0;
+        tt::IUnknown *obj = nullptr;
+        std::vector<BYTE> data;
+        {
+            tt::ScopedRdLock l(rot_lock);
+            ck = rot_find_cookie_by_key_locked(key, key_len);
+            if (ck) {
+                auto it = rot.find(ck);
+                if (it != rot.end() && !it->second.revoked) {
+                    irot_raw = it->second.irot_raw;
+                    exported = it->second.exported;
+                    ref = it->second.ref;
+                    reg_apt = it->second.reg_apt;
+                    if (irot_raw) data = it->second.raw_obj;
+                    else if (!exported && it->second.obj) {
+                        __atomic_add_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL);
+                        pinned_e = &it->second;
+                        obj = it->second.obj;
+                    }
+                } else ck = 0;
+            }
+        }
+        if (ck) {
+            tt::UnwindUndo pin_u(pinned_e, [](void *p) { if (p) rot_unpin({ static_cast<rot_entry *>(p)->cookie }); }, false);
+            bool ok = true;
+            if (!irot_raw) {
+                if (exported) {
+                    BYTE buf[128];
+                    size_t n = tt_marshal_encode_orpc_objref(&ref, reg_apt, buf, sizeof buf);
+                    if (n) data.assign(buf, buf + n);
+                    else ok = false;
+                } else if (obj) {
+                    ok = rot_marshal_to_bytes(obj, IID_IUnknown, 3 /* MSHCTX_INPROC */, 2 /* MSHLFLAGS_TABLEWEAK */, &data, reg_apt) >= 0;
+                } else {
+                    ok = false;
+                }
+            }
+            pin_u.end();
+            if (pinned_e) rot_unpin({ ck });
+            if (!ok) return MK_E_UNAVAILABLE;
+            IrotIfaceData_ *d = irot_alloc_data(data.data(), data.size());
+            if (!d) return E_OUTOFMEMORY;
+            *obj_out = (BYTE *)d;
+            if (obj_len) *obj_len = data.size();
+            if (cookie_out) *cookie_out = ck;
+            return S_OK;
+        }
+    }
+    if (!target_pid || target_pid != self_pid) {
+        rot_remote_hit hit{};
+        if (rot_remote_find(key, key_len, target_pid, false, true, &hit)) {
+            std::vector<BYTE> data;
+            if (hit.hdr.flags & 1u) {
+                BYTE buf[128];
+                size_t n = tt_marshal_encode_orpc_objref(&hit.hdr.ref, 0, buf, sizeof buf);
+                if (!n) return MK_E_UNAVAILABLE;
+                data.assign(buf, buf + n);
+            } else {
+                data = std::move(hit.obj);
+            }
+            IrotIfaceData_ *d = irot_alloc_data(data.data(), data.size());
+            if (!d) return E_OUTOFMEMORY;
+            *obj_out = (BYTE *)d;
+            if (obj_len) *obj_len = data.size();
+            if (cookie_out) *cookie_out = hit.cookie;
+            return S_OK;
+        }
+    }
+    return MK_E_UNAVAILABLE;
+}
+
+HRESULT tt_rot_irot_note_change_time(DWORD cookie, const tt_irot_filetime *ft)
+{
+    FILETIME f{ ft->dwLowDateTime, ft->dwHighDateTime };
+    return rot_note_change_time_impl(cookie, f);
+}
+
+HRESULT tt_rot_irot_get_time(DWORD win_pid, const BYTE *key, size_t key_len, tt_irot_filetime *ft_out)
+{
+    pid_t self_pid = getpid();
+    pid_t target_pid = win_pid ? tt_linux_id(win_pid) : 0;
+    if (!target_pid || target_pid == self_pid) {
+        tt::ScopedRdLock l(rot_lock);
+        DWORD ck = rot_find_cookie_by_key_locked(key, key_len);
+        if (ck) {
+            auto it = rot.find(ck);
+            if (it != rot.end() && !it->second.revoked) {
+                ft_out->dwLowDateTime = it->second.changed.dwLowDateTime;
+                ft_out->dwHighDateTime = it->second.changed.dwHighDateTime;
+                return S_OK;
+            }
+        }
+    }
+    if (!target_pid || target_pid != self_pid) {
+        rot_remote_hit hit{};
+        if (rot_remote_find(key, key_len, target_pid, false, false, &hit)) {
+            ft_out->dwLowDateTime = hit.hdr.changed.dwLowDateTime;
+            ft_out->dwHighDateTime = hit.hdr.changed.dwHighDateTime;
+            return S_OK;
+        }
+    }
+    return MK_E_UNAVAILABLE;
+}
+
+HRESULT tt_rot_irot_enum_running(void ***items_out, size_t *count_out)
+{
+    *items_out = nullptr;
+    *count_out = 0;
+    std::vector<std::vector<BYTE>> mks;
+    {
+        tt::ScopedRdLock l(rot_lock);
+        for (const auto &kv : rot) {
+            if (!kv.second.revoked && !kv.second.raw_mk.empty())
+                mks.push_back(kv.second.raw_mk);
+        }
+    }
+    rot_remote_enum_mks(&mks);
+    size_t n = mks.size();
+    struct IrotList_ { ULONG size; IrotIfaceData_ *interfaces[1]; };
+    size_t slots = n ? n : 1;
+    if (slots > (SIZE_MAX - offsetof(IrotList_, interfaces)) / sizeof(IrotIfaceData_ *))
+        return E_OUTOFMEMORY;
+    size_t sz = offsetof(IrotList_, interfaces) + slots * sizeof(IrotIfaceData_ *);
+    IrotList_ *lst = (IrotList_ *)tt_CoTaskMemAlloc(sz);
+    if (!lst) return E_OUTOFMEMORY;
+    memset(lst, 0, sz);
+    lst->size = (ULONG)n;
+    for (size_t i = 0; i < n; i++) {
+        lst->interfaces[i] = irot_alloc_data(mks[i].data(), mks[i].size());
+        if (!lst->interfaces[i]) {
+            for (size_t j = 0; j < i; j++) tt_CoTaskMemFree(lst->interfaces[j]);
+            tt_CoTaskMemFree(lst);
+            return E_OUTOFMEMORY;
+        }
+    }
+    *items_out = (void **)lst;
+    *count_out = n;
+    return S_OK;
 }
 
 /* oleaut32's active objects: the running object table under "!{CLSID}" (in this file for the table's internals) */

@@ -18228,3 +18228,14 @@ src/wgi.cpp                          ^test_p8s5_fuzz_ui_shell_1440\b
 src/dinput.cpp                       ^test_p8s5_fuzz_ui_shell_1440\b
 tests/seq_fuzz/seq_fuzz_common.h     ^test_p8s5_fuzz_ui_shell_1440\b
 tests/test_p8s5_fuzz_ui_shell_1440.c ^test_p8s5_fuzz_ui_shell_1440\b
+src/marshal.cpp                      ^test_nh_d2_com_1440\b
+src/orpc.cpp                         ^test_nh_d2_com_1440\b
+src/orpc_types.cpp                   ^test_nh_d2_com_1440\b
+src/com_runtime.cpp                  ^test_nh_d2_com_1440\b
+src/com_server.h                     ^test_nh_d2_com_1440\b
+src/combase_ext.cpp                  ^test_nh_d2_com_1440\b
+src/combase_internal_ext.cpp         ^test_nh_d2_com_1440\b
+src/ole32_moniker.cpp                ^test_nh_d2_com_1440\b
+src/ole32_storage.cpp                ^test_nh_d2_com_1440\b
+src/usrmarshal.cpp                   ^test_nh_d2_com_1440\b
+tests/test_nh_d2_com_1440.c          ^test_nh_d2_com_1440\b

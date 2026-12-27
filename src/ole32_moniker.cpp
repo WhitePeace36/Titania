@@ -324,7 +324,7 @@ template <class D> class MonikerBase : public IMoniker {
         HRESULT WINAPI GetMarshalSizeMax(const GUID &, void *, DWORD ctx, void *pvctx, DWORD flags, DWORD *sz) override { return static_cast<D *>(owner)->marshal_size_max(ctx, pvctx, flags, sz); }
         HRESULT WINAPI MarshalInterface(void *pstm, const GUID &, void *, DWORD ctx, void *pvctx, DWORD flags) override { return static_cast<D *>(owner)->marshal_interface(pstm, ctx, pvctx, flags); }
         HRESULT WINAPI UnmarshalInterface(void *pstm, const GUID &iid, void **out) override { return static_cast<D *>(owner)->unmarshal_interface(pstm, iid, out); }
-        HRESULT WINAPI ReleaseMarshalData(void *) override { return S_OK; }
+        HRESULT WINAPI ReleaseMarshalData(void *pstm) override { return static_cast<D *>(owner)->release_marshal_data(pstm); }
         HRESULT WINAPI DisconnectObject(DWORD) override { return S_OK; }
     };
     ROTData rot_{ this };
@@ -378,6 +378,7 @@ public:
         return hr;
     }
     HRESULT marshal_interface(void *pstm, DWORD, void *, DWORD) { return this->Save(pstm, FALSE); }
+    HRESULT release_marshal_data(void *pstm) { return pstm ? this->Load(pstm) : S_OK; }
     HRESULT unmarshal_interface(void *pstm, const GUID &iid, void **out)
     {
         if (!out) return E_INVALIDARG;
@@ -1426,6 +1427,20 @@ public:
         refs.undo(left);
         if (hr >= 0) hr = cmi(pstm, &IID_IMoniker, parts.back(), ctx, pvctx, flags);
         return hr;
+    }
+    HRESULT release_marshal_data(void *pstm)
+    {
+        if (!pstm) return E_INVALIDARG;
+        if (comp_unm_depth >= 32) return E_INVALIDARG;
+        comp_unm_depth++;
+        tt::UnwindUndo depth_u(nullptr, [](void *) { comp_unm_depth--; }, false);
+        typedef HRESULT (WINAPI *crmd_t)(void *);
+        crmd_t crmd = api<crmd_t>("ole32", "CoReleaseMarshalData");
+        HRESULT hr1 = crmd(pstm);
+        HRESULT hr2 = (hr1 >= 0) ? crmd(pstm) : hr1;
+        depth_u.end();
+        comp_unm_depth--;
+        return hr1 < 0 ? hr1 : hr2;
     }
     HRESULT unmarshal_interface(void *pstm, const GUID &iid, void **out)
     {

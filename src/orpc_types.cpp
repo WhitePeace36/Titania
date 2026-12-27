@@ -697,6 +697,18 @@ Iface *builtin(const GUID &iid)
         f->m[4] = method({ { &T_I4, I, 0 } });
         return f;
     }
+    static constexpr GUID IID_IClassFactory2_ = { 0xB196B28F, 0xBAB4, 0x101A, { 0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07 } };
+    if (iid == IID_IClassFactory2_) {
+        static const Type licinfo = mk(K_FLAT, 12);
+        Iface *f = iface_new(iid, 8);
+        if (!f) return nullptr;
+        f->m[3] = method({ { unk, I, 0 }, { refiid(), I, 0 }, { ptr_to(iface_is(1)), 0, O } });
+        f->m[4] = method({ { &T_I4, I, 0 } });
+        f->m[5] = method({ { ptr_to(&licinfo), I, O } });                                              /* GetLicInfo */
+        f->m[6] = method({ { &T_I4, I, 0 }, { ptr_to(&T_BSTR), 0, O } });                              /* RequestLicKey */
+        f->m[7] = method({ { unk, I, 0 }, { unk, I, 0 }, { refiid(), I, 0 }, { &T_BSTR, I, 0 }, { ptr_to(iface_is(2)), 0, O } }); /* CreateInstanceLic */
+        return f;
+    }
     if (iid == IID_IDispatch_) { Iface *f = iface_new(iid, 7); if (f) dispatch_methods(f); return f; }
     if (iid == IID_IPersist_o || iid == IID_IPersistStream_o) {
         Iface *f = iface_new(iid, iid == IID_IPersist_o ? 4 : 8);

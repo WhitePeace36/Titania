@@ -221,12 +221,23 @@ static void wdtp_marshal_w(ULONG *flags, ULONG real_flags, WireWrite &ww, tt::IU
         st_undo.end();
     }
     if (hr < 0) { st->Release(); ww.fail((DWORD)hr); return; }
+    auto abort_marshal = [&]() {
+        if (st->Seek(0, 0, nullptr) >= 0) {
+            typedef HRESULT (WINAPI *crmd_t)(IStream_ *);
+            if (auto crmd = api<crmd_t>("ole32", "CoReleaseMarshalData")) {
+                tt::UnwindUndo st_undo(st, unwind_release_stream);
+                crmd(st);
+                st_undo.end();
+            }
+        }
+        st->Release();
+    };
     uint64_t size = 0;
-    if (st->Seek(0, 1, &size) < 0 || st->Seek(0, 0, nullptr) < 0) { st->Release(); ww.fail(RPC_X_BAD_STUB_DATA); return; }
-    if (size > 0xFFFFFFFFull) { st->Release(); ww.fail(RPC_S_INVALID_BOUND); return; }
-    if (!ww.align(3) || !ww.put<DWORD>((DWORD)size) || !ww.put<DWORD>((DWORD)size) || !ww.need((size_t)size)) { st->Release(); return; }
+    if (st->Seek(0, 1, &size) < 0 || st->Seek(0, 0, nullptr) < 0) { abort_marshal(); ww.fail(RPC_X_BAD_STUB_DATA); return; }
+    if (size > 0xFFFFFFFFull) { abort_marshal(); ww.fail(RPC_S_INVALID_BOUND); return; }
+    if (!ww.align(3) || !ww.put<DWORD>((DWORD)size) || !ww.put<DWORD>((DWORD)size) || !ww.need((size_t)size)) { abort_marshal(); return; }
     ULONG got = 0;
-    if (size && (st->Read(ww.p, (ULONG)size, &got) < 0 || got != (ULONG)size)) { st->Release(); ww.fail(RPC_X_BAD_STUB_DATA); return; }
+    if (size && (st->Read(ww.p, (ULONG)size, &got) < 0 || got != (ULONG)size)) { abort_marshal(); ww.fail(RPC_X_BAD_STUB_DATA); return; }
     st->Release();
     ww.p += (size_t)size;
 }
@@ -754,8 +765,8 @@ static void record_payload_unmarshal_into(ULONG *flags, Wire &w, IRecordInfo *ri
 static ULONG iface_size_e(ULONG *flags, ULONG start, const GUID &iid, tt::IUnknown *unk, DWORD *err)
 {
     if (*err) return start;
-    ULONG n = unk ? wdtp_size_e(flags, flags_val(flags), 0, unk, iid, err) : 0;
-    return add_len_checked(start, (uint64_t)n + 4ull, err);
+    ULONG s = add_len_checked(start, 4ull, err);
+    return unk ? wdtp_size_e(flags, flags_val(flags), s, unk, iid, err) : s;
 }
 static void iface_marshal_w(ULONG *flags, WireWrite &ww, const GUID &iid, tt::IUnknown *unk)
 {

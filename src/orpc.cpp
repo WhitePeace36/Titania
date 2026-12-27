@@ -670,6 +670,7 @@ void unhold_locked(Export *e)
     }
     if (--e->total <= 0) unexport_locked(e); else pthread_mutex_unlock(&exp_lock);
 }
+static constexpr DWORD TABLE_BUCKET = 0xFFFFFFFFu;   /* REF_TABLE marshal refs (isolated from bucket 0 M_CLAIM) */
 void watch_client(DWORD pid);
 /* count n references of pid (negative: release); exp_lock held, dropped */
 void adjust_locked(Export *e, DWORD pid, int32_t n, bool sync_drop = false)
@@ -802,7 +803,7 @@ void client_died_async(DWORD pid)
 }
 void watch_client(DWORD pid)
 {
-    if (!pid || pid == (DWORD)getpid()) return;
+    if (!pid || pid == TABLE_BUCKET || pid == (DWORD)getpid()) return;
     {
         tt::ScopedLock l(server_lock);
         for (Watch &w : watches) if (w.pid == pid) return;
@@ -2097,7 +2098,7 @@ void disconnect_and_reply(void *arg)
 }
 }
 
-HRESULT tt_orpc_export_class(tt::IUnknown *obj, const GUID &iid, DWORD dest, long apt, ObjRef *out);
+HRESULT tt_orpc_export_class(tt::IUnknown *obj, const GUID &iid, DWORD dest, long apt, ObjRef *out, bool extconn = true, bool table = false);
 namespace {
 struct QiJob { Export *e; GUID iid; HRESULT hr; };
 void qi_job(void *a)
@@ -2167,10 +2168,10 @@ void serve(Conn &c, DWORD client)
             if (!send_ok) return;
             break;
         }
-        case M_RELEASE: case M_RELEASE_SYNC: {   /* method: the process whose references go (0: marshal data), aux: how many */
+        case M_RELEASE: case M_RELEASE_SYNC: {   /* method: the process whose references go (0: normal marshal data, 0xFFFFFFFF: table marshal data), aux: how many */
             /* bug (review 103 F11): the count was unchecked (INT_MIN, negative releases) and any peer could
              * drop another client's references: only its own or those of marshal data */
-            if (h.aux && h.aux <= 65535 && (!h.method || h.method == client)) {
+            if (h.aux && h.aux <= 65535 && (!h.method || h.method == TABLE_BUCKET || h.method == client)) {
                 pthread_mutex_lock(&exp_lock);
                 Export *e = find_export_locked(h.oid);
                 if (e) adjust_locked(e, h.method, -(int32_t)h.aux, h.type == M_RELEASE_SYNC); else pthread_mutex_unlock(&exp_lock);
@@ -2237,7 +2238,7 @@ ProxyMgr *find_proxy_locked(DWORD pid, uint64_t oid, long apt)
 }
 }
 
-HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef *out, bool extconn)
+HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef *out, bool extconn, bool table)
 {
     memset(out, 0, sizeof *out);
     out->iid = iid;
@@ -2250,11 +2251,12 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
          * one counts for us (REF_SENDER): the owner reclaims it when we die, we release it when the data
          * is not sent (review 149 F1: in the owner's own bucket nothing ever reclaimed it) */
         bool back = pid == dest;
+        DWORD bucket = back ? (DWORD)getpid() : (!dest && table) ? TABLE_BUCKET : dest;
         Wr w; msg_start(w); Hdr h; Rd r;
-        HRESULT hr = rpc(pid, w, M_ADDREF, oid, iid, back ? (DWORD)getpid() : dest, 1, &h, &r, nullptr);
+        HRESULT hr = rpc(pid, w, M_ADDREF, oid, iid, bucket, 1, &h, &r, nullptr);
         if (hr < 0) return hr;
         if (back) out->flags = REF_SENDER;
-        else if (!dest) out->flags = REF_UNCLAIMED;
+        else if (!dest) out->flags = table ? REF_TABLE : REF_UNCLAIMED;
         return S_OK;
     }
     if (!ensure_server()) return E_OUTOFMEMORY;
@@ -2297,8 +2299,12 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
     pthread_mutex_lock(&exp_lock);
     if (ok && !e->disconnected) {
         out->pid = (DWORD)getpid(); out->oid = e->oid;
-        if (!dest) out->flags = REF_UNCLAIMED;
-        refs_of(e, dest)++; e->total++;
+        DWORD bucket = dest;
+        if (!dest) {
+            out->flags = table ? REF_TABLE : REF_UNCLAIMED;
+            if (table) bucket = TABLE_BUCKET;
+        }
+        refs_of(e, bucket)++; e->total++;
     } else if (ok) hr = RPC_E_DISCONNECTED_;
     hold_undo.end();
     unhold_locked(e);
@@ -2312,7 +2318,8 @@ void orpc::unexport_ref(const ObjRef &ref, DWORD dest)
     if (ref.pid != (DWORD)getpid() || (ref.flags & REF_NOREF)) return;
     pthread_mutex_lock(&exp_lock);
     Export *e = find_export_locked(ref.oid);
-    if (e) adjust_locked(e, (ref.flags & REF_UNCLAIMED) ? 0 : dest, -1); else pthread_mutex_unlock(&exp_lock);
+    DWORD bucket = (ref.flags & REF_TABLE) ? TABLE_BUCKET : (ref.flags & REF_UNCLAIMED) ? 0 : dest;
+    if (e) adjust_locked(e, bucket, -1); else pthread_mutex_unlock(&exp_lock);
 }
 
 namespace {
@@ -2323,12 +2330,26 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
+    auto release_sender_ref = [&]() {
+        if (ref.pid == (DWORD)getpid() && (ref.flags & REF_SENDER) && from) {
+            pthread_mutex_lock(&exp_lock);
+            Export *ex = find_export_locked(ref.oid);
+            if (ex) adjust_locked(ex, from, -1);
+            else pthread_mutex_unlock(&exp_lock);
+        }
+    };
     long cur_apt = tt_com_apartment();
     if (ref.pid == (DWORD)getpid()) {   /* our own object came back */
         pthread_mutex_lock(&exp_lock);
         Export *e = find_export_locked(ref.oid);
         if (!e) { pthread_mutex_unlock(&exp_lock); return CO_E_OBJNOTCONNECTED_; }
         if (e->apt == cur_apt) {
+            bool unclaimed = (ref.flags & REF_UNCLAIMED) && !(ref.flags & (REF_NOREF | REF_TABLE | REF_SENDER));
+            if (unclaimed) {
+                int32_t &u = refs_of(e, 0);
+                if (u <= 0) { pthread_mutex_unlock(&exp_lock); return CO_E_OBJNOTCONNECTED_; }
+                u--; e->total--;
+            }
             hold_locked(e);
             OwnQi q{ e->identity, iid, out, E_NOINTERFACE };
             pthread_mutex_unlock(&exp_lock);
@@ -2338,8 +2359,8 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
             HRESULT hr = run_in(e->apt, own_qi, &q);
             if (hr >= 0) hr = q.hr;
             pthread_mutex_lock(&exp_lock);
-            if (!(ref.flags & (REF_NOREF | REF_TABLE)) && !e->disconnected) {
-                DWORD bucket = (ref.flags & REF_UNCLAIMED) ? 0 : (ref.flags & REF_SENDER) ? from : (DWORD)getpid();
+            if (!unclaimed && !(ref.flags & (REF_NOREF | REF_TABLE)) && !e->disconnected) {
+                DWORD bucket = (ref.flags & REF_SENDER) ? from : (DWORD)getpid();
                 int32_t &r = refs_of(e, bucket);
                 if (r > 0) { r--; e->total--; }   /* the reference the data carried; the hold keeps total above 0 */
             }
@@ -2350,57 +2371,61 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
         pthread_mutex_unlock(&exp_lock);
     }
     ProxyMgr *m = nullptr;
-    bool fresh = false, oom = false;
-    {
+    if (!(ref.flags & REF_UNCLAIMED)) {
         tt::ScopedLock l(prox_lock);
         m = find_proxy_locked(ref.pid, ref.oid, cur_apt);
         if (m) mgr_addref(m);
-        else if (!(ref.flags & REF_NOREF)) {
-            m = new (std::nothrow) ProxyMgr{ ident_vtbl, 1, ref.pid, ref.oid, cur_apt, PTHREAD_MUTEX_INITIALIZER, {} };
-            if (!m) { oom = true; }
-            else {
-                proxies[ProxyKey{ ref.pid, ref.oid, cur_apt }] = m;
-                {
-                    tt::ScopedLock pl(proxy_ptr_lock);
-                    live_proxy_ptrs[m] = m;
-                }
-                fresh = true;
-            }
-        }
     }
-    if (oom) return E_OUTOFMEMORY;
-    if (!m) return CO_E_OBJNOTCONNECTED_;
-    if (fresh && (ref.flags & (REF_UNCLAIMED | REF_TABLE | REF_SENDER))) {   /* marshal data's reference becomes ours (table data, another process's: a new one) */
-        Wr w; msg_start(w); Hdr h; Rd r;
-        HRESULT hr = (ref.flags & (REF_TABLE | REF_SENDER)) ? rpc(ref.pid, w, M_ADDREF, ref.oid, iid, (DWORD)getpid(), 1, &h, &r, nullptr)
-                                             : rpc(ref.pid, w, M_CLAIM, ref.oid, iid, 0, 0, &h, &r, nullptr);
-        if (hr < 0) {
-            /* bug (review 103 F11): deleted even when another thread had found and AddRef'd it meanwhile */
-            bool last = false;
-            {
-                tt::ScopedLock l(prox_lock);
-                LONG expected = 1;
-                if (__atomic_compare_exchange_n(&m->refs, &expected, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                    last = true;
-                    auto it = proxies.find(ProxyKey{ m->pid, m->oid, m->apt });
-                    if (it != proxies.end() && it->second == m) proxies.erase(it);
-                }
+    if (m) {
+        if (!(ref.flags & (REF_NOREF | REF_TABLE | REF_SENDER)))   /* we hold one already: give the new one back */
+            oneway(ref.pid, M_RELEASE, ref.oid, (DWORD)getpid(), 1);
+        release_sender_ref();
+    } else {
+        if (ref.flags & REF_NOREF) { release_sender_ref(); return CO_E_OBJNOTCONNECTED_; }
+        ProxyMgr *cand = new (std::nothrow) ProxyMgr{ ident_vtbl, 1, ref.pid, ref.oid, cur_apt, PTHREAD_MUTEX_INITIALIZER, {} };
+        if (!cand) { release_sender_ref(); return E_OUTOFMEMORY; }
+        bool claimed = false;
+        if (ref.flags & (REF_UNCLAIMED | REF_TABLE | REF_SENDER)) {   /* claim/addref before publishing into proxies */
+            Wr w; msg_start(w); Hdr h; Rd r;
+            HRESULT chr = (ref.flags & (REF_TABLE | REF_SENDER))
+                ? rpc(ref.pid, w, M_ADDREF, ref.oid, iid, (DWORD)getpid(), 1, &h, &r, nullptr)
+                : rpc(ref.pid, w, M_CLAIM, ref.oid, iid, 0, 0, &h, &r, nullptr);
+            if (chr < 0) {
+                pthread_mutex_destroy(&cand->lock);
+                delete cand;
+                release_sender_ref();
+                if ((ref.flags & REF_UNCLAIMED) && !(ref.flags & (REF_TABLE | REF_SENDER)) &&
+                    ref.pid == (DWORD)getpid() && chr != CO_E_OBJNOTCONNECTED_)
+                    drop_ref(ref);
+                return chr;
             }
-            if (last) {
+            claimed = true;
+        }
+        bool won = false;
+        {
+            tt::ScopedLock l(prox_lock);
+            ProxyMgr *existing = find_proxy_locked(ref.pid, ref.oid, cur_apt);
+            if (existing) {
+                mgr_addref(existing);
+                m = existing;
+            } else {
+                proxies[ProxyKey{ ref.pid, ref.oid, cur_apt }] = cand;
                 {
                     tt::ScopedLock pl(proxy_ptr_lock);
-                    live_proxy_ptrs.erase(m);
+                    live_proxy_ptrs[cand] = cand;
                 }
-                pthread_mutex_destroy(&m->lock);
-                delete m;
+                m = cand;
+                won = true;
             }
-            else mgr_release(m);
-            if ((ref.flags & REF_UNCLAIMED) && !(ref.flags & (REF_TABLE | REF_SENDER)) && ref.pid == (DWORD)getpid())
-                drop_ref(ref);
-            return hr;
         }
-    } else if (!fresh && !(ref.flags & (REF_NOREF | REF_TABLE | REF_SENDER)))   /* we hold one already: give the new one back */
-        oneway(ref.pid, M_RELEASE, ref.oid, (ref.flags & REF_UNCLAIMED) ? 0 : (DWORD)getpid(), 1);
+        if (!won) {
+            pthread_mutex_destroy(&cand->lock);
+            delete cand;
+            if (claimed || !(ref.flags & (REF_NOREF | REF_TABLE | REF_SENDER)))
+                oneway(ref.pid, M_RELEASE, ref.oid, (DWORD)getpid(), 1);
+        }
+        release_sender_ref();
+    }
     tt::UnwindUndo m_undo(m, [](void *p) { mgr_release(static_cast<ProxyMgr *>(p)); });
     HRESULT hr = mgr_qi(m, iid, out);
     m_undo.end();
@@ -2411,7 +2436,7 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
 void orpc::drop_ref(const ObjRef &ref)
 {
     if (ref.flags & REF_NOREF) return;
-    DWORD bucket = (ref.flags & (REF_UNCLAIMED | REF_TABLE)) ? 0 : (DWORD)getpid();
+    DWORD bucket = (ref.flags & REF_TABLE) ? TABLE_BUCKET : (ref.flags & REF_UNCLAIMED) ? 0 : (DWORD)getpid();
     if (ref.pid == (DWORD)getpid()) {
         pthread_mutex_lock(&exp_lock);
         Export *e = find_export_locked(ref.oid);
@@ -2426,7 +2451,7 @@ void orpc::drop_ref(const ObjRef &ref)
 namespace {
 /* the processes that published clsid (com/class-{CLSID}.<pid>), the latest registration first; dead
  * servers' publications are removed */
-std::vector<DWORD> publishers(const GUID &clsid)
+std::vector<DWORD> publishers(const GUID &clsid, int req_bits = 0)
 {
     char g[40]; guid_str(clsid, g);
     std::string pre = std::string("class-") + g + ".";
@@ -2442,6 +2467,16 @@ std::vector<DWORD> publishers(const GUID &clsid)
         if (kill((pid_t)pid, 0) && errno == ESRCH) { unlink(f.c_str()); continue; }
         struct stat st;
         if (stat(f.c_str(), &st)) continue;
+        if (req_bits) {
+            int fd = open(f.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (fd >= 0) {
+                char tag = 0;
+                ssize_t r = tt_read_some_fd(fd, &tag, 1);
+                close(fd);
+                if (r == 1 && ((req_bits == 32 && tag != '4') || (req_bits == 64 && tag != '8')))
+                    continue;
+            }
+        }
         v.push_back({ (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec, pid });
     }
     closedir(d);
@@ -2468,9 +2503,12 @@ HRESULT ask_class(DWORD pid, const GUID &clsid, const GUID &iid, void **out)
     return import_itf(ref, iid, out);
 }
 /* a running server's class object; *hr is the last answer when none served */
-bool ask_running(const GUID &clsid, const GUID &iid, void **out, HRESULT *hr)
+bool ask_running(const GUID &clsid, DWORD ctx, const GUID &iid, void **out, HRESULT *hr)
 {
-    for (DWORD pid : publishers(clsid)) {
+    bool want32 = (ctx & 0x40000u /* CLSCTX_ACTIVATE_32_BIT_SERVER */) != 0;
+    bool want64 = (ctx & 0x80000u /* CLSCTX_ACTIVATE_64_BIT_SERVER */) != 0;
+    int req_bits = (want32 && !want64) ? 32 : (want64 && !want32) ? 64 : 0;
+    for (DWORD pid : publishers(clsid, req_bits)) {
         if (pid == (DWORD)getpid()) continue;
         *hr = ask_class(pid, clsid, iid, out);
         if (*hr != RPC_S_SERVER_UNAVAILABLE_ && *hr != CO_E_CLASSNOTREG_) return true;
@@ -2486,8 +2524,14 @@ void orpc::publish_class(const GUID &clsid, bool on)
     std::string p = class_path(clsid) + "." + std::to_string(getpid());
     if (!on) { unlink(p.c_str()); return; }
     if (!ensure_server()) return;
-    int fd = create_file(p.c_str());   /* new: its time orders the registrations */
-    if (fd >= 0) close(fd);
+    std::string tmp = p + ".tmp";
+    int fd = create_file(tmp.c_str());   /* atomic rename so concurrent readers never observe a 0-byte file */
+    if (fd >= 0) {
+        char tag = TT_64 ? '8' : '4';
+        bool ok = tt_write_all_fd(fd, &tag, 1);
+        if (close(fd) != 0 || !ok || rename(tmp.c_str(), p.c_str()) != 0)
+            unlink(tmp.c_str());
+    }
 }
 
 namespace {
@@ -2571,7 +2615,7 @@ bool pick_local_server_cmd(const GUID &clsid, DWORD ctx, WCHAR *cmd, DWORD bytes
 /* a class served by a Windows service (LocalService): start the service through the SCM unless it runs,
  * then wait for it to publish the class (CoRegisterClassObject), as long as it does not stop; two minutes
  * at most, as for a LocalServer32 */
-HRESULT service_class_object(const GUID &clsid, const WCHAR *svc_name, const GUID &iid, void **out)
+HRESULT service_class_object(const GUID &clsid, DWORD ctx, const WCHAR *svc_name, const GUID &iid, void **out)
 {
     typedef HANDLE (WINAPI *open_scm_t)(const WCHAR *, const WCHAR *, DWORD);
     typedef HANDLE (WINAPI *open_svc_t)(HANDLE, const WCHAR *, DWORD);
@@ -2587,7 +2631,7 @@ HRESULT service_class_object(const GUID &clsid, const WCHAR *svc_name, const GUI
         return CO_E_SERVER_EXEC_FAILURE_;
     }
     HRESULT hr;
-    if (ask_running(clsid, iid, out, &hr)) { fn<close_t>("advapi32", "CloseServiceHandle")(svc); return hr; }
+    if (ask_running(clsid, ctx, iid, out, &hr)) { fn<close_t>("advapi32", "CloseServiceHandle")(svc); return hr; }
     if (!fn<BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR **)>("advapi32", "StartServiceW")(svc, 0, nullptr)) {
         DWORD e = fn<DWORD (WINAPI *)(void)>("kernel32", "GetLastError")();
         if (e != 1056 /* ERROR_SERVICE_ALREADY_RUNNING */) {
@@ -2598,7 +2642,7 @@ HRESULT service_class_object(const GUID &clsid, const WCHAR *svc_name, const GUI
     }
     hr = CO_E_SERVER_EXEC_FAILURE_;
     for (int ms = 0; ms < 120000; ms += 10) {
-        if (ask_running(clsid, iid, out, &hr)) break;
+        if (ask_running(clsid, ctx, iid, out, &hr)) break;
         hr = CO_E_SERVER_EXEC_FAILURE_;
         Status st = {};
         if (!fn<BOOL (WINAPI *)(HANDLE, Status *)>("advapi32", "QueryServiceStatus")(svc, &st) || st.state == 1 /* SERVICE_STOPPED */) {
@@ -2618,10 +2662,10 @@ HRESULT tt_orpc_local_class_object_ctx(const GUID &clsid, DWORD ctx, const GUID 
     if (!com_ok()) return CO_E_SERVER_EXEC_FAILURE_;   /* no private directory to meet servers in */
     std::string cp = class_path(clsid);
     HRESULT hr;
-    if (ask_running(clsid, iid, out, &hr)) return hr;
+    if (ask_running(clsid, ctx, iid, out, &hr)) return hr;
     /* a service named by the class's AppID (LocalService) serves it before any LocalServer32, as on Windows */
     WCHAR svc[256];
-    if (local_service(clsid, svc, sizeof svc)) return service_class_object(clsid, svc, iid, out);
+    if (local_service(clsid, svc, sizeof svc)) return service_class_object(clsid, ctx, svc, iid, out);
     /* the server's command line: LocalServer32 (checking both 64/32 views & ACTIVATE_32/64_BIT_SERVER), else Explorer */
     std::unique_ptr<WCHAR[]> cmd(new (std::nothrow) WCHAR[2048]);
     if (!cmd) return E_OUTOFMEMORY;
@@ -2641,7 +2685,7 @@ HRESULT tt_orpc_local_class_object_ctx(const GUID &clsid, DWORD ctx, const GUID 
     std::string lp = cp + ".lock";
     tt::ScopedFlockFd lfk(open(lp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600));
     const bool busy = lfk.fd() >= 0 && lfk.lock_for(LOCK_EX, limit_ms) && errno == EWOULDBLOCK;
-    if (ask_running(clsid, iid, out, &hr)) return hr;   /* another client started it meanwhile */
+    if (ask_running(clsid, ctx, iid, out, &hr)) return hr;   /* another client started it meanwhile */
     if (busy) { TT_TRACE("COM: another client still starts the server of {%08x-...}\n", clsid.d1); return CO_E_SERVER_EXEC_FAILURE_; }
     const uint64_t end = tt_monotonic_100ns() + (uint64_t)limit_ms * 10000u;
     size_t n = tt_wcslen(cmd.get());
@@ -3049,12 +3093,12 @@ bool orpc::apartment_run_async(long apt, void (*f)(void *), void *arg) { return 
 const char *orpc::com_directory(void) { return com_ok() ? com_dir() : nullptr; }
 
 /* the class object exported for the apartment that registered it */
-HRESULT tt_orpc_export_class(tt::IUnknown *obj, const GUID &iid, DWORD dest, long apt, ObjRef *out)
+HRESULT tt_orpc_export_class(tt::IUnknown *obj, const GUID &iid, DWORD dest, long apt, ObjRef *out, bool extconn, bool table)
 {
     tt::UnwindUndo undo([]() -> void * { return (void *)(intptr_t)export_apt_override; }, restore_export_apt_override);
     long prev = export_apt_override;
     export_apt_override = apt;
-    HRESULT hr = export_itf(obj, iid, dest, out);
+    HRESULT hr = export_itf(obj, iid, dest, out, extconn, table);
     undo.back();
     export_apt_override = prev;
     return hr;

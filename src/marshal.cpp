@@ -1115,10 +1115,11 @@ HRESULT tt_marshal_lock_object_external(tt::IUnknown *obj, BOOL lock, BOOL last_
 bool tt_marshal_lookup_registered_ps(const GUID &iid, GUID *clsid);
 void tt_marshal_clear_registered_ps(long apt);
 extern HRESULT tt_orpc_wrap_inproc(tt::IUnknown *itf, long src_apt, const GUID &iid, void **out);
+extern HRESULT tt_orpc_export_class(tt::IUnknown *obj, const GUID &iid, DWORD dest, long apt, orpc::ObjRef *out, bool extconn = true, bool table = false);
 extern HRESULT tt_urlmon_wrap_bsc_proxy(tt::IUnknown *itf, const GUID &iid, void **out);
 namespace {
 HRESULT wrap_iface_proxy(tt::IUnknown *raw, long src_apt, const GUID &iid, void **out);
-HRESULT wrap_cross_apt_proxy_stub(StubMgr *sm, bool adopt_strong, long src_apt, const GUID &iid, const GUID *handler_clsid, void **out);
+HRESULT wrap_cross_apt_proxy_stub(StubMgr *sm, bool *adopted_strong, long src_apt, const GUID &iid, const GUID *handler_clsid, void **out);
 HRESULT make_disconnected_proxy(long src_apt, const GUID &iid, void **out);
 
 /* In-process IRpcChannelBuffer connecting a custom/ole32 IRpcProxyBuffer to its IRpcStubBuffer. */
@@ -1262,10 +1263,12 @@ public:
         long apt = apt_override_ >= 0 ? apt_override_ : cur_apt;
         if (cross_process(ctx)) {
             RemoteData rd = { REMOTE_MAGIC, {} };
-            HRESULT hr = orpc::export_itf(src, iid, 0, &rd.ref);
+            bool extconn = !(flags & MSHLFLAGS_TABLEWEAK);
+            bool table = (flags & (MSHLFLAGS_TABLESTRONG | MSHLFLAGS_TABLEWEAK)) != 0;
+            HRESULT hr = (apt_override_ >= 0 && apt != kSyntheticHostStaApt)
+                ? tt_orpc_export_class(src, iid, 0, apt, &rd.ref, extconn, table)
+                : orpc::export_itf(src, iid, 0, &rd.ref, extconn, table);
             if (hr < 0) return hr;
-            if (flags & (MSHLFLAGS_TABLESTRONG | MSHLFLAGS_TABLEWEAK))
-                rd.ref.flags = (rd.ref.flags & ~orpc::REF_UNCLAIMED) | orpc::REF_TABLE;
             ObjrefStdWire w{};
             w.signature = OBJREF_SIGNATURE;
             w.flags = OBJREF_STANDARD;
@@ -1637,7 +1640,7 @@ public:
                 adopted_strong = stub_add_strong(sm);
             unpin_sm();
         }
-        hr = wrap_cross_apt_proxy_stub(sm, adopted_strong, src_apt, target_iid, has_handler ? &handler_clsid : nullptr, out);
+        hr = wrap_cross_apt_proxy_stub(sm, &adopted_strong, src_apt, target_iid, has_handler ? &handler_clsid : nullptr, out);
         if (hr < 0 && adopted_strong) stub_release_strong(sm, true);
         wid_u.end();
         if (weak_id_ref) safe_release(weak_id_ref);
@@ -2332,22 +2335,30 @@ HRESULT wrap_iface_proxy(tt::IUnknown *raw, long src_apt, const GUID &iid, void 
     return S_OK;
 }
 
-HRESULT wrap_cross_apt_proxy_stub(StubMgr *sm, bool adopt_strong, long src_apt, const GUID &iid, const GUID *handler_clsid, void **out)
+HRESULT wrap_cross_apt_proxy_stub(StubMgr *sm, bool *adopted_strong, long src_apt, const GUID &iid, const GUID *handler_clsid, void **out)
 {
     long dst_apt = tt_com_apartment();
-    if (handler_clsid || iid == IID_IUnknown || iid == IID_IClassFactory_m) {
-        if (iid != IID_IUnknown) {
+    GUID reg_ps{};
+    bool use_pm = handler_clsid || iid == IID_IUnknown || iid == IID_IClassFactory_m ||
+                  iid == IID_IMarshal_ || iid == IID_IMarshal2_m ||
+                  iid == IID_IClientSecurity_m || iid == IID_IMultiQI_m ||
+                  ::tt_marshal_lookup_registered_ps(iid, &reg_ps);
+    if (use_pm) {
+        if (iid != IID_IUnknown && iid != IID_IMarshal_ && iid != IID_IMarshal2_m &&
+            iid != IID_IClientSecurity_m && iid != IID_IMultiQI_m) {
             tt::IUnknown *probe = nullptr;
             HRESULT phr = stub_ensure_iface(sm, iid, &probe);
             if (probe) safe_release(probe);
             if (phr < 0 && !handler_clsid) return phr;
         }
-        if (!adopt_strong && !stub_add_strong(sm)) return CO_E_OBJNOTCONNECTED;
+        bool had_strong = *adopted_strong;
+        if (!had_strong && !stub_add_strong(sm)) return CO_E_OBJNOTCONNECTED;
         auto *pm = new (std::nothrow) InprocProxyManager(sm, src_apt, dst_apt, true, false);
         if (!pm) {
-            if (!adopt_strong) stub_release_strong(sm, true);
+            if (!had_strong) stub_release_strong(sm, true);
             return E_OUTOFMEMORY;
         }
+        *adopted_strong = false;   /* pm now owns the strong ref (~InprocProxyManager releases it if qi() fails) */
         if (handler_clsid) {
             typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
             auto cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
@@ -2368,7 +2379,10 @@ HRESULT wrap_cross_apt_proxy_stub(StubMgr *sm, bool adopt_strong, long src_apt, 
     HRESULT hr = stub_ensure_iface(sm, iid, &raw);
     if (hr < 0 || !raw) return hr < 0 ? hr : E_NOINTERFACE;
     hr = wrap_iface_proxy(raw, src_apt, iid, out);
-    if (hr >= 0 && adopt_strong) stub_release_strong(sm, false, true);
+    if (hr >= 0 && *adopted_strong) {
+        *adopted_strong = false;
+        stub_release_strong(sm, false, true);
+    }
     return hr;
 }
 
@@ -3198,9 +3212,10 @@ public:
             HWND hwnd = nullptr;
             HRESULT mhr;
             { tt::AppCall app; mhr = static_cast<IOleWindow_m *>(srv)->GetWindow(&hwnd); }
-            memcpy(reply, &hwnd, sizeof(HWND));
-            memcpy(reply + sizeof(HWND), &mhr, sizeof(HRESULT));
-            reply_len = (ULONG)(sizeof(HWND) + sizeof(HRESULT));
+            int32_t w = (int32_t)(intptr_t)hwnd;
+            memcpy(reply, &w, sizeof(w));
+            memcpy(reply + sizeof(w), &mhr, sizeof(HRESULT));
+            reply_len = (ULONG)(sizeof(w) + sizeof(HRESULT));
         } else {
             DWORD count = 0;
             { tt::AppCall app; count = (DWORD)static_cast<ITypeLib_m *>(srv)->GetTypeInfoCount(); }
@@ -3430,7 +3445,10 @@ WINAPI HRESULT proxy_persist_get_class_id(Ole32ProxyIface *This, GUID *clsid)
 WINAPI HRESULT proxy_ole_window_get_window(Ole32ProxyIface *This, HWND *phwnd)
 {
     if (!phwnd || !tt_poke(phwnd, (HWND)nullptr)) return E_POINTER;
-    return proxy_call_out_buf(This, phwnd, sizeof(HWND));
+    int32_t w = 0;
+    HRESULT hr = proxy_call_out_buf(This, &w, sizeof(w));
+    if (!tt_poke(phwnd, (HWND)(intptr_t)w)) return E_POINTER;
+    return hr;
 }
 WINAPI HRESULT proxy_ole_window_csh(Ole32ProxyIface *This, BOOL)
 {
@@ -3597,7 +3615,7 @@ static WINAPI HRESULT tt_CoGetMarshalSizeMax(ULONG *size, const GUID *iid, tt::I
     return hr;
 }
 static HRESULT co_marshal_interface_impl(IStream_ *st, const GUID *iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags,
-                                         bool trusted_mem_st)
+                                         bool trusted_mem_st, long apt_override = -1)
 {
     if (!st || !iid || !tt_mem_readable(iid, sizeof(GUID)) || !unk || ctx > 5 || pvctx != nullptr || (flags & ~7u) != 0) return E_INVALIDARG;
     if ((!trusted_mem_st && !is_memstream(st) && !valid_com_iface_ptr(st)) || !valid_com_iface_ptr(unk)) return E_INVALIDARG;
@@ -3613,7 +3631,7 @@ static HRESULT co_marshal_interface_impl(IStream_ *st, const GUID *iid, tt::IUnk
     HRESULT mhr;
     { tt::AppCall app; mhr = unk->QueryInterface(giid_m, (void **)&m); }
     if (mhr < 0 || !m) {
-        StdMarshal sm(nullptr);
+        StdMarshal sm(nullptr, apt_override);
         hr = sm.marshal_std(st, local_iid, unk, ctx, pvctx, flags, probe, true, trusted_mem_st);
     } else {
         tt::UnwindUndo m_undo(m, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
@@ -3723,6 +3741,58 @@ static WINAPI HRESULT tt_CoReleaseMarshalData(IStream_ *st)
     m_undo.end();
     safe_release(m);
     return hr;
+}
+HRESULT tt_marshal_cross_apt(tt::IUnknown *obj, long src_apt, const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (!obj) return E_INVALIDARG;
+    GUID local_iid = *piid;
+    IStream_ *st = tt_create_memory_stream();
+    if (!st) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_undo(st, [](void *p) { static_cast<IStream_ *>(p)->Release(); });
+    HRESULT hr = co_marshal_interface_impl(st, &local_iid, obj, MSHCTX_INPROC, nullptr, MSHLFLAGS_NORMAL, true, src_apt);
+    if (hr >= 0) {
+        st->Seek(0, 0, nullptr);
+        hr = tt_CoUnmarshalInterface(st, &local_iid, out);
+        if (hr < 0) {
+            st->Seek(0, 0, nullptr);
+            tt_CoReleaseMarshalData(st);
+        }
+    }
+    st_undo.end();
+    st->Release();
+    return hr;
+}
+HRESULT tt_marshal_interface_with_apt(void *stream, const GUID &iid, tt::IUnknown *obj,
+                                      DWORD ctx, DWORD flags, long src_apt)
+{
+    return co_marshal_interface_impl(static_cast<IStream_ *>(stream), &iid, obj, ctx, nullptr, flags, true, src_apt);
+}
+size_t tt_marshal_encode_orpc_objref(const void *orpc_ref, long apt, void *buf, size_t cap)
+{
+    constexpr size_t need = sizeof(ObjrefStdWire) + kRemoteWireBytes;
+    if (!orpc_ref || !buf || cap < need) return 0;
+    orpc::ObjRef ref{};
+    memcpy(&ref, orpc_ref, sizeof ref);
+    RemoteData rd = { REMOTE_MAGIC, ref };
+    ObjrefStdWire w{};
+    w.signature = OBJREF_SIGNATURE;
+    w.flags = OBJREF_STANDARD;
+    w.iid = ref.iid;
+    w.std.flags = 0;
+    w.std.cPublicRefs = (ref.flags & orpc::REF_TABLE) ? 0u : 5u;
+    w.std.oxid = make_oxid(ref.pid, apt);
+    w.std.oid = 0;
+    w.sa.wNumEntries = (WORD)(kRemoteWireBytes / 2);
+    w.sa.wSecurityOffset = 0;
+    BYTE tail[kRemoteWireBytes] = {};
+    memcpy(tail, &rd, sizeof rd);
+    memcpy(buf, &w, sizeof w);
+    memcpy((BYTE *)buf + sizeof w, tail, sizeof tail);
+    return need;
 }
 static WINAPI HRESULT tt_CoGetStandardMarshal(const GUID *iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags, IMarshal_ **out)
 {

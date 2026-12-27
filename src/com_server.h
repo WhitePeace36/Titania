@@ -9,6 +9,25 @@ HRESULT tt_co_create_inproc(const GUID &clsid, const GUID &iid, void **out);   /
 HRESULT tt_com_qi_ftm(tt::IUnknown *outer, const GUID &iid, void **out, bool with_agile = false);
 /* Wraps an STA-only object activated from an MTA thread in InprocProxyManager (marshal.cpp). */
 HRESULT tt_marshal_wrap_sta_proxy(tt::IUnknown *obj, const GUID &iid, void **out);
+/* Marshals/unmarshals an in-process object from `src_apt` into the calling apartment (marshal.cpp). */
+HRESULT tt_marshal_cross_apt(tt::IUnknown *obj, long src_apt, const GUID &iid, void **out);
+/* Marshals `obj` into a trusted memory stream while preserving `src_apt` ownership (marshal.cpp). */
+HRESULT tt_marshal_interface_with_apt(void *stream, const GUID &iid, tt::IUnknown *obj,
+                                      DWORD ctx, DWORD flags, long src_apt);
+/* Encodes a remote ORPC ObjRef into a standard OBJREF_STANDARD wire blob (marshal.cpp). */
+size_t tt_marshal_encode_orpc_objref(const void *orpc_ref, long apt, void *buf, size_t cap);
+/* Unified ROT / InternalIrot* helpers backed by ole32's ROT & com/rot/ (com_runtime.cpp). */
+struct tt_irot_filetime { DWORD dwLowDateTime, dwHighDateTime; };
+HRESULT tt_rot_irot_register(const BYTE *key, size_t key_len, const BYTE *obj, size_t obj_len,
+                             const BYTE *mk, size_t mk_len, const tt_irot_filetime *ft, DWORD flags,
+                             DWORD *cookie_out);
+HRESULT tt_rot_irot_revoke(DWORD cookie, BYTE **obj_out, size_t *obj_len, BYTE **mk_out, size_t *mk_len);
+HRESULT tt_rot_irot_is_running(DWORD win_pid, const BYTE *key, size_t key_len);
+HRESULT tt_rot_irot_get_object(DWORD win_pid, const BYTE *key, size_t key_len,
+                               BYTE **obj_out, size_t *obj_len, DWORD *cookie_out);
+HRESULT tt_rot_irot_note_change_time(DWORD cookie, const tt_irot_filetime *ft);
+HRESULT tt_rot_irot_get_time(DWORD win_pid, const BYTE *key, size_t key_len, tt_irot_filetime *ft_out);
+HRESULT tt_rot_irot_enum_running(void ***items_out, size_t *count_out);
 bool tt_com_is_builtin(const GUID &clsid);   /* misc.cpp */
 /* Keeps the multithreaded apartment alive: threads that never call CoInitialize are in it meanwhile, as beside the
  * Windows components that hold it (Media Foundation, DirectSound, the installer). The program's own CoInitialize still

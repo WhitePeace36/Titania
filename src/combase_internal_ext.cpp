@@ -34,6 +34,7 @@
 extern "C" void tt_com_safe_release(void *);
 #include "user.h"
 #include "com.h"
+#include "com_server.h"
 #include "ndr.h"
 #include "orpc.h"
 #include <pthread.h>
@@ -2307,11 +2308,16 @@ static WINAPI HRESULT tt_InternalRevokeWindowPropInterface(HWND hWnd, DWORD_PTR 
     return found ? S_OK : E_FAIL;
 }
 
-static bool irot_pid_matches_self(DWORD dwProcessId)
+struct MonikerCmpBuf_cb_ { ULONG ulCntData; BYTE abData[1]; };
+
+static bool irot_read_key(const void *pmnkeqbuf, tt::TryBuf *key_out, HRESULT *err_out)
 {
-    if (dwProcessId == 0) return true;
-    auto get_pid = cb_api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentProcessId");
-    return get_pid ? (dwProcessId == get_pid()) : false;
+    if (!pmnkeqbuf || !tt_mem_readable(pmnkeqbuf, sizeof(ULONG))) { *err_out = E_INVALIDARG; return false; }
+    const auto *mk = (const MonikerCmpBuf_cb_ *)pmnkeqbuf;
+    ULONG klen = mk->ulCntData;
+    if (klen && !tt_mem_readable(mk->abData, klen)) { *err_out = E_INVALIDARG; return false; }
+    if (!key_out->append(mk->abData, klen)) { *err_out = E_OUTOFMEMORY; return false; }
+    return true;
 }
 
 static WINAPI HRESULT tt_InternalIrotEnumRunning2(DWORD dwFlags, void **ppmk)
@@ -2327,13 +2333,23 @@ static WINAPI HRESULT tt_InternalIrotEnumRunning2(DWORD dwFlags, void **ppmk)
 static WINAPI HRESULT tt_InternalIrotGetObject2(DWORD dwProcessId, const void *pmnkeqbuf, void **pObjRef,
                                                 DWORD *pdwRegister, DWORD dwReserved1, DWORD dwReserved2)
 {
+    (void)dwReserved1; (void)dwReserved2;
     NTSTATUS st = 0;
     if (pObjRef && tt_probe_write_range(pObjRef, sizeof(void *), &st)) *pObjRef = nullptr;
     if (pdwRegister && tt_probe_write_range(pdwRegister, sizeof(DWORD), &st)) *pdwRegister = 0;
+    if (tt_com_apartment() < 0) return E_NOTIMPL;
     if (!pmnkeqbuf || !pObjRef || !tt_probe_write_range(pObjRef, sizeof(void *), &st)) return E_INVALIDARG;
-    if (!irot_pid_matches_self(dwProcessId)) return (HRESULT)0x800401E3; /* MK_E_UNAVAILABLE */
-    auto fn = cb_api<HRESULT (WINAPI *)(const void *, void **, DWORD *, DWORD, DWORD)>("combase", "InternalIrotGetObject");
-    return fn ? fn(pmnkeqbuf, pObjRef, pdwRegister, dwReserved1, dwReserved2) : E_NOTIMPL;
+    if (pdwRegister && !tt_probe_write_range(pdwRegister, sizeof(DWORD), &st)) return E_INVALIDARG;
+    tt::TryBuf key;
+    HRESULT kerr = S_OK;
+    if (!irot_read_key(pmnkeqbuf, &key, &kerr)) return kerr;
+    BYTE *od = nullptr;
+    DWORD ck = 0;
+    HRESULT hr = tt_rot_irot_get_object(dwProcessId, (const BYTE *)key.data(), key.size(), &od, nullptr, &ck);
+    if (hr < 0) return hr;
+    *pObjRef = od;
+    if (pdwRegister) *pdwRegister = ck;
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_InternalIrotGetObject3(DWORD dwProcessId, DWORD dwFlags, const void *pmnkeqbuf, void **pObjRef,
@@ -2350,17 +2366,25 @@ static WINAPI HRESULT tt_InternalIrotGetTimeOfLastChange2(DWORD dwProcessId, con
     if (!pmnkeqbuf || !pFileTime || !tt_probe_write_range(pFileTime, sizeof(FILETIME_cb_), &st)) return E_INVALIDARG;
     pFileTime->dwLowDateTime = 0;
     pFileTime->dwHighDateTime = 0;
-    if (!irot_pid_matches_self(dwProcessId)) return (HRESULT)0x800401E3; /* MK_E_UNAVAILABLE */
-    auto fn = cb_api<HRESULT (WINAPI *)(const void *, FILETIME_cb_ *)>("combase", "InternalIrotGetTimeOfLastChange");
-    return fn ? fn(pmnkeqbuf, pFileTime) : E_NOTIMPL;
+    if (tt_com_apartment() < 0) return E_NOTIMPL;
+    tt::TryBuf key;
+    HRESULT kerr = S_OK;
+    if (!irot_read_key(pmnkeqbuf, &key, &kerr)) return kerr;
+    tt_irot_filetime ft{};
+    HRESULT hr = tt_rot_irot_get_time(dwProcessId, (const BYTE *)key.data(), key.size(), &ft);
+    if (hr < 0) return hr;
+    pFileTime->dwLowDateTime = ft.dwLowDateTime;
+    pFileTime->dwHighDateTime = ft.dwHighDateTime;
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_InternalIrotIsRunning2(DWORD dwProcessId, const void *pmnkeqbuf)
 {
-    if (!pmnkeqbuf) return E_INVALIDARG;
-    if (!irot_pid_matches_self(dwProcessId)) return S_FALSE;
-    auto fn = cb_api<HRESULT (WINAPI *)(const void *)>("combase", "InternalIrotIsRunning");
-    return fn ? fn(pmnkeqbuf) : E_NOTIMPL;
+    if (tt_com_apartment() < 0) return E_NOTIMPL;
+    tt::TryBuf key;
+    HRESULT kerr = S_OK;
+    if (!irot_read_key(pmnkeqbuf, &key, &kerr)) return kerr;
+    return tt_rot_irot_is_running(dwProcessId, (const BYTE *)key.data(), key.size());
 }
 
 static WINAPI HRESULT tt_InternalOle1ClassFromCLSID2(const GUID *rclsid, WCHAR *pszClass, UINT cbMax)

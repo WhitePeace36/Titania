@@ -22,6 +22,7 @@
 #include "util/win_id.h"
 #include "winrt.h"
 #include "com.h"
+#include "com_server.h"
 #include "orpc.h"
 #include "ndr.h"
 #include <pthread.h>
@@ -111,36 +112,7 @@ struct InterfaceList_ {
     InterfaceData_ *interfaces[1];
 };
 
-struct IrotEntry {
-    DWORD cookie;
-    tt::TryBuf key;
-    tt::TryBuf object;
-    tt::TryBuf moniker;
-    FILETIME_ time;
-    DWORD flags;
-};
-
-static bool trybuf_eq(const tt::TryBuf &a, const void *b, size_t n)
-{
-    return a.size() == n && (!n || memcmp(a.data(), b, n) == 0);
-}
-
-pthread_mutex_t g_irot_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<IrotEntry> g_irot_entries;
-DWORD g_irot_next_cookie = 1;
-
 uint32_t g_ro_error_flags = 0x4u; /* RO_ERROR_REPORTING_USESETERRORINFO */
-
-InterfaceData_ *alloc_iface_data(const tt::TryBuf &v)
-{
-    size_t sz = 0;
-    if (!tt::checked_add<size_t>(sizeof(ULONG), v.size() ? v.size() : 1u, &sz)) return nullptr;
-    InterfaceData_ *d = (InterfaceData_ *)tt_CoTaskMemAlloc(sz);
-    if (!d) return nullptr;
-    d->ulCntData = (ULONG)v.size();
-    if (v.size()) memcpy(d->abData, v.data(), v.size());
-    return d;
-}
 
 void raise_rpc(DWORD st)
 {
@@ -663,36 +635,22 @@ static WINAPI HRESULT tt_InternalIrotRegister(const MonikerComparisonData_ *mk_d
         (olen && !tt_mem_readable(obj->abData, olen)) ||
         (mlen && !tt_mem_readable(mk->abData, mlen)))
         return E_INVALIDARG;
-    IrotEntry e{};
-    if (!e.key.append(mk_data->abData, klen) ||
-        !e.object.append(obj->abData, olen) ||
-        !e.moniker.append(mk->abData, mlen))
+    tt::TryBuf kbuf, obuf, mbuf;
+    if (!kbuf.append(mk_data->abData, klen) ||
+        !obuf.append(obj->abData, olen) ||
+        !mbuf.append(mk->abData, mlen))
         return E_OUTOFMEMORY;
-    if (ft) e.time = *ft;
-    else api<void (WINAPI *)(FILETIME_ *)>("kernel32", "GetSystemTimeAsFileTime")(&e.time);
-    e.flags = flags;
-    bool dup = false;
+    tt_irot_filetime ft_copy{};
+    if (ft) { ft_copy.dwLowDateTime = ft->dwLowDateTime; ft_copy.dwHighDateTime = ft->dwHighDateTime; }
     DWORD ck = 0;
-    {
-        tt::ScopedLock l(g_irot_lock);
-        for (const auto &ex : g_irot_entries) if (trybuf_eq(ex.key, e.key.data(), e.key.size())) { dup = true; break; }
-        ck = g_irot_next_cookie++;
-        if (!ck) ck = g_irot_next_cookie++;
-        e.cookie = ck;
-        g_irot_entries.push_back(std::move(e));
-    }
+    HRESULT hr = tt_rot_irot_register((const BYTE *)kbuf.data(), kbuf.size(), (const BYTE *)obuf.data(), obuf.size(),
+                                      (const BYTE *)mbuf.data(), mbuf.size(), ft ? &ft_copy : nullptr, flags, &ck);
+    if (hr < 0) return hr;
     if (!tt_poke(cookie, ck) || (ctxt_handle && !tt_poke(ctxt_handle, (void *)(uintptr_t)ck))) {
-        tt::ScopedLock l(g_irot_lock);
-        for (size_t i = 0; i < g_irot_entries.size(); i++) {
-            if (g_irot_entries[i].cookie == ck) {
-                if (i + 1 < g_irot_entries.size()) g_irot_entries[i] = std::move(g_irot_entries.back());
-                g_irot_entries.pop_back();
-                break;
-            }
-        }
+        tt_rot_irot_revoke(ck, nullptr, nullptr, nullptr, nullptr);
         return E_INVALIDARG;
     }
-    return dup ? (HRESULT)0x000401E7 /* MK_S_MONIKERALREADYREGISTERED */ : S_OK;
+    return hr;
 }
 
 static WINAPI HRESULT tt_InternalIrotRevoke(DWORD cookie, void **ctxt_handle, InterfaceData_ **obj, InterfaceData_ **mk)
@@ -704,35 +662,11 @@ static WINAPI HRESULT tt_InternalIrotRevoke(DWORD cookie, void **ctxt_handle, In
     if (obj) *obj = nullptr;
     if (mk) *mk = nullptr;
     if (ctxt_handle) *ctxt_handle = nullptr;
-    IrotEntry found{};
-    bool ok = false;
-    {
-        tt::ScopedLock l(g_irot_lock);
-        for (size_t i = 0; i < g_irot_entries.size(); i++) {
-            if (g_irot_entries[i].cookie == cookie) {
-                found = std::move(g_irot_entries[i]);
-                if (i + 1 < g_irot_entries.size()) g_irot_entries[i] = std::move(g_irot_entries.back());
-                g_irot_entries.pop_back();
-                ok = true;
-                break;
-            }
-        }
-    }
-    if (!ok) return E_INVALIDARG;
-    InterfaceData_ *od = nullptr, *md = nullptr;
-    if (obj) {
-        od = alloc_iface_data(found.object);
-        if (!od) return E_OUTOFMEMORY;
-    }
-    if (mk) {
-        md = alloc_iface_data(found.moniker);
-        if (!md) {
-            if (od) tt_CoTaskMemFree(od);
-            return E_OUTOFMEMORY;
-        }
-    }
-    if (obj) *obj = od;
-    if (mk) *mk = md;
+    BYTE *od = nullptr, *md = nullptr;
+    HRESULT hr = tt_rot_irot_revoke(cookie, obj ? &od : nullptr, nullptr, mk ? &md : nullptr, nullptr);
+    if (hr < 0) return hr;
+    if (obj) *obj = (InterfaceData_ *)od;
+    if (mk) *mk = (InterfaceData_ *)md;
     return S_OK;
 }
 
@@ -744,12 +678,7 @@ static WINAPI HRESULT tt_InternalIrotIsRunning(const MonikerComparisonData_ *mk_
     if (klen && !tt_mem_readable(mk_data->abData, klen)) return E_INVALIDARG;
     tt::TryBuf key;
     if (!key.append(mk_data->abData, klen)) return E_OUTOFMEMORY;
-    tt::ScopedLock l(g_irot_lock);
-    for (const auto &e : g_irot_entries) {
-        if (trybuf_eq(e.key, key.data(), key.size()))
-            return S_OK;
-    }
-    return S_FALSE;
+    return tt_rot_irot_is_running(0, (const BYTE *)key.data(), key.size());
 }
 
 static WINAPI HRESULT tt_InternalIrotGetObject(const MonikerComparisonData_ *mk_data, InterfaceData_ **obj, DWORD *cookie,
@@ -768,24 +697,11 @@ static WINAPI HRESULT tt_InternalIrotGetObject(const MonikerComparisonData_ *mk_
     if (klen && !tt_mem_readable(mk_data->abData, klen)) return E_INVALIDARG;
     tt::TryBuf key;
     if (!key.append(mk_data->abData, klen)) return E_OUTOFMEMORY;
-    tt::TryBuf data;
+    BYTE *od = nullptr;
     DWORD ck = 0;
-    bool ok = false, oom = false;
-    {
-        tt::ScopedLock l(g_irot_lock);
-        for (const auto &e : g_irot_entries) {
-            if (trybuf_eq(e.key, key.data(), key.size())) {
-                if (!data.append(e.object.data(), e.object.size())) oom = true;
-                ck = e.cookie;
-                ok = true;
-                break;
-            }
-        }
-    }
-    if (oom) return E_OUTOFMEMORY;
-    if (!ok) return MK_E_UNAVAILABLE_;
-    *obj = alloc_iface_data(data);
-    if (!*obj) return E_OUTOFMEMORY;
+    HRESULT hr = tt_rot_irot_get_object(0, (const BYTE *)key.data(), key.size(), &od, nullptr, &ck);
+    if (hr < 0) return hr;
+    *obj = (InterfaceData_ *)od;
     if (cookie) *cookie = ck;
     return S_OK;
 }
@@ -794,12 +710,8 @@ static WINAPI HRESULT tt_InternalIrotNoteChangeTime(DWORD cookie, const FILETIME
 {
     if (tt_com_apartment() < 0) { tt_set_last_error(0); return (HRESULT)0x80080003u /* CO_E_OBJSRV_RPC_FAILURE */; }
     if (!ft || !tt_mem_readable(ft, sizeof(*ft))) return E_INVALIDARG;
-    FILETIME_ t = *ft;
-    tt::ScopedLock l(g_irot_lock);
-    for (auto &e : g_irot_entries) {
-        if (e.cookie == cookie) { e.time = t; return S_OK; }
-    }
-    return E_INVALIDARG;
+    tt_irot_filetime t{ ft->dwLowDateTime, ft->dwHighDateTime };
+    return tt_rot_irot_note_change_time(cookie, &t);
 }
 
 static WINAPI HRESULT tt_InternalIrotGetTimeOfLastChange(const MonikerComparisonData_ *mk_data, FILETIME_ *ft)
@@ -810,20 +722,11 @@ static WINAPI HRESULT tt_InternalIrotGetTimeOfLastChange(const MonikerComparison
     if (klen && !tt_mem_readable(mk_data->abData, klen)) return E_INVALIDARG;
     tt::TryBuf key;
     if (!key.append(mk_data->abData, klen)) return E_OUTOFMEMORY;
-    FILETIME_ found_time{};
-    bool found = false;
-    {
-        tt::ScopedLock l(g_irot_lock);
-        for (const auto &e : g_irot_entries) {
-            if (trybuf_eq(e.key, key.data(), key.size())) {
-                found_time = e.time;
-                found = true;
-                break;
-            }
-        }
-    }
-    if (!found) return MK_E_UNAVAILABLE_;
-    *ft = found_time;
+    tt_irot_filetime found_time{};
+    HRESULT hr = tt_rot_irot_get_time(0, (const BYTE *)key.data(), key.size(), &found_time);
+    if (hr < 0) return hr;
+    ft->dwLowDateTime = found_time.dwLowDateTime;
+    ft->dwHighDateTime = found_time.dwHighDateTime;
     return S_OK;
 }
 
@@ -832,34 +735,11 @@ static WINAPI HRESULT tt_InternalIrotEnumRunning(InterfaceList_ **list_out)
     if (tt_com_apartment() < 0) return E_NOTIMPL;
     if (!list_out || !tt_mem_writable(list_out, sizeof(*list_out))) return E_POINTER;
     *list_out = nullptr;
-    std::vector<tt::TryBuf> mks;
-    bool oom = false;
-    {
-        tt::ScopedLock l(g_irot_lock);
-        for (const auto &e : g_irot_entries) {
-            tt::TryBuf copy;
-            if (!copy.append(e.moniker.data(), e.moniker.size())) { oom = true; break; }
-            mks.push_back(std::move(copy));
-        }
-    }
-    if (oom) return E_OUTOFMEMORY;
-    size_t slots = mks.empty() ? 1 : mks.size();
-    if (slots > (SIZE_MAX - offsetof(InterfaceList_, interfaces)) / sizeof(InterfaceData_ *))
-        return E_OUTOFMEMORY;
-    size_t sz = offsetof(InterfaceList_, interfaces) + slots * sizeof(InterfaceData_ *);
-    InterfaceList_ *lst = (InterfaceList_ *)tt_CoTaskMemAlloc(sz);
-    if (!lst) return E_OUTOFMEMORY;
-    memset(lst, 0, sz);
-    lst->size = (ULONG)mks.size();
-    for (size_t i = 0; i < mks.size(); i++) {
-        lst->interfaces[i] = alloc_iface_data(mks[i]);
-        if (!lst->interfaces[i]) {
-            for (size_t j = 0; j < i; j++) tt_CoTaskMemFree(lst->interfaces[j]);
-            tt_CoTaskMemFree(lst);
-            return E_OUTOFMEMORY;
-        }
-    }
-    *list_out = lst;
+    void **lst = nullptr;
+    size_t cnt = 0;
+    HRESULT hr = tt_rot_irot_enum_running(&lst, &cnt);
+    if (hr < 0) return hr;
+    *list_out = (InterfaceList_ *)lst;
     return S_OK;
 }
 

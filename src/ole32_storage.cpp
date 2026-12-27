@@ -2130,18 +2130,23 @@ static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(ILockBytes *lb, DWORD mode
 
 static WINAPI HRESULT tt_StgOpenStorageOnILockBytes(ILockBytes *lb, IStorage *priority, DWORD mode, SNB exclude, DWORD reserved, IStorage **out)
 {
-    (void)priority;
     if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
     *out = nullptr;
     if (!lb || !tt_probe_com_iface(lb, 10, true)) return cfb::STG_E_INVALIDPOINTER;
+    if (priority && !tt_probe_com_iface(priority, 18, true)) return cfb::STG_E_INVALIDPOINTER;
     if (reserved) return cfb::STG_E_INVALIDPARAMETER;
     HRESULT hr = check_open_mode(mode);
     if (hr < 0) return hr;
+    if (exclude && !(mode & STGM_TRANSACTED) && !can_write(mode)) return cfb::STG_E_ACCESSDENIED;
+    if (priority) { tt::AppCall app; priority->Release(); }
+    std::unique_ptr<LockBytesBacking> bk(new (std::nothrow) LockBytesBacking(lb));
+    if (!bk) return cfb::STG_E_INSUFFICIENTMEMORY;
+    DWORD sh = mode & 0x70u;
+    bool need_lock = can_write(mode) || sh == STGM_SHARE_EXCLUSIVE || (mode & STGM_PRIORITY) != 0;
+    if (need_lock && (hr = bk->acquire_lock()) < 0) return hr;
     Doc *doc = new (std::nothrow) Doc();
     if (!doc) return cfb::STG_E_INSUFFICIENTMEMORY;
-    LockBytesBacking *bk = new (std::nothrow) LockBytesBacking(lb);
-    if (!bk) { delete doc; return cfb::STG_E_INSUFFICIENTMEMORY; }
-    doc->bk.reset(bk);
+    doc->bk = std::move(bk);
     return open_doc(doc, mode, exclude, out);
 }
 
