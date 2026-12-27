@@ -18371,3 +18371,13 @@ src/sync.cpp                         ^test_nh_d5_net_1440\b
 src/security_sd.cpp                  ^test_nh_d5_net_1440\b
 src/util/tls_certs.h                 ^test_nh_d5_net_1440\b
 tests/test_nh_d5_net_1440.c          ^test_nh_d5_net_1440\b
+src/audio.cpp                        ^test_nh_d4_audio_1440\b
+src/mmdevapi.cpp                     ^test_nh_d4_audio_1440\b
+src/mfsinks.cpp                      ^test_nh_d4_audio_1440\b
+src/winmm_wave.cpp                   ^test_nh_d4_audio_1440\b
+src/mfav.cpp                         ^test_nh_d4_audio_1440\b
+src/mfwriter.cpp                     ^test_nh_d4_audio_1440\b
+src/mf_ffmpeg.h                      ^test_nh_d4_audio_1440\b
+src/wasapi_com.h                     ^test_nh_d4_audio_1440\b
+src/registry.cpp                     ^test_nh_d4_audio_1440\b
+tests/test_nh_d4_audio_1440.c        ^test_nh_d4_audio_1440\b

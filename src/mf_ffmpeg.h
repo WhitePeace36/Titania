@@ -32,7 +32,7 @@ extern "C" {
     X(avc, avcodec_send_packet) X(avc, avcodec_receive_frame) X(avc, avcodec_free_context) X(avc, avcodec_flush_buffers) \
     X(avc, av_packet_alloc) X(avc, av_packet_free) X(avc, av_packet_unref) X(avc, av_packet_ref) X(avc, av_new_packet) X(avc, av_packet_new_side_data) \
     X(avu, av_log_set_level) X(avu, av_dict_get) X(avu, av_frame_alloc) X(avu, av_frame_free) X(avu, av_frame_unref) X(avu, av_frame_ref) X(avu, av_malloc) X(avu, av_free) \
-    X(avu, av_mallocz) X(avu, av_channel_layout_default) X(avu, av_channel_layout_uninit) X(avu, av_channel_layout_copy) \
+    X(avu, av_mallocz) X(avu, av_channel_layout_default) X(avu, av_channel_layout_from_mask) X(avu, av_channel_layout_uninit) X(avu, av_channel_layout_copy) \
     X(avu, av_image_get_buffer_size) X(avu, av_image_fill_arrays) X(avu, av_image_fill_linesizes) X(avu, av_get_bytes_per_sample) \
     X(sws, sws_getContext) X(sws, sws_scale) X(sws, sws_freeContext) \
     X(swr, swr_alloc_set_opts2) X(swr, swr_init) X(swr, swr_convert) X(swr, swr_free) X(swr, swr_get_out_samples) X(swr, swr_get_delay) \
@@ -57,6 +57,16 @@ struct TtAv {
 };
 extern TtAv av;
 bool tt_av_load(void);   /* false: FFmpeg is missing */
+
+/* Initialize an AVChannelLayout from a Windows speaker mask when valid for `ch`, else FFmpeg's default. */
+static inline void tt_av_set_ch_layout(AVChannelLayout *out, int ch, uint64_t mask)
+{
+    memset(out, 0, sizeof(*out));
+    if (mask && ch > 0 && (int)__builtin_popcountll(mask) == ch && av.av_channel_layout_from_mask &&
+        av.av_channel_layout_from_mask(out, mask) == 0)
+        return;
+    av.av_channel_layout_default(out, ch);
+}
 
 /* Opt-in / auto-probed VA-API & Vulkan Video hardware acceleration with transparent SW fallback.
  * Never opens or blocks when /dev/dri/renderD* is absent (e.g. headless bwrap) or TITANIA_HWVIDEO=0. */
@@ -103,7 +113,7 @@ struct TtAvOut {
     bool flip_out = false;
     int src_x = 0, src_y = 0, src_w = 0, src_h = 0;   /* optional source aperture crop (0 = full frame) */
     int dst_x = 0, dst_y = 0, dst_w = 0, dst_h = 0;   /* optional output aperture rect (0 = full frame) */
-    AVSampleFormat sfmt = AV_SAMPLE_FMT_NONE; int rate = 0, channels = 0;
+    AVSampleFormat sfmt = AV_SAMPLE_FMT_NONE; int rate = 0, channels = 0; UINT channel_mask = 0;
     SwsContext *sws = nullptr; int sws_w = 0, sws_h = 0, sws_dw = 0, sws_dh = 0, sws_fmt = -1;
     SwrContext *swr = nullptr;
     std::vector<uint8_t> audio_tmp;   /* reused scratch for swr_convert */
@@ -116,7 +126,7 @@ struct TtAvOut {
         flip_out = o.flip_out;
         src_x = o.src_x; src_y = o.src_y; src_w = o.src_w; src_h = o.src_h;
         dst_x = o.dst_x; dst_y = o.dst_y; dst_w = o.dst_w; dst_h = o.dst_h;
-        sfmt = o.sfmt; rate = o.rate; channels = o.channels;
+        sfmt = o.sfmt; rate = o.rate; channels = o.channels; channel_mask = o.channel_mask;
     }
     ~TtAvOut() { reset(); }
 };

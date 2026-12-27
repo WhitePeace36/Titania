@@ -736,6 +736,8 @@ IMFMediaType_ *tt_av_native_type(AVStream *st, const TtAvAnnexB *annexb)
         t->SetGUID(MF_MT_SUBTYPE, sub);
         t->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, ch);
         t->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, (UINT)cp->sample_rate);
+        if (cp->ch_layout.order == AV_CHANNEL_ORDER_NATIVE && cp->ch_layout.u.mask && cp->ch_layout.u.mask <= 0xFFFFFFFFULL)
+            t->SetUINT32(MF_MT_AUDIO_CHANNEL_MASK, (UINT)cp->ch_layout.u.mask);
         if (bits) {
             t->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, (UINT)bits);
             t->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, (UINT)(bits / 8 * ch));
@@ -884,13 +886,25 @@ HRESULT tt_av_output_type(IMFMediaType_ *want, IMFMediaType_ *native, TtAvOut *o
         uint64_t ba = (uint64_t)(bits / 8) * ch;
         uint64_t avg = ba * rate;
         if (!ba || ba > UINT32_MAX || avg > UINT32_MAX) { t_unwind.end(); t->Release(); return MF_E_INVALIDMEDIATYPE; }
+        UINT mask = 0;
+        if (t->GetUINT32(MF_MT_AUDIO_CHANNEL_MASK, &mask) < 0 || !mask) {
+            UINT nch = 0, nmask = 0;
+            {
+                tt::AppCall app;
+                if (native->GetUINT32(StackGuid(MF_MT_AUDIO_NUM_CHANNELS), &nch) >= 0 && nch == ch)
+                    native->GetUINT32(StackGuid(MF_MT_AUDIO_CHANNEL_MASK), &nmask);
+            }
+            mask = nmask;
+        }
+        if (mask && (UINT)__builtin_popcount(mask) == ch) t->SetUINT32(MF_MT_AUDIO_CHANNEL_MASK, mask);
+        else mask = 0;
         t->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, bits);
         t->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, ch);
         t->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, rate);
         t->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, (UINT)ba);
         t->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, (UINT)avg);
         t->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-        o->video = false; o->sfmt = sfmt; o->rate = (int)rate; o->channels = (int)ch;
+        o->video = false; o->sfmt = sfmt; o->rate = (int)rate; o->channels = (int)ch; o->channel_mask = mask;
     } else { t_unwind.end(); t->Release(); return MF_E_INVALIDMEDIATYPE; }
     t_unwind.end();
     *full = t;
@@ -1111,7 +1125,7 @@ HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMF
     if (o.swr && !av_swr_input_matches(o.swr, f)) av.swr_free(&o.swr);
     if (!o.swr) {
         AVChannelLayout out_layout;
-        av.av_channel_layout_default(&out_layout, o.channels);
+        tt_av_set_ch_layout(&out_layout, o.channels, o.channel_mask);
         int r = av.swr_alloc_set_opts2(&o.swr, &out_layout, o.sfmt, o.rate, &f->ch_layout, (AVSampleFormat)f->format, f->sample_rate, 0, nullptr);
         av.av_channel_layout_uninit(&out_layout);
         if (r < 0 || av.swr_init(o.swr) < 0) { if (o.swr) av.swr_free(&o.swr); return E_FAIL; }

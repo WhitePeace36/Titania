@@ -602,12 +602,18 @@ inline bool parse_swd_device_path(const WCHAR *path, const WCHAR **id_begin, siz
     return true;
 }
 
+/* True when a render endpoint ID means "follow the default render endpoint". */
+inline bool is_default_render_device_id(LPCWSTR device)
+{
+    return !device || !*device || wstr_ieq(device, DEVINTERFACE_AUDIO_RENDER_STR);
+}
+
 /* Resolve a render endpoint for XAudio2 / Media Foundation from NULL/"", DEVINTERFACE_AUDIO_RENDER,
  * Win10 "\\?\SWD#MMDEVAPI#<id>#{class}" (with optional "{N}." prefix), or a bare MMDevice endpoint ID. */
 inline HRESULT resolve_render_device(IMMDeviceEnumerator *en, LPCWSTR device, int role, IMMDevice **out)
 {
     *out = nullptr;
-    if (!device || !*device || wstr_ieq(device, DEVINTERFACE_AUDIO_RENDER_STR))
+    if (is_default_render_device_id(device))
         return en->GetDefaultAudioEndpoint(0 /* eRender */, role, out);
     const WCHAR *id_begin = nullptr, *cls = nullptr;
     size_t id_len = 0;

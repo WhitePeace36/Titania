@@ -5702,7 +5702,7 @@ LONG locate(Key **p, const char16_t **sub, int view, bool open_link, PathBufs &b
                 else if (!ch && hops > 0) return ERROR_ACCESS_DENIED;   /* Win10/11: symlink into nonexistent \REGISTRY\USER root hive */
             }
         }
-        resolve(*p, *sub, view, p, sub, bufs.view);
+        resolve(*p, *sub, hops == 0 ? view : 64, p, sub, bufs.view);
         if (moved && closed(*p, *sub) && !sam_root(*p, *sub)) return ERROR_ACCESS_DENIED;
         if (!__atomic_load_n(&have_links, __ATOMIC_ACQUIRE)) return ERROR_SUCCESS;
         Key *k = *p;
@@ -6021,8 +6021,7 @@ static bool may_be_hklm(HANDLE parent)
 }
 static void mmdevices_open(HANDLE parent, const char16_t *sub)
 {
-    static bool done;
-    if (__atomic_load_n(&done, __ATOMIC_ACQUIRE) || !sub || !may_be_hklm(parent)) return;
+    if (!sub || !may_be_hklm(parent)) return;
     static const char16_t k[] = u"mmdevices";
     for (const char16_t *s = sub; *s; s++) {
         size_t i = 0;
@@ -6030,9 +6029,8 @@ static void mmdevices_open(HANDLE parent, const char16_t *sub)
         if (k[i]) continue;
         int depth = tt_reg_depth; bool app = tt_reg_app;
         tt_reg_depth = 0;
-        bool ok = tt_audio_ensure_mmdevices_registry();
+        tt_audio_ensure_mmdevices_registry();
         tt_reg_depth = depth; tt_reg_app = app;
-        if (ok) __atomic_store_n(&done, true, __ATOMIC_RELEASE);
         return;
     }
 }

@@ -77,7 +77,8 @@ static_assert(sizeof(AUDIOCLIENT_ACTIVATION_PARAMS_) == 12, "AUDIOCLIENT_ACTIVAT
 class ProcessLoopbackClient final : public tt_wasapi::IAudioClient3 {
     LONG refs_ = 1;
     tt_wasapi::IAudioClient3 *inner_;
-    static constexpr DWORD kLoopbackFlag = 0x00020000u; /* AUDCLNT_STREAMFLAGS_LOOPBACK */
+    static constexpr DWORD kLoopbackFlag = 0x00020000u;     /* AUDCLNT_STREAMFLAGS_LOOPBACK */
+    static constexpr DWORD kAutoConvertFlag = 0x80000000u;  /* AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM */
 public:
     explicit ProcessLoopbackClient(tt_wasapi::IAudioClient3 *inner) : inner_(inner) {}
     ~ProcessLoopbackClient() { if (inner_) inner_->Release(); }
@@ -106,7 +107,9 @@ public:
     HRESULT WINAPI Initialize(int mode, DWORD flags, REFERENCE_TIME dur, REFERENCE_TIME period,
                               const tt_wasapi::WAVEFORMATEX *fmt, const GUID *session) override
     {
-        return inner_->Initialize(mode, flags | kLoopbackFlag, dur, period, fmt, session);
+        DWORD f = flags | kLoopbackFlag;
+        if (mode == 0 /* AUDCLNT_SHAREMODE_SHARED */) f |= kAutoConvertFlag;
+        return inner_->Initialize(mode, f, dur, period, fmt, session);
     }
     HRESULT WINAPI GetBufferSize(UINT32 *frames) override { return inner_->GetBufferSize(frames); }
     HRESULT WINAPI GetStreamLatency(REFERENCE_TIME *lat) override { return inner_->GetStreamLatency(lat); }
@@ -141,7 +144,7 @@ public:
     }
     HRESULT WINAPI InitializeSharedAudioStream(DWORD flags, UINT32 period, const tt_wasapi::WAVEFORMATEX *fmt, const GUID *session) override
     {
-        return inner_->InitializeSharedAudioStream(flags | kLoopbackFlag, period, fmt, session);
+        return inner_->InitializeSharedAudioStream(flags | kLoopbackFlag | kAutoConvertFlag, period, fmt, session);
     }
 };
 } // namespace tt_mmdev

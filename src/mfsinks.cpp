@@ -110,6 +110,7 @@ public:
         return true;
     }
     void swap(ComRef &o) noexcept { ComBox<T> *t = b_; b_ = o.b_; o.b_ = t; }
+    void adopt_box(ComBox<T> *b) noexcept { ComBox<T> *old = b_; b_ = b; if (old) old->drop(); }
     T *get() const { return b_ ? b_->ptr : nullptr; }
     explicit operator bool() const { return b_ && b_->ptr; }
     void reset() { if (b_) { ComBox<T> *t = b_; b_ = nullptr; t->drop(); } }
@@ -763,6 +764,10 @@ public:
         }
         if (*piid == tt_mf_ifaces::IID_IMFMediaSinkPreroll) {
             *out = &preroll_; AddRef(); return S_OK;
+        }
+        if (*piid == tt_mf_ifaces::IID_IMFAudioPolicy) {
+            HRESULT hr = r_->service(MR_AUDIO_POLICY_SERVICE, *piid, out);
+            if (hr != MF_E_UNSUPPORTED_SERVICE) return hr;
         }
         if (*piid == tt_mf_ifaces::IID_IMFStreamingSinkConfig ||
             *piid == tt_mf_ifaces::IID_IMFRealTimeClient ||
@@ -2080,7 +2085,8 @@ public:
     float clock_rate_ = 1.0f;
     LONGLONG end_ = 0;   /* presentation time at the end of the audio written so far */
     LONGLONG silence_ = 0;   /* before the sample that is due: it follows a gap */
-    float master_ = 1.0f; BOOL mute_ = FALSE;
+    ComRef<tt_wasapi::ISimpleAudioVolume> vol_;
+    ComRef<tt_wasapi::IAudioSessionControl> sess_ctl_;
     float chan_[32];
     bool in_float_ = true; UINT in_bits_ = 32;
     ComRef<IMFMediaType_> cached_type_;
@@ -2174,12 +2180,18 @@ public:
         IAudioClient_ *cl = nullptr;
         IAudioRenderClient_ *rc = nullptr;
         IAudioClock_ *ac = nullptr;
+        ComRef<tt_wasapi::ISimpleAudioVolume> sv;
+        ComRef<tt_wasapi::IAudioSessionControl> sc;
         {
             tt::ScopedLock l(lock_);
             cl = client_; client_ = nullptr;
             rc = render_; render_ = nullptr;
             ac = aud_clk_; aud_clk_ = nullptr;
+            sv.swap(vol_);
+            sc.swap(sess_ctl_);
         }
+        sc.reset();
+        sv.reset();
         if (ac) ac->Release();
         if (cl) { cl->Stop(); cl->Release(); }
         if (rc) rc->Release();
@@ -2202,7 +2214,9 @@ public:
             return MF_E_NO_AUDIO_PLAYBACK_DEVICE;
         }
         IMMDevice_ *dev = nullptr;
+        bool pinned_dev = false;
         if (has_id) {
+            pinned_dev = !tt_wasapi::is_default_render_device_id(id);
             tt_wasapi::resolve_render_device(en, id, (int)role, &dev);
             tt_CoTaskMemFree(id);
             if (!dev) { en->Release(); return MF_E_NO_AUDIO_PLAYBACK_DEVICE; }
@@ -2212,7 +2226,7 @@ public:
         en->Release();
         if (!dev) return MF_E_NO_AUDIO_PLAYBACK_DEVICE;
         HRESULT hr = dev->Activate(IID_IAudioClient_mf, 1, nullptr, (void **)&client_);
-        if (has_id) keep_.spec.dev = dev; else { keep_.spec.role = (int)role; dev->Release(); }
+        if (pinned_dev) keep_.spec.dev = dev; else { keep_.spec.role = (int)role; dev->Release(); }
         if (hr < 0 || !client_) { client_ = nullptr; return MF_E_NO_AUDIO_PLAYBACK_DEVICE; }
         WAVEFORMATEX_ *mf = nullptr;
         client_->GetMixFormat(&mf);
@@ -2240,6 +2254,12 @@ public:
         if (hr >= 0) hr = client_->GetBufferSize(&bufsize_);
         if (hr >= 0) hr = client_->GetService(IID_IAudioRenderClient_mf, (void **)&render_);
         if (hr < 0) { tt_log("mf: the audio renderer cannot open its WASAPI stream (0x%08x)\n", (unsigned)hr); return MF_E_NO_AUDIO_PLAYBACK_DEVICE; }
+        tt_wasapi::ISimpleAudioVolume *sv = nullptr;
+        tt_wasapi::IAudioSessionControl *sc = nullptr;
+        client_->GetService(tt_wasapi::IID_ISimpleAudioVolume, (void **)&sv);
+        client_->GetService(tt_wasapi::IID_IAudioSessionControl, (void **)&sc);
+        ComRef<tt_wasapi::ISimpleAudioVolume>::adopt(sv, vol_);
+        ComRef<tt_wasapi::IAudioSessionControl>::adopt(sc, sess_ctl_);
         IAudioClock_ *drop_clk = nullptr;
         bind_aud_clock_locked(&drop_clk);
         if (drop_clk) drop_clk->Release();
@@ -2349,6 +2369,10 @@ public:
         IAudioClient_ *c = nullptr;
         void *r = nullptr;
         IAudioClock_ *old_clk = nullptr;
+        ComRef<tt_wasapi::ISimpleAudioVolume> old_sv;
+        ComRef<tt_wasapi::IAudioSessionControl> old_sc;
+        tt_wasapi::ISimpleAudioVolume *drop_nv = nullptr;
+        tt_wasapi::IAudioSessionControl *drop_nc = nullptr;
         bool lost;
         {
             tt::ScopedLock l(lock_);
@@ -2364,6 +2388,24 @@ public:
             r = old;
             client_->GetBufferSize(&bufsize_);
             bind_aud_clock_locked(&old_clk);
+            if (!lost) {
+                tt_wasapi::ISimpleAudioVolume *nv = nullptr;
+                tt_wasapi::IAudioSessionControl *nc = nullptr;
+                client_->GetService(tt_wasapi::IID_ISimpleAudioVolume, (void **)&nv);
+                client_->GetService(tt_wasapi::IID_IAudioSessionControl, (void **)&nc);
+                if (nv) {
+                    if (auto *vb = new (std::nothrow) ComBox<tt_wasapi::ISimpleAudioVolume>(nv)) {
+                        old_sv.swap(vol_);
+                        vol_.adopt_box(vb);
+                    } else drop_nv = nv;
+                }
+                if (nc) {
+                    if (auto *cb = new (std::nothrow) ComBox<tt_wasapi::IAudioSessionControl>(nc)) {
+                        old_sc.swap(sess_ctl_);
+                        sess_ctl_.adopt_box(cb);
+                    } else drop_nc = nc;
+                }
+            }
             aud_idle_ = false;
             if (aud_clk_) {
                 UINT32 pad = 0;
@@ -2376,6 +2418,10 @@ public:
                 ts_start_mono_ = mono;
             }
         }
+        if (drop_nc) drop_nc->Release();
+        if (drop_nv) drop_nv->Release();
+        old_sc.reset();
+        old_sv.reset();
         if (old_clk) old_clk->Release();
         keep_.drop(c, r, 0);
         if (!lost) return;
@@ -2438,14 +2484,13 @@ public:
                                 if (n) {
                                     tt::UnwindUndo rel_undo(render_, [](void *r) { static_cast<tt_wasapi::IAudioRenderClient *>(r)->ReleaseBuffer(0, 0); });
                                     float *o = (float *)dst;
-                                    float g = mute_ ? 0.0f : master_;
                                     {
                                         tt::AppCall app;   /* reads the program's buffer */
                                         for (UINT i = 0; i < n; i++)
                                             for (UINT c = 0; c < channels_; c++) {
                                                 size_t k = (size_t)(done + i) * channels_ + c;
                                                 float v = in_float_ ? ((float *)p)[k] : ((int16_t *)p)[k] / 32768.0f;
-                                                o[(size_t)i * channels_ + c] = v * g * chan_[c];
+                                                o[(size_t)i * channels_ + c] = v * chan_[c];
                                             }
                                     }
                                     rel_undo.end();
@@ -2633,28 +2678,121 @@ public:
 };
 
 class AudioVolume final : public tt::Com<AudioVolume, IMFSimpleAudioVolume_> {
+    ComRef<tt_wasapi::ISimpleAudioVolume> get_vol() const
+    {
+        tt::ScopedLock l(r->lock_);
+        if (r->shut_down_) return {};
+        return r->vol_;
+    }
 public:
     Sink *sink; AudioRenderer *r;
     AudioVolume(Sink *s, AudioRenderer *a) : sink(s), r(a) { s->AddRef(); }
     ~AudioVolume() { sink->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFSimpleAudioVolume }); }
-    HRESULT WINAPI SetMasterVolume(float v) override { if (!(v >= 0.0f && v <= 1.0f)) return E_INVALIDARG; tt::ScopedLock l(r->lock_); r->master_ = v; return S_OK; }
+    HRESULT WINAPI SetMasterVolume(float v) override
+    {
+        if (!(v >= 0.0f && v <= 1.0f)) return E_INVALIDARG;
+        ComRef<tt_wasapi::ISimpleAudioVolume> sv = get_vol();
+        if (!sv) return MF_E_SHUTDOWN;
+        return sv.get()->SetMasterVolume(v, nullptr);
+    }
     HRESULT WINAPI GetMasterVolume(float *v) override
     {
-        if (!v) return E_POINTER;
-        float val;
-        { tt::ScopedLock l(r->lock_); val = r->master_; }
-        *v = val;
-        return S_OK;
+        if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
+        ComRef<tt_wasapi::ISimpleAudioVolume> sv = get_vol();
+        if (!sv) return MF_E_SHUTDOWN;
+        float val = 1.0f;
+        HRESULT hr = sv.get()->GetMasterVolume(&val);
+        if (hr >= 0) *v = val;
+        return hr;
     }
-    HRESULT WINAPI SetMute(BOOL m) override { tt::ScopedLock l(r->lock_); r->mute_ = m; return S_OK; }
+    HRESULT WINAPI SetMute(BOOL m) override
+    {
+        ComRef<tt_wasapi::ISimpleAudioVolume> sv = get_vol();
+        if (!sv) return MF_E_SHUTDOWN;
+        return sv.get()->SetMute(m ? TRUE : FALSE, nullptr);
+    }
     HRESULT WINAPI GetMute(BOOL *m) override
     {
-        if (!m) return E_POINTER;
-        BOOL val;
-        { tt::ScopedLock l(r->lock_); val = r->mute_; }
-        *m = val;
-        return S_OK;
+        if (!m || !tt_mem_writable(m, sizeof *m)) return E_POINTER;
+        ComRef<tt_wasapi::ISimpleAudioVolume> sv = get_vol();
+        if (!sv) return MF_E_SHUTDOWN;
+        BOOL val = FALSE;
+        HRESULT hr = sv.get()->GetMute(&val);
+        if (hr >= 0) *m = val;
+        return hr;
+    }
+};
+class SarAudioPolicy final : public tt::Com<SarAudioPolicy, tt_mf_ifaces::IMFAudioPolicy_> {
+    ComRef<tt_wasapi::IAudioSessionControl> get_ctl() const
+    {
+        tt::ScopedLock l(r->lock_);
+        if (r->shut_down_) return {};
+        return r->sess_ctl_;
+    }
+public:
+    Sink *sink; AudioRenderer *r;
+    SarAudioPolicy(Sink *s, AudioRenderer *a) : sink(s), r(a) { s->AddRef(); }
+    ~SarAudioPolicy() { sink->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &tt_mf_ifaces::IID_IMFAudioPolicy }); }
+    HRESULT WINAPI SetGroupingParam(const GUID &param) override
+    {
+        const GUID *gp = tt_refiid_ptr(param);
+        GUID g{};
+        if (!gp || !tt_peek_copy(&g, gp, sizeof g)) return E_POINTER;
+        ComRef<tt_wasapi::IAudioSessionControl> ctl = get_ctl();
+        if (!ctl) return MF_E_SHUTDOWN;
+        return ctl.get()->SetGroupingParam(&g, nullptr);
+    }
+    HRESULT WINAPI GetGroupingParam(GUID *param) override
+    {
+        if (!param || !tt_mem_writable(param, sizeof *param)) return E_POINTER;
+        ComRef<tt_wasapi::IAudioSessionControl> ctl = get_ctl();
+        if (!ctl) return MF_E_SHUTDOWN;
+        GUID g{};
+        HRESULT hr = ctl.get()->GetGroupingParam(&g);
+        if (hr >= 0 && !tt_poke_copy(param, &g, sizeof g)) return E_POINTER;
+        return hr;
+    }
+    HRESULT WINAPI SetDisplayName(const WCHAR *name) override
+    {
+        if (!name) return E_POINTER;
+        std::u16string s;
+        if (!tt_read_guest_wstr(name, s, SIZE_MAX)) return E_POINTER;
+        ComRef<tt_wasapi::IAudioSessionControl> ctl = get_ctl();
+        if (!ctl) return MF_E_SHUTDOWN;
+        return ctl.get()->SetDisplayName((const WCHAR *)s.c_str(), nullptr);
+    }
+    HRESULT WINAPI GetDisplayName(WCHAR **name) override
+    {
+        if (!name || !tt_mem_writable(name, sizeof *name)) return E_POINTER;
+        *name = nullptr;
+        ComRef<tt_wasapi::IAudioSessionControl> ctl = get_ctl();
+        if (!ctl) return MF_E_SHUTDOWN;
+        WCHAR *val = nullptr;
+        HRESULT hr = ctl.get()->GetDisplayName(&val);
+        if (hr >= 0) *name = val;
+        return hr;
+    }
+    HRESULT WINAPI SetIconPath(const WCHAR *path) override
+    {
+        if (!path) return E_POINTER;
+        std::u16string s;
+        if (!tt_read_guest_wstr(path, s, SIZE_MAX)) return E_POINTER;
+        ComRef<tt_wasapi::IAudioSessionControl> ctl = get_ctl();
+        if (!ctl) return MF_E_SHUTDOWN;
+        return ctl.get()->SetIconPath((const WCHAR *)s.c_str(), nullptr);
+    }
+    HRESULT WINAPI GetIconPath(WCHAR **path) override
+    {
+        if (!path || !tt_mem_writable(path, sizeof *path)) return E_POINTER;
+        *path = nullptr;
+        ComRef<tt_wasapi::IAudioSessionControl> ctl = get_ctl();
+        if (!ctl) return MF_E_SHUTDOWN;
+        WCHAR *val = nullptr;
+        HRESULT hr = ctl.get()->GetIconPath(&val);
+        if (hr >= 0) *path = val;
+        return hr;
     }
 };
 class StreamVolume final : public tt::Com<StreamVolume, IMFAudioStreamVolume_> {
@@ -2710,7 +2848,11 @@ HRESULT AudioRenderer::service(const GUID &service, const GUID &iid, void **out)
 {
     *out = nullptr;
     if (service == MR_AUDIO_POLICY_SERVICE) {
-        return sink->QueryInterface(iid, out);
+        if (iid != tt_mf_ifaces::IID_IMFAudioPolicy) return E_NOINTERFACE;
+        SarAudioPolicy *p = new (std::nothrow) SarAudioPolicy(sink, this);
+        if (!p) return E_OUTOFMEMORY;
+        *out = static_cast<tt_mf_ifaces::IMFAudioPolicy_ *>(p);
+        return S_OK;
     }
     if (service == MR_POLICY_VOLUME_SERVICE) {
         if (iid != IID_IMFSimpleAudioVolume) return E_NOINTERFACE;

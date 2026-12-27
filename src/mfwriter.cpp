@@ -586,7 +586,7 @@ struct Stream {
     AVStream *st = nullptr;
     /* input layout */
     AVPixelFormat in_pix = AV_PIX_FMT_NONE; bool in_swap = false; int in_w = 0, in_h = 0; LONG in_stride = 0;
-    AVSampleFormat in_sfmt = AV_SAMPLE_FMT_NONE; int in_rate = 0, in_ch = 0, in_block = 0;
+    AVSampleFormat in_sfmt = AV_SAMPLE_FMT_NONE; int in_rate = 0, in_ch = 0, in_block = 0; UINT in_mask = 0;
     AVRational fps = { 30, 1 };
     SwsContext *sws = nullptr;
     SwrContext *swr = nullptr;
@@ -879,10 +879,18 @@ public:
         UINT tbits = get_u32(s->target, MF_MT_AUDIO_BITS_PER_SAMPLE, 0);
         bool target_pcm = !video && pcm_format(tsub, tbits) != AV_SAMPLE_FMT_NONE;
         bool target_raw = video ? tt_av_pixel_format(tsub, &s->in_swap) != AV_PIX_FMT_NONE : target_pcm;
+        UINT in_mask = video ? 0 : get_u32(in, MF_MT_AUDIO_CHANNEL_MASK, 0);
+        UINT tgt_mask = video ? 0 : get_u32(s->target, MF_MT_AUDIO_CHANNEL_MASK, 0);
+        bool same_mask = !in_mask || !tgt_mask || in_mask == tgt_mask;
         bool same = video || (get_u32(in, MF_MT_AUDIO_BITS_PER_SAMPLE, 0) == tbits
                               && get_u32(in, MF_MT_AUDIO_SAMPLES_PER_SECOND, 0) == get_u32(s->target, MF_MT_AUDIO_SAMPLES_PER_SECOND, 0)
-                              && get_u32(in, MF_MT_AUDIO_NUM_CHANNELS, 0) == get_u32(s->target, MF_MT_AUDIO_NUM_CHANNELS, 0));
+                              && get_u32(in, MF_MT_AUDIO_NUM_CHANNELS, 0) == get_u32(s->target, MF_MT_AUDIO_NUM_CHANNELS, 0)
+                              && same_mask);
         if (tt_guid_eq(tsub, isub) && same) {
+            if (!video) {
+                s->in_ch = (int)get_u32(in, MF_MT_AUDIO_NUM_CHANNELS, 0);
+                s->in_mask = in_mask;
+            }
             s->mode = Stream::PASS;
             if (fmt_ && video && target_raw) return MF_E_TOPO_CODEC_NOT_FOUND;   /* no raw video in the containers Windows writes */
             return S_OK;
@@ -899,6 +907,7 @@ public:
             s->in_sfmt = pcm_format(isub, bits);
             s->in_rate = (int)get_u32(in, MF_MT_AUDIO_SAMPLES_PER_SECOND, 0);
             s->in_ch = (int)get_u32(in, MF_MT_AUDIO_NUM_CHANNELS, 0);
+            s->in_mask = in_mask;
             if (s->in_sfmt == AV_SAMPLE_FMT_NONE || !s->in_rate || !s->in_ch || s->in_ch > 64) return MF_E_INVALIDMEDIATYPE;
             s->in_block = (int)get_u32(in, MF_MT_AUDIO_BLOCK_ALIGNMENT, (UINT)(bits / 8 * s->in_ch));
             if (!s->in_block || s->in_block != (int)(bits / 8) * s->in_ch) return MF_E_INVALIDMEDIATYPE;   /* 0: len / in_block faulted */
@@ -976,7 +985,9 @@ public:
             UINT ch = get_u32(s->target, MF_MT_AUDIO_NUM_CHANNELS, (UINT)s->in_ch);
             if (!rate || !ch || ch > 64) return MF_E_INVALIDMEDIATYPE;
             c->sample_rate = (int)rate;
-            av.av_channel_layout_default(&c->ch_layout, (int)ch);
+            UINT ch_mask = get_u32(s->target, MF_MT_AUDIO_CHANNEL_MASK, 0);
+            if (!ch_mask && ch == (UINT)s->in_ch) ch_mask = s->in_mask;
+            tt_av_set_ch_layout(&c->ch_layout, (int)ch, ch_mask);
             c->time_base = AVRational{ 1, (int)rate };
             UINT bytes = get_u32(s->target, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 0);
             if (bytes && !bitrate) bitrate = bytes * 8;
@@ -989,7 +1000,7 @@ public:
         if (av.avcodec_open2(c, codec, nullptr) < 0) return MF_E_INVALIDMEDIATYPE;
         if (!s->video) {
             AVChannelLayout in_layout;
-            av.av_channel_layout_default(&in_layout, s->in_ch);
+            tt_av_set_ch_layout(&in_layout, s->in_ch, s->in_mask);
             int r = av.swr_alloc_set_opts2(&s->swr, &c->ch_layout, c->sample_fmt, c->sample_rate, &in_layout, s->in_sfmt, s->in_rate, 0, nullptr);
             av.av_channel_layout_uninit(&in_layout);
             if (r < 0 || av.swr_init(s->swr) < 0) return MF_E_INVALIDMEDIATYPE;
@@ -1032,7 +1043,10 @@ public:
             st->avg_frame_rate = s->fps;
         } else {
             cp->sample_rate = (int)get_u32(s->target, MF_MT_AUDIO_SAMPLES_PER_SECOND, 0);
-            av.av_channel_layout_default(&cp->ch_layout, (int)get_u32(s->target, MF_MT_AUDIO_NUM_CHANNELS, 0));
+            UINT ch = get_u32(s->target, MF_MT_AUDIO_NUM_CHANNELS, 0);
+            UINT ch_mask = get_u32(s->target, MF_MT_AUDIO_CHANNEL_MASK, 0);
+            if (!ch_mask && ch == (UINT)s->in_ch) ch_mask = s->in_mask;
+            tt_av_set_ch_layout(&cp->ch_layout, (int)ch, ch_mask);
             cp->block_align = (int)get_u32(s->target, MF_MT_AUDIO_BLOCK_ALIGNMENT, 0);
             if (bits) cp->bits_per_coded_sample = (int)bits;
         }
@@ -1332,7 +1346,7 @@ public:
             }, /*at_end=*/true);
             f->data[0] = p; f->extended_data = f->data; f->linesize[0] = (int)len;
             f->nb_samples = n; f->format = s->in_sfmt; f->sample_rate = s->in_rate; f->pts = t;
-            av.av_channel_layout_default(&f->ch_layout, s->in_ch);
+            tt_av_set_ch_layout(&f->ch_layout, s->in_ch, s->in_mask);
             IMFSample_ *out = nullptr;
             hr = n ? tt_av_convert(s->conv, f, TB_100NS, AVRational{ 0, 1 }, &out) : S_OK;
             f_undo.end();

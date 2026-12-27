@@ -111,9 +111,22 @@ struct IDeviceTopology : tt::IUnknown {
     virtual HRESULT WINAPI GetDeviceId(LPWSTR *id) = 0;
     virtual HRESULT WINAPI GetSignalPath(IPart *from, IPart *to, BOOL reject_mixed, tt::IUnknown **parts) = 0;
 };
+struct IPropertyBag_ : tt::IUnknown {
+    virtual HRESULT WINAPI Read(LPCWSTR name, PROPVARIANT *var, void *log) = 0;
+    virtual HRESULT WINAPI Write(LPCWSTR name, PROPVARIANT *var) = 0;
+};
+struct IPersistPropertyBag_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *c) = 0;
+    virtual HRESULT WINAPI InitNew() = 0;
+    virtual HRESULT WINAPI Load(IPropertyBag_ *bag, void *log) = 0;
+    virtual HRESULT WINAPI Save(IPropertyBag_ *bag, BOOL clear, BOOL all) = 0;
+};
 } // namespace tt_wasapi
 
-extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);
+extern "C" {
+WINAPI uint64_t tt_qpc_fast_100ns(void);
+WINAPI WCHAR *tt_SysAllocString(const WCHAR *s);
+}
 bool tt_audio_ensure_mmdevices_registry();   /* the endpoint store, once per process (below; registry.cpp) */
 
 using namespace tt_wasapi;
@@ -126,6 +139,8 @@ TT_GUID(IID_IDirectSound8_, 0xC50A7E93, 0xF395, 0x4834, 0x9E, 0xF6, 0x7F, 0xA9, 
 TT_GUID(IID_IDirectSoundCapture_, 0xB0210781, 0x89CD, 0x11D0, 0xAF, 0x08, 0x00, 0xA0, 0xC9, 0x25, 0xCD, 0x16);
 TT_GUID(IID_IBaseFilter_, 0x56A86895, 0x0AD4, 0x11CE, 0xB0, 0x3A, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70);
 TT_GUID(CLSID_DSoundRender_, 0x79376820, 0x07D0, 0x11CF, 0xA2, 0x4D, 0x00, 0x20, 0xAF, 0xD7, 0x97, 0x67);
+TT_GUID(IID_IPropertyBag_, 0x55272A00, 0x42CB, 0x11CE, 0x81, 0x35, 0x00, 0xAA, 0x00, 0x4B, 0xB8, 0x51);
+TT_GUID(IID_IPersistPropertyBag_, 0x37D84F60, 0x42CB, 0x11CE, 0x81, 0x35, 0x00, 0xAA, 0x00, 0x4B, 0xB8, 0x51);
 const PROPERTYKEY PKEY_AudioEndpoint_DeviceInterface = {
     { 0x233164c8, 0x1b2c, 0x4c7d, { 0xbc, 0x68, 0xb6, 0x71, 0x68, 0x7a, 0x25, 0x67 } }, 1
 };
@@ -344,6 +359,7 @@ DWORD WINAPI notify_main(void *)
     }
     return 0;
 }
+void flush_dirty_endpoint_registry();
 /* called from application threads that register a callback (they have a TEB); false: no thread, no callback would ever come */
 bool notify_start()
 {
@@ -354,7 +370,11 @@ bool notify_start()
     pthread_mutex_unlock(&nq.lock);
     if (!start) return true;
     HANDLE h = test_thread_fails() ? nullptr : api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, notify_main, nullptr, 0, nullptr);
-    if (h) { api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h); return true; }
+    if (h) {
+        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+        flush_dirty_endpoint_registry();
+        return true;
+    }
     tt::ScopedLock l(nq.lock);
     nq.started = false;
     return false;
@@ -714,6 +734,11 @@ void schedule_endpoint_registry_sync()
      * threads so tt_audio_ensure_mmdevices_registry() refreshes on the next TEB-bearing call. */
     if (tt_thread_has_teb()) sync_endpoint_registry(true);
 }
+void flush_dirty_endpoint_registry()
+{
+    if (__atomic_load_n(&g_reg_sync_dirty, __ATOMIC_SEQ_CST))
+        schedule_endpoint_registry_sync();
+}
 
 } // namespace
 
@@ -894,6 +919,7 @@ struct MockAudioStats {
     bool refuse = false;      /* the server refuses every stream that is opened without waiting */
     uint32_t late_opens = 0;  /* streams asked for without waiting, */
     uint64_t late_time[8] = {};   /* and when (100 ns) */
+    bool online = true;
 } mock_audio;
 
 class MockAudioStream final : public tt_audio_be::Stream {
@@ -1221,14 +1247,20 @@ public:
 };
 
 class MockAudioBackend final : public tt_audio_be::Backend {
+    bool offline_ = false;
 public:
     explicit MockAudioBackend(uint32_t q)
     {
         name = "mock-quantum";
+        offline_ = getenv("TITANIA_TEST_AUDIO_MOCK_OFFLINE") != nullptr;
+        __atomic_store_n(&mock_audio.online, !offline_, __ATOMIC_RELEASE);
         if (q >= 64 && q <= 16384) __atomic_store_n(&mock_audio.quantum, q, __ATOMIC_RELEASE);
     }
+    bool keeps_trying() const override { return offline_; }
+    bool online() const override { return __atomic_load_n(&mock_audio.online, __ATOMIC_ACQUIRE); }
     bool init() override
     {
+        if (offline_) return false;
         tt_audio_be::Volume v = {};
         v.channels = 2; v.v[0] = v.v[1] = tt_audio_be::VOL_NORM;
         if (!getenv("TITANIA_TEST_AUDIO_MOCK_LATE")) {   /* else the first sink comes with hook 5 */
@@ -1398,6 +1430,26 @@ WINAPI int64_t tt_TitaniaAudioTest(int what)
         be_device_update(eRender, "titania_hotplug_sink", "Titania Hotplug Headset (USB Audio)", 9001, 192000, 2, 0x3, nullptr, -1);
         return 0;
     }
+    if (what == 28 || what == 29) {
+        /* Dispatch hotplug/unplug from a real TEB-less pthread (matching pw_thread_loop) to exercise NH-34/NH-38. */
+        backend_init();
+        pthread_t th;
+        auto fn = what == 28
+            ? +[](void *) -> void * {
+                __atomic_store_n(&mock_audio.online, true, __ATOMIC_RELEASE);
+                tt_audio_be::Volume v = { 2, { tt_audio_be::VOL_NORM, tt_audio_be::VOL_NORM } };
+                be_device_update(eRender, "titania_hotplug_sink", "Titania Hotplug Headset (USB Audio)", 9001, 48000, 2, 0x3, &v, 0);
+                be_defaults("titania_hotplug_sink", nullptr);
+                return nullptr;
+            }
+            : +[](void *) -> void * {
+                be_device_removed(eRender, 9001);
+                return nullptr;
+            };
+        if (pthread_create(&th, nullptr, fn, nullptr) != 0) return -1;
+        pthread_join(th, nullptr);
+        return 0;
+    }
     if (what == 9) {
         backend_init();
         be_device_update(eRender, "titania_second_sink", "Titania Second Sink", 9002, 48000, 2, 0x3, nullptr, -1);
@@ -1493,54 +1545,75 @@ struct Session {
 };
 inline void session_addref(Session *s) { if (s) __atomic_add_fetch(&s->refs, 1, __ATOMIC_ACQ_REL); }
 inline void session_release(Session *s) { if (s && __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0) delete s; }
+struct SessionRef {
+    Session *s;
+    explicit SessionRef(Session *p = nullptr) : s(p) {}
+    ~SessionRef() { session_release(s); }
+    Session *operator->() const { return s; }
+    operator Session *() const { return s; }
+    SessionRef(const SessionRef &) = delete;
+    SessionRef &operator=(const SessionRef &) = delete;
+};
 pthread_mutex_t sess_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<Session *> sessions;
 uint64_t sess_lru_seq = 0;
 constexpr size_t MAX_CACHED_SESSIONS = 256;
-std::vector<std::pair<Device *, IAudioSessionNotification *>> sess_cbs;
+/* Raw AudioComBox* entries so process exit never runs COM Release() from a global destructor. */
+std::vector<std::pair<Device *, AudioComBox<IAudioSessionNotification> *>> sess_cbs;
+void notify_session_created(Device *d, Session *s);
+
+/* Caller holds sess_lock. Returns addref'd Session*; caller releases evicted and fires notify_new off sess_lock. */
+Session *session_get_locked(Device *d, const GUID &guid, std::vector<Session *> &evicted, bool &notify_new)
+{
+    notify_new = false;
+    for (Session *s : sessions) {
+        if (s->dev == d && s->guid == guid) {
+            s->last_used = ++sess_lru_seq;
+            session_addref(s);
+            return s;
+        }
+    }
+    Session *s = new (std::nothrow) Session();
+    if (!s) return nullptr;
+    s->dev = d; s->guid = guid;
+    s->last_used = ++sess_lru_seq;
+    s->refs = 2; /* one for sessions cache, one returned to caller */
+    /* a session starts in a grouping of its own (Windows: a random GUID, never GUID_NULL) */
+    if (!tt_getrandom_full(&s->grouping, sizeof s->grouping))
+        s->grouping.d1 = (DWORD)getpid() ^ (DWORD)(uintptr_t)s;
+    s->grouping.d3 = (WORD)((s->grouping.d3 & 0x0FFF) | 0x4000);   /* version 4 */
+    sessions.push_back(s);
+    for (const auto &p : sess_cbs) if (p.first == d) { notify_new = true; break; }
+    /* Bound idle non-default sessions to prevent unbounded leaks under session-GUID churn. */
+    while (sessions.size() > MAX_CACHED_SESSIONS) {
+        size_t victim = sessions.size();
+        uint64_t oldest = UINT64_MAX;
+        for (size_t i = 0; i < sessions.size(); i++) {
+            Session *cand = sessions[i];
+            if (cand == s || cand->guid == GUID_NULL_) continue;
+            if (!cand->clients.empty() || !cand->events.empty()) continue;
+            if (__atomic_load_n(&cand->refs, __ATOMIC_ACQUIRE) != 1) continue;
+            if (cand->last_used < oldest) { oldest = cand->last_used; victim = i; }
+        }
+        if (victim == sessions.size()) break;
+        evicted.push_back(sessions[victim]);
+        sessions.erase(sessions.begin() + (long)victim);
+    }
+    return s;
+}
 
 Session *session_get(Device *d, const GUID *g)
 {
     GUID guid = g ? *g : GUID_NULL_;
     std::vector<Session *> evicted;
     Session *ret = nullptr;
+    bool notify_new = false;
     {
         tt::ScopedLock l(sess_lock);
-        for (Session *s : sessions) {
-            if (s->dev == d && s->guid == guid) {
-                s->last_used = ++sess_lru_seq;
-                session_addref(s);
-                return s;
-            }
-        }
-        Session *s = new (std::nothrow) Session();
-        if (!s) return nullptr;
-        s->dev = d; s->guid = guid;
-        s->last_used = ++sess_lru_seq;
-        s->refs = 2; /* one for sessions cache, one returned to caller */
-        /* a session starts in a grouping of its own (Windows: a random GUID, never GUID_NULL) */
-        if (!tt_getrandom_full(&s->grouping, sizeof s->grouping))
-            s->grouping.d1 = (DWORD)getpid() ^ (DWORD)(uintptr_t)s;
-        s->grouping.d3 = (WORD)((s->grouping.d3 & 0x0FFF) | 0x4000);   /* version 4 */
-        sessions.push_back(s);
-        ret = s;
-        /* Bound idle non-default sessions to prevent unbounded leaks under session-GUID churn. */
-        while (sessions.size() > MAX_CACHED_SESSIONS) {
-            size_t victim = sessions.size();
-            uint64_t oldest = UINT64_MAX;
-            for (size_t i = 0; i < sessions.size(); i++) {
-                Session *cand = sessions[i];
-                if (cand == s || cand->guid == GUID_NULL_) continue;
-                if (!cand->clients.empty() || !cand->events.empty()) continue;
-                if (__atomic_load_n(&cand->refs, __ATOMIC_ACQUIRE) != 1) continue;
-                if (cand->last_used < oldest) { oldest = cand->last_used; victim = i; }
-            }
-            if (victim == sessions.size()) break;
-            evicted.push_back(sessions[victim]);
-            sessions.erase(sessions.begin() + (long)victim);
-        }
+        ret = session_get_locked(d, guid, evicted, notify_new);
     }
     for (Session *e : evicted) session_release(e);
+    if (notify_new && ret) notify_session_created(d, ret);
     return ret;
 }
 
@@ -1659,7 +1732,9 @@ public:
             lock_.unlock();
             pthread_join(thread_, nullptr);
         }
-        if (session_) { set_session_running(false, true); session_release(session_); session_ = nullptr; }
+        session_release(run_sess_);
+        run_sess_ = nullptr;
+        set_session_running(false, true);
         delete late_;
         tt_audio_be::Stream *st = __atomic_exchange_n(&stream_, nullptr, __ATOMIC_ACQ_REL);
         delete st;
@@ -1672,6 +1747,23 @@ public:
     bool follow_default() const { return __atomic_load_n(&follow_default_, __ATOMIC_ACQUIRE); }
     void set_follow_default() { __atomic_store_n(&follow_default_, true, __ATOMIC_RELEASE); }
     void rebind_device(Device *d) { if (follow_default() && d) __atomic_store_n(&dev_, d, __ATOMIC_RELEASE); }
+    Session *session_ref()
+    {
+        tt::ScopedLock sl(sess_lock);
+        Session *s = session_;
+        session_addref(s);
+        return s;
+    }
+    /* Called strictly under sess_lock by rebind_default_clients(): swaps session_ without taking lock_. */
+    Session *swap_session_locked(Session *new_s)
+    {
+        Session *old_s = session_;
+        session_addref(new_s);
+        session_ = new_s;
+        __atomic_add_fetch(&sess_gen_, 1, __ATOMIC_RELEASE);
+        return old_s;
+    }
+    bool started_atomic() const { return __atomic_load_n(&started_, __ATOMIC_ACQUIRE); }
     /* Called under g_clients_lock (leaf lock, zero nested locks): immediately invalidates and wakes a pinned client */
     void wake_for_invalidation()
     {
@@ -1814,7 +1906,7 @@ public:
             if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;
             if (started_) return AUDCLNT_E_NOT_STOPPED;
             if (event_mode_ && !event_) return AUDCLNT_E_EVENTHANDLE_NOT_SET;
-            started_ = true;
+            __atomic_store_n(&started_, true, __ATOMIC_RELEASE);
             start_gen_++;
             empty_ticks_ = 0;
             if (capture_ && !was_started_) discont_ = true;   /* Windows flags the first packet a stream ever records */
@@ -1839,7 +1931,7 @@ public:
             inv = gone();
             was_running = started_;
             if (!inv && !started_) return S_FALSE;
-            started_ = false;
+            __atomic_store_n(&started_, false, __ATOMIC_RELEASE);
             if (!inv && stream_ && stream_->quantum_frames())
                 TT_TRACE("audio: server quantum %u frames for a period of %u frames\n", stream_->quantum_frames(), period_frames_);
             /* all is written out: the server still plays the rest of its ring, then the stream thread pauses it */
@@ -2143,7 +2235,6 @@ public:
     bool started() { ClientGuard l(lock_); return started_; }
     bool capture() const { return capture_; }
     bool initialized() { ClientGuard l(lock_); return initialized_; }
-    Session *session() const { return session_; }
     float chvol_[32];
     ClientLock lock_;
 
@@ -2239,9 +2330,27 @@ private:
                 if (!stream_) return fail(AUDCLNT_E_DEVICE_INVALIDATED, "open_stream");
             }
         }
-        /* lock_ is held until the stream is complete; before anything that lasts, so that there is only the server's stream to undo */
-        session_ = session_get(d, sess == GUID_NULL_ ? nullptr : &sess);
-        if (!session_) {
+        /* Attach to the session of device() under sess_lock so any concurrent rebind_default_clients()
+         * either migrates us cleanly or is already reflected in cur_d. */
+        bool attached = false;
+        for (int tries = 0; tries < 4; tries++) {
+            Device *cur_d = device();
+            Session *cand = session_get(cur_d, sess == GUID_NULL_ ? nullptr : &sess);
+            if (!cand) break;
+            {
+                tt::ScopedLock sl(sess_lock);
+                if (!follow_default() || device() == cur_d || tries == 3) {
+                    session_ = cand;
+                    __atomic_add_fetch(&sess_gen_, 1, __ATOMIC_RELEASE);
+                    cand->clients.push_back(this);
+                    if (fmt_.channels >= 1 && fmt_.channels <= 32) cand->channels = fmt_.channels;
+                    attached = true;
+                    break;
+                }
+            }
+            session_release(cand);
+        }
+        if (!attached) {
             tt_audio_be::Stream *st;
             {
                 tt::ScopedLock cl(g_clients_lock);
@@ -2252,8 +2361,17 @@ private:
         }
         thread_started_ = !test_thread_fails() && !pthread_create(&thread_, nullptr, [](void *p) -> void * { ((AudioClient *)p)->run(); return nullptr; }, this);
         if (!thread_started_) {
-            session_release(session_);
-            session_ = nullptr;
+            Session *drop = nullptr;
+            {
+                tt::ScopedLock sl(sess_lock);
+                drop = session_;
+                session_ = nullptr;
+                __atomic_add_fetch(&sess_gen_, 1, __ATOMIC_RELEASE);
+                if (drop)
+                    for (size_t i = 0; i < drop->clients.size(); i++)
+                        if (drop->clients[i] == this) { drop->clients.erase(drop->clients.begin() + (long)i); break; }
+            }
+            session_release(drop);
             tt_audio_be::Stream *st;
             {
                 tt::ScopedLock cl(g_clients_lock);
@@ -2261,11 +2379,6 @@ private:
             }
             delete st;
             return fail(E_OUTOFMEMORY, "stream thread");
-        }
-        {
-            tt::ScopedLock sl(sess_lock);
-            session_->clients.push_back(this);
-            if (fmt_.channels >= 1 && fmt_.channels <= 32) session_->channels = fmt_.channels;
         }
         {   /* GetStreamLatency: fixed for the stream's life, like Windows */
             UINT64 frames = capture_ ? period_frames_ : stream_ ? stream_->buffered_frames(period_frames_) : 3 * period_frames_;
@@ -2281,19 +2394,29 @@ private:
     /* session state follows its streams: active while one of them runs */
     void set_session_running(bool run, bool leaving = false)
     {
-        Session *s = session_;
-        if (!s) return;
-        int old, now;
+        Session *s = nullptr, *drop = nullptr;
+        int old = 0, now = 0;
         {
             tt::ScopedLock sl(sess_lock);
-            if (leaving) for (size_t i = 0; i < s->clients.size(); i++) if (s->clients[i] == this) { s->clients.erase(s->clients.begin() + i); break; }
+            s = session_;
+            if (!s) return;
+            session_addref(s);
+            if (leaving) {
+                for (size_t i = 0; i < s->clients.size(); i++)
+                    if (s->clients[i] == this) { s->clients.erase(s->clients.begin() + (long)i); break; }
+                drop = session_;
+                session_ = nullptr;
+                __atomic_add_fetch(&sess_gen_, 1, __ATOMIC_RELEASE);
+            }
             old = s->state;
-            bool any = false;   /* other clients' started_ is read racily: a state report, not a decision */
-            for (AudioClient *c : s->clients) any = any || (c == this ? run : c->started_);
+            bool any = false;
+            for (AudioClient *c : s->clients) any = any || (c == this ? run : c->started_atomic());
             now = any ? AudioSessionStateActive : AudioSessionStateInactive;
             s->state = now;
         }
         if (old != now) session_notify(s, [now](IAudioSessionEvents *c) { c->OnStateChanged(now); });
+        session_release(s);
+        session_release(drop);
     }
 
     tt_audio_be::Stream *open_server(bool wait)
@@ -2348,37 +2471,46 @@ private:
     void cork(bool c) { if (stream_) stream_->set_active(!c); }
     int silence() const { return fmt_.fmt == tt_audio_be::FMT_U8 ? 0x80 : 0; }
 
-    /* session volume x stream channel volume, in software (lock_ held) */
+    /* session volume x stream channel volume, in software (run() thread, lock_ held) */
     void apply_volume(BYTE *p, UINT32 frames)
     {
+        uint32_t sg = __atomic_load_n(&sess_gen_, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(!run_sess_ || sg != run_sess_gen_, 0)) {
+            Session *ns = session_ref();
+            session_release(run_sess_);
+            run_sess_ = ns;
+            run_sess_gen_ = sg;
+        }
+        Session *rs = run_sess_;
+        if (!rs) return;
         unsigned ch = fmt_.channels;
         float g[32];
         bool mute = false;
         bool got_fast = false;
         for (int tries = 0; tries < 2; tries++) {
-            uint32_t g0 = __atomic_load_n(&session_->vol_gen, __ATOMIC_ACQUIRE);
+            uint32_t g0 = __atomic_load_n(&rs->vol_gen, __ATOMIC_ACQUIRE);
             if (g0 & 1u) continue;
-            mute = __atomic_load_n(&session_->mute_a, __ATOMIC_RELAXED) != 0;
+            mute = __atomic_load_n(&rs->mute_a, __ATOMIC_RELAXED) != 0;
             if (!mute) {
-                uint32_t mb = __atomic_load_n(&session_->master_bits, __ATOMIC_RELAXED);
+                uint32_t mb = __atomic_load_n(&rs->master_bits, __ATOMIC_RELAXED);
                 float master = 1.0f; memcpy(&master, &mb, sizeof master);
-                if (!__atomic_load_n(&session_->chvol_nonunity, __ATOMIC_RELAXED)) {
+                if (!__atomic_load_n(&rs->chvol_nonunity, __ATOMIC_RELAXED)) {
                     for (unsigned c = 0; c < ch; c++) g[c] = master * chvol_[c];
                 } else {
                     for (unsigned c = 0; c < ch; c++) {
-                        uint32_t cb = __atomic_load_n(&session_->chvol_bits[c], __ATOMIC_RELAXED);
+                        uint32_t cb = __atomic_load_n(&rs->chvol_bits[c], __ATOMIC_RELAXED);
                         float cv = 1.0f; memcpy(&cv, &cb, sizeof cv);
                         g[c] = master * cv * chvol_[c];
                     }
                 }
             }
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            if (__atomic_load_n(&session_->vol_gen, __ATOMIC_RELAXED) == g0) { got_fast = true; break; }
+            if (__atomic_load_n(&rs->vol_gen, __ATOMIC_RELAXED) == g0) { got_fast = true; break; }
         }
         if (__builtin_expect(!got_fast, 0)) {
             tt::ScopedLock sl(sess_lock);
-            mute = session_->mute;
-            for (unsigned c = 0; c < ch; c++) g[c] = session_->master * session_->chvol[c] * chvol_[c];
+            mute = rs->mute;
+            for (unsigned c = 0; c < ch; c++) g[c] = rs->master * rs->chvol[c] * chvol_[c];
         }
         if (mute) { memset(p, silence(), (size_t)frames * fmt_.block); return; }
         bool unity = true;
@@ -3196,7 +3328,10 @@ private:
     UINT64 late_next_ = 0, late_pause_ = 10000000;
     uint32_t late_gen_ = 0;   /* be.def_gen at the last look */
     std::vector<BYTE> staging2_;   /* period-thread scratch: never the buffer handed to the application */
-    Session *session_ = nullptr;
+    Session *session_ = nullptr;        /* guarded by sess_lock */
+    uint32_t sess_gen_ = 0;             /* bumped under sess_lock whenever session_ changes */
+    Session *run_sess_ = nullptr;       /* thread-private to run() (released after pthread_join) */
+    uint32_t run_sess_gen_ = 0;
 
 public:
     /* ambisonics (IAudioAmbisonicsControl; lock_ held) */
@@ -3315,6 +3450,12 @@ public:
 class SimpleVolume final : public tt::Com<SimpleVolume, ISimpleAudioVolume> {
     Session *s_;
     AudioClient *owner_;   /* from IAudioClient::GetService: keeps the client alive, like every service */
+    Session *cur_session() const
+    {
+        Session *s = owner_ ? owner_->session_ref() : nullptr;
+        if (!s) { session_addref(s_); s = s_; }
+        return s;
+    }
 public:
     explicit SimpleVolume(Session *s, AudioClient *owner = nullptr) : s_(s), owner_(owner) { session_addref(s_); if (owner_) owner_->AddRef(); }
     ~SimpleVolume() { session_release(s_); if (owner_) owner_->Release(); }
@@ -3322,29 +3463,33 @@ public:
     HRESULT WINAPI SetMasterVolume(float v, const GUID *ctx) override
     {
         if (!vol_ok(v)) return E_INVALIDARG;
-        { tt::ScopedLock l(sess_lock); s_->master = v; s_->vol_publish_locked(); }
-        session_volume_changed(s_, ctx);
+        SessionRef s(cur_session());
+        { tt::ScopedLock l(sess_lock); s->master = v; s->vol_publish_locked(); }
+        session_volume_changed(s, ctx);
         return S_OK;
     }
     HRESULT WINAPI GetMasterVolume(float *v) override
     {
         if (!v) return NULL_REF_;
+        SessionRef s(cur_session());
         float val;
-        { tt::ScopedLock l(sess_lock); val = s_->master; }
+        { tt::ScopedLock l(sess_lock); val = s->master; }
         *v = val;
         return S_OK;
     }
     HRESULT WINAPI SetMute(BOOL m, const GUID *ctx) override
     {
-        { tt::ScopedLock l(sess_lock); s_->mute = m; s_->vol_publish_locked(); }
-        session_volume_changed(s_, ctx);
+        SessionRef s(cur_session());
+        { tt::ScopedLock l(sess_lock); s->mute = m; s->vol_publish_locked(); }
+        session_volume_changed(s, ctx);
         return S_OK;
     }
     HRESULT WINAPI GetMute(BOOL *m) override
     {
         if (!m) return NULL_REF_;
+        SessionRef s(cur_session());
         BOOL val;
-        { tt::ScopedLock l(sess_lock); val = s_->mute; }
+        { tt::ScopedLock l(sess_lock); val = s->mute; }
         *m = val;
         return S_OK;
     }
@@ -3353,49 +3498,65 @@ public:
 class ChannelVolume final : public tt::Com<ChannelVolume, IChannelAudioVolume> {
     Session *s_;
     AudioClient *owner_;
-    UINT32 ch_count_locked() const
+    Session *cur_session() const
     {
-        return owner_ ? owner_->channels() : (s_->channels ? s_->channels : 2);
+        Session *s = owner_ ? owner_->session_ref() : nullptr;
+        if (!s) { session_addref(s_); s = s_; }
+        return s;
     }
-    UINT32 ch_count() const
+    UINT32 ch_count_locked(Session *s) const
+    {
+        if (owner_) return owner_->channels();
+        unsigned dch = s->dev ? __atomic_load_n(&s->dev->channels, __ATOMIC_ACQUIRE) : 0;
+        return dch ? dch : (s->channels ? s->channels : 2);
+    }
+    UINT32 ch_count(Session *s) const
     {
         if (owner_) return owner_->channels();
         tt::ScopedLock l(sess_lock);
-        return s_->channels ? s_->channels : 2;
+        return ch_count_locked(s);
     }
-    void changed(DWORD which, const GUID *ctx)
+    void changed(Session *s, DWORD which, const GUID *ctx)
     {
         GUID g = ctx ? *ctx : GUID_NULL_;
         UINT32 n;
         float v[32];
-        { tt::ScopedLock l(sess_lock); n = ch_count_locked(); memcpy(v, s_->chvol, sizeof v); }
-        session_notify(s_, [g, n, v, which](IAudioSessionEvents *c) { float t[32]; memcpy(t, v, sizeof t); GUID gg = g; c->OnChannelVolumeChanged(n, t, which, &gg); });
+        { tt::ScopedLock l(sess_lock); n = ch_count_locked(s); memcpy(v, s->chvol, sizeof v); }
+        session_notify(s, [g, n, v, which](IAudioSessionEvents *c) { float t[32]; memcpy(t, v, sizeof t); GUID gg = g; c->OnChannelVolumeChanged(n, t, which, &gg); });
     }
 public:
     explicit ChannelVolume(Session *s, AudioClient *owner = nullptr) : s_(s), owner_(owner) { session_addref(s_); if (owner_) owner_->AddRef(); }
     ~ChannelVolume() { session_release(s_); if (owner_) owner_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IChannelAudioVolume }); }
-    HRESULT WINAPI GetChannelCount(UINT32 *n) override { if (!n) return NULL_REF_; *n = ch_count(); return S_OK; }
+    HRESULT WINAPI GetChannelCount(UINT32 *n) override
+    {
+        if (!n) return NULL_REF_;
+        SessionRef s(cur_session());
+        *n = ch_count(s);
+        return S_OK;
+    }
     HRESULT WINAPI SetChannelVolume(UINT32 i, float v, const GUID *ctx) override
     {
         if (!vol_ok(v)) return E_INVALIDARG;
+        SessionRef s(cur_session());
         {
             tt::ScopedLock l(sess_lock);
-            if (i >= ch_count_locked()) return E_INVALIDARG;
-            s_->chvol[i] = v;
-            s_->vol_publish_locked();
+            if (i >= ch_count_locked(s)) return E_INVALIDARG;
+            s->chvol[i] = v;
+            s->vol_publish_locked();
         }
-        changed(i, ctx);
+        changed(s, i, ctx);
         return S_OK;
     }
     HRESULT WINAPI GetChannelVolume(UINT32 i, float *v) override
     {
         if (!v) return NULL_REF_;
+        SessionRef s(cur_session());
         float val = 0.0f;
         {
             tt::ScopedLock l(sess_lock);
-            if (i >= ch_count_locked()) return E_INVALIDARG;
-            val = s_->chvol[i];
+            if (i >= ch_count_locked(s)) return E_INVALIDARG;
+            val = s->chvol[i];
         }
         *v = val;
         return S_OK;
@@ -3403,7 +3564,8 @@ public:
     HRESULT WINAPI SetAllVolumes(UINT32 n, const float *v, const GUID *ctx) override
     {
         if (!v) return NULL_REF_;
-        if (n != ch_count() || n > 32) return E_INVALIDARG;
+        SessionRef s(cur_session());
+        if (n != ch_count(s) || n > 32) return E_INVALIDARG;
         float tmp[32];
         for (UINT32 i = 0; i < n; i++) {
             tmp[i] = v[i];
@@ -3411,21 +3573,22 @@ public:
         }
         {
             tt::ScopedLock l(sess_lock);
-            if (n != ch_count_locked()) return E_INVALIDARG;
-            memcpy(s_->chvol, tmp, n * sizeof(float));
-            s_->vol_publish_locked();
+            if (n != ch_count_locked(s)) return E_INVALIDARG;
+            memcpy(s->chvol, tmp, n * sizeof(float));
+            s->vol_publish_locked();
         }
-        changed((DWORD)-1, ctx);
+        changed(s, (DWORD)-1, ctx);
         return S_OK;
     }
     HRESULT WINAPI GetAllVolumes(UINT32 n, float *v) override
     {
         if (!v) return NULL_REF_;
+        SessionRef s(cur_session());
         float tmp[32];
         {
             tt::ScopedLock l(sess_lock);
-            if (n != ch_count_locked()) return E_INVALIDARG;
-            memcpy(tmp, s_->chvol, n * sizeof(float));
+            if (n != ch_count_locked(s)) return E_INVALIDARG;
+            memcpy(tmp, s->chvol, n * sizeof(float));
         }
         memcpy(v, tmp, n * sizeof(float));
         return S_OK;
@@ -3559,6 +3722,12 @@ class SessionControl final : public tt::Com<SessionControl, IAudioSessionControl
     Session *s_;
     AudioClient *owner_;   /* from IAudioClient::GetService: the client's one session control, which keeps it alive */
     LONG refs_ = 1;
+    Session *cur_session() const
+    {
+        Session *s = owner_ ? owner_->session_ref() : nullptr;
+        if (!s) { session_addref(s_); s = s_; }
+        return s;
+    }
 public:
     explicit SessionControl(Session *s, AudioClient *owner = nullptr) : s_(s), owner_(owner) { session_addref(s_); if (owner_) owner_->AddRef(); }
     ~SessionControl() { session_release(s_); }
@@ -3587,18 +3756,21 @@ public:
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
         if (*piid == IID_IAudioMeterInformation) {
-            auto *p = new (std::nothrow) Meter(s_->dev, s_);
+            SessionRef s(cur_session());
+            auto *p = new (std::nothrow) Meter(s->dev, s);
             *out = static_cast<IAudioMeterInformation *>(p);
             return p ? S_OK : E_OUTOFMEMORY;
         }
         /* Windows' session control from GetService also answers for the session volumes */
         if (*piid == IID_ISimpleAudioVolume) {
-            auto *p = new (std::nothrow) SimpleVolume(s_, owner_);
+            SessionRef s(cur_session());
+            auto *p = new (std::nothrow) SimpleVolume(s, owner_);
             *out = static_cast<ISimpleAudioVolume *>(p);
             return p ? S_OK : E_OUTOFMEMORY;
         }
         if (*piid == IID_IChannelAudioVolume) {
-            auto *p = new (std::nothrow) ChannelVolume(s_, owner_);
+            SessionRef s(cur_session());
+            auto *p = new (std::nothrow) ChannelVolume(s, owner_);
             *out = static_cast<IChannelAudioVolume *>(p);
             return p ? S_OK : E_OUTOFMEMORY;
         }
@@ -3607,26 +3779,29 @@ public:
     HRESULT WINAPI GetState(int *st) override
     {
         if (!st) return NULL_REF_;
+        SessionRef s(cur_session());
         int v;
-        { tt::ScopedLock l(sess_lock); v = s_->state; }
+        { tt::ScopedLock l(sess_lock); v = s->state; }
         *st = v;
         return S_OK;
     }
     HRESULT WINAPI GetDisplayName(LPWSTR *n) override
     {
         if (!n) return E_POINTER;
+        SessionRef cs(cur_session());
         std::u16string s;
-        { tt::ScopedLock l(sess_lock); s = s_->display; }
+        { tt::ScopedLock l(sess_lock); s = cs->display; }
         *n = co_u16dup(s);
         return S_OK;
     }
     HRESULT WINAPI SetDisplayName(LPCWSTR n, const GUID *ctx) override
     {
         if (!n) return NULL_REF_;
+        SessionRef s(cur_session());
         std::u16string v((const char16_t *)n);
-        { tt::ScopedLock l(sess_lock); s_->display = v; }
+        { tt::ScopedLock l(sess_lock); s->display = v; }
         GUID g = ctx ? *ctx : GUID_NULL_;
-        session_notify(s_, [v, g](IAudioSessionEvents *c) {
+        session_notify(s, [v, g](IAudioSessionEvents *c) {
             WCHAR *gw = audio_stage_u16(v);
             if (!gw) return;
             tt::UnwindUndo wu(gw, [](void *p) { tt_heap_free(p); }, false);
@@ -3640,18 +3815,20 @@ public:
     HRESULT WINAPI GetIconPath(LPWSTR *p) override
     {
         if (!p) return E_POINTER;
+        SessionRef cs(cur_session());
         std::u16string s;
-        { tt::ScopedLock l(sess_lock); s = s_->icon; }
+        { tt::ScopedLock l(sess_lock); s = cs->icon; }
         *p = co_u16dup(s);
         return S_OK;
     }
     HRESULT WINAPI SetIconPath(LPCWSTR p, const GUID *ctx) override
     {
         if (!p) return NULL_REF_;
+        SessionRef s(cur_session());
         std::u16string v((const char16_t *)p);
-        { tt::ScopedLock l(sess_lock); s_->icon = v; }
+        { tt::ScopedLock l(sess_lock); s->icon = v; }
         GUID g = ctx ? *ctx : GUID_NULL_;
-        session_notify(s_, [v, g](IAudioSessionEvents *c) {
+        session_notify(s, [v, g](IAudioSessionEvents *c) {
             WCHAR *gw = audio_stage_u16(v);
             if (!gw) return;
             tt::UnwindUndo wu(gw, [](void *p) { tt_heap_free(p); }, false);
@@ -3665,17 +3842,19 @@ public:
     HRESULT WINAPI GetGroupingParam(GUID *g) override
     {
         if (!g) return NULL_REF_;
+        SessionRef s(cur_session());
         GUID v;
-        { tt::ScopedLock l(sess_lock); v = s_->grouping; }
+        { tt::ScopedLock l(sess_lock); v = s->grouping; }
         *g = v;
         return S_OK;
     }
     HRESULT WINAPI SetGroupingParam(const GUID *gp, const GUID *ctx) override
     {
         if (!gp) return NULL_REF_;
+        SessionRef s(cur_session());
         GUID v = *gp, g = ctx ? *ctx : GUID_NULL_;
-        { tt::ScopedLock l(sess_lock); s_->grouping = v; }
-        session_notify(s_, [v, g](IAudioSessionEvents *c) { GUID gv = v, gg = g; c->OnGroupingParamChanged(&gv, &gg); });
+        { tt::ScopedLock l(sess_lock); s->grouping = v; }
+        session_notify(s, [v, g](IAudioSessionEvents *c) { GUID gv = v, gg = g; c->OnGroupingParamChanged(&gv, &gg); });
         return S_OK;
     }
     HRESULT WINAPI RegisterAudioSessionNotification(IAudioSessionEvents *cb) override
@@ -3686,18 +3865,24 @@ public:
         if (!tt::com_addref_safe(cb)) return E_POINTER;
         auto *box = new (std::nothrow) AudioComBox<IAudioSessionEvents>(cb);
         if (!box) { tt::com_release_safe(cb); return E_OUTOFMEMORY; }
+        SessionRef s(cur_session());
         tt::ScopedLock l(sess_lock);
-        s_->events.push_back(box);
+        s->events.push_back(box);
         return S_OK;
     }
     HRESULT WINAPI UnregisterAudioSessionNotification(IAudioSessionEvents *cb) override
     {
         if (!cb) return E_POINTER;
+        SessionRef s(cur_session());
         AudioComBox<IAudioSessionEvents> *found = nullptr;
         {
             tt::ScopedLock l(sess_lock);
-            for (size_t i = 0; i < s_->events.size(); i++)
-                if (s_->events[i]->p == cb) { found = s_->events[i]; s_->events.erase(s_->events.begin() + i); break; }
+            auto erase_from = [&](Session *target) {
+                for (size_t i = 0; i < target->events.size(); i++)
+                    if (target->events[i]->p == cb) { found = target->events[i]; target->events.erase(target->events.begin() + i); break; }
+            };
+            erase_from(s);
+            if (!found && (Session *)s != s_) erase_from(s_);
         }
         if (!found) return E_NOTFOUND;
         found->unpin();
@@ -3713,8 +3898,9 @@ private:
     HRESULT identifier(LPWSTR *out, bool instance)
     {
         if (!out) return E_POINTER;
+        SessionRef s(cur_session());
         char b[1600], g[40];
-        tt_guid_format_a(s_->guid, g, sizeof g, true, true);
+        tt_guid_format_a(s->guid, g, sizeof g, true, true);
         /* the program's NT image path (\Device\HarddiskVolumeN\...), and for the instance "|1%b<pid>" */
         typedef DWORD (WINAPI *gpifn_t)(HANDLE, WCHAR *, DWORD);
         auto gpifn = api<gpifn_t>("kernel32", "K32GetProcessImageFileNameW");
@@ -3728,13 +3914,43 @@ private:
             }
         }
         if (!exe && tt_main_module && tt_main_module->win_path) exe = tt_w2u(tt_main_module->win_path, -1);
-        if (instance) snprintf(b, sizeof b, "%s|%s%%b%s|1%%b%u", s_->dev->id.c_str(), exe ? exe : app_name(), g, tt_win_id(getpid()));
-        else snprintf(b, sizeof b, "%s|%s%%b%s", s_->dev->id.c_str(), exe ? exe : app_name(), g);
+        if (instance) snprintf(b, sizeof b, "%s|%s%%b%s|1%%b%u", s->dev->id.c_str(), exe ? exe : app_name(), g, tt_win_id(getpid()));
+        else snprintf(b, sizeof b, "%s|%s%%b%s", s->dev->id.c_str(), exe ? exe : app_name(), g);
         free(exe);
         *out = co_u8dup(b);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
 };
+
+void notify_session_created(Device *d, Session *s)
+{
+    session_addref(s);
+    if (!notify_post([d, s]() {
+        tt::UnwindUndo s_undo(s, [](void *p) { session_release(static_cast<Session *>(p)); }, true);
+        auto *cbs = new (std::nothrow) std::vector<AudioComBox<IAudioSessionNotification> *>();
+        if (!cbs) { s_undo.end(); session_release(s); return; }
+        tt::UnwindUndo cbs_del(cbs, delete_audio_boxes<IAudioSessionNotification>, true);
+        tt::UnwindUndo cbs_undo(cbs, drain_audio_boxes<IAudioSessionNotification>, false);
+        pthread_mutex_lock(&sess_lock);
+        for (const auto &p : sess_cbs) if (p.first == d) { p.second->pin(); cbs->push_back(p.second); }
+        pthread_mutex_unlock(&sess_lock);
+        if (!cbs->empty()) {
+            SessionControl *ctl = new (std::nothrow) SessionControl(s);
+            if (ctl) {
+                tt::UnwindUndo ctl_undo(ctl, [](void *p) { static_cast<SessionControl *>(p)->Release(); }, true);
+                for (auto *b : *cbs) { tt::AppCall app; b->p->OnSessionCreated(static_cast<IAudioSessionControl *>(ctl)); }
+                ctl_undo.end();
+                ctl->Release();
+            }
+        }
+        cbs_undo.end();
+        drain_audio_boxes<IAudioSessionNotification>(cbs);
+        cbs_del.end();
+        delete cbs;
+        s_undo.end();
+        session_release(s);
+    })) session_release(s);
+}
 
 /* IAudioAmbisonicsControl: the sound field's layout and the listener's rotation for a stream
  * initialized with AUDCLNT_STREAMOPTIONS_AMBISONICS. No head tracker exists: the setting is kept. */
@@ -3808,8 +4024,8 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
     if (riid == IID_IAudioRenderClient) { if (capture_) return AUDCLNT_E_WRONG_ENDPOINT_TYPE; s = new (std::nothrow) RenderClient(this); }
     else if (riid == IID_IAudioCaptureClient) { if (!capture_) return AUDCLNT_E_WRONG_ENDPOINT_TYPE; s = new (std::nothrow) CaptureClient(this); }
     else if (riid == IID_IAudioClock) s = new (std::nothrow) Clock(this);
-    else if (riid == IID_ISimpleAudioVolume) s = new (std::nothrow) SimpleVolume(session_, this);
-    else if (riid == IID_IChannelAudioVolume) s = new (std::nothrow) ChannelVolume(session_, this);
+    else if (riid == IID_ISimpleAudioVolume) { SessionRef cur(session_ref()); s = new (std::nothrow) SimpleVolume(cur, this); }
+    else if (riid == IID_IChannelAudioVolume) { SessionRef cur(session_ref()); s = new (std::nothrow) ChannelVolume(cur, this); }
     else if (riid == IID_IAudioClockAdjustment) {   /* only with AUDCLNT_STREAMFLAGS_RATEADJUST (Windows: E_INVALIDARG) */
         if (!rate_adjust_) return E_INVALIDARG;
         *out = clock_adjust();
@@ -3826,7 +4042,9 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
             ClientGuard l(lock_);
             if (session_ctl_) session_ctl_->addref_internal();
             else {
-                session_ctl_ = new (std::nothrow) SessionControl(session_, this);
+                SessionRef cur(session_ref());
+                if (!cur) return E_OUTOFMEMORY;
+                session_ctl_ = new (std::nothrow) SessionControl(cur, this);
                 if (!session_ctl_) return E_OUTOFMEMORY;
             }
             ctl = static_cast<IAudioSessionControl2 *>(session_ctl_);
@@ -3927,13 +4145,68 @@ void stand_in_follows_default(Device *stand_in)
 bool means_default_locked(const Device *d)
 { return d->name.empty() && __atomic_load_n(&d->state, __ATOMIC_ACQUIRE) != DEVICE_STATE_ACTIVE && be.def[d->flow]; }
 
+/* May run on PipeWire's pw_thread_loop (holding pw_thread_loop_lock): NEVER acquire AudioClient::lock_
+ * or call AudioClient::Release() here; migrate sessions strictly under sess_lock (below both LoopLock & lock_). */
 void rebind_default_clients(int flow, Device *new_def)
 {
     if (!new_def) return;
-    tt::ScopedLock cl(g_clients_lock);
-    for (AudioClient *c : g_clients)
-        if (c->follow_default() && c->flow() == flow)
-            c->rebind_device(new_def);
+    {
+        tt::ScopedLock cl(g_clients_lock);
+        for (AudioClient *c : g_clients)
+            if (c->follow_default() && c->flow() == flow)
+                c->rebind_device(new_def);
+    }
+    std::vector<Session *> evicted, new_notifs, to_release;
+    std::vector<std::pair<Session *, int>> state_notifs;
+    {
+        tt::ScopedLock sl(sess_lock);
+        std::vector<Session *> src;
+        for (Session *s : sessions)
+            if (s->dev != new_def && s->dev->flow == flow && !s->clients.empty())
+                src.push_back(s);
+        for (Session *old_s : src) {
+            std::vector<AudioClient *> moving;
+            for (AudioClient *c : old_s->clients)
+                if (c->follow_default() && c->device() == new_def)
+                    moving.push_back(c);
+            if (moving.empty()) continue;
+            bool created_new = false;
+            Session *new_s = session_get_locked(new_def, old_s->guid, evicted, created_new);
+            if (!new_s) continue;
+            if (created_new) { session_addref(new_s); new_notifs.push_back(new_s); }
+            for (AudioClient *c : moving) {
+                for (size_t i = 0; i < old_s->clients.size(); i++)
+                    if (old_s->clients[i] == c) { old_s->clients.erase(old_s->clients.begin() + (long)i); break; }
+                bool present = false;
+                for (AudioClient *x : new_s->clients) if (x == c) { present = true; break; }
+                if (!present) new_s->clients.push_back(c);
+                if (c->channels() >= 1 && c->channels() <= 32) new_s->channels = c->channels();
+                to_release.push_back(c->swap_session_locked(new_s));
+            }
+            int old_prev = old_s->state;
+            bool old_any = false;
+            for (AudioClient *c : old_s->clients) old_any = old_any || c->started_atomic();
+            int old_now = old_any ? AudioSessionStateActive : AudioSessionStateInactive;
+            old_s->state = old_now;
+            if (old_prev != old_now) { session_addref(old_s); state_notifs.emplace_back(old_s, old_now); }
+
+            int new_prev = new_s->state;
+            bool new_any = false;
+            for (AudioClient *c : new_s->clients) new_any = new_any || c->started_atomic();
+            int new_now = new_any ? AudioSessionStateActive : AudioSessionStateInactive;
+            new_s->state = new_now;
+            if (new_prev != new_now) { session_addref(new_s); state_notifs.emplace_back(new_s, new_now); }
+
+            to_release.push_back(new_s);   /* caller ref from session_get_locked */
+        }
+    }
+    for (Session *e : evicted) session_release(e);
+    for (Session *s : new_notifs) { notify_session_created(new_def, s); session_release(s); }
+    for (auto &sn : state_notifs) {
+        session_notify(sn.first, [st = sn.second](IAudioSessionEvents *c) { c->OnStateChanged(st); });
+        session_release(sn.first);
+    }
+    for (Session *o : to_release) session_release(o);
 }
 
 } // namespace
@@ -4262,22 +4535,24 @@ public:
         SelfPin<SessionManager> pin(this);
         if (!notify_start()) return E_OUTOFMEMORY;
         if (!tt::com_addref_safe(cb)) return E_POINTER;
+        auto *box = new (std::nothrow) AudioComBox<IAudioSessionNotification>(cb);
+        if (!box) { tt::com_release_safe(cb); return E_OUTOFMEMORY; }
         tt::ScopedLock sl(sess_lock);
-        sess_cbs.emplace_back(d_, cb);
+        sess_cbs.emplace_back(d_, box);
         return S_OK;
     }
     HRESULT WINAPI UnregisterSessionNotification(IAudioSessionNotification *cb) override
     {
         if (!cb) return E_POINTER;
         SelfPin<SessionManager> pin(this);
-        IAudioSessionNotification *found = nullptr;
+        AudioComBox<IAudioSessionNotification> *found = nullptr;
         {
             tt::ScopedLock sl(sess_lock);
             for (size_t i = 0; i < sess_cbs.size(); i++)
-                if (sess_cbs[i].first == d_ && sess_cbs[i].second == cb) { found = cb; sess_cbs.erase(sess_cbs.begin() + i); break; }
+                if (sess_cbs[i].first == d_ && sess_cbs[i].second->p == cb) { found = sess_cbs[i].second; sess_cbs.erase(sess_cbs.begin() + i); break; }
         }
         if (!found) return E_INVALIDARG;
-        tt::com_release_safe(found);
+        found->unpin();
         return S_OK;
     }
     /* ducking (communications streams lowering others) does not exist on the desktop servers */
@@ -5289,6 +5564,28 @@ public:
     }
 };
 
+class DSGuidBag final : public tt::Com<DSGuidBag, tt_wasapi::IPropertyBag_> {
+    std::string guid_;
+public:
+    explicit DSGuidBag(std::string g) : guid_(std::move(g)) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IPropertyBag_ }); }
+    HRESULT WINAPI Read(LPCWSTR name, PROPVARIANT *var, void *) override
+    {
+        if (!name || !var) return E_POINTER;
+        if (!tt_wasapi::wstr_ieq(name, u"DSGuid")) return E_INVALIDARG;
+        WCHAR *w = tt_u2w(guid_.c_str(), -1);
+        if (!w) return E_OUTOFMEMORY;
+        WCHAR *bstr = tt_SysAllocString(w);
+        free(w);
+        if (!bstr) return E_OUTOFMEMORY;
+        memset(var, 0, sizeof(*var));
+        var->vt = VT_BSTR;
+        var->pwszVal = bstr;
+        return S_OK;
+    }
+    HRESULT WINAPI Write(LPCWSTR, PROPVARIANT *) override { return E_NOTIMPL; }
+};
+
 class MMDevice final : public tt::Com<MMDevice, IMMDevice> {
     Device *d_;
     bool follow_default_;
@@ -5344,38 +5641,60 @@ public:
             tt::ScopedLock l(be.lock);   /* a sink that comes now finds the client in g_clients, or is seen here */
             bool def = means_default_locked(d_);
             o = new (std::nothrow) AudioClient(def ? be.def[d_->flow] : d_, def || follow_default_);
-        }
-        else if (riid == IID_ISpatialAudioClient || riid == IID_ISpatialAudioClient2) {
-            if (d_->flow != eRender) return AUDCLNT_E_WRONG_ENDPOINT_TYPE;
-            o = new (std::nothrow) SpatialAudioClient(d_, follow_default_);
-        }
-        else if (riid == IID_IAudioEndpointVolume || riid == IID_IAudioEndpointVolumeEx) o = new (std::nothrow) EndpointVolume(d_);
-        else if (riid == IID_IAudioSessionManager || riid == IID_IAudioSessionManager2) o = new (std::nothrow) SessionManager(d_);
-        else if (riid == IID_IAudioMeterInformation) o = new (std::nothrow) Meter(d_, nullptr);
-        else if (riid == IID_IDeviceTopology) o = new (std::nothrow) EndpointTopology(d_);
-        else if (riid == IID_IDirectSound_ || riid == IID_IDirectSound8_) {
-            if (d_->flow != eRender) return E_NOINTERFACE;
-            if (auto ll = api<void *(WINAPI *)(const char *)>("kernel32", "LoadLibraryA")) ll("dsound.dll");
-            GUID dg = {};
-            const GUID *pg = parse_guid_str(d_->guid.c_str(), &dg) ? &dg : nullptr;
-            typedef HRESULT (WINAPI *dsc_fn)(const GUID *, void **, void *);
-            auto fn = api<dsc_fn>("dsound", riid == IID_IDirectSound8_ ? "DirectSoundCreate8" : "DirectSoundCreate");
-            return fn ? fn(pg, out, nullptr) : E_NOINTERFACE;
-        } else if (riid == IID_IDirectSoundCapture_) {
-            if (d_->flow != eCapture) return E_NOINTERFACE;
-            if (auto ll = api<void *(WINAPI *)(const char *)>("kernel32", "LoadLibraryA")) ll("dsound.dll");
-            GUID dg = {};
-            const GUID *pg = parse_guid_str(d_->guid.c_str(), &dg) ? &dg : nullptr;
-            typedef HRESULT (WINAPI *dscc_fn)(const GUID *, void **, void *);
-            auto fn = api<dscc_fn>("dsound", "DirectSoundCaptureCreate");
-            return fn ? fn(pg, out, nullptr) : E_NOINTERFACE;
-        } else if (riid == IID_IBaseFilter_) {
-            if (d_->flow != eRender) return E_NOINTERFACE;
-            if (auto ll = api<void *(WINAPI *)(const char *)>("kernel32", "LoadLibraryA")) ll("quartz.dll");
-            return tt_com_create(CLSID_DSoundRender_, riid, out);
         } else {
-            if (__builtin_expect(tt_debug, 0)) trace_unsupported_iid("IMMDevice::Activate", riid);
-            return E_NOINTERFACE;
+            Device *target = d_;
+            bool def = false;
+            {
+                tt::ScopedLock l(be.lock);
+                def = means_default_locked(d_);
+                if (def) target = be.def[d_->flow];
+            }
+            if (riid == IID_ISpatialAudioClient || riid == IID_ISpatialAudioClient2) {
+                if (target->flow != eRender) return AUDCLNT_E_WRONG_ENDPOINT_TYPE;
+                o = new (std::nothrow) SpatialAudioClient(target, def || follow_default_);
+            }
+            else if (riid == IID_IAudioEndpointVolume || riid == IID_IAudioEndpointVolumeEx) o = new (std::nothrow) EndpointVolume(target);
+            else if (riid == IID_IAudioSessionManager || riid == IID_IAudioSessionManager2) o = new (std::nothrow) SessionManager(target);
+            else if (riid == IID_IAudioMeterInformation) o = new (std::nothrow) Meter(target, nullptr);
+            else if (riid == IID_IDeviceTopology) o = new (std::nothrow) EndpointTopology(target);
+            else if (riid == IID_IDirectSound_ || riid == IID_IDirectSound8_) {
+                if (target->flow != eRender) return E_NOINTERFACE;
+                if (auto ll = api<void *(WINAPI *)(const char *)>("kernel32", "LoadLibraryA")) ll("dsound.dll");
+                GUID dg = {};
+                const GUID *pg = parse_guid_str(target->guid.c_str(), &dg) ? &dg : nullptr;
+                typedef HRESULT (WINAPI *dsc_fn)(const GUID *, void **, void *);
+                auto fn = api<dsc_fn>("dsound", riid == IID_IDirectSound8_ ? "DirectSoundCreate8" : "DirectSoundCreate");
+                return fn ? fn(pg, out, nullptr) : E_NOINTERFACE;
+            } else if (riid == IID_IDirectSoundCapture_) {
+                if (target->flow != eCapture) return E_NOINTERFACE;
+                if (auto ll = api<void *(WINAPI *)(const char *)>("kernel32", "LoadLibraryA")) ll("dsound.dll");
+                GUID dg = {};
+                const GUID *pg = parse_guid_str(target->guid.c_str(), &dg) ? &dg : nullptr;
+                typedef HRESULT (WINAPI *dscc_fn)(const GUID *, void **, void *);
+                auto fn = api<dscc_fn>("dsound", "DirectSoundCaptureCreate");
+                return fn ? fn(pg, out, nullptr) : E_NOINTERFACE;
+            } else if (riid == IID_IBaseFilter_) {
+                if (target->flow != eRender) return E_NOINTERFACE;
+                if (auto ll = api<void *(WINAPI *)(const char *)>("kernel32", "LoadLibraryA")) ll("quartz.dll");
+                tt::IUnknown *flt = nullptr;
+                HRESULT hr = tt_com_create(CLSID_DSoundRender_, riid, (void **)&flt);
+                if (hr < 0 || !flt) return hr;
+                if (!target->guid.empty()) {
+                    tt_wasapi::IPersistPropertyBag_ *ppb = nullptr;
+                    if (flt->QueryInterface(IID_IPersistPropertyBag_, (void **)&ppb) == S_OK && ppb) {
+                        if (auto *bag = new (std::nothrow) DSGuidBag(target->guid)) {
+                            ppb->Load(bag, nullptr);
+                            bag->Release();
+                        }
+                        ppb->Release();
+                    }
+                }
+                *out = flt;
+                return S_OK;
+            } else {
+                if (__builtin_expect(tt_debug, 0)) trace_unsupported_iid("IMMDevice::Activate", riid);
+                return E_NOINTERFACE;
+            }
         }
         if (!o) return E_OUTOFMEMORY;
         HRESULT hr = o->QueryInterface(riid, out);
@@ -5452,7 +5771,7 @@ void sync_endpoint_registry(bool only_if_dirty)
     bool live_backend;
     {
         tt::ScopedLock l(be.lock);
-        live_backend = be.ok;
+        live_backend = be.ok || (be.impl && be.impl->online());
         for (int f = 0; f < 2; f++)
             for (Device *d : be.devs[f]) eps.push_back({ f, d->guid, d->desc, __atomic_load_n(&d->state, __ATOMIC_RELAXED) });
     }
@@ -5662,20 +5981,19 @@ bool tt_audio_ensure_mmdevices_registry()
     static bool done;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     if (g_reg_sync_busy) return false;
-    if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) {
-        if (__atomic_load_n(&g_reg_sync_dirty, __ATOMIC_SEQ_CST))
-            sync_endpoint_registry(true);
-        return true;
+    if (!__atomic_load_n(&done, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&mu);
+        if (!done) {
+            g_reg_sync_busy = true;
+            backend_init();
+            g_reg_sync_busy = false;
+            sync_endpoint_registry(false);
+            __atomic_store_n(&done, true, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&mu);
     }
-    pthread_mutex_lock(&mu);
-    if (!done) {
-        g_reg_sync_busy = true;
-        backend_init();
-        g_reg_sync_busy = false;
-        sync_endpoint_registry(false);
-        __atomic_store_n(&done, true, __ATOMIC_RELEASE);
-    }
-    pthread_mutex_unlock(&mu);
+    if (__atomic_load_n(&g_reg_sync_dirty, __ATOMIC_SEQ_CST))
+        sync_endpoint_registry(true);
     return true;
 }
 

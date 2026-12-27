@@ -79,6 +79,7 @@ constexpr const GUID &IID_IMMDeviceEnumerator_ = tt_wasapi::IID_IMMDeviceEnumera
 constexpr const GUID &IID_IAudioClient_ = tt_wasapi::IID_IAudioClient;
 constexpr const GUID &IID_IAudioRenderClient_ = tt_wasapi::IID_IAudioRenderClient;
 constexpr const GUID &IID_ISimpleAudioVolume_ = tt_wasapi::IID_ISimpleAudioVolume;
+constexpr const GUID &IID_IChannelAudioVolume_ = tt_wasapi::IID_IChannelAudioVolume;
 constexpr const GUID &IID_IAudioCaptureClient_ = tt_wasapi::IID_IAudioCaptureClient;
 constexpr const PROPERTYKEY &PKEY_Device_FriendlyName_ = tt_wasapi::PKEY_Device_FriendlyName;
 constexpr int eRender_ = tt_wasapi::eRender, eCapture_ = tt_wasapi::eCapture;
@@ -230,10 +231,8 @@ struct wave_out {
     bool lost = false;                       /* the device went away: the worker renews the stream */
     UINT32 held = 0;                         /* frames the device had left to play when it was last asked */
     tt::AudioKeep keep;
-    DWORD volume = 0xFFFFFFFF;
     IAudioClient_ *client = nullptr;
     IAudioRenderClient_ *render = nullptr;
-    ISimpleAudioVolume_ *simple = nullptr;
     UINT32 bufsize = 0;
     HANDLE thread = nullptr, event = nullptr;
     DWORD tid = 0;
@@ -247,7 +246,6 @@ struct wave_out {
 
 pthread_mutex_t handles_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t handles_idle = PTHREAD_COND_INITIALIZER;
-DWORD device_volume[64];                     /* waveOutSetVolume on a device ID; inverted: 0 is full */
 constexpr uint32_t WAVE_SLOT_CLOSING = 0x80000000u;
 template <class T> struct WaveSlot {
     T *w = nullptr;
@@ -609,13 +607,11 @@ void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
     }
 }
 
-float volume_level(DWORD vol) { return (float)std::max((WORD)vol, (WORD)(vol >> 16)) / 65535.0f; }
 /* The device went away (bug: every header came back at once, for good, and a program that takes its time from the sound ran
  * 80 times too fast), or it may be back. Without the lock; ctrl_lock keeps the stream started or stopped meanwhile. */
 void renew(wave_out *w)
 {
     IAudioClient_ *c = nullptr;
-    ISimpleAudioVolume_ *v = nullptr;
     void *r = nullptr;
     bool lost;
     {
@@ -623,19 +619,15 @@ void renew(wave_out *w)
         UINT32 held;
         { tt::ScopedLock l(w->lock); lost = w->lost; held = w->held; }
         if (!w->keep.renew(lost, !w->paused, held, w->bufsize, &c, &r)) return;
-        if (!lost) c->GetService(IID_ISimpleAudioVolume_, (void **)&v);
         tt::ScopedLock l(w->lock);
         w->lost = false;
         std::swap(c, w->client);
-        if (!lost) std::swap(v, w->simple);   /* lost: the old one still sets the volume, its session outlives the stream */
         void *old = w->render;
         w->render = (IAudioRenderClient_ *)r;
         r = old;
         w->client->GetBufferSize(&w->bufsize);
-        if (w->simple && w->volume != 0xFFFFFFFF) w->simple->SetMasterVolume(volume_level(w->volume), nullptr);
     }
     if (lost) tt_log("winmm: the audio device went away; opening it again\n");
-    if (v) v->Release();
     w->keep.drop(c, r, eRender_);
 }
 
@@ -648,10 +640,8 @@ DWORD WINAPI worker(void *arg)
     w->keep.spec.event = w->event;
     HRESULT hr = open_stream(w->dev, w->wfx, w->keep.spec, &w->client, (void **)&w->render);
     if (hr == S_OK) hr = w->client->GetBufferSize(&w->bufsize);
-    if (hr == S_OK) w->client->GetService(IID_ISimpleAudioVolume_, (void **)&w->simple);
     if (hr == S_OK) hr = w->client->Start();
     if (hr != S_OK) {
-        if (w->simple) { w->simple->Release(); w->simple = nullptr; }
         if (w->render) { w->render->Release(); w->render = nullptr; }
         if (w->client) { w->client->Release(); w->client = nullptr; }
     }
@@ -685,7 +675,6 @@ DWORD WINAPI worker(void *arg)
         if (lost || w->keep.active()) renew(w);
     }
     w->client->Stop();
-    if (w->simple) { w->simple->Release(); w->simple = nullptr; }
     if (w->render) { w->render->Release(); w->render = nullptr; }
     w->client->Release();
     w->client = nullptr;
@@ -1077,42 +1066,95 @@ static WINAPI MMRESULT tt_waveOutGetPosition(HANDLE h, MMTIME_ *t, UINT size)
     return fill_position(t, size, bytes, w->fmt, frames);
 }
 namespace {
-ISimpleAudioVolume_ *mixer_volume(UINT id, IAudioSessionControl_ **ctl = nullptr);
+using IChannelAudioVolume_ = tt_wasapi::IChannelAudioVolume;
+ISimpleAudioVolume_ *device_session_volume(IMMDevice_ *d, IAudioSessionControl_ **ctl = nullptr, IChannelAudioVolume_ **chv = nullptr);
+ISimpleAudioVolume_ *mixer_volume(UINT id, IAudioSessionControl_ **ctl = nullptr, IChannelAudioVolume_ **chv = nullptr);
 /* the device number that waveOutGetVolume and waveOutSetVolume were given instead of a handle; -1: a handle, or nothing */
 int volume_device(HANDLE h)
 {
     if ((ULONG_PTR)h == WAVE_MAPPER) h = (HANDLE)(ULONG_PTR)default_id(eRender_);
-    if ((ULONG_PTR)h >= sizeof device_volume / sizeof *device_volume) return -1;
+    if ((ULONG_PTR)h >= 64) return -1;
     return !h || (ULONG_PTR)h < num_devs(eRender_) ? (int)(ULONG_PTR)h : -1;
+}
+MMRESULT session_get_volume(ISimpleAudioVolume_ *sv, IChannelAudioVolume_ *cv, DWORD *vol)
+{
+    if (!sv) { if (cv) cv->Release(); return MMSYSERR_NODRIVER; }
+    float master = 1.0f, cl = 1.0f, cr = 1.0f;
+    sv->GetMasterVolume(&master);
+    if (cv) {
+        UINT32 nch = 0;
+        if (cv->GetChannelCount(&nch) == S_OK && nch >= 1) {
+            cv->GetChannelVolume(0, &cl);
+            if (nch >= 2) cv->GetChannelVolume(1, &cr);
+            else cr = cl;
+        }
+        cv->Release();
+    }
+    sv->Release();
+    auto to_u16 = [](float x) -> WORD {
+        long v = lrintf(x * 65535.0f);
+        return (WORD)(v < 0 ? 0 : v > 65535 ? 65535 : v);
+    };
+    *vol = (DWORD)to_u16(master * cl) | ((DWORD)to_u16(master * cr) << 16);
+    return MMSYSERR_NOERROR;
+}
+MMRESULT session_set_volume(ISimpleAudioVolume_ *sv, IChannelAudioVolume_ *cv, DWORD vol)
+{
+    if (!sv) { if (cv) cv->Release(); return MMSYSERR_NODRIVER; }
+    float fl = (float)(WORD)vol / 65535.0f;
+    float fr = (float)(WORD)(vol >> 16) / 65535.0f;
+    float m = fl > fr ? fl : fr;
+    sv->SetMasterVolume(m, nullptr);
+    if (cv) {
+        UINT32 nch = 0;
+        if (cv->GetChannelCount(&nch) == S_OK && nch >= 1 && nch <= 32) {
+            float cur[32], next[32];
+            bool have_cur = cv->GetAllVolumes(nch, cur) == S_OK;
+            for (UINT32 i = 0; i < nch; i++) next[i] = 1.0f;
+            if (m > 0.0f) {
+                next[0] = fl / m > 1.0f ? 1.0f : fl / m;
+                if (nch >= 2) next[1] = fr / m > 1.0f ? 1.0f : fr / m;
+            }
+            bool diff = !have_cur;
+            for (UINT32 i = 0; !diff && i < nch; i++) diff = cur[i] != next[i];
+            if (diff) cv->SetAllVolumes(nch, next, nullptr);
+        }
+        cv->Release();
+    }
+    sv->Release();
+    return MMSYSERR_NOERROR;
 }
 }
 static WINAPI MMRESULT tt_waveOutGetVolume(HANDLE h, DWORD *vol)
 {
     if (!vol || !tt_mem_writable(vol, sizeof *vol)) return MMSYSERR_INVALPARAM;
-    if (int d = volume_device(h); d >= 0) { *vol = ~device_volume[d]; return MMSYSERR_NOERROR; }
+    IChannelAudioVolume_ *cv = nullptr;
+    if (int d = volume_device(h); d >= 0) {
+        ISimpleAudioVolume_ *sv = mixer_volume((UINT)d, nullptr, &cv);
+        return session_get_volume(sv, cv, vol);
+    }
     WaveOutUse u(h);
     wave_out *w = u.get();
     if (!w) return MMSYSERR_BADDEVICEID;
-    DWORD out = 0;
-    { tt::ScopedLock l(w->lock); out = w->volume; }
-    *vol = out;
-    return MMSYSERR_NOERROR;
+    ISimpleAudioVolume_ *sv = w->keep.spec.dev
+        ? device_session_volume(w->keep.spec.dev, nullptr, &cv)
+        : mixer_volume(w->dev == WAVE_MAPPER ? default_id(eRender_) : w->dev, nullptr, &cv);
+    return session_get_volume(sv, cv, vol);
 }
 static WINAPI MMRESULT tt_waveOutSetVolume(HANDLE h, DWORD vol)
 {
+    IChannelAudioVolume_ *cv = nullptr;
     if (int d = volume_device(h); d >= 0) {
-        device_volume[d] = ~vol;
-        /* the volume of the program's session: open handles play at it, and those opened later (bug: only the number was kept) */
-        if (ISimpleAudioVolume_ *v = mixer_volume((UINT)d)) { v->SetMasterVolume(volume_level(vol), nullptr); v->Release(); }
-        return MMSYSERR_NOERROR;
+        ISimpleAudioVolume_ *sv = mixer_volume((UINT)d, nullptr, &cv);
+        return session_set_volume(sv, cv, vol);
     }
     WaveOutUse u(h);
     wave_out *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
-    tt::ScopedLock l(w->lock);
-    w->volume = vol;
-    if (w->simple) w->simple->SetMasterVolume(volume_level(vol), nullptr);
-    return MMSYSERR_NOERROR;
+    ISimpleAudioVolume_ *sv = w->keep.spec.dev
+        ? device_session_volume(w->keep.spec.dev, nullptr, &cv)
+        : mixer_volume(w->dev == WAVE_MAPPER ? default_id(eRender_) : w->dev, nullptr, &cv);
+    return session_set_volume(sv, cv, vol);
 }
 /* a handle opened on WAVE_MAPPER reports WAVE_MAPPER (Windows; Wine's wave.c; bug: the default
  * device's ID) */
@@ -2389,19 +2431,32 @@ MMRESULT mixer_id(HANDLE obj, DWORD flags, UINT *out)
     return MMSYSERR_INVALFLAG;
 }
 
-/* the session volume of a mixer's endpoint; the caller releases it */
-ISimpleAudioVolume_ *mixer_volume(UINT id, IAudioSessionControl_ **ctl)
+/* the session volume of an endpoint (works even while the endpoint is unplugged); the caller releases it */
+ISimpleAudioVolume_ *device_session_volume(IMMDevice_ *d, IAudioSessionControl_ **ctl, IChannelAudioVolume_ **chv)
 {
-    UINT nout;
-    if (id >= mixer_count(&nout)) return nullptr;
-    IMMDevice_ *d = id < nout ? get_dev(eRender_, id) : get_dev(eCapture_, id - nout);
     IAudioSessionManager_ *sm = nullptr;
     ISimpleAudioVolume_ *v = nullptr;
     if (d && d->Activate(IID_IAudioSessionManager_, 1, nullptr, (void **)&sm) == S_OK) {
         sm->GetSimpleAudioVolume(nullptr, FALSE, &v);   /* the default session: where waveOut/waveIn play */
-        if (ctl) sm->GetAudioSessionControl(nullptr, FALSE, ctl);
+        if (ctl || chv) {
+            IAudioSessionControl_ *sc = nullptr;
+            if (sm->GetAudioSessionControl(nullptr, FALSE, &sc) == S_OK && sc) {
+                if (chv) sc->QueryInterface(IID_IChannelAudioVolume_, (void **)chv);
+                if (ctl) *ctl = sc;
+                else sc->Release();
+            }
+        }
         sm->Release();
     }
+    return v;
+}
+/* the session volume of a mixer's endpoint; the caller releases it */
+ISimpleAudioVolume_ *mixer_volume(UINT id, IAudioSessionControl_ **ctl, IChannelAudioVolume_ **chv)
+{
+    UINT nout;
+    if (id >= mixer_count(&nout)) return nullptr;
+    IMMDevice_ *d = id < nout ? get_dev(eRender_, id) : get_dev(eCapture_, id - nout);
+    ISimpleAudioVolume_ *v = device_session_volume(d, ctl, chv);
     if (d) d->Release();
     return v;
 }
