@@ -17968,3 +17968,9 @@ src/loader.cpp                       ^test_ntdll_body_jmp_1440\b
 tests/test_ntdll_body_jmp_1440.c     ^test_ntdll_body_jmp_1440\b
 src/redist.cpp                       ^vcredist syspath\b
 src/loader.cpp                       ^(redist dotnet48 |vcredist (loads|syspath) )
+src/anticheat.cpp                    ^test_bodycam_eos_1440\b
+src/unixlib.cpp                      ^test_bodycam_eos_1440\b
+src/process.cpp                      ^test_bodycam_eos_1440\b
+src/amd_gpu.cpp                      ^test_bodycam_eos_1440\b
+src/display.cpp                      ^test_bodycam_eos_1440\b
+tests/test_bodycam_eos_1440.c        ^test_bodycam_eos_1440\b

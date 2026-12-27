@@ -4002,14 +4002,17 @@ static void run_in_other_runtime(char **argv, const char *exe)
 
 const char *tt_exe_path(void) { return exe_path; }
 
-/* Wine/Proton process-identity protocol for ananicy-cpp-lunar & desktop process monitors:
+/* Wine/Proton process-identity protocol for EOS/EAC, ananicy-cpp-lunar & desktop process monitors:
  * rewrite the original Linux argv span in place with the resolved Windows .exe path (or basename if
  * the full path would overflow/crowd out args, normalizing trailing .EXE to .exe so ananicy-cpp-lunar's
- * ends_with(".exe") splits on '/' and '\') plus NUL-separated args, then PR_SET_NAME (when not an
- * EOS EAC game, whose anticheat.cpp emits the exact 3rd prctl after image mapping). */
-static void apply_process_identity(char *argv_buf, size_t argv_span, bool preloader_renamed)
+ * ends_with(".exe") splits on '/' and '\') plus NUL-separated args. EOS EAC games defer this rewrite
+ * to tt_anticheat_name_process() right before PRCTL #3 (matching Wine's rebuild_argv() + set_process_name()). */
+static char *proc_argv_buf;
+static size_t proc_argv_span;
+
+static std::string rewrite_process_cmdline(char *argv_buf, size_t argv_span)
 {
-    if (steam_launcher || uri_cli_mode || preloader_renamed) return;
+    if (steam_launcher || uri_cli_mode) return {};
     /* Copy exe_path off the original argv buffer before any in-place overwrite (uintptr_t range check). */
     bool buf_safe = (argv_buf != nullptr && argv_span > 0);
     if (buf_safe && exe_path) {
@@ -4033,13 +4036,13 @@ static void apply_process_identity(char *argv_buf, size_t argv_span, bool preloa
     } else if (tt_argv && tt_argv[0] && tt_argv[0][0]) {
         full_arg0 = tt_argv[0];
     } else {
-        return;
+        return {};
     }
     if (full_arg0.size() >= 4 && !strcasecmp(full_arg0.c_str() + full_arg0.size() - 4, ".exe"))
         memcpy(&full_arg0[full_arg0.size() - 4], ".exe", 4);
     size_t slash = full_arg0.find_last_of("/\\");
     std::string base_arg0 = (slash != std::string::npos) ? full_arg0.substr(slash + 1) : full_arg0;
-    if (base_arg0.empty()) return;
+    if (base_arg0.empty()) return {};
 
     if (buf_safe && base_arg0.size() + 1 <= argv_span) {
         size_t args_bytes = 0;
@@ -4062,12 +4065,12 @@ static void apply_process_identity(char *argv_buf, size_t argv_span, bool preloa
         }
         if (pos < argv_span) memset(argv_buf + pos, 0, argv_span - pos);
     }
-    extern bool tt_anticheat_eos_game(void);
-    if (!tt_anticheat_eos_game()) {
-        char comm[16];
-        snprintf(comm, sizeof comm, "%.15s", base_arg0.c_str());
-        prctl(PR_SET_NAME, comm, 0, 0, 0);
-    }
+    return base_arg0;
+}
+
+void tt_process_rewrite_cmdline(void)
+{
+    (void)rewrite_process_cmdline(proc_argv_buf, proc_argv_span);
 }
 
 int main(int argc, char **argv)
@@ -4077,7 +4080,6 @@ int main(int argc, char **argv)
     { sigset_t mask; sigemptyset(&mask); sigaddset(&mask, SIG_IOWAKE); sigprocmask(SIG_SETMASK, &mask, nullptr); }
     char *orig_argv_start = nullptr;
     size_t orig_argv_span = 0;
-    bool preloader_renamed = false;
     if (argc > 0 && argv && argv[0]) {
         orig_argv_start = argv[0];
         char *end = argv[0] + strlen(argv[0]) + 1;
@@ -4086,13 +4088,9 @@ int main(int argc, char **argv)
             end = argv[i] + strlen(argv[i]) + 1;
         }
         orig_argv_span = (size_t)(end - orig_argv_start);
-        char self[PATH_MAX];
-        ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
-        if (sl > 10) {
-            self[sl] = 0;
-            if (!strcmp(self + sl - 10, "-preloader")) preloader_renamed = true;
-        }
     }
+    proc_argv_buf = orig_argv_start;
+    proc_argv_span = orig_argv_span;
     if (argc == 2 && !strcmp(argv[1], "--send-rest")) { [[noreturn]] extern void tt_send_rest_main(); tt_send_rest_main(); }   /* (ws2_32_sock.cpp) */
     argc = wine_cli_drop_loader(argc, argv);
     if (const char *m = getenv("TITANIA_MILESTONES")) tt_milestones_on = (*m && strcmp(m, "0")) ? 1 : 0;
@@ -4578,7 +4576,26 @@ int main(int argc, char **argv)
      * internal service hosts (TITANIA_SERVICE_LOCKFD) skip redundant cross-arch writes matching prefix_init() */
     { extern void tt_builtin_images_install(const char *prefix); if (tt_prefix && *tt_prefix && !getenv("TITANIA_SERVICE_LOCKFD")) tt_builtin_images_install(tt_prefix); }
     { extern void tt_proton_stage_init(void); tt_proton_stage_init(); }
-    apply_process_identity(orig_argv_start, orig_argv_span, preloader_renamed);
+    /* Detach exe_path off orig_argv_start before waking the main thread so deferred EOS cmdline rewriting
+     * never races with readers of exe_path or aliases the overwritten argv buffer. */
+    if (proc_argv_buf && proc_argv_span > 0 && exe_path) {
+        uintptr_t ep = (uintptr_t)exe_path, lo = (uintptr_t)proc_argv_buf;
+        if (ep >= lo && ep - lo < proc_argv_span) {
+            if (char *dup = strdup(exe_path)) exe_path = dup;
+            else proc_argv_buf = nullptr;
+        }
+    }
+    {
+        extern bool tt_anticheat_eos_game(void);
+        if (!tt_anticheat_eos_game()) {
+            std::string base_arg0 = rewrite_process_cmdline(proc_argv_buf, proc_argv_span);
+            if (!base_arg0.empty()) {
+                char comm[16];
+                snprintf(comm, sizeof comm, "%.15s", base_arg0.c_str());
+                prctl(PR_SET_NAME, comm, 0, 0, 0);
+            }
+        }
+    }
     __atomic_store_n(&main_go, 1, __ATOMIC_RELEASE);
     tt_futex_wake(&main_go, 1);
     { extern void tt_anticheat_name_process(const char *exe); tt_anticheat_name_process(exe_path); }   /* EOS Easy Anti-Cheat's game (anticheat.cpp) */

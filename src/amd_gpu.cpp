@@ -27,6 +27,7 @@
 #include "util/gpu_name.h"
 #include "util/guid.h"
 #include "util/poll_eintr.h"
+#include "util/runtime_exe.h"
 #include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include <vulkan/vulkan.h>
@@ -397,7 +398,8 @@ bool tt_vk_has_device(void)
     extern char **environ;
     std::vector<char *> env;
     for (char **e = environ; e && *e; e++)
-        if (strncmp(*e, "WAYLAND_DISPLAY=", 16) && strncmp(*e, "WAYLAND_SOCKET=", 15) && strncmp(*e, "NODEVICE_SELECT=", 16)) env.push_back(*e);
+        if (strncmp(*e, "WAYLAND_DISPLAY=", 16) && strncmp(*e, "WAYLAND_SOCKET=", 15) &&
+            strncmp(*e, "NODEVICE_SELECT=", 16) && strncmp(*e, "LD_PRELOAD=", 11)) env.push_back(*e);
     char nods[] = "NODEVICE_SELECT=1", nowl[] = "WAYLAND_DISPLAY=titania-none";
     env.push_back(nods); env.push_back(nowl); env.push_back(nullptr);
     char a0[] = "titania", a1[] = "--vk-devices";
@@ -409,7 +411,7 @@ bool tt_vk_has_device(void)
         posix_spawn_file_actions_init(&fa);
         posix_spawn_file_actions_adddup2(&fa, fd[1], 1);
         pid_t pid;
-        if (!posix_spawn(&pid, "/proc/self/exe", &fa, nullptr, argv, env.data())) {
+        if (!posix_spawn(&pid, tt_runtime_binary_path(), &fa, nullptr, argv, env.data())) {
             close(fd[1]); fd[1] = -1;
             char buf[32] = {};
             size_t n = 0;

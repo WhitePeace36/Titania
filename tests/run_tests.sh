@@ -7791,6 +7791,151 @@ run "test_stubs_p2_w3_1440 (P2 Stubs Wave 3: ALPC CL/zone/Tp, rpcrt4 Ndrp/Mes3/D
 run "test_stubs_p2_w4_1440 (P2 Stubs Wave 4: wsdapi factories/faults, tbs/virtdisk/cldapi/wofutil, drvstore/mfperfhelper/gamemode/mdm, mfplay neg rate, launcher UI/ActiveIMM/IRunnableTask, explorer GetItemObject/MenusSB, shcore LockRegion, feclient, rasapi32 >8192 pbk & inotify)" "TEST_STUBS_P2_W4_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_stubs_p2_w4_1440.exe
 run "test_stubs_p2_w5_1440 (P2 Stubs Wave 5: davclnt/msv1_0, winmm SND_LOOP cleanup, audio MMDevices hotplug sync, qmgr ranged resume & notify retry, tdh WEVT_TEMPLATE, winscard pcscd/control, wlanapi hostednet/opcodes, cryptui NoDS/LocalEnroll, mpr SaveConn/notify/prop, powrprof DevicePower/StandbyDiag)" "TEST_STUBS_P2_W5_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_TEST_HOOKS=1 TITANIA_TEST_BITS_SECOND_MS=20 TITANIA_STRICT=1 prlimit --core=1 ../titania test_stubs_p2_w5_1440.exe
 run "test_ntdll_body_jmp_1440 (tt_ntdll_hooked_slow validates E8/FF 25 target at NT_BODY_JMP +24)" "TEST_NTDLL_BODY_JMP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_ntdll_body_jmp_1440.exe
+run "test_bodycam_eos_1440 (Bodycam 2406770 EOS/EAC v1.9.0 Gap 1/2/3 pre-PRCTL3 ntdll.so+gs+UniqueThread+cmdline shift + amd_gpu/display helper tt_runtime_binary_path/LD_PRELOAD strip)" "TEST_BODYCAM_EOS_1440 OK" python3 -I -c '
+import ctypes, os, shutil, signal, struct, subprocess, sys, tempfile
+x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
+pre = os.path.abspath("../wine64-preloader" if x64 else "../wine-preloader")
+ldr = os.path.abspath("../wine64" if x64 else "../wine")
+tit = os.path.realpath("../titania")
+exe = os.path.abspath("test_bodycam_eos_1440.exe")
+ntso = os.path.abspath("../ntdll.so")
+base_env = os.environ.copy()
+base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_VCREDIST": "0", "TITANIA_SHORTCUTS": "0", "TITANIA_PROTON": "0"})
+libc = ctypes.CDLL(None, use_errno=True)
+libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+libc.ptrace.restype = ctypes.c_long
+def fail(msg):
+    print("FAIL: " + msg); sys.exit(1)
+# Test 1: EOS game under static wine*-preloader traced on original thread (Gaps 1, 2, 3 at exact PRCTL #3 entry)
+out_r, out_w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.dup2(out_w, 1); os.close(out_r); os.close(out_w)
+    e = base_env.copy(); e["TITANIA_ANTICHEAT"] = "1"; e["EAC_LAUNCHERDIR"] = "/nowhere"; e["TITANIA_BUNDLED"] = "0"
+    libc.ptrace(0, 0, None, None)
+    os.execve(pre, [pre, ldr, exe, "--eos-child", "arg_one", "arg_two"], e)
+    os._exit(127)
+os.close(out_w)
+os.waitpid(pid, 0)
+libc.ptrace(0x4200, pid, None, 0x1 | 0x10)
+buf = ctypes.create_string_buffer(88)
+prctls, sig = [], 0
+p1_ok = p3_ok = False
+while True:
+    libc.ptrace(24, pid, None, sig)
+    _, st = os.waitpid(pid, 0)
+    if os.WIFEXITED(st) or os.WIFSIGNALED(st): break
+    s, sig = os.WSTOPSIG(st), 0
+    if s == signal.SIGTRAP | 0x80:
+        if libc.ptrace(0x420e, pid, ctypes.c_void_p(88), buf) > 0:
+            op, arch, _, _, nr, a0, a1 = struct.unpack_from("<B3xIQQQQQ", buf.raw)
+            if op == 1 and nr == (157 if arch == 0xc000003e else 172):
+                prctls.append(a0 & 0xffffffff)
+                if len(prctls) == 1 and prctls[0] == 15:
+                    cmd1 = open("/proc/%d/cmdline" % pid, "rb").read().split(b"\0", 1)[0].decode(errors="replace")
+                    m1 = open("/proc/%d/maps" % pid, errors="replace").read()
+                    if not cmd1.endswith("/" + ("wine64" if x64 else "wine")): fail("PRCTL #1 cmdline=%r" % cmd1)
+                    if "/libc.so" in m1 or "/ntdll.so" in m1: fail("PRCTL #1 maps had libc or ntdll.so")
+                    p1_ok = True
+                elif len(prctls) == 3 and prctls[2] == 15:
+                    parts = [x.decode(errors="replace") for x in open("/proc/%d/cmdline" % pid, "rb").read().split(b"\0") if x]
+                    if len(parts) < 4 or not parts[0].endswith("test_bodycam_eos_1440.exe") or parts[1:4] != ["--eos-child", "arg_one", "arg_two"]:
+                        fail("PRCTL #3 cmdline not shifted: %r" % (parts,))
+                    if x64:
+                        m3 = open("/proc/%d/maps" % pid, errors="replace").read()
+                        if "/ntdll.so" not in m3: fail("PRCTL #3 maps missing /ntdll.so")
+                        regs = ctypes.create_string_buffer(216)
+                        if libc.ptrace(12, pid, None, regs) != 0: fail("PTRACE_GETREGS failed")
+                        gs_base = struct.unpack_from("<27Q", regs.raw)[22]
+                        if not gs_base: fail("PRCTL #3 gs_base == 0")
+                        want_wid = 4 * pid + 4
+                        with open("/proc/%d/mem" % pid, "rb") as mf:
+                            mf.seek(gs_base); teb = mf.read(0x800)
+                        tself, _, cid_pid, cid_tid, _, _, peb = struct.unpack_from("<QQQQQQQ", teb, 0x30)
+                        real_tid = struct.unpack_from("<Q", teb, 0x7E0)[0]
+                        gdi_tid = struct.unpack_from("<I", teb, 0x7F4)[0]
+                        if tself != gs_base or peb == 0: fail("PRCTL #3 bad TEB self=%#x peb=%#x" % (tself, peb))
+                        if cid_pid != want_wid or cid_tid != want_wid or real_tid != want_wid or gdi_tid != want_wid:
+                            fail("PRCTL #3 TEB TID mismatch: pid=%#x tid=%#x real=%#x gdi=%#x want=%#x" % (cid_pid, cid_tid, real_tid, gdi_tid, want_wid))
+                    p3_ok = True
+    elif s != signal.SIGTRAP:
+        sig = s
+child_out = os.read(out_r, 65536).decode(errors="replace"); os.close(out_r)
+if not os.WIFEXITED(st) or os.WEXITSTATUS(st) != 0 or "EOS_CHILD OK" not in child_out:
+    fail("EOS child failed st=%#x out=%r" % (st, child_out))
+if prctls != [15, 1499557217, 15] or not p1_ok or not p3_ok:
+    fail("EOS prctls=%r p1=%s p3=%s" % (prctls, p1_ok, p3_ok))
+# Test 2: Plain non-EOS process under static wine*-preloader also shifts cmdline/comm
+e2 = base_env.copy(); e2.pop("EAC_LAUNCHERDIR", None); e2["TITANIA_BUNDLED"] = "0"
+r2 = subprocess.run([pre, ldr, exe, "--plain-child", "arg_x"], env=e2, capture_output=True, text=True)
+if r2.returncode != 0 or "PLAIN_CHILD OK" not in r2.stdout:
+    fail("Plain preloader child failed rc=%d out=%r err=%r" % (r2.returncode, r2.stdout, r2.stderr))
+# Test 3: Helper spawns (--vk-gpu-names in display.cpp + --vk-devices in amd_gpu.cpp) under static preloader + LD_PRELOAD
+td = tempfile.mkdtemp(prefix="tt-bodycam-eos-")
+try:
+    pfx = os.path.join(td, "pfx"); rtd = os.path.join(td, "rt")
+    os.makedirs(pfx, mode=0o700); os.makedirs(rtd, mode=0o700)
+    out_r, out_w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.dup2(out_w, 1); os.close(out_r); os.close(out_w)
+        e3 = base_env.copy()
+        e3.pop("EAC_LAUNCHERDIR", None); e3.pop("TITANIA_BUNDLED", None)
+        e3["TITANIA_PREFIX"] = pfx; e3["XDG_RUNTIME_DIR"] = rtd
+        e3["LD_PRELOAD"] = ntso; e3["VK_DRIVER_FILES"] = "/nonexistent-icd-1440.json"
+        libc.ptrace(0, 0, None, None)
+        os.execve(pre, [pre, ldr, exe, "--helper-probe"], e3)
+        os._exit(127)
+    os.close(out_w)
+    os.waitpid(pid, 0)
+    libc.ptrace(0x4200, pid, None, 0x2 | 0x4 | 0x8 | 0x10)
+    libc.ptrace(7, pid, None, 0)
+    seen_tids = {pid}
+    seen_helpers = set()
+    root_st = None
+    while True:
+        try:
+            t, st = os.waitpid(-1, 0x40000000)
+        except ChildProcessError:
+            break
+        if os.WIFEXITED(st) or os.WIFSIGNALED(st):
+            if t == pid: root_st = st
+            seen_tids.discard(t)
+            continue
+        if os.WIFSTOPPED(st):
+            s = os.WSTOPSIG(st); ev = st >> 16
+            if s == signal.SIGTRAP and ev == 4:
+                try:
+                    cexe = os.path.realpath(os.readlink("/proc/%d/exe" % t))
+                    ccmd = open("/proc/%d/cmdline" % t, "rb").read().split(b"\0")
+                    cenv = open("/proc/%d/environ" % t, "rb").read().split(b"\0")
+                except OSError:
+                    cexe, ccmd, cenv = "", [], []
+                for flag in (b"--vk-gpu-names", b"--vk-devices"):
+                    if flag in ccmd:
+                        seen_helpers.add(flag.decode())
+                        if cexe != tit or cexe.endswith("-preloader"):
+                            fail("%s spawned %r instead of %r" % (flag.decode(), cexe, tit))
+                        if any(v.startswith(b"LD_PRELOAD=") for v in cenv):
+                            fail("%s did not strip LD_PRELOAD" % flag.decode())
+                libc.ptrace(7, t, None, 0)
+            elif s == signal.SIGTRAP and ev in (1, 2, 3):
+                libc.ptrace(7, t, None, 0)
+            elif s == signal.SIGSTOP and t not in seen_tids:
+                seen_tids.add(t); libc.ptrace(7, t, None, 0)
+            else:
+                seen_tids.add(t); libc.ptrace(7, t, None, s)
+    h_out = os.read(out_r, 65536).decode(errors="replace"); os.close(out_r)
+    if root_st is None or not os.WIFEXITED(root_st) or os.WEXITSTATUS(root_st) != 0 or "HELPER_PROBE OK" not in h_out:
+        fail("Helper probe failed st=%r out=%r" % (root_st, h_out))
+    if "--vk-gpu-names" not in seen_helpers:
+        fail("did not observe --vk-gpu-names helper spawn (seen=%r)" % (seen_helpers,))
+    if os.path.exists("../../deps/dxvk/%s/dxgi.dll" % ("x64" if x64 else "x32")) and "--vk-devices" not in seen_helpers:
+        fail("did not observe --vk-devices helper spawn (seen=%r)" % (seen_helpers,))
+finally:
+    shutil.rmtree(td, ignore_errors=True)
+print("TEST_BODYCAM_EOS_1440 OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

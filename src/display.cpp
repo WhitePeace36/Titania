@@ -12,6 +12,7 @@
 #include "util/fnv1a.h"
 #include "util/gpu_name.h"
 #include "util/poll_eintr.h"
+#include "util/runtime_exe.h"
 #include <vulkan/vulkan.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -1065,7 +1066,7 @@ static void probe_vk_gpu_names_child(std::vector<vk_gpu_name_rec> &out)
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_adddup2(&fa, fd[1], 1);
     pid_t pid = -1;
-    if (!posix_spawn(&pid, "/proc/self/exe", &fa, nullptr, argv, env.data())) {
+    if (!posix_spawn(&pid, tt_runtime_binary_path(), &fa, nullptr, argv, env.data())) {
         close(fd[1]); fd[1] = -1;
         size_t n = 0;
         bool eof = false;

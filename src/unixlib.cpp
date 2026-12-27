@@ -109,7 +109,13 @@ static bool elf_class_ok(const std::string &p)
     close(fd);
     return ok;
 }
-static bool ntdll_class_ok(const std::string &d) { return elf_class_ok(d + "/ntdll.so"); }
+static std::string ntdll_shim_path(const std::string &dir)
+{
+    std::string u = dir + (TT_64 ? "/x86_64-unix/ntdll.so" : "/i386-unix/ntdll.so");
+    if (elf_class_ok(u)) return u;
+    return dir + "/ntdll.so";
+}
+static bool ntdll_class_ok(const std::string &d) { return elf_class_ok(ntdll_shim_path(d)); }
 } // namespace
 std::string tt_runtime_dir()
 {
@@ -173,20 +179,20 @@ bool load_shim()
     shim_state = -1;
     std::string dir = tt_runtime_dir();
     if (dir.empty()) return false;
-    std::string shim = dir + "/ntdll.so";
+    std::string shim = ntdll_shim_path(dir);
     if (dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL)) shim_state = 1;
     else tt_log("unixlib: %s: %s\n", shim.c_str(), dlerror());
     return shim_state > 0;
 }
 } // namespace
-/* Silent ntdll.so preload for EOS games (anticheat.cpp, while %gs is borrowed: no tt_log; retryable on miss). */
+/* Silent ntdll.so preload for EOS games (anticheat.cpp, right before PRCTL #3 while %gs is borrowed: no tt_log; retryable on miss). */
 void tt_unixlib_preload_shim()
 {
     tt::ScopedLock l(libs_lock);
     if (shim_state > 0) return;
     std::string dir = tt_runtime_dir();
     if (dir.empty()) return;
-    std::string shim = dir + "/ntdll.so";
+    std::string shim = ntdll_shim_path(dir);
     if (dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL)) shim_state = 1;
 }
 namespace {

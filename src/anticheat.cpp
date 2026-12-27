@@ -547,36 +547,64 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
     if (v == 1) {
         const char *name = exe;
         for (const char *p = exe; *p; p++) if (*p == '/' || *p == '\\') name = p + 1;
-        prctl(PR_SET_NAME, name, 0, 0, 0);   /* the kernel keeps 15 characters, as for Wine */
+        std::string comm_name(name);
+        /* Match Wine's rebuild_argv() -> set_process_name() sequence right before PRCTL #3 so EOS/EAC and
+         * ananicy-cpp-lunar both see the Windows .exe cmdline even under static wine*-preloader. */
+        extern void tt_process_rewrite_cmdline(void);
+        tt_process_rewrite_cmdline();
 #ifdef __x86_64__
-        /* After that third prctl the bootstrapper's module has injected into the process and hooked libc's dlopen.
-         * Under Proton, Wine's loader then attempts to dlopen kernel32's and kernelbase's unixlib companions on this
-         * thread (Wine's main PE thread, %gs = TEB); the module's hook runs there, reads TEB->PEB->Ldr and
-         * /proc/self/maps, and patches kernel32!GetProcAddress. Titania's original thread has no TEB of its own while
-         * the main PE thread is parked on game_named above: borrow its TEB in %gs across those two failed dlopens and
-         * restore %gs before waking the main thread (never log or call TEB-touching runtime helpers here). */
-        /* shortcut: two threads share one TEB while borrowed (TEB->ClientId is not this tid); give this thread a TEB
-         * of its own (tt_thread_setup, unlisted) if EAC ever checks the tid. */
+        /* Under Wine/Proton, ntdll.so is already mapped in /proc/self/maps and %gs already points to the
+         * thread's TEB (with matching ClientId.UniqueThread) when PRCTL #3 fires; afterwards Wine's loader
+         * attempts to dlopen x86_64-unix/{kernel32,kernelbase}.so on this thread, where the module's hooked
+         * dlopen reads TEB->PEB->Ldr and /proc/self/maps and patches kernel32!GetProcAddress. Borrow the
+         * parked main PE thread's TEB in %gs (temporarily aligning its TID fields to this thread's real TID)
+         * and preload ntdll.so BEFORE PRCTL #3, then run the two failed dlopens and restore everything before
+         * waking the main thread (never log or call TEB-touching runtime helpers while %gs is borrowed). */
+        bool gs_borrowed = false;
+        std::string udir;
+        sigset_t mask;
+        unsigned long saved_gs = 0;
+        ULONG_PTR saved_tid = 0, saved_real_tid = 0;
+        DWORD saved_gdi_tid = 0;
         if (game_main_teb) {
             extern std::string tt_runtime_dir();
             /* these must never exist in the runtime: they would load with constructors running on the borrowed TEB */
-            std::string udir = tt_runtime_dir() + "/x86_64-unix";
+            udir = tt_runtime_dir() + "/x86_64-unix";
             /* Titania's handlers take gs != 0 for a PE thread: no async signal may run here as the main thread */
-            sigset_t async, mask;
+            sigset_t async;
             sigfillset(&async);
             for (int s : { SIGSYS, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP }) sigdelset(&async, s);
             pthread_sigmask(SIG_BLOCK, &async, &mask);
-            unsigned long saved_gs = 0;
             if (syscall(SYS_arch_prctl, ARCH_GET_GS, &saved_gs) == 0 &&
                 syscall(SYS_arch_prctl, ARCH_SET_GS, game_main_teb) == 0) {
+                gs_borrowed = true;
+                uint8_t *teb = (uint8_t *)game_main_teb;
+                DWORD orig_tid = tt_win_id((uint32_t)syscall(SYS_gettid));
+                saved_tid = *(ULONG_PTR *)(teb + TEB_ClientId + sizeof(ULONG_PTR));
+                saved_real_tid = *(ULONG_PTR *)(teb + 0x7D8 + sizeof(ULONG_PTR));
+                saved_gdi_tid = *(DWORD *)(teb + 0x7F4);
+                *(ULONG_PTR *)(teb + TEB_ClientId + sizeof(ULONG_PTR)) = (ULONG_PTR)orig_tid;
+                *(ULONG_PTR *)(teb + 0x7D8 + sizeof(ULONG_PTR)) = (ULONG_PTR)orig_tid;
+                *(DWORD *)(teb + 0x7F4) = orig_tid;
                 extern void tt_unixlib_preload_shim();
                 tt_unixlib_preload_shim();
-                for (const char *n : { "kernel32", "kernelbase" }) {
-                    std::string so = udir + "/" + n + ".so";
-                    if (void *h = dlopen(so.c_str(), RTLD_NOW)) dlclose(h);
-                }
-                syscall(SYS_arch_prctl, ARCH_SET_GS, saved_gs);
+            } else {
+                pthread_sigmask(SIG_SETMASK, &mask, NULL);
             }
+        }
+#endif
+        prctl(PR_SET_NAME, comm_name.c_str(), 0, 0, 0);   /* the kernel keeps 15 characters, as for Wine */
+#ifdef __x86_64__
+        if (gs_borrowed) {
+            for (const char *n : { "kernel32", "kernelbase" }) {
+                std::string so = udir + "/" + n + ".so";
+                if (void *h = dlopen(so.c_str(), RTLD_NOW)) dlclose(h);
+            }
+            uint8_t *teb = (uint8_t *)game_main_teb;
+            *(ULONG_PTR *)(teb + TEB_ClientId + sizeof(ULONG_PTR)) = saved_tid;
+            *(ULONG_PTR *)(teb + 0x7D8 + sizeof(ULONG_PTR)) = saved_real_tid;
+            *(DWORD *)(teb + 0x7F4) = saved_gdi_tid;
+            syscall(SYS_arch_prctl, ARCH_SET_GS, saved_gs);
             pthread_sigmask(SIG_SETMASK, &mask, NULL);
         }
 #endif
