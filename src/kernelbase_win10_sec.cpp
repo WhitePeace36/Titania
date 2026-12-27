@@ -1153,6 +1153,20 @@ static bool read_guid_key(const void *p, GuidKey_ *out, DWORD *err_out)
     return true;
 }
 
+template <class Map>
+static bool map_insert_oom_ok(const Map &m)
+{
+    size_t need = sizeof(typename Map::value_type) + 64u;
+    if (m.size() + 1u >= m.bucket_count()) {
+        size_t nb = m.bucket_count() ? m.bucket_count() : 16u;
+        size_t bbytes = 0;
+        if (!tt::checked_mul(nb, (size_t)3u, &nb) || !tt::checked_add(nb, (size_t)32u, &nb) ||
+            !tt::checked_mul(nb, sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
 static WINAPI BOOL tt_SetProtectedPolicy(const void *PolicyGuid, ULONG_PTR PolicyValue, ULONG_PTR *OldPolicyValue)
 {
     GuidKey_ key{};
@@ -1173,7 +1187,7 @@ static WINAPI BOOL tt_SetProtectedPolicy(const void *PolicyGuid, ULONG_PTR Polic
             old_val = it->second;
             it->second = PolicyValue;
         } else {
-            if (g_protected_policies.size() >= 4096u) {
+            if (!map_insert_oom_ok(g_protected_policies)) {
                 tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                 return FALSE;
             }
@@ -1234,7 +1248,7 @@ static WINAPI BOOL tt_GetMemoryErrorHandlingCapabilities(ULONG *Capabilities)
 }
 
 static pthread_mutex_t g_badmem_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t g_badmem_next_id = 1u;
+static uintptr_t g_badmem_next_id = 0x424D0001u;
 static std::unordered_map<uintptr_t, void *> g_badmem_regs;
 
 static WINAPI void *tt_RegisterBadMemoryNotification(void *Callback)
@@ -1248,17 +1262,16 @@ static WINAPI void *tt_RegisterBadMemoryNotification(void *Callback)
         return nullptr;
     }
     tt::ScopedLock lk(g_badmem_mu);
-    if (g_badmem_regs.size() >= 1024u) {
+    if (!map_insert_oom_ok(g_badmem_regs)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
+    uintptr_t start = g_badmem_next_id;
     uintptr_t h = 0;
-    for (int tries = 0; tries < 2048; tries++) {
-        uint32_t id = g_badmem_next_id++;
-        if (id == 0 || id > 0xFFFFu) { g_badmem_next_id = 1u; id = g_badmem_next_id++; }
-        uintptr_t cand = (uintptr_t)(0x424D0000u | id); /* opaque non-pointer cookie */
-        if (g_badmem_regs.find(cand) == g_badmem_regs.end()) { h = cand; break; }
-    }
+    do {
+        uintptr_t cand = g_badmem_next_id++;
+        if (cand && g_badmem_regs.find(cand) == g_badmem_regs.end()) { h = cand; break; }
+    } while (g_badmem_next_id != start);
     if (!h) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
@@ -1984,7 +1997,7 @@ static WINAPI HRESULT tt_SharedLocalIsEnabled(BOOL *isEnabled)
  * ============================================================================ */
 
 static pthread_mutex_t g_edp_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t g_edp_next_id = 1u;
+static uintptr_t g_edp_next_id = 0x45440001u;
 struct EdpSub_ { void *callback; void *context; };
 static std::unordered_map<uintptr_t, EdpSub_> g_edp_subs;
 
@@ -2001,13 +2014,12 @@ static WINAPI LONG tt_SubscribeEdpEnabledStateChange(void *callback, void *conte
     uintptr_t h = 0;
     {
         tt::ScopedLock lk(g_edp_mu);
-        if (g_edp_subs.size() >= 1024u) return ERROR_NOT_ENOUGH_MEMORY;
-        for (int tries = 0; tries < 2048; tries++) {
-            uint32_t id = g_edp_next_id++;
-            if (id == 0 || id > 0xFFFFu) { g_edp_next_id = 1u; id = g_edp_next_id++; }
-            uintptr_t cand = (uintptr_t)(0x45440000u | id); /* opaque non-pointer cookie */
-            if (g_edp_subs.find(cand) == g_edp_subs.end()) { h = cand; break; }
-        }
+        if (!map_insert_oom_ok(g_edp_subs)) return ERROR_NOT_ENOUGH_MEMORY;
+        uintptr_t start = g_edp_next_id;
+        do {
+            uintptr_t cand = g_edp_next_id++;
+            if (cand && g_edp_subs.find(cand) == g_edp_subs.end()) { h = cand; break; }
+        } while (g_edp_next_id != start);
         if (!h) return ERROR_NOT_ENOUGH_MEMORY;
         g_edp_subs.emplace(h, EdpSub_{ callback, context });
     }

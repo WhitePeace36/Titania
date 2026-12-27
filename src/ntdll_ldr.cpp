@@ -1158,15 +1158,36 @@ struct LDR_OUT_OF_PROCESS_IMAGE_ {
 static_assert(offsetof(LDR_OUT_OF_PROCESS_IMAGE_, DllHandle) == (TT_64 ? 0x38 : 0x20), "LDR_OUT_OF_PROCESS_IMAGE.DllHandle");
 static_assert(sizeof(LDR_OUT_OF_PROCESS_IMAGE_) == (TT_64 ? 0x48 : 0x30), "LDR_OUT_OF_PROCESS_IMAGE size");
 
-void res_enum_walk(const tt_pe_res_ctx &rv, uint32_t dir_off, ULONG depth, const tt_pe_res_id *filter, ULONG filter_len,
-                   ULONG_PTR cur_path[3], std::vector<LDR_ENUM_RESOURCE_ENTRY_> &out, bool *faulted)
+bool try_push_res(std::vector<LDR_ENUM_RESOURCE_ENTRY_> &out, const LDR_ENUM_RESOURCE_ENTRY_ &rec)
 {
-    if (out.size() >= 65536) return;
+    if (out.size() == out.capacity()) {
+        size_t cap = out.capacity();
+        size_t min_cap = out.size() + 1u;
+        if (min_cap > out.max_size() || min_cap > UINT32_MAX) return false;
+        size_t grow = cap ? (cap <= out.max_size() / 2u ? cap * 2u : min_cap) : 64u;
+        if (grow < min_cap) grow = min_cap;
+        if (grow > UINT32_MAX) grow = UINT32_MAX;
+        auto try_res = [&](size_t want) -> bool {
+            size_t bytes = 0;
+            if (!tt::checked_mul(want, sizeof(LDR_ENUM_RESOURCE_ENTRY_), &bytes) || !tt::try_alloc_probe(bytes))
+                return false;
+            out.reserve(want);
+            return true;
+        };
+        if (!try_res(grow) && (grow == min_cap || !try_res(min_cap))) return false;
+    }
+    out.push_back(rec);
+    return true;
+}
+
+void res_enum_walk(const tt_pe_res_ctx &rv, uint32_t dir_off, ULONG depth, const tt_pe_res_id *filter, ULONG filter_len,
+                   ULONG_PTR cur_path[3], std::vector<LDR_ENUM_RESOURCE_ENTRY_> &out, bool *faulted, bool *oom)
+{
     uint32_t n = 0;
     const tt_pe_res_dir *d = tt_pe_res_dir_at(rv, dir_off, &n);
     if (!d) return;
     const tt_pe_res_entry *ents = (const tt_pe_res_entry *)(d + 1);
-    for (uint32_t i = 0; i < n && out.size() < 65536; i++) {
+    for (uint32_t i = 0; i < n; i++) {
         const tt_pe_res_entry &e = ents[i];
         if (depth < filter_len) {
             if (!tt_pe_res_entry_matches(rv, e, filter[depth], faulted)) {
@@ -1185,8 +1206,8 @@ void res_enum_walk(const tt_pe_res_ctx &rv, uint32_t dir_off, ULONG depth, const
         cur_path[depth] = id_val;
         if (depth < 2) {
             if (!(e.OffsetToData & 0x80000000u)) continue;
-            res_enum_walk(rv, e.OffsetToData & 0x7FFFFFFFu, depth + 1, filter, filter_len, cur_path, out, faulted);
-            if (*faulted) return;
+            res_enum_walk(rv, e.OffsetToData & 0x7FFFFFFFu, depth + 1, filter, filter_len, cur_path, out, faulted, oom);
+            if (*faulted || *oom) return;
         } else {
             if (e.OffsetToData & 0x80000000u) continue;
             if (e.OffsetToData > rv.lim || rv.lim - e.OffsetToData < sizeof(tt_pe_res_data)) continue;
@@ -1202,7 +1223,7 @@ void res_enum_walk(const tt_pe_res_ctx &rv, uint32_t dir_off, ULONG depth, const
             rec.Data = (void *)(rv.base + data_off);
             rec.Size = de.Size;
             rec.Reserved = 0;
-            out.push_back(rec);
+            if (!try_push_res(out, rec)) { *oom = true; return; }
         }
     }
 }
@@ -1270,10 +1291,12 @@ static WINAPI NTSTATUS tt_LdrEnumResources(HMODULE h, const ULONG_PTR *path, ULO
     }
 
     std::vector<LDR_ENUM_RESOURCE_ENTRY_> collected;
+    bool oom = false;
     if (filter_ok) {
         ULONG_PTR cur_path[3] = {};
-        res_enum_walk(rv, 0, 0, filter, level, cur_path, collected, &faulted);
+        res_enum_walk(rv, 0, 0, filter, level, cur_path, collected, &faulted, &oom);
         if (faulted) return ST_ACCESS_VIOLATION;
+        if (oom) return ST_NO_MEMORY;
     }
 
     ULONG total = (ULONG)collected.size();

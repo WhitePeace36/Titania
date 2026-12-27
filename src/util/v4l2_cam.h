@@ -20,9 +20,13 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#include <memory>
+#include <new>
 #include <string>
+#include <utility>
 #include <vector>
 #include "poll_eintr.h"
+#include "try_alloc.h"
 
 namespace tt_cam {
 
@@ -54,6 +58,49 @@ static inline int v4l2_xioctl(int fd, unsigned long req, void *arg)
     int r;
     do { r = ioctl(fd, req, arg); } while (r < 0 && errno == EINTR);
     return r;
+}
+
+static inline int v4l2_open_eintr(const char *path, int flags)
+{
+    int fd;
+    do { fd = ::open(path, flags); } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+template <typename T>
+static inline bool try_vec_resize_exact(std::vector<T> &v, size_t n)
+{
+    if (n > v.max_size()) return false;
+    if (n > v.capacity()) {
+        size_t bytes = 0;
+        if (__builtin_mul_overflow(n, sizeof(T), &bytes)) return false;
+        std::vector<T>().swap(v);
+        if (!tt::try_alloc_probe(bytes)) return false;
+        v.reserve(n);
+    }
+    v.resize(n);
+    return true;
+}
+
+template <typename T, typename U>
+static inline bool try_vec_push(std::vector<T> &v, U &&val)
+{
+    if (v.size() == v.capacity()) {
+        size_t cap = v.capacity();
+        size_t min_cap = v.size() + 1u;
+        if (min_cap > v.max_size()) return false;
+        size_t grow = cap ? (cap <= v.max_size() / 2u ? cap * 2u : min_cap) : 8u;
+        if (grow < min_cap) grow = min_cap;
+        auto try_res = [&](size_t want) -> bool {
+            size_t bytes = 0;
+            if (__builtin_mul_overflow(want, sizeof(T), &bytes) || !tt::try_alloc_probe(bytes)) return false;
+            v.reserve(want);
+            return true;
+        };
+        if (!try_res(grow) && (grow == min_cap || !try_res(min_cap))) return false;
+    }
+    v.push_back(std::forward<U>(val));
+    return true;
 }
 
 static inline bool synthetic_enabled()
@@ -95,8 +142,7 @@ static inline void enum_v4l2_formats(int fd, std::vector<CamFormat> &out)
             fsz.pixel_format = fdsc.pixelformat;
             if (v4l2_xioctl(fd, VIDIOC_ENUM_FRAMESIZES, &fsz) < 0) break;
             if (fsz.type == V4L2_FRMSIZE_TYPE_DISCRETE) {
-                if (!fsz.discrete.width || !fsz.discrete.height ||
-                    fsz.discrete.width > 4096 || fsz.discrete.height > 2160) continue;
+                if (!fsz.discrete.width || !fsz.discrete.height) continue;
                 CamFormat cf;
                 cf.v4l2_fourcc = fdsc.pixelformat;
                 cf.width = fsz.discrete.width;
@@ -112,7 +158,7 @@ static inline void enum_v4l2_formats(int fd, std::vector<CamFormat> &out)
                     cf.fps_num = fiv.discrete.denominator;
                     cf.fps_den = fiv.discrete.numerator;
                 }
-                out.push_back(cf);
+                if (!try_vec_push(out, cf)) return;
                 added_any = true;
             } else if (fsz.type == V4L2_FRMSIZE_TYPE_STEPWISE || fsz.type == V4L2_FRMSIZE_TYPE_CONTINUOUS) {
                 uint32_t w = 640, h = 480;
@@ -121,13 +167,13 @@ static inline void enum_v4l2_formats(int fd, std::vector<CamFormat> &out)
                 if (h < fsz.stepwise.min_height) h = fsz.stepwise.min_height;
                 if (h > fsz.stepwise.max_height) h = fsz.stepwise.max_height;
                 if (w && h) {
-                    out.push_back({ fdsc.pixelformat, w, h, 30, 1 });
+                    if (!try_vec_push(out, CamFormat{ fdsc.pixelformat, w, h, 30, 1 })) return;
                     added_any = true;
                 }
                 break;
             }
         }
-        if (!added_any) out.push_back({ fdsc.pixelformat, 640, 480, 30, 1 });
+        if (!added_any && !try_vec_push(out, CamFormat{ fdsc.pixelformat, 640, 480, 30, 1 })) return;
     }
 }
 
@@ -149,9 +195,9 @@ static inline std::vector<CamDevice> enumerate()
     for (int i = 0; i < 64; i++) {
         char path[32];
         snprintf(path, sizeof(path), "/dev/video%d", i);
-        int fd = ::open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        int fd = v4l2_open_eintr(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0 && (errno == EACCES || errno == EPERM))
-            fd = ::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            fd = v4l2_open_eintr(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) continue;
 
         v4l2_capability cap = {};
@@ -195,12 +241,18 @@ static inline void rgb_to_yuv(uint8_t r, uint8_t g, uint8_t b, uint8_t *y, uint8
 
 static inline size_t output_frame_bytes(uint32_t out_fmt, uint32_t w, uint32_t h)
 {
-    uint64_t ww = w, hh = h;
+    size_t px = 0, sz = 0;
+    if (!w || !h || __builtin_mul_overflow((size_t)w, (size_t)h, &px)) return 0;
     switch (out_fmt) {
-    case FMT_NV12:  return (size_t)(ww * hh + ww * ((hh + 1) / 2));
-    case FMT_YUY2:  return (size_t)(ww * hh * 2);
-    case FMT_RGB32: return (size_t)(ww * hh * 4);
-    case FMT_RGB24: return (size_t)(ww * hh * 3);
+    case FMT_NV12: {
+        size_t ch = (size_t)h / 2u + ((size_t)h & 1u);
+        size_t uv = 0;
+        if (__builtin_mul_overflow((size_t)w, ch, &uv) || __builtin_add_overflow(px, uv, &sz)) return 0;
+        return sz;
+    }
+    case FMT_YUY2:  return __builtin_mul_overflow(px, (size_t)2u, &sz) ? 0 : sz;
+    case FMT_RGB32: return __builtin_mul_overflow(px, (size_t)4u, &sz) ? 0 : sz;
+    case FMT_RGB24: return __builtin_mul_overflow(px, (size_t)3u, &sz) ? 0 : sz;
     default: return 0;
     }
 }
@@ -210,117 +262,146 @@ static inline bool convert_frame(uint32_t src_fcc, const uint8_t *src, size_t sr
                                  uint32_t w, uint32_t h, uint32_t dst_fmt, std::vector<uint8_t> &dst,
                                  uint32_t src_stride = 0)
 {
-    if (!src || w < 2 || h < 2 || w > 4096 || h > 2160) return false;
+    if (!src || w < 2 || h < 2) return false;
     size_t dst_sz = output_frame_bytes(dst_fmt, w, h);
     if (!dst_sz) return false;
-    dst.resize(dst_sz);
 
     if (!src_stride && src_fcc == V4L2_PIX_FMT_NV12 && dst_fmt == FMT_NV12 && (w & 1u) == 0 && (h & 1u) == 0 && src_len >= dst_sz) {
+        if (!try_vec_resize_exact(dst, dst_sz)) return false;
         memcpy(dst.data(), src, dst_sz);
         return true;
     }
     if (!src_stride && src_fcc == V4L2_PIX_FMT_YUYV && dst_fmt == FMT_YUY2 && (w & 1u) == 0 && src_len >= dst_sz) {
+        if (!try_vec_resize_exact(dst, dst_sz)) return false;
         memcpy(dst.data(), src, dst_sz);
         return true;
     }
 
-    /* Decode source into intermediate BGRA (small capture frames) then pack into dst_fmt */
-    std::vector<uint8_t> bgra((size_t)w * h * 4, 0);
+    size_t bgra_sz = output_frame_bytes(FMT_RGB32, w, h);
+    if (!bgra_sz) return false;
+    size_t bgra_row = (size_t)w * 4u;
+
+    /* Validate source bounds before allocating intermediate and destination buffers */
+    size_t row_bytes = 0, y_stride = 0, y_bytes = 0, c_stride = 0, c_bytes = 0;
+    size_t cw = (size_t)w / 2u + ((size_t)w & 1u);
+    size_t ch = (size_t)h / 2u + ((size_t)h & 1u);
     if (src_fcc == V4L2_PIX_FMT_YUYV) {
-        uint64_t row_bytes = src_stride >= w * 2u ? src_stride : (uint64_t)w * 2u;
-        if (row_bytes > 65536ull || row_bytes * h > src_len) return false;
-        for (uint32_t y = 0; y < h; y++) {
-            const uint8_t *row = src + (size_t)y * (size_t)row_bytes;
-            uint8_t *out = bgra.data() + (size_t)y * w * 4;
-            for (uint32_t x = 0; x + 1 < w; x += 2) {
-                uint8_t y0 = row[x * 2], u = row[x * 2 + 1], y1 = row[x * 2 + 2], v = row[x * 2 + 3];
-                yuv_to_bgr(y0, u, v, &out[x * 4], &out[x * 4 + 1], &out[x * 4 + 2]); out[x * 4 + 3] = 255;
-                yuv_to_bgr(y1, u, v, &out[(x + 1) * 4], &out[(x + 1) * 4 + 1], &out[(x + 1) * 4 + 2]); out[(x + 1) * 4 + 3] = 255;
-            }
-            if (w & 1u) {
-                uint32_t x = w - 1;
-                out[x * 4 + 0] = out[(x - 1) * 4 + 0];
-                out[x * 4 + 1] = out[(x - 1) * 4 + 1];
-                out[x * 4 + 2] = out[(x - 1) * 4 + 2];
-                out[x * 4 + 3] = 255;
-            }
-        }
+        size_t min_row = 0, need_src = 0;
+        if (__builtin_mul_overflow((size_t)w, (size_t)2u, &min_row)) return false;
+        row_bytes = (size_t)src_stride >= min_row ? (size_t)src_stride : min_row;
+        if (__builtin_mul_overflow(row_bytes, (size_t)h, &need_src) || need_src > src_len) return false;
     } else if (src_fcc == V4L2_PIX_FMT_NV12) {
-        uint64_t y_stride = src_stride >= w ? src_stride : (uint64_t)w;
-        uint64_t uv_stride = y_stride;
-        uint32_t ch = (h + 1u) / 2u;
-        uint64_t y_bytes = y_stride * h;
-        uint64_t uv_bytes = uv_stride * ch;
-        if (y_stride > 65536ull || y_bytes + uv_bytes > src_len) return false;
-        const uint8_t *uv = src + (size_t)y_bytes;
-        uint32_t uv_max_pair = uv_stride >= 2u ? (uint32_t)((uv_stride - 2u) & ~1ull) : 0u;
-        for (uint32_t y = 0; y < h; y++) {
-            const uint8_t *yrow = src + (size_t)y * (size_t)y_stride;
-            uint32_t cy = y / 2u;
-            if (cy >= ch) cy = ch - 1u;
-            const uint8_t *uvrow = uv + (size_t)cy * (size_t)uv_stride;
-            uint8_t *out = bgra.data() + (size_t)y * w * 4;
-            for (uint32_t x = 0; x < w; x++) {
-                uint32_t cx = x & ~1u;
-                if (cx > uv_max_pair) cx = uv_max_pair;
-                yuv_to_bgr(yrow[x], uvrow[cx], uvrow[cx + 1], &out[x * 4], &out[x * 4 + 1], &out[x * 4 + 2]);
-                out[x * 4 + 3] = 255;
-            }
-        }
+        y_stride = (size_t)src_stride >= (size_t)w ? (size_t)src_stride : (size_t)w;
+        size_t uv_bytes = 0, need_src = 0;
+        if (__builtin_mul_overflow(y_stride, (size_t)h, &y_bytes) ||
+            __builtin_mul_overflow(y_stride, ch, &uv_bytes) ||
+            __builtin_add_overflow(y_bytes, uv_bytes, &need_src) ||
+            need_src > src_len) return false;
     } else if (src_fcc == V4L2_PIX_FMT_YUV420) {
-        uint64_t y_stride = src_stride >= w ? src_stride : (uint64_t)w;
-        uint32_t cw = (w + 1u) / 2u;
-        uint32_t ch = (h + 1u) / 2u;
-        uint64_t c_stride = (y_stride + 1u) / 2u;
+        y_stride = (size_t)src_stride >= (size_t)w ? (size_t)src_stride : (size_t)w;
+        c_stride = y_stride / 2u + (y_stride & 1u);
         if (c_stride < cw) c_stride = cw;
-        uint64_t y_bytes = y_stride * h;
-        uint64_t c_bytes = c_stride * ch;
-        if (y_stride > 65536ull || y_bytes + c_bytes * 2ull > src_len) return false;
-        const uint8_t *u_p = src + (size_t)y_bytes;
-        const uint8_t *v_p = u_p + (size_t)c_bytes;
-        for (uint32_t y = 0; y < h; y++) {
-            uint8_t *out = bgra.data() + (size_t)y * w * 4;
-            const uint8_t *yrow = src + (size_t)y * (size_t)y_stride;
-            uint32_t cy = y / 2u;
-            if (cy >= ch) cy = ch - 1u;
-            const uint8_t *urow = u_p + (size_t)cy * (size_t)c_stride;
-            const uint8_t *vrow = v_p + (size_t)cy * (size_t)c_stride;
-            for (uint32_t x = 0; x < w; x++) {
-                uint32_t cx = x / 2u;
-                if (cx >= cw) cx = cw - 1u;
-                yuv_to_bgr(yrow[x], urow[cx], vrow[cx], &out[x * 4], &out[x * 4 + 1], &out[x * 4 + 2]);
-                out[x * 4 + 3] = 255;
-            }
-        }
+        size_t c2_bytes = 0, need_src = 0;
+        if (__builtin_mul_overflow(y_stride, (size_t)h, &y_bytes) ||
+            __builtin_mul_overflow(c_stride, ch, &c_bytes) ||
+            __builtin_mul_overflow(c_bytes, (size_t)2u, &c2_bytes) ||
+            __builtin_add_overflow(y_bytes, c2_bytes, &need_src) ||
+            need_src > src_len) return false;
     } else if (src_fcc == V4L2_PIX_FMT_RGB24 || src_fcc == V4L2_PIX_FMT_BGR24) {
-        uint64_t row_bytes = src_stride >= w * 3u ? src_stride : (uint64_t)w * 3u;
-        if (row_bytes > 65536ull || row_bytes * h > src_len) return false;
-        bool is_rgb = (src_fcc == V4L2_PIX_FMT_RGB24);
-        for (uint32_t y = 0; y < h; y++) {
-            const uint8_t *srow = src + (size_t)y * (size_t)row_bytes;
-            uint8_t *drow = bgra.data() + (size_t)y * w * 4;
-            for (uint32_t x = 0; x < w; x++) {
-                drow[x * 4 + 0] = srow[x * 3 + (is_rgb ? 2 : 0)];
-                drow[x * 4 + 1] = srow[x * 3 + 1];
-                drow[x * 4 + 2] = srow[x * 3 + (is_rgb ? 0 : 2)];
-                drow[x * 4 + 3] = 255;
-            }
-        }
+        size_t min_row = 0, need_src = 0;
+        if (__builtin_mul_overflow((size_t)w, (size_t)3u, &min_row)) return false;
+        row_bytes = (size_t)src_stride >= min_row ? (size_t)src_stride : min_row;
+        if (__builtin_mul_overflow(row_bytes, (size_t)h, &need_src) || need_src > src_len) return false;
     } else if (src_fcc == V4L2_PIX_FMT_XRGB32 || src_fcc == V4L2_PIX_FMT_BGR32) {
-        uint64_t row_bytes = src_stride >= w * 4u ? src_stride : (uint64_t)w * 4u;
-        if (row_bytes > 65536ull || row_bytes * h > src_len) return false;
-        for (uint32_t y = 0; y < h; y++)
-            memcpy(bgra.data() + (size_t)y * w * 4, src + (size_t)y * (size_t)row_bytes, (size_t)w * 4);
+        size_t need_src = 0;
+        row_bytes = (size_t)src_stride >= bgra_row ? (size_t)src_stride : bgra_row;
+        if (__builtin_mul_overflow(row_bytes, (size_t)h, &need_src) || need_src > src_len) return false;
     } else {
         return false;
     }
 
+    std::unique_ptr<uint8_t[]> bgra(new (std::nothrow) uint8_t[bgra_sz]());
+    if (!bgra) return false;
+    if (!try_vec_resize_exact(dst, dst_sz)) return false;
+
+    if (src_fcc == V4L2_PIX_FMT_YUYV) {
+        for (uint32_t y = 0; y < h; y++) {
+            const uint8_t *row = src + (size_t)y * row_bytes;
+            uint8_t *out = bgra.get() + (size_t)y * bgra_row;
+            for (uint32_t x = 0; x + 1 < w; x += 2) {
+                size_t x2 = (size_t)x * 2u, x4 = (size_t)x * 4u;
+                uint8_t y0 = row[x2], u = row[x2 + 1], y1 = row[x2 + 2], v = row[x2 + 3];
+                yuv_to_bgr(y0, u, v, &out[x4], &out[x4 + 1], &out[x4 + 2]); out[x4 + 3] = 255;
+                yuv_to_bgr(y1, u, v, &out[x4 + 4], &out[x4 + 5], &out[x4 + 6]); out[x4 + 7] = 255;
+            }
+            if (w & 1u) {
+                size_t x4 = (size_t)(w - 1u) * 4u;
+                out[x4 + 0] = out[x4 - 4];
+                out[x4 + 1] = out[x4 - 3];
+                out[x4 + 2] = out[x4 - 2];
+                out[x4 + 3] = 255;
+            }
+        }
+    } else if (src_fcc == V4L2_PIX_FMT_NV12) {
+        const uint8_t *uv = src + y_bytes;
+        size_t uv_max_pair = y_stride >= 2u ? ((y_stride - 2u) & ~(size_t)1u) : 0u;
+        for (uint32_t y = 0; y < h; y++) {
+            const uint8_t *yrow = src + (size_t)y * y_stride;
+            size_t cy = (size_t)y / 2u;
+            if (cy >= ch) cy = ch - 1u;
+            const uint8_t *uvrow = uv + cy * y_stride;
+            uint8_t *out = bgra.get() + (size_t)y * bgra_row;
+            for (uint32_t x = 0; x < w; x++) {
+                size_t cx = (size_t)x & ~(size_t)1u;
+                if (cx > uv_max_pair) cx = uv_max_pair;
+                size_t x4 = (size_t)x * 4u;
+                yuv_to_bgr(yrow[x], uvrow[cx], uvrow[cx + 1], &out[x4], &out[x4 + 1], &out[x4 + 2]);
+                out[x4 + 3] = 255;
+            }
+        }
+    } else if (src_fcc == V4L2_PIX_FMT_YUV420) {
+        const uint8_t *u_p = src + y_bytes;
+        const uint8_t *v_p = u_p + c_bytes;
+        for (uint32_t y = 0; y < h; y++) {
+            uint8_t *out = bgra.get() + (size_t)y * bgra_row;
+            const uint8_t *yrow = src + (size_t)y * y_stride;
+            size_t cy = (size_t)y / 2u;
+            if (cy >= ch) cy = ch - 1u;
+            const uint8_t *urow = u_p + cy * c_stride;
+            const uint8_t *vrow = v_p + cy * c_stride;
+            for (uint32_t x = 0; x < w; x++) {
+                size_t cx = (size_t)x / 2u;
+                if (cx >= cw) cx = cw - 1u;
+                size_t x4 = (size_t)x * 4u;
+                yuv_to_bgr(yrow[x], urow[cx], vrow[cx], &out[x4], &out[x4 + 1], &out[x4 + 2]);
+                out[x4 + 3] = 255;
+            }
+        }
+    } else if (src_fcc == V4L2_PIX_FMT_RGB24 || src_fcc == V4L2_PIX_FMT_BGR24) {
+        bool is_rgb = (src_fcc == V4L2_PIX_FMT_RGB24);
+        for (uint32_t y = 0; y < h; y++) {
+            const uint8_t *srow = src + (size_t)y * row_bytes;
+            uint8_t *drow = bgra.get() + (size_t)y * bgra_row;
+            for (uint32_t x = 0; x < w; x++) {
+                size_t x3 = (size_t)x * 3u, x4 = (size_t)x * 4u;
+                drow[x4 + 0] = srow[x3 + (is_rgb ? 2 : 0)];
+                drow[x4 + 1] = srow[x3 + 1];
+                drow[x4 + 2] = srow[x3 + (is_rgb ? 0 : 2)];
+                drow[x4 + 3] = 255;
+            }
+        }
+    } else if (src_fcc == V4L2_PIX_FMT_XRGB32 || src_fcc == V4L2_PIX_FMT_BGR32) {
+        for (uint32_t y = 0; y < h; y++)
+            memcpy(bgra.get() + (size_t)y * bgra_row, src + (size_t)y * row_bytes, bgra_row);
+    }
+
     if (dst_fmt == FMT_RGB32) {
-        memcpy(dst.data(), bgra.data(), dst_sz);
+        memcpy(dst.data(), bgra.get(), dst_sz);
         return true;
     }
     if (dst_fmt == FMT_RGB24) {
-        for (size_t i = 0; i < (size_t)w * h; i++) {
+        size_t px = (size_t)w * (size_t)h;
+        for (size_t i = 0; i < px; i++) {
             dst[i * 3 + 0] = bgra[i * 4 + 0];
             dst[i * 3 + 1] = bgra[i * 4 + 1];
             dst[i * 3 + 2] = bgra[i * 4 + 2];
@@ -328,29 +409,32 @@ static inline bool convert_frame(uint32_t src_fcc, const uint8_t *src, size_t sr
         return true;
     }
     if (dst_fmt == FMT_YUY2) {
+        size_t yuy2_row = (size_t)w * 2u;
         for (uint32_t y = 0; y < h; y++) {
-            const uint8_t *in = bgra.data() + (size_t)y * w * 4;
-            uint8_t *out = dst.data() + (size_t)y * w * 2;
+            const uint8_t *in = bgra.get() + (size_t)y * bgra_row;
+            uint8_t *out = dst.data() + (size_t)y * yuy2_row;
             for (uint32_t x = 0; x + 1 < w; x += 2) {
+                size_t x4 = (size_t)x * 4u, x2 = (size_t)x * 2u;
                 uint8_t y0, u0, v0, y1, u1, v1;
-                rgb_to_yuv(in[x * 4 + 2], in[x * 4 + 1], in[x * 4 + 0], &y0, &u0, &v0);
-                rgb_to_yuv(in[(x + 1) * 4 + 2], in[(x + 1) * 4 + 1], in[(x + 1) * 4 + 0], &y1, &u1, &v1);
-                out[x * 2 + 0] = y0;
-                out[x * 2 + 1] = (uint8_t)(((int)u0 + u1) >> 1);
-                out[x * 2 + 2] = y1;
-                out[x * 2 + 3] = (uint8_t)(((int)v0 + v1) >> 1);
+                rgb_to_yuv(in[x4 + 2], in[x4 + 1], in[x4 + 0], &y0, &u0, &v0);
+                rgb_to_yuv(in[x4 + 6], in[x4 + 5], in[x4 + 4], &y1, &u1, &v1);
+                out[x2 + 0] = y0;
+                out[x2 + 1] = (uint8_t)(((int)u0 + u1) >> 1);
+                out[x2 + 2] = y1;
+                out[x2 + 3] = (uint8_t)(((int)v0 + v1) >> 1);
             }
         }
         return true;
     }
     if (dst_fmt == FMT_NV12) {
         uint8_t *y_p = dst.data();
-        uint8_t *uv_p = dst.data() + (size_t)w * h;
+        uint8_t *uv_p = dst.data() + (size_t)w * (size_t)h;
         for (uint32_t y = 0; y < h; y++) {
-            const uint8_t *in = bgra.data() + (size_t)y * w * 4;
+            const uint8_t *in = bgra.get() + (size_t)y * bgra_row;
             for (uint32_t x = 0; x < w; x++) {
+                size_t x4 = (size_t)x * 4u;
                 uint8_t yy, uu, vv;
-                rgb_to_yuv(in[x * 4 + 2], in[x * 4 + 1], in[x * 4 + 0], &yy, &uu, &vv);
+                rgb_to_yuv(in[x4 + 2], in[x4 + 1], in[x4 + 0], &yy, &uu, &vv);
                 y_p[(size_t)y * w + x] = yy;
                 if ((y & 1u) == 0 && (x & 1u) == 0 && x + 1 < w) {
                     uv_p[(size_t)(y / 2) * w + x + 0] = uu;
@@ -377,26 +461,31 @@ class CamStream {
     std::vector<MmapBuf> bufs_;
     std::vector<uint8_t> read_scratch_;
 
-    void generate_synthetic_frame(std::vector<uint8_t> &out)
+    bool generate_synthetic_frame(std::vector<uint8_t> &out)
     {
         /* 8 vertical SMPTE-like bars in BGRA, with frame_seq_ marker in top-left */
         static const uint8_t bars[8][3] = {
             { 235, 235, 235 }, { 16, 235, 235 }, { 235, 235, 16 }, { 16, 235, 16 },
             { 235, 16, 235 },  { 16, 16, 235 },  { 235, 16, 16 },  { 16, 16, 16 },
         };
-        std::vector<uint8_t> bgra((size_t)w_ * h_ * 4);
+        size_t bgra_sz = output_frame_bytes(FMT_RGB32, w_, h_);
+        if (!bgra_sz) return false;
+        std::unique_ptr<uint8_t[]> bgra(new (std::nothrow) uint8_t[bgra_sz]);
+        if (!bgra) return false;
+        size_t bgra_row = (size_t)w_ * 4u;
         uint32_t shift = (frame_seq_ * 4u) % w_;
         for (uint32_t y = 0; y < h_; y++) {
-            uint8_t *row = bgra.data() + (size_t)y * w_ * 4;
+            uint8_t *row = bgra.get() + (size_t)y * bgra_row;
             for (uint32_t x = 0; x < w_; x++) {
-                uint32_t b = (((x + shift) * 8u) / w_) & 7u;
-                row[x * 4 + 0] = bars[b][0];
-                row[x * 4 + 1] = bars[b][1];
-                row[x * 4 + 2] = bars[b][2];
-                row[x * 4 + 3] = 255;
+                uint32_t b = (uint32_t)((((uint64_t)x + shift) * 8ull) / w_) & 7u;
+                size_t x4 = (size_t)x * 4u;
+                row[x4 + 0] = bars[b][0];
+                row[x4 + 1] = bars[b][1];
+                row[x4 + 2] = bars[b][2];
+                row[x4 + 3] = 255;
             }
         }
-        convert_frame(V4L2_PIX_FMT_XRGB32, bgra.data(), bgra.size(), w_, h_, out_fmt_, out);
+        return convert_frame(V4L2_PIX_FMT_XRGB32, bgra.get(), bgra_sz, w_, h_, out_fmt_, out);
     }
 
 public:
@@ -425,7 +514,7 @@ public:
             streaming_ = true;
             return true;
         }
-        fd_ = ::open(dev.dev_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        fd_ = v4l2_open_eintr(dev.dev_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
         if (fd_ < 0) return false;
 
         v4l2_capability cap = {};
@@ -444,7 +533,7 @@ public:
         }
         w_ = fmt.fmt.pix.width ? fmt.fmt.pix.width : w_;
         h_ = fmt.fmt.pix.height ? fmt.fmt.pix.height : h_;
-        if (w_ < 16 || h_ < 16 || w_ > 4096 || h_ > 2160) { close(); return false; }
+        if (w_ < 16 || h_ < 16 || !output_frame_bytes(FMT_RGB32, w_, h_)) { close(); return false; }
         src_fcc_ = fmt.fmt.pix.pixelformat;
         src_stride_ = fmt.fmt.pix.bytesperline;
 
@@ -454,9 +543,8 @@ public:
             req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
             req.memory = V4L2_MEMORY_MMAP;
             if (v4l2_xioctl(fd_, VIDIOC_REQBUFS, &req) == 0 && req.count >= 1) {
-                bufs_.resize(req.count);
-                bool ok = true;
-                for (uint32_t i = 0; i < req.count; i++) {
+                bool ok = try_vec_resize_exact(bufs_, req.count);
+                for (uint32_t i = 0; ok && i < req.count; i++) {
                     v4l2_buffer b = {};
                     b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
                     b.memory = V4L2_MEMORY_MMAP;
@@ -482,10 +570,9 @@ public:
             }
         }
         if (dcaps & V4L2_CAP_READWRITE) {
-            uint64_t rsz = fmt.fmt.pix.sizeimage ? (uint64_t)fmt.fmt.pix.sizeimage : (uint64_t)w_ * (uint64_t)h_ * 4ull;
-            if (rsz == 0 || rsz > 64ull * 1024ull * 1024ull) { close(); return false; }
+            size_t rsz = fmt.fmt.pix.sizeimage ? (size_t)fmt.fmt.pix.sizeimage : output_frame_bytes(FMT_RGB32, w_, h_);
+            if (!rsz || !try_vec_resize_exact(read_scratch_, rsz)) { close(); return false; }
             use_read_ = true;
-            read_scratch_.resize((size_t)rsz);
             return true;
         }
         close();
@@ -496,7 +583,7 @@ public:
     {
         if (!is_open()) return false;
         if (synthetic_) {
-            generate_synthetic_frame(out);
+            if (!generate_synthetic_frame(out)) return false;
             if (ts_100ns) *ts_100ns = (uint64_t)frame_seq_ * 333333ull;
             frame_seq_++;
             return true;

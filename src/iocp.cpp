@@ -579,18 +579,31 @@ static_assert(sizeof(wire) == 32 && PIPE_BUF % sizeof(wire) == 0, "one layout fo
 bool pipe_put(const port *p, const packet &pk)
 {
     const wire w = { pk.key, (uintptr_t)pk.ov, pk.bytes, pk.status, 0 };
-    return write(p->sh->pipe, &w, sizeof w) == (ssize_t)sizeof w;
+    ssize_t r;
+    do { r = write(p->sh->pipe, &w, sizeof w); } while (r < 0 && errno == EINTR);
+    return r == (ssize_t)sizeof w;
 }
 size_t pipe_take(const port *p, packet *out, size_t max)
 {
     wire w[64];
     size_t n = 0;
-    for (ssize_t r; n < max && (r = read(p->sh->pipe, w, std::min(max - n, std::size(w)) * sizeof *w)) > 0;)
+    while (n < max) {
+        ssize_t r;
+        do { r = read(p->sh->pipe, w, std::min(max - n, std::size(w)) * sizeof *w); } while (r < 0 && errno == EINTR);
+        if (r <= 0) break;
         for (size_t i = 0; i < (size_t)r / sizeof *w; i++)
             out[n++] = { (ULONG_PTR)w[i].key, (void *)(uintptr_t)w[i].ov, w[i].status, (ULONG_PTR)w[i].bytes, 0, nullptr };
+    }
     return n;
 }
-void port_kick(port *p) { const uint64_t one = 1; p->sh->parked = false; (void)!write(p->sh->kick, &one, sizeof one); }
+void port_kick(port *p)
+{
+    const uint64_t one = 1;
+    p->sh->parked = false;
+    ssize_t r;
+    do { r = write(p->sh->kick, &one, sizeof one); } while (r < 0 && errno == EINTR);
+    (void)r;
+}
 /* lock held */
 bool pipe_some(const port *p) { return tt_poll_fd_eintr(p->sh->pipe, POLLIN, 0) > 0; }
 bool others_wait(const port *p) { return tt_byte_held(p->sh->pipe, 0); }
@@ -643,7 +656,11 @@ void *port_pump(void *a)
         if (o) { ms_obj_wake_port(o); tt_object_release(o); }
         if (more) continue;
         uint64_t n;
-        if (poll(x, x[1].events ? 2 : 1, theirs ? 1 : early > 0 ? 10 : -1) > 0 && x[0].revents) (void)!read(x[0].fd, &n, sizeof n);
+        if (tt_poll_eintr(x, x[1].events ? 2 : 1, theirs ? 1 : early > 0 ? 10 : -1) > 0 && x[0].revents) {
+            ssize_t r;
+            do { r = read(x[0].fd, &n, sizeof n); } while (r < 0 && errno == EINTR);
+            (void)r;
+        }
         early -= early > 0;
     }
     port_unlock(p);
@@ -691,7 +708,8 @@ bool port_share(port *p, int from)
     if (from < 0 && pipe2(e, O_CLOEXEC)) return false;
     if (from < 0) fcntl(e[1], F_SETPIPE_SZ, 1 << 20);   /* (refused: it stays smaller) */
     snprintf(path, sizeof path, "/proc/self/fd/%d", e[0]);
-    const int pipe = open(path, O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    int pipe;
+    do { pipe = open(path, O_RDWR | O_CLOEXEC | O_NONBLOCK); } while (pipe < 0 && errno == EINTR);
     close(e[0]); if (e[1] >= 0) close(e[1]);
     if (pipe < 0) return false;
     const int kick = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);

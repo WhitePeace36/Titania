@@ -22,6 +22,7 @@
  * Huffman), and BTYPE=2 (dynamic Huffman) with Deflate64 length/distance extensions.
  */
 #include "endian.h"
+#include "try_alloc.h"
 #include <pthread.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -429,6 +430,52 @@ static inline bool decompress_tile(const uint8_t *src, size_t src_size, uint8_t 
     return out_pos == dst_size;
 }
 
+/* ---- Fallible vector helpers (-fno-exceptions) ---- */
+
+template <typename T>
+static inline bool try_vec_reserve(std::vector<T> &v, size_t n)
+{
+    if (n <= v.capacity()) return true;
+    if (n > v.max_size()) return false;
+    size_t bytes = 0;
+    if (__builtin_mul_overflow(n, sizeof(T), &bytes)) return false;
+    if (v.empty()) std::vector<T>().swap(v);
+    if (!tt::try_alloc_probe(bytes)) return false;
+    v.reserve(n);
+    return true;
+}
+
+template <typename T>
+static inline bool try_vec_push(std::vector<T> &v, const T &val)
+{
+    if (v.size() == v.capacity()) {
+        size_t cap = v.capacity();
+        size_t min_cap = v.size() + 1u;
+        if (min_cap > v.max_size()) return false;
+        size_t grow = cap ? (cap <= v.max_size() / 2u ? cap * 2u : min_cap) : 16u;
+        if (grow < min_cap) grow = min_cap;
+        if (!try_vec_reserve(v, grow) && (grow == min_cap || !try_vec_reserve(v, min_cap)))
+            return false;
+    }
+    v.push_back(val);
+    return true;
+}
+
+template <typename T>
+static inline bool try_vec_resize(std::vector<T> &v, size_t n)
+{
+    if (n > v.max_size()) return false;
+    if (n > v.capacity()) {
+        size_t bytes = 0;
+        if (__builtin_mul_overflow(n, sizeof(T), &bytes)) return false;
+        std::vector<T>().swap(v);
+        if (!tt::try_alloc_probe(bytes)) return false;
+        v.reserve(n);
+    }
+    v.resize(n);
+    return true;
+}
+
 /* ---- 32-stream lock-step cooperative bit writer ---- */
 
 struct Stream32Writer {
@@ -440,28 +487,33 @@ struct Stream32Writer {
     std::vector<uint32_t> refill_marks;
     struct Consume { uint8_t lane; uint8_t nbits; };
     std::vector<Consume> ops;
+    bool oom = false;
 
     void write_bits(uint32_t lane, uint32_t val, uint32_t nbits)
     {
-        if (!nbits) return;
+        if (!nbits || oom) return;
         uint64_t mask = (nbits == 32u) ? 0xFFFFFFFFull : ((1ull << nbits) - 1ull);
         acc_buf[lane] |= ((uint64_t)val & mask) << acc_cnt[lane];
         acc_cnt[lane] += nbits;
         while (acc_cnt[lane] >= 32u) {
-            lane_words[lane].push_back((uint32_t)acc_buf[lane]);
+            if (!try_vec_push(lane_words[lane], (uint32_t)acc_buf[lane])) { oom = true; return; }
             acc_buf[lane] >>= 32;
             acc_cnt[lane] -= 32u;
         }
-        ops.push_back({ (uint8_t)lane, (uint8_t)nbits });
+        if (!try_vec_push(ops, Consume{ (uint8_t)lane, (uint8_t)nbits })) oom = true;
     }
 
-    void mark_refill() { refill_marks.push_back((uint32_t)ops.size()); }
+    void mark_refill()
+    {
+        if (!oom && !try_vec_push(refill_marks, (uint32_t)ops.size())) oom = true;
+    }
 
     bool finish(std::vector<uint8_t> &out)
     {
+        if (oom) return false;
         for (uint32_t s = 0; s < kNumStreams; s++) {
             if (acc_cnt[s] > 0) {
-                lane_words[s].push_back((uint32_t)acc_buf[s]);
+                if (!try_vec_push(lane_words[s], (uint32_t)acc_buf[s])) return false;
                 acc_buf[s] = 0;
                 acc_cnt[s] = 0;
             }
@@ -469,30 +521,34 @@ struct Stream32Writer {
         uint32_t sim_cnt[kNumStreams] = {};
         size_t lane_idx[kNumStreams] = {};
         std::vector<uint32_t> out_words;
-        out_words.reserve(64);
+        if (!try_vec_reserve(out_words, 64u)) return false;
 
         size_t mark_i = 0;
-        auto do_refill = [&]() {
+        auto do_refill = [&]() -> bool {
             for (uint32_t s = 0; s < kNumStreams; s++) {
                 if (sim_cnt[s] <= 32u) {
                     uint32_t w = (lane_idx[s] < lane_words[s].size()) ? lane_words[s][lane_idx[s]++] : 0u;
-                    out_words.push_back(w);
+                    if (!try_vec_push(out_words, w)) return false;
                     sim_cnt[s] += 32u;
                 }
             }
+            return true;
         };
 
         for (size_t i = 0; i < ops.size(); i++) {
             while (mark_i < refill_marks.size() && refill_marks[mark_i] == i) {
-                do_refill();
+                if (!do_refill()) return false;
                 mark_i++;
             }
             if (sim_cnt[ops[i].lane] < ops[i].nbits) return false;
             sim_cnt[ops[i].lane] -= ops[i].nbits;
         }
-        while (mark_i < refill_marks.size()) { do_refill(); mark_i++; }
+        while (mark_i < refill_marks.size()) { if (!do_refill()) return false; mark_i++; }
 
-        out.resize(out_words.size() * 4u);
+        size_t out_bytes = 0;
+        if (__builtin_mul_overflow(out_words.size(), (size_t)4u, &out_bytes) ||
+            !try_vec_resize(out, out_bytes))
+            return false;
         for (size_t i = 0; i < out_words.size(); i++) tt_wr32_le(out.data() + i * 4u, out_words[i]);
         return true;
     }
@@ -524,14 +580,14 @@ struct HuffEnc {
         }
     }
 
-    static void build_lengths(const uint32_t *freqs, uint32_t n, uint32_t max_bits, uint8_t *lens)
+    static bool build_lengths(const uint32_t *freqs, uint32_t n, uint32_t max_bits, uint8_t *lens)
     {
         memset(lens, 0, n);
         struct Node { uint64_t freq; int32_t left, right; uint16_t sym; };
         std::vector<Node> nodes;
-        nodes.reserve(n * 2u);
+        if (!try_vec_reserve(nodes, (size_t)n * 2u)) return false;
         std::vector<int32_t> active;
-        active.reserve(n);
+        if (!try_vec_reserve(active, n)) return false;
         for (uint32_t i = 0; i < n; i++) {
             if (freqs[i]) {
                 int32_t idx = (int32_t)nodes.size();
@@ -539,8 +595,8 @@ struct HuffEnc {
                 active.push_back(idx);
             }
         }
-        if (active.empty()) return;
-        if (active.size() == 1) { lens[nodes[active[0]].sym] = 1; return; }
+        if (active.empty()) return true;
+        if (active.size() == 1) { lens[nodes[active[0]].sym] = 1; return true; }
 
         auto cmp = [&](int32_t a, int32_t b) {
             if (nodes[a].freq != nodes[b].freq) return nodes[a].freq > nodes[b].freq;
@@ -560,6 +616,7 @@ struct HuffEnc {
 
         /* Compute depths iteratively */
         std::vector<std::pair<int32_t, uint32_t>> stack;
+        if (!try_vec_reserve(stack, nodes.size())) return false;
         stack.push_back({ active[0], 0 });
         uint32_t bl_count[32] = {};
         uint32_t overflow = 0;
@@ -582,6 +639,7 @@ struct HuffEnc {
             for (uint32_t b = 1; b <= max_bits; b++) kraft += bl_count[b] << (max_bits - b);
             /* Sort used symbols by ascending frequency so least-frequent symbols absorb length increases */
             std::vector<uint32_t> used;
+            if (!try_vec_reserve(used, n)) return false;
             for (uint32_t i = 0; i < n; i++) if (lens[i]) used.push_back(i);
             std::sort(used.begin(), used.end(), [&](uint32_t a, uint32_t b) {
                 if (freqs[a] != freqs[b]) return freqs[a] < freqs[b];
@@ -614,6 +672,7 @@ struct HuffEnc {
                 if (!changed) break;
             }
         }
+        return true;
     }
 };
 
@@ -691,8 +750,9 @@ static inline bool encode_dynamic_tile(const std::vector<LzToken> &toks, std::ve
 
     uint8_t ll_lens[kNumLitLenSyms] = {};
     uint8_t d_lens[kNumDistSyms] = {};
-    HuffEnc::build_lengths(ll_freq, kNumLitLenSyms, kMaxCodeBits, ll_lens);
-    HuffEnc::build_lengths(d_freq, kNumDistSyms, kMaxCodeBits, d_lens);
+    if (!HuffEnc::build_lengths(ll_freq, kNumLitLenSyms, kMaxCodeBits, ll_lens) ||
+        !HuffEnc::build_lengths(d_freq, kNumDistSyms, kMaxCodeBits, d_lens))
+        return false;
 
     uint32_t nlit = kNumLitLenSyms;
     while (nlit > 257u && ll_lens[nlit - 1u] == 0) nlit--;
@@ -707,6 +767,7 @@ static inline bool encode_dynamic_tile(const std::vector<LzToken> &toks, std::ve
 
     struct RleOp { uint8_t sym; uint8_t ex_bits; uint8_t ex_val; };
     std::vector<RleOp> rle;
+    if (!try_vec_reserve(rle, total)) return false;
     uint32_t cl_freq[19] = {};
     for (uint32_t i = 0; i < total; ) {
         uint8_t v = combined[i];
@@ -748,7 +809,7 @@ static inline bool encode_dynamic_tile(const std::vector<LzToken> &toks, std::ve
     }
 
     uint8_t cl_lens[19] = {};
-    HuffEnc::build_lengths(cl_freq, 19, 7, cl_lens);
+    if (!HuffEnc::build_lengths(cl_freq, 19, 7, cl_lens)) return false;
     uint32_t nclen = 19u;
     while (nclen > 4u && cl_lens[kClenOrder[nclen - 1u]] == 0) nclen--;
 
@@ -822,9 +883,10 @@ static inline bool compress_tile(const uint8_t *src, size_t n, int32_t level, st
     constexpr uint32_t kHashBits = 12u;
     constexpr uint32_t kHashSize = 1u << kHashBits;
     std::unique_ptr<int32_t[]> head(new (std::nothrow) int32_t[kHashSize]);
-    if (!head) return false;
+    std::unique_ptr<int32_t[]> prev(new (std::nothrow) int32_t[n]);
+    if (!head || !prev) return false;
     memset(head.get(), -1, kHashSize * sizeof(int32_t));
-    std::vector<int32_t> prev(n, -1);
+    memset(prev.get(), -1, n * sizeof(int32_t));
 
     uint32_t max_chain = (level == 1 /* FASTEST */) ? 4u : (level == 2 /* BEST_RATIO */) ? 48u : 16u;
     auto hash3 = [](const uint8_t *p) -> uint32_t {
@@ -833,7 +895,7 @@ static inline bool compress_tile(const uint8_t *src, size_t n, int32_t level, st
     };
 
     std::vector<LzToken> toks;
-    toks.reserve(n / 2u + 16u);
+    if (!try_vec_reserve(toks, n / 2u + 16u)) return false;
 
     size_t pos = 0;
     while (pos < n) {
@@ -866,7 +928,7 @@ static inline bool compress_tile(const uint8_t *src, size_t n, int32_t level, st
             LzToken t = {};
             encode_len_sym(best_len, t.litlen, t.len_ex);
             encode_dist_sym(best_dist, t.dist_sym, t.dist_ex);
-            toks.push_back(t);
+            if (!try_vec_push(toks, t)) return false;
             /* Insert intermediate positions into hash chains for better matches */
             size_t end = pos + best_len;
             size_t lim = (end > 2) ? (end - 2) : 0;
@@ -878,7 +940,7 @@ static inline bool compress_tile(const uint8_t *src, size_t n, int32_t level, st
             }
             pos = end;
         } else {
-            toks.push_back({ src[pos], 0, 0, 0 });
+            if (!try_vec_push(toks, LzToken{ src[pos], 0, 0, 0 })) return false;
             pos++;
         }
     }
@@ -958,7 +1020,8 @@ static inline bool compress(const uint8_t *src, size_t src_size, int32_t level,
     size_t data_base = 8u + ntiles * 4u;
     if (data_base > dst_cap) return false;
 
-    std::vector<uint32_t> offsets(ntiles, 0);
+    std::unique_ptr<uint32_t[]> offsets(new (std::nothrow) uint32_t[ntiles]());
+    if (!offsets) return false;
     size_t write_pos = data_base;
     std::vector<uint8_t> tile_buf;
     for (size_t i = 0; i < ntiles; i++) {
@@ -1037,7 +1100,8 @@ static inline bool decompress(const uint8_t *src, size_t src_size,
 
     size_t data_base = 8u + (size_t)num_tiles * 4u;
     size_t data_size = src_size - data_base;
-    std::vector<uint32_t> offsets(num_tiles);
+    std::unique_ptr<uint32_t[]> offsets(new (std::nothrow) uint32_t[num_tiles]);
+    if (!offsets) return false;
     for (uint32_t i = 0; i < num_tiles; i++) offsets[i] = tt_rd32_le(src + 8u + (size_t)i * 4u);
 
     /* Validate all tile boundaries up front (overflow-safe) */
@@ -1058,7 +1122,7 @@ static inline bool decompress(const uint8_t *src, size_t src_size,
     const uint8_t *src_data = src + data_base;
     uint32_t nthreads = (max_threads > 1u && num_tiles >= 8u) ? (max_threads > 4u ? 4u : max_threads) : 1u;
     if (nthreads <= 1u) {
-        MtTileJob j = { src_data, data_size, offsets.data(), num_tiles, tile_size, last_tile_size, dst, 0, num_tiles, true };
+        MtTileJob j = { src_data, data_size, offsets.get(), num_tiles, tile_size, last_tile_size, dst, 0, num_tiles, true };
         mt_tile_worker(&j);
         if (!j.ok) return false;
     } else {
@@ -1071,7 +1135,7 @@ static inline bool decompress(const uint8_t *src, size_t src_size,
             uint32_t lo = t * per;
             if (lo >= num_tiles) break;
             uint32_t hi = (lo + per < num_tiles) ? (lo + per) : num_tiles;
-            jobs[t] = { src_data, data_size, offsets.data(), num_tiles, tile_size, last_tile_size, dst, lo, hi, false };
+            jobs[t] = { src_data, data_size, offsets.get(), num_tiles, tile_size, last_tile_size, dst, lo, hi, false };
             actual++;
         }
         for (uint32_t t = 1; t < actual; t++) {

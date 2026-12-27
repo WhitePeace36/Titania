@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <vector>
 #include "titania.h"
+#include "try_alloc.h"
 #include <pipewire/pipewire.h>
 #include <spa/param/video/format-utils.h>
 
@@ -133,12 +134,18 @@ class PwStream {
             h = self->fmt_.size.height;
             format = self->fmt_.format;
             pthread_mutex_unlock(&self->frame_lock_);
-            if (w > 0 && h > 0 && w <= 7680 && h <= 4320) {
+            size_t row_bytes = 0, total_bytes = 0;
+            if (w > 0 && h > 0 &&
+                tt::checked_mul((size_t)w, (size_t)4u, &row_bytes) &&
+                tt::checked_mul(row_bytes, (size_t)h, &total_bytes)) {
                 uint32_t maxsz = sb->datas[0].maxsize;
                 uint32_t off = sb->datas[0].chunk->offset;
                 uint32_t avail = sb->datas[0].chunk->size;
-                uint32_t stride = sb->datas[0].chunk->stride > 0 ? (uint32_t)sb->datas[0].chunk->stride : w * 4u;
-                if (off <= maxsz && avail <= maxsz - off && stride >= w * 4u && (uint64_t)stride * h <= avail) {
+                size_t stride = sb->datas[0].chunk->stride > 0 ? (size_t)sb->datas[0].chunk->stride : row_bytes;
+                size_t src_bytes = 0;
+                if (off <= maxsz && avail <= maxsz - off && stride >= row_bytes &&
+                    tt::checked_mul(stride, (size_t)h, &src_bytes) && src_bytes <= avail &&
+                    total_bytes <= self->bgra_.max_size()) {
                     const uint8_t *src = (const uint8_t *)sb->datas[0].data + off;
                     timespec ts = {};
                     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -146,28 +153,43 @@ class PwStream {
                     FrameReadyCb cb = nullptr;
                     void *cb_ctx = nullptr;
                     pthread_mutex_lock(&self->frame_lock_);
-                    self->bgra_.resize((size_t)w * h * 4u);
-                    bool swap_rb = (format == SPA_VIDEO_FORMAT_RGBA || format == SPA_VIDEO_FORMAT_RGBx);
-                    for (uint32_t y = 0; y < h; y++) {
-                        const uint8_t *srow = src + (size_t)y * stride;
-                        uint8_t *drow = self->bgra_.data() + (size_t)y * w * 4u;
-                        if (!swap_rb) {
-                            memcpy(drow, srow, (size_t)w * 4u);
+                    bool alloc_ok = true;
+                    if (total_bytes > self->bgra_.capacity()) {
+                        if (!tt::try_alloc_probe(total_bytes)) {
+                            alloc_ok = false;
                         } else {
-                            for (uint32_t x = 0; x < w; x++) {
-                                drow[x * 4 + 0] = srow[x * 4 + 2];
-                                drow[x * 4 + 1] = srow[x * 4 + 1];
-                                drow[x * 4 + 2] = srow[x * 4 + 0];
-                                drow[x * 4 + 3] = srow[x * 4 + 3];
+                            std::vector<uint8_t> tmp;
+                            tmp.reserve(total_bytes);
+                            tmp.resize(total_bytes);
+                            self->bgra_.swap(tmp);
+                        }
+                    } else {
+                        self->bgra_.resize(total_bytes);
+                    }
+                    if (alloc_ok) {
+                        bool swap_rb = (format == SPA_VIDEO_FORMAT_RGBA || format == SPA_VIDEO_FORMAT_RGBx);
+                        for (uint32_t y = 0; y < h; y++) {
+                            const uint8_t *srow = src + (size_t)y * stride;
+                            uint8_t *drow = self->bgra_.data() + (size_t)y * row_bytes;
+                            if (!swap_rb) {
+                                memcpy(drow, srow, row_bytes);
+                            } else {
+                                for (uint32_t x = 0; x < w; x++) {
+                                    size_t xo = (size_t)x * 4u;
+                                    drow[xo + 0] = srow[xo + 2];
+                                    drow[xo + 1] = srow[xo + 1];
+                                    drow[xo + 2] = srow[xo + 0];
+                                    drow[xo + 3] = srow[xo + 3];
+                                }
                             }
                         }
+                        self->w_ = w;
+                        self->h_ = h;
+                        self->ts_100ns_ = t100;
+                        self->seq_++;
+                        cb = self->cb_;
+                        cb_ctx = self->cb_ctx_;
                     }
-                    self->w_ = w;
-                    self->h_ = h;
-                    self->ts_100ns_ = t100;
-                    self->seq_++;
-                    cb = self->cb_;
-                    cb_ctx = self->cb_ctx_;
                     pthread_mutex_unlock(&self->frame_lock_);
                     if (cb) cb(cb_ctx, w, h, t100);
                 }
@@ -236,7 +258,7 @@ public:
         struct spa_pod_builder b = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
         struct spa_rectangle def_sz = SPA_RECTANGLE(1920, 1080);
         struct spa_rectangle min_sz = SPA_RECTANGLE(1, 1);
-        struct spa_rectangle max_sz = SPA_RECTANGLE(7680, 4320);
+        struct spa_rectangle max_sz = SPA_RECTANGLE(INT32_MAX, INT32_MAX);
         struct spa_fraction def_fps = SPA_FRACTION(60, 1);
         struct spa_fraction min_fps = SPA_FRACTION(0, 1);
         struct spa_fraction max_fps = SPA_FRACTION(240, 1);
@@ -266,7 +288,15 @@ public:
         pthread_mutex_lock(&frame_lock_);
         bool have = !bgra_.empty() && w_ > 0 && h_ > 0;
         if (have) {
-            out = bgra_;
+            if (bgra_.size() > out.capacity()) {
+                std::vector<uint8_t>().swap(out);
+                if (!tt::try_alloc_probe(bgra_.size())) {
+                    pthread_mutex_unlock(&frame_lock_);
+                    return false;
+                }
+                out.reserve(bgra_.size());
+            }
+            out.assign(bgra_.begin(), bgra_.end());
             if (w) *w = w_;
             if (h) *h = h_;
             if (ts_100ns) *ts_100ns = ts_100ns_;

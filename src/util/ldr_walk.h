@@ -5,11 +5,16 @@
  * entry that moved to the end behind the reader's back leads past all the others. Otherwise the list is read again. */
 #pragma once
 #include <algorithm>
+#include <memory>
+#include <new>
 #include <stdint.h>
+#include <string.h>
 #include <string>
 #include <unistd.h>
+#include <unordered_set>
 #include <utility>
 #include <vector>
+#include "try_alloc.h"
 
 struct tt_ldr_mod { uint64_t base, entry; uint32_t size; std::u16string full, name; };
 struct tt_ldr_part { uint64_t at; void *to; size_t n; };   /* one piece of a read */
@@ -17,6 +22,40 @@ enum { TT_LDR_PARTS = 256 };   /* a read has at most so many */
 /* bytes of long names one walk takes; after them every name ends after 259 characters. (The lengths are the other
  * process's: 4096 entries with two names of 64 KB each took 546 MB) */
 enum { TT_LDR_NAMES = 4 << 20 };
+
+template <typename T, typename U>
+static inline bool tt_ldr_try_push(std::vector<T> &v, U &&val)
+{
+    if (v.size() == v.capacity()) {
+        size_t cap = v.capacity();
+        size_t min_cap = v.size() + 1u;
+        if (min_cap > v.max_size()) return false;
+        size_t grow = cap ? (cap <= v.max_size() / 2u ? cap * 2u : min_cap) : 32u;
+        if (grow < min_cap) grow = min_cap;
+        auto try_res = [&](size_t want) -> bool {
+            size_t bytes = 0;
+            if (__builtin_mul_overflow(want, sizeof(T), &bytes) || !tt::try_alloc_probe(bytes)) return false;
+            v.reserve(want);
+            return true;
+        };
+        if (!try_res(grow) && (grow == min_cap || !try_res(min_cap))) return false;
+    }
+    v.push_back(std::forward<U>(val));
+    return true;
+}
+
+static inline bool tt_ldr_set_oom_ok(const std::unordered_set<uint64_t> &s)
+{
+    size_t need = sizeof(uint64_t) + 64u;
+    if (s.size() + 1u >= s.bucket_count()) {
+        size_t nb = s.bucket_count() ? s.bucket_count() : 16u;
+        size_t bbytes = 0;
+        if (__builtin_mul_overflow(nb, (size_t)3u, &nb) || __builtin_add_overflow(nb, (size_t)32u, &nb) ||
+            __builtin_mul_overflow(nb, sizeof(void *), &bbytes) || __builtin_add_overflow(need, bbytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
 
 /* Entry: LDR_DATA_TABLE_ENTRY of the process's bitness, Link: its LIST_ENTRY. false: it does not come back to head (or
  * cannot be read), out then has what was found; *straight: every entry pointed back to the one before it */
@@ -33,17 +72,20 @@ static bool tt_ldr_walk_once(Read &read, uint64_t head, std::vector<tt_ldr_mod> 
     tt_ldr_part pe = { cur, &e, sizeof e };
     if (!cur || !read(&pe, 1)) return false;
     if (num(e.InLoadOrderLinks.Blink) != head) *straight = false;
+    std::unordered_set<uint64_t> seen;
     for (;;) {
-        if (chain.size() >= 4096) return false;
-        chain.push_back(cur);
+        if (seen.find(cur) != seen.end()) return false;
+        if (!tt_ldr_set_oom_ok(seen)) return false;
+        seen.insert(cur);
+        if (!tt_ldr_try_push(chain, cur)) return false;
         uint64_t next = num(e.InLoadOrderLinks.Flink), full = num(e.FullDllName.Buffer), name = num(e.BaseDllName.Buffer);
         if (next == cur) return false;
         tt_ldr_mod m = { num(e.DllBase), num(e.EntryPoint), (uint32_t)e.SizeOfImage, {}, {} };
         size_t nfull = full ? e.FullDllName.Length / 2u : 0, nname = name ? e.BaseDllName.Length / 2u : 0;
         for (size_t *n : { &nfull, &nname }) { if (*n * 2 > names) *n = std::min<size_t>(*n, 259); else names -= *n * 2; }
         bool inside = nname && name >= full && (name - full) % 2 == 0 && (name - full) / 2 + nname <= nfull;   /* (as the loader makes it) */
-        m.full.resize(nfull);
-        if (!inside) m.name.resize(nname);
+        if (!tt::try_str_reset_resize(m.full, nfull)) return false;
+        if (!inside && !tt::try_str_reset_resize(m.name, nname)) return false;
         Entry ne = {};
         tt_ldr_part p[3]; int k = 0;
         if (nfull) p[k++] = { full, &m.full[0], nfull * 2 };
@@ -56,8 +98,11 @@ static bool tt_ldr_walk_once(Read &read, uint64_t head, std::vector<tt_ldr_mod> 
             if (m.name.size() && !read(&p[nfull != 0], 1)) m.name.clear();
             more = more && read(&last, 1);
         }
-        if (inside) m.name = m.full.substr((name - full) / 2, nname);
-        if (m.base) out.push_back(std::move(m));
+        if (inside) {
+            if (!tt::try_str_reset_resize(m.name, nname)) return false;
+            if (nname) memcpy(&m.name[0], m.full.data() + (name - full) / 2, nname * sizeof(char16_t));
+        }
+        if (m.base && !tt_ldr_try_push(out, std::move(m))) return false;
         if (!more) return false;
         if (num(next == head ? h.Blink : ne.InLoadOrderLinks.Blink) != cur) *straight = false;
         if (next == head) return true;
@@ -67,19 +112,22 @@ static bool tt_ldr_walk_once(Read &read, uint64_t head, std::vector<tt_ldr_mod> 
 /* a module twice: it was unloaded behind us and loaded again in front of us */
 static inline bool tt_ldr_twice(const std::vector<tt_ldr_mod> &mods)
 {
-    std::vector<uint64_t> b;
-    b.reserve(mods.size());
-    for (const tt_ldr_mod &m : mods) b.push_back(m.base);
-    std::sort(b.begin(), b.end());
-    return std::adjacent_find(b.begin(), b.end()) != b.end();
+    if (mods.size() <= 1u) return false;
+    std::unique_ptr<uint64_t[]> b(new (std::nothrow) uint64_t[mods.size()]);
+    if (!b) return true;
+    for (size_t i = 0; i < mods.size(); i++) b[i] = mods[i].base;
+    std::sort(b.get(), b.get() + mods.size());
+    return std::adjacent_find(b.get(), b.get() + mods.size()) != b.get() + mods.size();
 }
 /* the links of head and of all entries again, at once */
 template <class Link, class Read>
 static bool tt_ldr_unchanged(Read &read, uint64_t head, const std::vector<uint64_t> &chain)
 {
+    if (chain.size() == SIZE_MAX) return false;
     size_t n = chain.size() + 1;
-    std::vector<Link> l(n);
-    std::vector<tt_ldr_part> p(n);
+    std::unique_ptr<Link[]> l(new (std::nothrow) Link[n]);
+    std::unique_ptr<tt_ldr_part[]> p(new (std::nothrow) tt_ldr_part[n]);
+    if (!l || !p) return false;
     auto at = [&](size_t i) { return i % n ? chain[i % n - 1] : head; };
     for (size_t i = 0; i < n; i++) p[i] = { at(i), &l[i], sizeof l[i] };
     for (size_t i = 0; i < n; i += TT_LDR_PARTS) if (!read(&p[i], (int)std::min<size_t>(n - i, TT_LDR_PARTS))) return false;

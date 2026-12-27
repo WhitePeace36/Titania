@@ -3473,7 +3473,8 @@ static NTSTATUS read_mem64(HANDLE h, ULONG64 addr, void *buf, ULONG64 n, ULONG64
     if (!pid) return (NTSTATUS)0x8000000D;   /* STATUS_PARTIAL_COPY: nothing of ours is mapped there */
     char path[32];
     snprintf(path, sizeof path, "/proc/%d/mem", (int)pid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return errno == ENOENT || errno == ESRCH ? (NTSTATUS)0xC000010Au /* STATUS_PROCESS_IS_TERMINATING */ : ST_ACCESS_DENIED;
     ULONG64 total = 0;
     while (total < n) {
@@ -3524,7 +3525,8 @@ static NTSTATUS write_mem64(HANDLE h, ULONG64 addr, const void *buf, ULONG64 n, 
     if (!pid) return (NTSTATUS)0x8000000D;   /* STATUS_PARTIAL_COPY */
     char path[32];
     snprintf(path, sizeof path, "/proc/%d/mem", (int)pid);
-    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open(path, O_WRONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return errno == ENOENT || errno == ESRCH ? (NTSTATUS)0xC000010Au : ST_ACCESS_DENIED;
     ULONG64 total = 0;
     while (total < n) {

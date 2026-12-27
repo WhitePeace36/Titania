@@ -20,6 +20,7 @@
 #include "util/guest_copy.h"
 #include "util/host_name.h"
 #include "util/traced.h"
+#include "util/try_alloc.h"
 #include "util/win_id.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -27,6 +28,8 @@
 #include <sys/utsname.h>
 #include <string.h>
 #include <unistd.h>
+#include <memory>
+#include <new>
 #include <string>
 #include <strings.h>
 
@@ -138,12 +141,23 @@ NTSTATUS utf16_to_utf8(char *dst, ULONG dstlen, ULONG *res, const WCHAR *src, UL
     return small ? ST_BUFFER_TOO_SMALL : bad ? ST_SOME_NOT_MAPPED : ST_SUCCESS;
 }
 
+bool try_narrow(const WCHAR *w, size_t n, std::string &out)
+{
+    size_t cap = 0, src_bytes = 0;
+    if (!tt::checked_mul(n, (size_t)2u, &src_bytes) || src_bytes > UINT32_MAX ||
+        !tt::checked_mul(n, (size_t)3u, &cap) || !tt::checked_add(cap, (size_t)1u, &cap) ||
+        cap > UINT32_MAX || !tt::try_str_reset_resize(out, cap))
+        return false;
+    ULONG r = 0;
+    utf16_to_utf8(out.data(), (ULONG)out.size(), &r, w, (ULONG)src_bytes);
+    out.resize(r);
+    return true;
+}
+
 std::string narrow(const WCHAR *w, size_t n)
 {
-    std::string s(n * 3 + 1, '\0');
-    ULONG r = 0;
-    utf16_to_utf8(s.data(), (ULONG)s.size(), &r, w, (ULONG)(n * 2));
-    s.resize(r);
+    std::string s;
+    if (!try_narrow(w, n, s)) return {};
     return s;
 }
 
@@ -373,26 +387,61 @@ static WINAPI NTSTATUS tt_wine_nt_to_unix_file_name(const OBJECT_ATTRIBUTES_ *at
     if (!us.Buffer) return ST_INVALID_PARAMETER;
     USHORT ulen = us.Length;
     if (ulen && !tt_probe_read_range(us.Buffer, ulen, &pst)) return pst;
-    std::u16string wbuf(ulen / 2, 0);
+    std::u16string wbuf;
+    if (!tt::try_str_reset_resize(wbuf, ulen / 2)) return ST_NO_MEMORY;
     if (ulen >= 2) memcpy(wbuf.data(), us.Buffer, (size_t)(ulen & ~1u));
-    std::string nt = narrow((const WCHAR *)wbuf.data(), wbuf.size());
+    std::string nt;
+    if (!try_narrow((const WCHAR *)wbuf.data(), wbuf.size(), nt)) return ST_NO_MEMORY;
     if (oa.RootDirectory) {                                      /* relative to a directory handle */
+        auto join_prefix = [&](std::string &prefix, bool need_sep) -> bool {
+            size_t total = 0;
+            if (!tt::checked_add(prefix.size(), (size_t)(need_sep ? 1u : 0u), &total) ||
+                !tt::checked_add(total, nt.size(), &total) ||
+                !tt::try_str_reserve(prefix, total))
+                return false;
+            if (need_sep) prefix.push_back('\\');
+            prefix.append(nt);
+            nt.swap(prefix);
+            return true;
+        };
         std::u16string dpath;
         if (tt_nt_dir_path(oa.RootDirectory, dpath)) {
             if (nt.empty()) return ST_OBJECT_TYPE_MISMATCH;
             if (nt[0] == '\\') return (NTSTATUS)0xC000003B; /* STATUS_OBJECT_PATH_SYNTAX_BAD */
-            std::string dp = narrow((const WCHAR *)dpath.data(), dpath.size());
-            nt = (dp == "\\" ? dp : dp + "\\") + nt;
+            std::string dp;
+            if (!try_narrow((const WCHAR *)dpath.data(), dpath.size(), dp)) return ST_NO_MEMORY;
+            if (!join_prefix(dp, dp != "\\")) return ST_NO_MEMORY;
         } else {
-            WCHAR dir[1024];
-            DWORD n = api<DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD, DWORD)>("kernel32", "GetFinalPathNameByHandleW")(oa.RootDirectory, dir, 1024, 0);
-            if (!n || n >= 1024) return ST_INVALID_HANDLE;
-            nt = narrow(dir, n) + "\\" + nt;
+            auto get_final = api<DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD, DWORD)>("kernel32", "GetFinalPathNameByHandleW");
+            WCHAR dir_s[512];
+            DWORD n = get_final(oa.RootDirectory, dir_s, 512, 0);
+            if (!n) return ST_INVALID_HANDLE;
+            std::string dir_u8;
+            if (n < 512) {
+                if (!try_narrow(dir_s, n, dir_u8)) return ST_NO_MEMORY;
+            } else {
+                std::unique_ptr<WCHAR[]> dyn;
+                DWORD cap = n;
+                for (;;) {
+                    size_t alloc_cch = 0;
+                    if (!tt::checked_add((size_t)cap, (size_t)1u, &alloc_cch)) return ST_NO_MEMORY;
+                    dyn.reset(new (std::nothrow) WCHAR[alloc_cch]);
+                    if (!dyn) return ST_NO_MEMORY;
+                    n = get_final(oa.RootDirectory, dyn.get(), cap, 0);
+                    if (!n) return ST_INVALID_HANDLE;
+                    if (n < cap) break;
+                    if (n > cap) cap = n;
+                    else if (!tt::checked_add(cap, (DWORD)1u, &cap)) return ST_NO_MEMORY;
+                }
+                if (!try_narrow(dyn.get(), n, dir_u8)) return ST_NO_MEMORY;
+            }
+            if (!join_prefix(dir_u8, true)) return ST_NO_MEMORY;
         }
     }
     std::string out;
     NTSTATUS st = nt_to_unix(nt, disposition, out);
     if (st && st != ST_NO_SUCH_FILE) return st;
+    if (out.size() >= UINT32_MAX) return ST_NO_MEMORY;
     ULONG need = (ULONG)out.size() + 1;
     if (name && cap >= need) {
         if (!tt_probe_write_range(name, need, &pst)) return pst;
@@ -462,13 +511,14 @@ static WINAPI unsigned int tt___wine_dbg_ftrace(char *str, unsigned int size, un
     int f = __atomic_load_n(&fd, __ATOMIC_ACQUIRE);
     if (f == -1) {
         const char *fn = getenv("WINE_FTRACE_FILE");
-        int nf = open(fn ? fn : "/sys/kernel/tracing/trace_marker", O_WRONLY | O_CLOEXEC);
+        int nf;
+        do { nf = open(fn ? fn : "/sys/kernel/tracing/trace_marker", O_WRONLY | O_CLOEXEC); } while (nf < 0 && errno == EINTR);
         int expected = -1;
         if (nf < 0) nf = -2;
         if (!__atomic_compare_exchange_n(&fd, &expected, nf, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) && nf >= 0) close(nf);
         f = __atomic_load_n(&fd, __ATOMIC_ACQUIRE);
     }
-    if (f >= 0) { ssize_t w = write(f, str, len); (void)w; }
+    if (f >= 0) { ssize_t w; do { w = write(f, str, len); } while (w < 0 && errno == EINTR); (void)w; }
     return ctx;
 }
 
@@ -491,12 +541,39 @@ static CDECL char *tt_wine_get_unix_file_name(const WCHAR *dos)
     }
     std::string dos_u8;
     if (wdos.size() >= 4 && wdos[0] == u'\\' && wdos[1] == u'\\' && wdos[2] == u'?' && wdos[3] == u'\\') {
-        dos_u8 = narrow((const WCHAR *)wdos.c_str(), wdos.size());
+        if (!try_narrow((const WCHAR *)wdos.c_str(), wdos.size(), dos_u8)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
     } else {
-        WCHAR full[1024];
-        DWORD n = api<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW")((const WCHAR *)wdos.c_str(), 1024, full, nullptr);
-        if (!n || n >= 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-        dos_u8 = narrow(full, n);
+        auto get_full = api<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW");
+        WCHAR full_s[512];
+        DWORD n = get_full((const WCHAR *)wdos.c_str(), 512, full_s, nullptr);
+        if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+        if (n < 512) {
+            if (!try_narrow(full_s, n, dos_u8)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+        } else {
+            std::unique_ptr<WCHAR[]> dyn;
+            DWORD cap = n;
+            for (;;) {
+                size_t alloc_cch = 0;
+                if (!tt::checked_add((size_t)cap, (size_t)1u, &alloc_cch)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return nullptr;
+                }
+                dyn.reset(new (std::nothrow) WCHAR[alloc_cch]);
+                if (!dyn) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+                n = get_full((const WCHAR *)wdos.c_str(), cap, dyn.get(), nullptr);
+                if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+                if (n < cap) break;
+                if (n > cap) cap = n;
+                else if (!tt::checked_add(cap, (DWORD)1u, &cap)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return nullptr;
+                }
+            }
+            if (!try_narrow(dyn.get(), n, dos_u8)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+        }
     }
     std::string out;
     NTSTATUS st = nt_to_unix(dos_u8, 3 /* FILE_OPEN_IF */, out);

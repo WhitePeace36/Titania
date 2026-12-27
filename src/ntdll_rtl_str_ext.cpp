@@ -218,7 +218,11 @@ static void bsd_write_file_io_locked(const std::string &path, const BYTE *data, 
         if (r == 0) break;
         written += (size_t)r;
     }
-    if (written == len && ftruncate(fd, (off_t)len) != 0) {}   /* (cut last: a full disk or a kill leaves no empty file) */
+    if (written == len) {
+        int tr;
+        do { tr = ftruncate(fd, (off_t)len); } while (tr < 0 && errno == EINTR);
+        (void)tr;
+    }   /* (cut last: a full disk or a kill leaves no empty file) */
     close(fd);
 }
 
