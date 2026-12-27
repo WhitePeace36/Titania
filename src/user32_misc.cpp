@@ -1595,15 +1595,38 @@ static WINAPI TT_NOSP BOOL tt_GetLastInputInfo(DWORD *li)
 }
 /* MSGFLT_ADD 1 / MSGFLT_REMOVE 2: no UIPI between Titania processes, so nothing is filtered either way */
 static WINAPI BOOL tt_ChangeWindowMessageFilter(UINT m, DWORD f) { (void)m; if (f != 1 && f != 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return TRUE; }
-/* CHANGEFILTERSTRUCT { cbSize, ExtStatus } is optional; when given its cbSize must be 8 and ExtStatus is set
- * (MSGFLTINFO_NONE: no UIPI filtering here). Actions: MSGFLT_RESET 0, ALLOW 1, DISALLOW 2. Bug: the struct was
- * never written and any size or action accepted */
+/* CHANGEFILTERSTRUCT { cbSize, ExtStatus } is optional; when given its cbSize must be 8.
+ * Actions: MSGFLT_RESET 0 (requires m == 0), MSGFLT_ALLOW 1, MSGFLT_DISALLOW 2. */
+static pthread_mutex_t wnd_msg_filter_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<tt_window *, std::unordered_map<UINT, uint8_t>> wnd_msg_filters;
 static WINAPI BOOL tt_ChangeWindowMessageFilterEx(HWND h, UINT m, DWORD a, void *s)
 {
-    (void)m;
-    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (a > 2 || (s && (!tt_mem_writable(s, 8) || *(DWORD *)s != 8))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (s) ((DWORD *)s)[1] = 0;
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    DWORD cb = 0;
+    if (s) {
+        if (!tt_mem_writable(s, 8)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        memcpy(&cb, s, 4);
+    }
+    if (a > 2 || (a == 0 && m != 0) || (s && cb != 8)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD ext = 0;
+    bool dead = false;
+    {
+        tt::ScopedLock l(wnd_msg_filter_lock);
+        if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) {
+            dead = true;
+        } else if (a == 0) {
+            wnd_msg_filters.erase(w);
+        } else {
+            auto &map = wnd_msg_filters[w];
+            uint8_t want = (uint8_t)a;
+            auto it = map.find(m);
+            if (it != map.end() && it->second == want) ext = want;   /* ALREADYALLOWED_FORWND (1) / ALREADYDISALLOWED_FORWND (2) */
+            else map[m] = want;
+        }
+    }
+    if (dead) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (s && !tt_poke_copy((char *)s + 4, &ext, 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 /* Window properties. A name is a string (compared case-insensitively, like the atom table) or an
@@ -1618,7 +1641,7 @@ struct prop_index {
 static pthread_rwlock_t prop_lock = PTHREAD_RWLOCK_INITIALIZER;
 static std::unordered_map<tt_window *, std::vector<ATOM>> prop_deferred_atoms;
 static std::unordered_map<tt_window *, prop_index> prop_indices;
-static inline uint32_t prop_key(bool is_str, uintptr_t atom) { return (is_str ? 0x10000u : 0u) | (uint32_t)(atom & 0xFFFFu); }
+static inline uint32_t prop_key(uintptr_t atom) { return (uint32_t)(atom & 0xFFFFu); }
 static void prop_delete_atom(ATOM a)
 {
     if (!a) return;
@@ -1638,8 +1661,8 @@ static ATOM prop_find_global_atom(LPCWSTR n, bool *have_fn)
 }
 static bool prop_match(const tt_prop *p, LPCWSTR n, ATOM str_atom)
 {
-    if (prop_is_atom(n)) return !p->name && p->atom == (uintptr_t)n;
-    if (str_atom) return p->name != nullptr && p->atom == (uintptr_t)str_atom;
+    if (prop_is_atom(n)) return p->atom == (uintptr_t)n;
+    if (str_atom) return p->atom == (uintptr_t)str_atom;
     return p->name && !wcscmp_ci(p->name, n);
 }
 /* Copies a guest string property name into host storage before prop_lock is taken so neither a bad pointer nor a
@@ -1671,13 +1694,12 @@ static void prop_name_touch(LPCWSTR n)
 }
 static tt_prop *prop_find_locked(tt_window *w, LPCWSTR n, ATOM str_atom, tt_prop **tail_out = nullptr, uint32_t *cnt_out = nullptr)
 {
-    bool is_str = !prop_is_atom(n);
-    uintptr_t key_atom = is_str ? (uintptr_t)str_atom : (uintptr_t)n;
+    uintptr_t key_atom = prop_is_atom(n) ? (uintptr_t)n : (uintptr_t)str_atom;
     if (key_atom && !prop_indices.empty()) {
         if (auto it = prop_indices.find(w); it != prop_indices.end()) {
             if (tail_out) *tail_out = it->second.tail;
             if (cnt_out) *cnt_out = it->second.count;
-            auto mit = it->second.map.find(prop_key(is_str, key_atom));
+            auto mit = it->second.map.find(prop_key(key_atom));
             return mit != it->second.map.end() ? mit->second : nullptr;
         }
     }
@@ -1727,9 +1749,10 @@ static WINAPI __attribute__((noinline)) BOOL prop_set_w(HWND h, LPCWSTR n, HANDL
             uint32_t cnt = 0;
             tt_prop *existing = prop_find_locked(w, kp, str_atom, &tail, &cnt);
             if (!existing) {
+                bool store_name = is_str && (!str_atom || str_atom >= 0xC000u);
                 tt_prop *p = (tt_prop *)calloc(1, sizeof *p);
                 WCHAR *copy = nullptr;
-                if (p && is_str) {
+                if (p && store_name) {
                     if (kheap && *kheap) {
                         copy = *kheap;
                         *kheap = nullptr;
@@ -1738,13 +1761,13 @@ static WINAPI __attribute__((noinline)) BOOL prop_set_w(HWND h, LPCWSTR n, HANDL
                         if (copy) memcpy(copy, kp, (klen + 1) * sizeof(WCHAR));
                     }
                 }
-                if (!p || (is_str && !copy)) {
+                if (!p || (store_name && !copy)) {
                     free(copy); free(p);
                     oom = true;
                 } else {
                     p->atom = is_str ? (uintptr_t)str_atom : (uintptr_t)kp;
                     p->name = copy;
-                    p->atom_refs = str_atom ? 1u : 0u;
+                    p->atom_refs = str_atom >= 0xC000u ? 1u : 0u;
                     p->prev = tail;
                     if (tail) tail->next = p; else w->props = p;   /* at the end: EnumProps goes oldest first (Win11 26100) */
                     existing = p;
@@ -1752,17 +1775,17 @@ static WINAPI __attribute__((noinline)) BOOL prop_set_w(HWND h, LPCWSTR n, HANDL
                     if (auto it = prop_indices.find(w); it != prop_indices.end()) {
                         it->second.tail = p;
                         it->second.count = new_cnt;
-                        if (p->atom) it->second.map[prop_key(is_str, p->atom)] = p;
+                        if (p->atom) it->second.map[prop_key(p->atom)] = p;
                     } else if (new_cnt > 8) {
                         prop_index &idx = prop_indices[w];
                         idx.count = new_cnt;
                         idx.tail = p;
                         idx.map.reserve(16);
                         for (tt_prop *q = w->props; q; q = q->next)
-                            if (q->atom) idx.map[prop_key(q->name != nullptr, q->atom)] = q;
+                            if (q->atom) idx.map[prop_key(q->atom)] = q;
                     }
                 }
-            } else if (str_atom) {
+            } else if (str_atom >= 0xC000u) {
                 existing->atom = (uintptr_t)str_atom;
                 if (existing->atom_refs < 2) existing->atom_refs++;
                 else extra_del = str_atom;
@@ -1771,12 +1794,12 @@ static WINAPI __attribute__((noinline)) BOOL prop_set_w(HWND h, LPCWSTR n, HANDL
         }
     }
     if (dead) {
-        prop_delete_atom(str_atom);
+        if (str_atom >= 0xC000u) prop_delete_atom(str_atom);
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
     if (oom) {
-        prop_delete_atom(str_atom);
+        if (str_atom >= 0xC000u) prop_delete_atom(str_atom);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
@@ -1857,7 +1880,7 @@ static WINAPI __attribute__((noinline)) HANDLE prop_remove_w(HWND h, LPCWSTR n, 
         if (p) {
             d = p->data;
             found = true;
-            if (p->name && p->atom && p->atom_refs) {
+            if (p->atom >= 0xC000u && p->atom_refs) {
                 del_atom = (ATOM)p->atom;
                 del_count = 1;
                 /* keep at most 1 deferred overwrite ref per atom until DestroyWindow so repeat RemovePropW matches Win11 without leaking */
@@ -1871,7 +1894,7 @@ static WINAPI __attribute__((noinline)) HANDLE prop_remove_w(HWND h, LPCWSTR n, 
             if (p->next) p->next->prev = p->prev;
             if (!prop_indices.empty()) {
                 if (auto it = prop_indices.find(w); it != prop_indices.end()) {
-                    if (p->atom) it->second.map.erase(prop_key(p->name != nullptr, p->atom));
+                    if (p->atom) it->second.map.erase(prop_key(p->atom));
                     if (it->second.tail == p) it->second.tail = p->prev;
                     if (it->second.count > 0) it->second.count--;
                     if (it->second.count == 0) prop_indices.erase(it);
@@ -1887,12 +1910,16 @@ static WINAPI __attribute__((noinline)) HANDLE prop_remove_w(HWND h, LPCWSTR n, 
 static WINAPI TT_NOSP HANDLE tt_RemovePropW(HWND h, LPCWSTR n) { return prop_remove_w(h, n, false); }
 void tt_user32::props_free(tt_window *w)
 {
+    {
+        tt::ScopedLock fl(wnd_msg_filter_lock);
+        wnd_msg_filters.erase(w);
+    }
     std::vector<ATOM> to_del;
     {
         tt::ScopedWrLock l(prop_lock);
         for (tt_prop *p = w->props, *n; p; p = n) {
             n = p->next;
-            if (p->name && p->atom && p->atom_refs) to_del.insert(to_del.end(), p->atom_refs, (ATOM)p->atom);
+            if (p->atom >= 0xC000u && p->atom_refs) to_del.insert(to_del.end(), p->atom_refs, (ATOM)p->atom);
             free(p->name); free(p);
         }
         w->props = NULL;
@@ -2915,6 +2942,10 @@ static WINAPI BOOL tt_IntersectRect(RECT *d, const RECT *a, const RECT *b)
 static WINAPI BOOL tt_UnionRect(RECT *d, const RECT *a, const RECT *b)
 {
     if (!d || !a || !b) return FALSE;
+    bool ea = tt_IsRectEmpty(a), eb = tt_IsRectEmpty(b);
+    if (ea && eb) { memset(d, 0, sizeof *d); return FALSE; }
+    if (ea) { if (d != b) *d = *b; return TRUE; }
+    if (eb) { if (d != a) *d = *a; return TRUE; }
     d->left = a->left < b->left ? a->left : b->left; d->top = a->top < b->top ? a->top : b->top;
     d->right = a->right > b->right ? a->right : b->right; d->bottom = a->bottom > b->bottom ? a->bottom : b->bottom;
     return TRUE;

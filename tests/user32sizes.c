@@ -321,7 +321,10 @@ static void test_window_info(void)
     /* ChangeWindowMessageFilterEx: optional CHANGEFILTERSTRUCT of exactly 8 bytes */
     CHANGEFILTERSTRUCT cf = { sizeof cf, 0xCCCCCCCC };
     CHECK(ChangeWindowMessageFilterEx(h, WM_USER, MSGFLT_ALLOW, &cf) && cf.ExtStatus == MSGFLTINFO_NONE);
-    CHECK(ChangeWindowMessageFilterEx(h, WM_USER, MSGFLT_RESET, NULL));
+    /* Win11 26100 (sweep121_win26100_{x64,x86}.tsv S121-OSS-37): MSGFLT_RESET requires message == 0 */
+    SetLastError(0xdeadbeef);
+    CHECK(!ChangeWindowMessageFilterEx(h, WM_USER, MSGFLT_RESET, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(ChangeWindowMessageFilterEx(h, 0, MSGFLT_RESET, NULL));
     /* ChangeWindowMessageFilter: MSGFLT_ADD or MSGFLT_REMOVE only (any flag was accepted) */
     CHECK(ChangeWindowMessageFilter(WM_USER, MSGFLT_ADD) && ChangeWindowMessageFilter(WM_USER, MSGFLT_REMOVE));
     SetLastError(0xdeadbeef); CHECK(!ChangeWindowMessageFilter(WM_USER, 0) && GetLastError() == ERROR_INVALID_PARAMETER);

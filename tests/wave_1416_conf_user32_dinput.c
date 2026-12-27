@@ -265,10 +265,10 @@ static void test_input(void)
     CHECK(g_ll_zero_move_hits == 0);
     UnhookWindowsHookEx(hm);
 
-    /* ClipCursor inverted rect -> ERROR_ACCESS_DENIED; cross-thread SetForegroundWindow resets clip */
+    /* ClipCursor inverted rect succeeds on Win11 26100 without altering LastError (sweep121_win26100_{x64,x86}.tsv S121-OSS-32); cross-thread SetForegroundWindow resets clip */
     RECT inv = { 100, 100, 50, 50 };
     SetLastError(0xdeadbeef);
-    CHECK(!ClipCursor(&inv) && GetLastError() == ERROR_ACCESS_DENIED);
+    CHECK(ClipCursor(&inv) && GetLastError() == 0xdeadbeef);
     RECT cr = { 20, 20, 40, 40 }, got = { 0 };
     CHECK(ClipCursor(&cr));
     CHECK(GetClipCursor(&got) && EqualRect(&got, &cr));

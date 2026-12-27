@@ -2198,7 +2198,9 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         /* both ends unsigned, clamped to the text: -5 is its end (Win11 26100); a start of -1 deselects */
         UINT a = (UINT)wp, c = (UINT)lp, n = (UINT)e->text.size();
         if (a == 0xFFFFFFFFu) { set_sel(h, e, e->caret, e->caret, true); return 1; }
-        set_sel(h, e, (int)(a < n ? a : n), (int)(c < n ? c : n), true);
+        UINT lo = a < n ? a : n, hi = c < n ? c : n;
+        if (lo > hi) std::swap(lo, hi);
+        set_sel(h, e, (int)lo, (int)hi, true);
         return 1;
     }
     case 0x00B7: scroll_to_caret(h, e); caret_update(h, e); invalidate(h); return TRUE;    /* EM_SCROLLCARET */

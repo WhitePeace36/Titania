@@ -3830,19 +3830,7 @@ static WINAPI BOOL tt_EnumThreadWindows(DWORD tid, wndenum_fn fn, LPARAM lp)
     pthread_mutex_unlock(&win_lock);
     size_t local = list.size();
     if (list.empty()) foreign_thread_toplevels(tid, list);   /* a thread of another process */
-    if (list.empty()) {
-        bool valid = false;
-        {
-            tt::ScopedRdLock rlk(tt_threads_lock);
-            for (tt_thread *t = tt_threads; t; t = t->next) {
-                if ((DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
-                    struct tt_msgq *mq = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
-                    if (mq && mq != &dead_queue) { valid = true; break; }
-                }
-            }
-        }
-        return valid ? TRUE : FALSE;
-    }
+    if (list.empty()) return TRUE;
     for (size_t i = 0; i < list.size(); i++) if ((i < local ? tt_window_get(list[i]) != NULL : tt_xwin_owner(list[i], NULL) != 0) && !fn(list[i], lp)) return FALSE;
     return TRUE;
 }

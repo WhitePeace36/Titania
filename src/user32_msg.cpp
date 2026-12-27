@@ -206,7 +206,7 @@ static WINAPI __attribute__((noinline)) LRESULT send_api_hooked_kernel(HWND h, U
 static inline LRESULT send_api(HWND h, UINT m, WPARAM w, LPARAM l, uint8_t from)
 {
     if (__builtin_expect(m > MSG_LAST, 0)) return refuse_message(m);
-    if (__builtin_expect(is_broadcast_hwnd(h), 0)) { broadcast_send(m, w, l, from, 0, XM_NO_TIMEOUT); return 0; }
+    if (__builtin_expect(is_broadcast_hwnd(h), 0)) { broadcast_send(m, w, l, from, 0, XM_NO_TIMEOUT); return 1; }
     if (__builtin_expect(sent_hooked(), 0)) return send_api_hooked_kernel(h, m, w, l, from);
     return send_message_from(h, m, w, l, from);
 }
@@ -729,7 +729,7 @@ bool tt_user32::hwnd_matches(HWND filter, HWND h)
     tt_window *w = h ? tt_window_get(h) : nullptr;
     return w && is_descendant(w, filter);
 }
-static bool range_matches(UINT fmin, UINT fmax, UINT m) { return (!fmin && !fmax) || (m >= fmin && m <= fmax); }
+static bool range_matches(UINT fmin, UINT fmax, UINT m) { return m >= fmin && (!fmax || m <= fmax); }
 void tt_user32::remove_entry(struct tt_msgq *q, int i)
 {
     msgq_count(q, q->e[i].qs, -1);

@@ -16766,3 +16766,12 @@ src/mfplat.cpp                       ^test_s121_nt_iocp_1440\b
 src/shlwapi_path.cpp                 ^test_s121_nt_iocp_1440\b
 src/shell_fileop.cpp                 ^test_s121_nt_iocp_1440\b
 tests/test_s121_nt_iocp_1440.c       ^test_s121_nt_iocp_1440\b
+
+# test_s121_u32_misc_1440: Sweep-121 Wave 3 S121-OPEN-5/6/7/8/26/33/34/35/41
+src/user32.cpp                       ^test_s121_u32_misc_1440\b
+src/user32_msg.cpp                   ^test_s121_u32_misc_1440\b
+src/user32_misc.cpp                  ^test_s121_u32_misc_1440\b
+src/user32_window.cpp                ^test_s121_u32_misc_1440\b
+src/user32_input.cpp                 ^test_s121_u32_misc_1440\b
+src/stdctrls.cpp                     ^test_s121_u32_misc_1440\b
+tests/test_s121_u32_misc_1440.c      ^test_s121_u32_misc_1440\b

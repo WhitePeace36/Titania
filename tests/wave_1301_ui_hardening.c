@@ -50,17 +50,18 @@ static void test_desktop_tid_and_classname(HWND hw)
     DWORD tid = GetWindowThreadProcessId(desk, &pid);
     CHECK(tid != 0 && pid != 0, "GetWindowThreadProcessId(desktop) tid=%lu pid=%lu", (unsigned long)tid, (unsigned long)pid);
 
+    /* Win11 26100 (sweep121_win26100_{x64,x86}.tsv S121-LU-04): n==1 leaves buf[0] untouched; NULL sets ERROR_NOACCESS */
     WCHAR buf[8];
     for (int i = 0; i < 8; i++) buf[i] = 0xAAAA;
     SetLastError(0);
     int n = GetClassNameW(hw, buf, 1);
-    CHECK(n == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && buf[0] == 0 && buf[1] == 0xAAAA,
+    CHECK(n == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && buf[0] == 0xAAAA && buf[1] == 0xAAAA,
           "GetClassNameW(hw, 1) n=%d err=%lu buf0=%#x buf1=%#x", n, (unsigned long)GetLastError(), buf[0], buf[1]);
 
     for (int i = 0; i < 8; i++) buf[i] = 0xBBBB;
     SetLastError(0);
     n = GetClassNameW(desk, buf, 1);
-    CHECK(n == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && buf[0] == 0 && buf[1] == 0xBBBB,
+    CHECK(n == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && buf[0] == 0xBBBB && buf[1] == 0xBBBB,
           "GetClassNameW(desk, 1) n=%d err=%lu buf0=%#x buf1=%#x", n, (unsigned long)GetLastError(), buf[0], buf[1]);
 
     buf[0] = 0xCCCC;
@@ -70,12 +71,12 @@ static void test_desktop_tid_and_classname(HWND hw)
 
     SetLastError(0);
     n = GetClassNameW(hw, NULL, 1);
-    CHECK(n == 0 && GetLastError() == ERROR_INVALID_PARAMETER,
+    CHECK(n == 0 && GetLastError() == ERROR_NOACCESS,
           "GetClassNameW(hw, NULL, 1) n=%d err=%lu", n, (unsigned long)GetLastError());
 
     SetLastError(0);
     n = GetClassNameW(desk, NULL, 1);
-    CHECK(n == 0 && GetLastError() == ERROR_INVALID_PARAMETER,
+    CHECK(n == 0 && GetLastError() == ERROR_NOACCESS,
           "GetClassNameW(desk, NULL, 1) n=%d err=%lu", n, (unsigned long)GetLastError());
 }
 

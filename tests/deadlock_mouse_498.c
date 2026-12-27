@@ -93,9 +93,9 @@ static void test_clipcursor_relative_motion(void)
     CHECK(GetCursorPos(&p) && p.x == 200 && p.y == 200);
     CHECK(main_moves == 0);
 
-    /* Inverted rect still fails and preserves existing clip */
+    /* Inverted rect succeeds on Win11 26100 (sweep121_win26100_{x64,x86}.tsv S121-OSS-32) and preserves existing clip */
     RECT bad = { 210, 200, 200, 201 };
-    CHECK(!ClipCursor(&bad));
+    CHECK(ClipCursor(&bad));
     CHECK(GetClipCursor(&got) && memcmp(&got, &pin, sizeof pin) == 0);
 
     /* 3. Wider ClipCursor with hidden cursor (pointer_locked=true): WM_MOUSEMOVE fires when cursor moves */

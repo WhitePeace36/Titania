@@ -112,8 +112,9 @@ static void test_cursor_api(void)
     CHECK(ClipCursor(&big) && pos_is(100, 100));
     CHECK(SetCursorPos(1000, 1000) && pos_is(299, 199));
     CHECK(SetCursorPos(150, 150) && pos_is(150, 150));
-    RECT inv = { 300, 100, 100, 200 }, inv2 = { 100, 200, 300, 100 };   /* inverted: FALSE, as on Windows; the clip stays */
-    CHECK(!ClipCursor(&inv) && !ClipCursor(&inv2) && GetClipCursor(&got) && EqualRect(&got, &big));
+    /* Inverted rects succeed on Win11 26100 (sweep121_win26100_{x64,x86}.tsv S121-OSS-32) and preserve existing clip */
+    RECT inv = { 300, 100, 100, 200 }, inv2 = { 100, 200, 300, 100 };
+    CHECK(ClipCursor(&inv) && ClipCursor(&inv2) && GetClipCursor(&got) && EqualRect(&got, &big));
     /* extreme clip rects must not overflow 32-bit signed arithmetic or drop clamping */
     RECT ext1 = { INT_MIN, INT_MIN, INT_MAX, INT_MAX }, ext2 = { 0, 0, INT_MAX, INT_MAX }, ext0 = { INT_MIN, INT_MIN, INT_MIN, INT_MIN };
     CHECK(ClipCursor(&ext1) && SetCursorPos(100, 100) && pos_is(100, 100));

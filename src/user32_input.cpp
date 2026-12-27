@@ -1382,9 +1382,8 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
         if (!tt_probe_read_range(r, sizeof c, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         memcpy(&c, r, sizeof c);
         if (c.left > c.right || c.top > c.bottom) {
-            if (__builtin_expect(tt_debug, 0)) log_clip_cursor(&c, false);
-            tt_set_last_error(ERROR_ACCESS_DENIED);
-            return FALSE;   /* an inverted rectangle fails, as on Windows */
+            if (__builtin_expect(tt_debug, 0)) log_clip_cursor(&c, true);
+            return TRUE;   /* Win11 26100 (sweep121_win26100_{x64,x86}.tsv S121-OSS-32): inverted rect succeeds without altering LastError */
         }
         /* Clamp clip rectangle to virtual desktop bounds, as Windows does */
         RECT v = monitor_rect(0);

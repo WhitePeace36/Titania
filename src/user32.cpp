@@ -1088,7 +1088,16 @@ static int foreign_class_name(HWND h, void *buf, int n, bool ansi)
 {
     std::vector<WCHAR> c;
     if (!foreign_strings(h, &c, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    if (n <= 0 || !buf) return 0;
+    if (!ansi) {
+        if (n < 0) { tt_set_last_error(998); return 0; }
+        if (n == 0) { if (buf) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+        if (n == 1) {
+            if (!buf || !tt_mem_writable(buf, 2)) { tt_set_last_error(998); return 0; }
+            tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        if (!buf) { tt_set_last_error(998); return 0; }
+    } else if (n <= 0 || !buf) return 0;
     return text_back(c.data(), (int)c.size() - 1, buf, n, ansi, true);
 }
 /* the class of the windows that are no tt_window: the desktop and the root of the message-only windows */
@@ -1101,32 +1110,30 @@ WINAPI int tt_user32::tt_GetClassNameW(HWND h, LPWSTR buf, int n)
     tt_window *w = tt_window_get(h);
     if (!w) {
         if (const char *pc = pseudo_class(h)) {
-            if (n <= 0) { if (buf) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+            if (n < 0) { tt_set_last_error(998); return 0; }
+            if (n == 0) { if (buf) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
             if (n == 1) {
-                if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-                if (!tt_mem_writable(buf, 2)) { tt_set_last_error(998); return 0; }
-                WCHAR z = 0; memcpy(buf, &z, 2);
+                if (!buf || !tt_mem_writable(buf, 2)) { tt_set_last_error(998); return 0; }
                 tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
                 return 0;
             }
             int l = (int)strlen(pc); if (l >= n) l = n - 1;
-            if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { tt_set_last_error(buf ? 998 : ERROR_INVALID_PARAMETER); return 0; }
+            if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { tt_set_last_error(998); return 0; }
             for (int i = 0; i < l; i++) buf[i] = (WCHAR)pc[i];
             buf[l] = 0;
             return l;
         }
         return foreign_class_name(h, buf, n, false);
     }
-    if (n <= 0) { if (buf) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (n < 0) { tt_set_last_error(998); return 0; }
+    if (n == 0) { if (buf) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (n == 1) {
-        if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-        if (!tt_mem_writable(buf, 2)) { tt_set_last_error(998); return 0; }
-        WCHAR z = 0; memcpy(buf, &z, 2);
+        if (!buf || !tt_mem_writable(buf, 2)) { tt_set_last_error(998); return 0; }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
     int l = (int)tt_wcslen(w->cls->name); if (l >= n) l = n - 1;
-    if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { tt_set_last_error(buf ? 998 : ERROR_INVALID_PARAMETER); return 0; }
+    if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { tt_set_last_error(998); return 0; }
     WCHAR z = 0;
     memcpy(buf, w->cls->name, (size_t)l * 2);
     memcpy((char *)buf + (size_t)l * 2, &z, 2);

@@ -64,7 +64,8 @@ static void test_enum(void)
     CHECK(pos(A) >= 0 && pos(B) >= 0 && pos(M) >= 0 && pos(C1) < 0);
     DWORD tid; HANDLE t = CreateThread(NULL, 0, no_windows, NULL, 0, &tid);
     nseen = 0;
-    CHECK(!EnumThreadWindows(tid, collect, 0) && nseen == 0);       /* no windows: FALSE */
+    /* Win11 26100 (sweep121_win26100_{x64,x86}.tsv S121-OSS-41): 0-window thread returns TRUE */
+    CHECK(EnumThreadWindows(tid, collect, 0) && nseen == 0);
     WaitForSingleObject(t, INFINITE); CloseHandle(t);
 
     CHECK(FindWindowExA(A, NULL, "static", NULL) == C1);
