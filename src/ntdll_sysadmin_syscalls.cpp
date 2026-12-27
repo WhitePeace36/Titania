@@ -29,6 +29,7 @@ extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD ac
 #include "util/handle_rights.h"
 #include "util/sd_tail.h"
 #include "util/secureboot.h"
+#include "util/try_alloc.h"
 #include "util/win_id.h"
 #include <algorithm>
 #include <cstddef>
@@ -144,9 +145,13 @@ NTSTATUS capture_sized(const void *p, size_t len_off, ULONG min, std::vector<uin
     if (!rd(p, len_off + sizeof(ULONG), sizeof(ULONG), &st)) return st;
     ULONG len = 0;
     memcpy(&len, (const uint8_t *)p + len_off, sizeof len);
-    if (len < min || len > 1u << 20) return ST_INVALID_PARAMETER;
+    if (len < min) return ST_INVALID_PARAMETER;
     if (!rd(p, len, sizeof(ULONG), &st)) return st;
-    out.assign((const uint8_t *)p, (const uint8_t *)p + len);
+    std::vector<uint8_t>().swap(out);
+    if ((size_t)len > out.max_size() || !tt::try_alloc_probe((size_t)len)) return ST_NO_MEMORY;
+    out.reserve((size_t)len);
+    out.resize((size_t)len);
+    if (len && !tt_peek_copy(out.data(), p, len)) { out.clear(); return ST_ACCESS_VIOLATION; }
     return ST_OK;
 }
 
@@ -1637,6 +1642,18 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
                 return ST_OBJECT_NAME_COLLISION;
             }
         }
+    }
+    if (!name.empty() && g_cpu_parts.size() == g_cpu_parts.capacity()) {
+        size_t ncap = g_cpu_parts.capacity() ? g_cpu_parts.capacity() * 2u : 1u;
+        size_t bytes = 0;
+        if (ncap > g_cpu_parts.max_size() ||
+            !tt::checked_mul(ncap, sizeof(CpuPartitionObj *), &bytes) ||
+            !tt::try_alloc_probe(bytes)) {
+            pthread_mutex_unlock(&g_cpu_part_mu);
+            tt_object_release(o);
+            return ST_NO_MEMORY;
+        }
+        g_cpu_parts.reserve(ncap);
     }
     cp->id = g_cpu_part_next_id++;
     HANDLE h = tt_handle_alloc_flags_access(o, (attrs & 0x02u /* OBJ_INHERIT */) ? 1u : 0u, map_rw_access(access) | (access & 0x01000000u));

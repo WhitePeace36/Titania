@@ -1098,13 +1098,19 @@ static WINAPI BOOLEAN tt_RtlTimeFieldsToTime(const TIME_FIELDS *f, LARGE_INTEGER
 static void *rtl_image_dir_to_data_impl(HMODULE base, BOOLEAN image, USHORT dir, ULONG *size, bool probe_size)
 {
     NTSTATUS pst = 0;
-    if (size) {
-        if (probe_size && !tt_probe_write_range(size, sizeof(*size), &pst)) return nullptr;
-        *size = 0;
-    }
+    if (size && probe_size && !tt_probe_write_range(size, sizeof(*size), &pst)) return nullptr;
     const uint8_t *nt = tt_pe_probe_nt(base);
+    if (!nt) {
+        if (size) *size = 0;
+        return nullptr;
+    }
     uint32_t rva = 0, sz = 0, hdrs = 0;
-    if (!nt || !tt_pe_probe_dir(nt, dir, &rva, &sz, &hdrs) || !rva) return nullptr;
+    /* Win11 26100 leaves *size untouched when dir >= NumberOfRvaAndSizes (S131-WO-36). */
+    if (!tt_pe_probe_dir(nt, dir, &rva, &sz, &hdrs)) return nullptr;
+    if (!rva) {
+        if (size) *size = 0;
+        return nullptr;
+    }
     if (size) *size = sz;
     if (image || rva < hdrs) return (uint8_t *)base + rva;
     const section *s = rva_section(nt, rva);                         /* a file mapping: sections at their raw offsets */

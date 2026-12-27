@@ -632,11 +632,12 @@ tt::Ref data_file(HANDLE h, DWORD *rights = nullptr)
 /* the file's host path now (a rename since the open shows); empty without one */
 std::string current_unix_path(tt_object *o)
 {
-    char p[48], target[4096];
+    char p[48];
     snprintf(p, sizeof p, "/proc/self/fd/%d", o->u.file.fd);
-    ssize_t n = readlink(p, target, sizeof target - 1);
+    tt::Malloc<char> target((char *)malloc(4096));
+    ssize_t n = target ? readlink(p, target.get(), 4095) : -1;
     std::string unix_path;
-    if (n > 0 && target[0] == '/') { target[n] = 0; unix_path = target; }
+    if (n > 0 && target.get()[0] == '/') { target.get()[n] = 0; unix_path = target.get(); }
     else { tt::Malloc<char> fp(tt_file_path_dup(o)); if (fp) unix_path = fp.get(); }
     const char del[] = " (deleted)";   /* the kernel's mark for an unlinked file; a real name may end so too (bug) */
     struct stat st;
@@ -877,10 +878,10 @@ std::string abs_unix_path(const char *p)
 {
     if (!p || !*p) return "";
     if (p[0] == '/') return p;
-    char cwd[PATH_MAX];
-    if (!getcwd(cwd, sizeof cwd)) return p;
-    std::string r = cwd;
-    if (r.back() != '/') r += '/';
+    tt::Malloc<char> cwd(getcwd(nullptr, 0));
+    if (!cwd) return p;
+    std::string r = cwd.get();
+    if (!r.empty() && r.back() != '/') r += '/';
     r += p;
     return r;
 }
@@ -891,16 +892,35 @@ std::string parent_dir(const std::string &p)
     if (sl == std::string::npos || sl == 0) return "/";
     return p.substr(0, sl);
 }
-/* real Linux mount point of path's st_dev: walk up parent directories while st_dev == dev.
- * Fast (one stat per path component) and works identically under bwrap bind mounts and depth >= 2 mounts. */
+/* real Linux mount point of path's mount: walk up parent directories while st_dev and stx_mnt_id match
+ * (bind mounts such as bwrap/containers share st_dev with their parent while having a distinct stx_mnt_id). */
+bool path_mnt_id(const char *path, uint64_t *mnt_out)
+{
+#ifdef STATX_MNT_ID
+    struct statx sx = {};
+    if (statx(AT_FDCWD, path, AT_STATX_DONT_SYNC, STATX_MNT_ID, &sx) == 0 && (sx.stx_mask & STATX_MNT_ID)) {
+        *mnt_out = sx.stx_mnt_id;
+        return true;
+    }
+#else
+    (void)path; (void)mnt_out;
+#endif
+    return false;
+}
 std::string mount_root(const std::string &path, dev_t dev)
 {
     std::string cur = path;
     while (cur.size() > 1 && cur.back() == '/') cur.pop_back();
+    uint64_t mnt = 0;
+    bool have_mnt = path_mnt_id(cur.c_str(), &mnt);
     while (cur.size() > 1) {
         std::string par = parent_dir(cur);
         struct stat st;
         if (stat(par.c_str(), &st) || st.st_dev != dev) return cur;
+        if (have_mnt) {
+            uint64_t pmnt = 0;
+            if (path_mnt_id(par.c_str(), &pmnt) && pmnt != mnt) return cur;
+        }
         cur = std::move(par);
     }
     return cur;
@@ -928,43 +948,39 @@ std::string volume_root(const char *unix_path, dev_t dev)
  * into host "/" when ascending from a subdirectory (only checks "/" itself). */
 void find_inode(const std::string &start_dir, const std::string &limit_root, dev_t dev, ino_t ino, size_t max, std::vector<std::string> *out)
 {
-    constexpr size_t MAX_DIRS = 4096, MAX_ENTRIES = 65536;
-    constexpr int MAX_DEPTH = 32;
     struct stat lst;
     bool have_limit = !limit_root.empty() && !stat(limit_root.c_str(), &lst) && lst.st_dev == dev;
     ino_t limit_ino = have_limit ? lst.st_ino : 0;
 
     std::unordered_set<uint64_t> visited;
-    size_t dirs_seen = 0, entries_seen = 0;
     std::string cur = start_dir;
     while (cur.size() > 1 && cur.back() == '/') cur.pop_back();
     bool started_at_root = (cur == "/");
 
-    for (int wave = 0; wave < 64 && out->size() < max && dirs_seen < MAX_DIRS && entries_seen < MAX_ENTRIES; wave++) {
+    while (out->size() < max) {
         if (cur == "/" && !started_at_root) {
             struct stat rst;
             if (!stat("/", &rst) && rst.st_dev == dev && rst.st_ino == ino) out->push_back("/");
             break;
         }
-        std::deque<std::pair<std::string, int>> q;
-        q.emplace_back(cur, 0);
+        std::deque<std::pair<std::string, bool>> q;
+        q.emplace_back(cur, true);
         ino_t wave_root_ino = 0;
         bool wave_root_ok = false;
 
-        while (!q.empty() && out->size() < max && dirs_seen < MAX_DIRS && entries_seen < MAX_ENTRIES) {
+        while (!q.empty() && out->size() < max) {
             std::string d = std::move(q.front().first);
-            int depth = q.front().second;
+            bool is_root = q.front().second;
             q.pop_front();
 
             /* Allow symlinked roots at depth 0 (e.g. dosdevices/d:); never follow symlinks below. */
             int fd;
-            do { fd = open(d.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | (depth ? O_NOFOLLOW : 0)); } while (fd < 0 && errno == EINTR);
+            do { fd = open(d.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | (is_root ? 0 : O_NOFOLLOW)); } while (fd < 0 && errno == EINTR);
             if (fd < 0) continue;
             struct stat dst;
             if (fstat(fd, &dst) || dst.st_dev != dev) { close(fd); continue; }
-            if (depth == 0) { wave_root_ino = dst.st_ino; wave_root_ok = true; }
+            if (is_root) { wave_root_ino = dst.st_ino; wave_root_ok = true; }
             if (!visited.insert((uint64_t)dst.st_ino).second) { close(fd); continue; }
-            dirs_seen++;
             if (dst.st_ino == ino) {
                 out->push_back(d);
                 if (out->size() >= max) { close(fd); break; }
@@ -975,16 +991,19 @@ void find_inode(const std::string &start_dir, const std::string &limit_root, dev
             if (prefix.back() != '/') prefix += '/';
             while (struct dirent *de = readdir(dir)) {
                 if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-                if (++entries_seen > MAX_ENTRIES) break;
                 if (de->d_type == DT_FIFO || de->d_type == DT_SOCK || de->d_type == DT_CHR || de->d_type == DT_BLK) continue;
+                bool maybe_match = (!de->d_ino || de->d_ino == ino);
+                bool maybe_dir = (de->d_type == DT_DIR || de->d_type == DT_UNKNOWN);
+                if (!maybe_match && !maybe_dir) continue;
+                if (!maybe_match && de->d_type == DT_DIR && de->d_ino && visited.count((uint64_t)de->d_ino)) continue;
                 struct stat st;
                 if (fstatat(fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) || st.st_dev != dev) continue;   /* (another mount) */
                 if (st.st_ino == ino) {
                     out->push_back(prefix + de->d_name);
                     if (out->size() >= max) break;
                 }
-                if (S_ISDIR(st.st_mode) && depth < MAX_DEPTH && !visited.count((uint64_t)st.st_ino))
-                    q.emplace_back(prefix + de->d_name, depth + 1);
+                if (S_ISDIR(st.st_mode) && !visited.count((uint64_t)st.st_ino))
+                    q.emplace_back(prefix + de->d_name, false);
             }
             closedir(dir);
         }
@@ -1110,8 +1129,8 @@ static WINAPI HANDLE tt_FindFirstFileNameW(const WCHAR *f, DWORD flags, DWORD *l
         std::string search_path = abs_unix_path(u);
         struct stat lst;
         if ((!lstat(search_path.c_str(), &lst) && S_ISLNK(lst.st_mode)) || search_path.find("/.") != std::string::npos) {
-            char real[PATH_MAX];
-            if (realpath(search_path.c_str(), real)) search_path = real;
+            tt::Malloc<char> real(realpath(search_path.c_str(), nullptr));
+            if (real) search_path = real.get();
         }
         std::string start_dir = parent_dir(search_path);
         std::string limit = volume_root(start_dir.c_str(), st.st_dev);

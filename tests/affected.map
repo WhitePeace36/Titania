@@ -17463,3 +17463,17 @@ src/orpc.cpp                         ^test_h21_s4_p0_com_1440\b
 src/rpcproxy.cpp                     ^test_h21_s4_p0_com_1440\b
 src/ole32_ole.cpp                    ^test_h21_s4_p0_com_1440\b
 tests/test_h21_s4_p0_com_1440.c      ^test_h21_s4_p0_com_1440\b
+# Sweep 131 W1 + Final Hunt 21 P0 + Core P1 + MSI Group S1
+src/misc.cpp                         ^test_s131_h21_misc_w1_1440\b
+src/kernel32_ext.cpp                 ^test_s131_h21_misc_w1_1440\b
+src/rtl.cpp                          ^test_s131_h21_misc_w1_1440\b
+src/normaliz.cpp                     ^test_s131_h21_misc_w1_1440\b
+src/msi_api.cpp                      ^test_s131_h21_misc_w1_1440\b
+src/util/guest_probe.h               ^test_s131_h21_misc_w1_1440\b
+src/pipe.cpp                         ^test_s131_h21_misc_w1_1440\b
+src/kernel32_more.cpp                ^test_s131_h21_misc_w1_1440\b
+src/actctx.cpp                       ^test_s131_h21_misc_w1_1440\b
+src/kernel32_console_vdm_ext.cpp     ^test_s131_h21_misc_w1_1440\b
+src/kernelbase_state_ext.cpp         ^test_s131_h21_misc_w1_1440\b
+src/ntdll_sysadmin_syscalls.cpp      ^test_s131_h21_misc_w1_1440\b
+tests/test_s131_h21_misc_w1_1440.c   ^test_s131_h21_misc_w1_1440\b

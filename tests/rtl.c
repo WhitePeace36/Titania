@@ -3202,7 +3202,7 @@ int main(int argc, char **argv)
     /* ---- PE image helpers (on this executable) ---- */
     {
         HMODULE self = GetModuleHandleW(NULL); ULONG size = 0xdead; void *sec = NULL;
-        CHECK(pRtlImageDirectoryEntryToData(self, TRUE, 200, &size) == NULL && size == 0);
+        CHECK(pRtlImageDirectoryEntryToData(self, TRUE, 200, &size) == NULL && size == 0xdead);
         IMAGE_NT_HEADERS *nh = (IMAGE_NT_HEADERS *)pRtlImageNtHeader(self);
         DWORD irva = nh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
         CHECK(pRtlImageDirectoryEntryToData(self, TRUE, IMAGE_DIRECTORY_ENTRY_IMPORT, &size) == (BYTE *)self + irva && size);

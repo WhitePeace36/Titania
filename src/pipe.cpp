@@ -2168,10 +2168,11 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
             if (msg_mode || *got == n) return 0;
             continue;
         }
+        tt::Malloc<char> tmp((char *)malloc(pkt_pay));
+        if (!tmp) return *got ? 0 : (NTSTATUS)0xC0000017;
         hold_rest(p);
-        std::vector<char> tmp(pkt_pay);
         uint32_t dhdr = 0;
-        struct iovec iov[2] = { { &dhdr, sizeof dhdr }, { tmp.data(), pkt_pay } };
+        struct iovec iov[2] = { { &dhdr, sizeof dhdr }, { tmp.get(), pkt_pay } };
         struct msghdr mh = {};
         mh.msg_iov = iov;
         mh.msg_iovlen = 2;
@@ -2182,12 +2183,12 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
         if (r == 0) return *got ? 0 : eof_status(p);
         DWORD got_pay = (size_t)r > sizeof dhdr ? (DWORD)((size_t)r - sizeof dhdr) : 0u;
         size_t k = std::min<size_t>(n - *got, got_pay);
-        if (k && !tt_poke_copy(buf + *got, tmp.data(), k)) {
-            (void)p->left_set(tmp.data(), got_pay);
+        if (k && !tt_poke_copy(buf + *got, tmp.get(), k)) {
+            (void)p->left_set(tmp.get(), got_pay);
             return (msg_mode || !*got) ? (NTSTATUS)0xC0000005 : 0;
         }
         *got += (DWORD)k;
-        if (got_pay > k && !p->left_set(tmp.data() + k, got_pay - k)) return (NTSTATUS)0xC0000017;
+        if (got_pay > k && !p->left_set(tmp.get() + k, got_pay - k)) return (NTSTATUS)0xC0000017;
         if (p->left_size()) return msg_mode ? ST_BUFFER_OVERFLOW : 0;
         if (msg_mode || *got == n) return 0;
         continue;

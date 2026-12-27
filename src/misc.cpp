@@ -2519,14 +2519,16 @@ TT_EXPORTS("dwmapi", dwmapi,
 /* the open file fd lies in the prefix's drive_c (not on Z:, the host) */
 static bool in_prefix_drive(int fd)
 {
-    char link[64], at[4096], *root = NULL;
+    char link[64], *root = NULL;
     snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
-    ssize_t n = readlink(link, at, sizeof at - 1);
+    tt::Malloc<char> at((char *)malloc(4096));
+    if (!at) return false;
+    ssize_t n = readlink(link, at.get(), 4095);
     if (n <= 0 || !tt_prefix) return false;
-    at[n] = 0;
+    at.get()[n] = 0;
     std::string d = std::string(tt_prefix) + "/drive_c";
     root = realpath(d.c_str(), NULL);
-    bool r = root && !strncmp(at, root, strlen(root)) && (at[strlen(root)] == '/' || !at[strlen(root)]);
+    bool r = root && !strncmp(at.get(), root, strlen(root)) && (at.get()[strlen(root)] == '/' || !at.get()[strlen(root)]);
     free(root);
     return r;
 }
@@ -2898,8 +2900,13 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
         tt_set_last_error(ERROR_INVALID_FUNCTION);
         return FALSE;
     }
-    if (plain && (c >> 16) != 9 /* FILE_DEVICE_FILE_SYSTEM */) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    if (plain) {
+        struct stat st;
+        if ((c >> 16) == 9 /* FILE_DEVICE_FILE_SYSTEM */ && !fstat(f->u.file.fd, &st) && S_ISFIFO(st.st_mode)) {
+            tt_set_last_error(ERROR_NOT_SUPPORTED);
+            return FALSE;
+        }
+        tt_set_last_error((c >> 16) == 9 /* FILE_DEVICE_FILE_SYSTEM */ ? ERROR_INVALID_FUNCTION : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     TT_TRACE("DeviceIoControl(%p, %#x, in %u, out %u): not supported\n", h, c, in, on);

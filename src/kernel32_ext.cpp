@@ -414,8 +414,8 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
 {
     /* SYMBOLIC_LINK_FLAG_DIRECTORY: the link is a directory symlink, also while its target is missing or a file (a mark
      * on its directory: POSIX symlinks are untyped); SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE: links need no
-     * privilege here. Any other bit: ERROR_INVALID_PARAMETER. */
-    if (!link || !target || (flags & ~3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* bug: a NULL target crashed */
+     * privilege here. Win11 26100 ignores unknown high flag bits (S131-WO-10). */
+    if (!link || !target) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* bug: a NULL target crashed */
     size_t link_n = 0, target_n = 0;
     if (!tt_safe_cwcsnlen(link, 32768, &link_n) || !tt_safe_cwcsnlen(target, 32768, &target_n)) {
         tt_set_last_error(ERROR_NOACCESS);
@@ -823,7 +823,8 @@ static WINAPI DWORD tt_PssWalkMarkerCreate(const pss_allocator *a, pss_marker **
             !tt_code_callable((const void *)a_copy.free))
             return ERROR_INVALID_PARAMETER;
     }
-    *out = nullptr;
+    pss_marker *z = nullptr;
+    if (!tt_poke_copy(out, &z, sizeof z)) return ERROR_INVALID_PARAMETER;
     pss_marker *m = nullptr;
     if (a) {
         tt::AppCall app;
@@ -832,14 +833,31 @@ static WINAPI DWORD tt_PssWalkMarkerCreate(const pss_allocator *a, pss_marker **
         m = (pss_marker *)tt_heap_alloc(sizeof *m, true);
     }
     if (!m) return ERROR_NOT_ENOUGH_MEMORY;
-    m->pos = 0; m->own = !a;
-    m->a = a_copy;
+    if (a && !tt_mem_writable(m, sizeof *m)) return ERROR_INVALID_PARAMETER;
+    pss_marker init = {};
+    init.pos = 0; init.own = !a; init.a = a_copy;
+    if (!tt_poke_copy(m, &init, sizeof init)) {
+        if (!a) tt_heap_free(m);
+        return ERROR_INVALID_PARAMETER;
+    }
     {
         tt::ScopedLock l(g_pss_marker_lock);
         if (!a) g_pss_own_markers.insert(m);
         else g_pss_custom_markers[m] = a_copy;
     }
-    *out = m;
+    if (!tt_poke_copy(out, &m, sizeof m)) {
+        {
+            tt::ScopedLock l(g_pss_marker_lock);
+            if (!a) g_pss_own_markers.erase(m);
+            else g_pss_custom_markers.erase(m);
+        }
+        if (!a) tt_heap_free(m);
+        else if (tt_code_callable((const void *)a_copy.free)) {
+            tt::AppCall app;
+            a_copy.free(a_copy.ctx, m);
+        }
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PssWalkMarkerFree(pss_marker *m)
@@ -868,20 +886,24 @@ static WINAPI DWORD tt_PssWalkMarkerFree(pss_marker *m)
 }
 static WINAPI DWORD tt_PssWalkMarkerGetPosition(pss_marker *m, ULONG_PTR *pos)
 {
-    if (!m || !pos) return ERROR_INVALID_PARAMETER;
-    *pos = m->pos;
+    if (!m || !pos || !tt_mem_readable(m, sizeof(*m)) || !tt_mem_writable(pos, sizeof(*pos)))
+        return ERROR_INVALID_PARAMETER;
+    ULONG_PTR v = 0;
+    if (!tt_peek_copy(&v, &m->pos, sizeof(v)) || !tt_poke_copy(pos, &v, sizeof(v)))
+        return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PssWalkMarkerSetPosition(pss_marker *m, ULONG_PTR pos)
 {
-    if (!m) return ERROR_INVALID_PARAMETER;
-    m->pos = pos;
+    if (!m || !tt_mem_writable(m, sizeof(*m)) || !tt_poke_copy(&m->pos, &pos, sizeof(pos)))
+        return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PssWalkMarkerSeekToBeginning(pss_marker *m)
 {
-    if (!m) return ERROR_INVALID_PARAMETER;
-    m->pos = 0;
+    ULONG_PTR z = 0;
+    if (!m || !tt_mem_writable(m, sizeof(*m)) || !tt_poke_copy(&m->pos, &z, sizeof(z)))
+        return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 
@@ -1514,7 +1536,14 @@ static WINAPI DWORD tt_PssWalkSnapshot(HANDLE hsnap, DWORD info_class, pss_marke
     tt::Ref r;
     pss_snapshot *s = pss_snap(hsnap, r);
     if (!s) return ERROR_INVALID_HANDLE;
-    if (!m || !buf) return ERROR_INVALID_PARAMETER;
+    if (!m || !buf || !tt_mem_writable(m, sizeof(*m))) return ERROR_INVALID_PARAMETER;
+    ULONG_PTR pos = 0;
+    if (!tt_peek_copy(&pos, &m->pos, sizeof(pos))) return ERROR_INVALID_PARAMETER;
+    auto emit = [&](const void *entry, size_t esz) -> DWORD {
+        if (!tt_mem_writable(buf, esz) || !tt_poke_copy(buf, entry, esz)) return ERROR_INVALID_PARAMETER;
+        ULONG_PTR next = pos + 1;
+        return tt_poke_copy(&m->pos, &next, sizeof(next)) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
+    };
     switch (info_class) {
     case 0: /* PSS_WALK_AUXILIARY_PAGES */
         if (len < sizeof(PSS_AUXILIARY_PAGE_ENTRY_)) return ERROR_BAD_LENGTH;
@@ -1522,24 +1551,18 @@ static WINAPI DWORD tt_PssWalkSnapshot(HANDLE hsnap, DWORD info_class, pss_marke
     case 1: /* PSS_WALK_VA_SPACE */
         if (!(s->flags & PSS_CAPTURE_VA_SPACE_)) return ERROR_NOT_FOUND_;
         if (len < sizeof(PSS_VA_SPACE_ENTRY_)) return ERROR_BAD_LENGTH;
-        if (m->pos >= s->va_regions.size()) return ERROR_NO_MORE_ITEMS;
-        if (!tt_mem_writable(buf, sizeof(PSS_VA_SPACE_ENTRY_))) return ERROR_INVALID_PARAMETER;
-        memcpy(buf, &s->va_regions[m->pos++], sizeof(PSS_VA_SPACE_ENTRY_));
-        return ERROR_SUCCESS;
+        if (pos >= s->va_regions.size()) return ERROR_NO_MORE_ITEMS;
+        return emit(&s->va_regions[pos], sizeof(PSS_VA_SPACE_ENTRY_));
     case 2: /* PSS_WALK_HANDLES */
         if (!(s->flags & PSS_CAPTURE_HANDLES_)) return ERROR_NOT_FOUND_;
         if (len < sizeof(PSS_HANDLE_ENTRY_)) return ERROR_BAD_LENGTH;
-        if (m->pos >= s->handles.size()) return ERROR_NO_MORE_ITEMS;
-        if (!tt_mem_writable(buf, sizeof(PSS_HANDLE_ENTRY_))) return ERROR_INVALID_PARAMETER;
-        memcpy(buf, &s->handles[m->pos++], sizeof(PSS_HANDLE_ENTRY_));
-        return ERROR_SUCCESS;
+        if (pos >= s->handles.size()) return ERROR_NO_MORE_ITEMS;
+        return emit(&s->handles[pos], sizeof(PSS_HANDLE_ENTRY_));
     case 3: /* PSS_WALK_THREADS */
         if (!(s->flags & PSS_CAPTURE_THREADS_)) return ERROR_NOT_FOUND_;
         if (len < sizeof(PSS_THREAD_ENTRY_)) return ERROR_BAD_LENGTH;
-        if (m->pos >= s->threads.size()) return ERROR_NO_MORE_ITEMS;
-        if (!tt_mem_writable(buf, sizeof(PSS_THREAD_ENTRY_))) return ERROR_INVALID_PARAMETER;
-        memcpy(buf, &s->threads[m->pos++], sizeof(PSS_THREAD_ENTRY_));
-        return ERROR_SUCCESS;
+        if (pos >= s->threads.size()) return ERROR_NO_MORE_ITEMS;
+        return emit(&s->threads[pos], sizeof(PSS_THREAD_ENTRY_));
     default:
         return ERROR_INVALID_PARAMETER;
     }

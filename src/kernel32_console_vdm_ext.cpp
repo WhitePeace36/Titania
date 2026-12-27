@@ -876,12 +876,10 @@ static WINAPI DWORD tt_GetVDMCurrentDirectories(DWORD cch, char *lpszBuffer)
         tt::ScopedLock lk(g_vdm_lock);
         needed = (DWORD)g_vdm_cur_dirs.size();
         if (cch == 0 || cch < needed) return needed;
-        size_t probe_sz = 0;
-        if (!tt::checked_add(g_vdm_cur_dirs.size(), (size_t)1u, &probe_sz) || !tt::try_alloc_probe(probe_sz)) {
+        if (!tt::try_str_reserve(snap, g_vdm_cur_dirs.size())) {
             tt_set_last_error(ERR_NOT_ENOUGH_MEM_K32);
             return 0;
         }
-        snap.reserve(g_vdm_cur_dirs.size());
         snap.assign(g_vdm_cur_dirs);
     }
     if (needed > 0 && !tt_poke_copy(lpszBuffer, snap.data(), needed)) {
@@ -926,12 +924,10 @@ static WINAPI BOOL tt_SetVDMCurrentDirectories(DWORD cch, const char *lpszBuffer
     }
     std::string next;
     if (cch > 0) {
-        size_t probe_sz = 0;
-        if (!tt::checked_add((size_t)cch, (size_t)1u, &probe_sz) || !tt::try_alloc_probe(probe_sz)) {
+        if (!tt::try_str_reset_resize(next, (size_t)cch)) {
             tt_set_last_error(ERR_NOT_ENOUGH_MEM_K32);
             return FALSE;
         }
-        next.resize((size_t)cch);
         if (!tt_peek_copy(&next[0], lpszBuffer, (size_t)cch)) {
             tt_set_last_error(ERR_NOACCESS_K32);
             return FALSE;

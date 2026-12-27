@@ -515,8 +515,9 @@ static char *module_manifest(HMODULE mod, LPCWSTR name, size_t *len, DWORD *why 
     DWORD n = data ? size(mod, r) : 0;
     if (why) *why = tt_get_last_error();
     tt_set_last_error(err);
-    if (!n || n > 16u * 1024u * 1024u) return nullptr;
-    char *m = (char *)malloc((size_t)n + 1);
+    size_t alloc = 0;
+    if (!n || !tt::checked_add((size_t)n, (size_t)1u, &alloc)) return nullptr;
+    char *m = (char *)malloc(alloc);
     if (!m) return nullptr;
     memcpy(m, data, n); m[n] = 0;
     *len = n;
@@ -1054,9 +1055,7 @@ static bool dll_manifest_smallest_id(const std::string &unix_path, std::string &
     if (!data_sz) { close(fd); return false; }
     uint64_t data_foff = 0;
     if (!rva_to_off64(data_rva, data_sz, &data_foff)) { close(fd); return false; }
-    size_t probe_sz = 0;
-    if (__builtin_add_overflow((size_t)data_sz, (size_t)1u, &probe_sz) || !tt::try_alloc_probe(probe_sz)) { close(fd); return false; }
-    xml_out.resize(data_sz);
+    if (!tt::try_str_reset_resize(xml_out, (size_t)data_sz)) { close(fd); return false; }
     bool ok = tt_pread_all(fd, &xml_out[0], data_sz, data_foff);
     close(fd);
     if (!ok) xml_out.clear();

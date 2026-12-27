@@ -1291,8 +1291,8 @@ static WINAPI BOOL tt_WriteStateContainerValue(HANDLE container, const WCHAR *na
             tt_set_last_error(ERR_NOACCESS_KB3);
             return FALSE;
         }
-        bytes = std::make_shared<tt::TryBuf>();
-        if (!bytes->append(data, data_size)) {
+        bytes = try_shared<tt::TryBuf>();
+        if (!bytes || !bytes->append(data, data_size)) {
             tt_set_last_error(ERR_OUTOFMEMORY_KB3);
             return FALSE;
         }
@@ -1620,8 +1620,8 @@ static WINAPI BOOL tt_WriteStateAtomValue(HANDLE atom, const WCHAR *name,
             tt_set_last_error(ERR_NOACCESS_KB3);
             return FALSE;
         }
-        bytes = std::make_shared<tt::TryBuf>();
-        if (!bytes->append(data, data_size)) {
+        bytes = try_shared<tt::TryBuf>();
+        if (!bytes || !bytes->append(data, data_size)) {
             tt_set_last_error(ERR_OUTOFMEMORY_KB3);
             return FALSE;
         }

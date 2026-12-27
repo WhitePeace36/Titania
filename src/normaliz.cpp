@@ -265,6 +265,7 @@ static int idn(bool to_ascii, DWORD flags, const WCHAR *src, int srclen, WCHAR *
     /* a length that counts the terminator keeps it as the result's (Windows; bug: it became part of the last label,
      * "xn--test\0-jib"); a NUL inside the name is invalid */
     if (srclen > 0 && !src[n - 1]) { n--; term = 1; }
+    if (!n) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
     for (int i = 0; i < n; i++) if (!src[i]) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
     if (!to_ascii && !ascii(src, n)) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
     std::vector<WCHAR> buf;

@@ -315,8 +315,9 @@ static UINT open_view(DWORD hdb, const ustr &q, DWORD *ph)
 }
 static WINAPI UINT tt_MsiDatabaseOpenViewW(DWORD hdb, const WCHAR *q, DWORD *ph)
 {
-    if (!ph || !tt_mem_writable(ph, sizeof(*ph))) return ERROR_INVALID_PARAMETER;
-    if (!remote_of(hdb, O_DB) && !get<Database>(hdb, O_DB)) return ERROR_INVALID_HANDLE;
+    if (!ph) return ERROR_INVALID_PARAMETER;
+    if (!remote_of(hdb, O_DB) && !db_of(hdb)) return ERROR_INVALID_HANDLE;
+    if (!tt_mem_writable(ph, sizeof(*ph))) return ERROR_INVALID_PARAMETER;
     if (!q) { tt_set_last_error(0); return E_BAD_QUERY_SYNTAX; }
     ustr wq;
     int pr = msi_probe_wstr(q, wq);
@@ -325,8 +326,9 @@ static WINAPI UINT tt_MsiDatabaseOpenViewW(DWORD hdb, const WCHAR *q, DWORD *ph)
 }
 static WINAPI UINT tt_MsiDatabaseOpenViewA(DWORD hdb, const char *q, DWORD *ph)
 {
-    if (!ph || !tt_mem_writable(ph, sizeof(*ph))) return ERROR_INVALID_PARAMETER;
-    if (!remote_of(hdb, O_DB) && !get<Database>(hdb, O_DB)) return ERROR_INVALID_HANDLE;
+    if (!ph) return ERROR_INVALID_PARAMETER;
+    if (!remote_of(hdb, O_DB) && !db_of(hdb)) return ERROR_INVALID_HANDLE;
+    if (!tt_mem_writable(ph, sizeof(*ph))) return ERROR_INVALID_PARAMETER;
     if (!q) { tt_set_last_error(0); return E_BAD_QUERY_SYNTAX; }
     ustr wq;
     int pr = msi_probe_astr_to_u16(q, wq);
@@ -545,11 +547,13 @@ static WINAPI int tt_MsiViewGetErrorA(DWORD hv, char *buf, DWORD *len)
 
 static UINT primary_keys(DWORD hdb, const ustr &table, DWORD *phrec)
 {
-    if (!phrec || !tt_mem_writable(phrec, sizeof(*phrec))) return ERROR_INVALID_PARAMETER;
+    if (!phrec) return ERROR_INVALID_PARAMETER;
+    DWORD rh = remote_of(hdb, O_DB);
+    Ptr<Database> db = rh ? Ptr<Database>() : db_of(hdb);
+    if (!rh && !db) return ERROR_INVALID_HANDLE;
+    if (!tt_mem_writable(phrec, sizeof(*phrec))) return ERROR_INVALID_PARAMETER;
     *phrec = 0;
-    if (DWORD rh = remote_of(hdb, O_DB)) return r_primary_keys(rh, table, phrec);
-    Ptr<Database> db = db_of(hdb);
-    if (!db) return ERROR_INVALID_HANDLE;
+    if (rh) return r_primary_keys(rh, table, phrec);
     Ptr<Record> r;
     {
         tt::ScopedLock l(db->lock);
@@ -567,7 +571,9 @@ static UINT primary_keys(DWORD hdb, const ustr &table, DWORD *phrec)
 }
 static WINAPI UINT tt_MsiDatabaseGetPrimaryKeysW(DWORD hdb, const WCHAR *table, DWORD *phrec)
 {
-    if (!table || !phrec || !tt_mem_writable(phrec, sizeof(*phrec))) return ERROR_INVALID_PARAMETER;
+    if (!table || !phrec) return ERROR_INVALID_PARAMETER;
+    if (!remote_of(hdb, O_DB) && !db_of(hdb)) return ERROR_INVALID_HANDLE;
+    if (!tt_mem_writable(phrec, sizeof(*phrec))) return ERROR_INVALID_PARAMETER;
     ustr wt;
     int pr = msi_probe_wstr(table, wt);
     if (pr) return pr == -2 ? 14 : ERROR_INVALID_PARAMETER;
@@ -575,7 +581,9 @@ static WINAPI UINT tt_MsiDatabaseGetPrimaryKeysW(DWORD hdb, const WCHAR *table, 
 }
 static WINAPI UINT tt_MsiDatabaseGetPrimaryKeysA(DWORD hdb, const char *table, DWORD *phrec)
 {
-    if (!table || !phrec || !tt_mem_writable(phrec, sizeof(*phrec))) return ERROR_INVALID_PARAMETER;
+    if (!table || !phrec) return ERROR_INVALID_PARAMETER;
+    if (!remote_of(hdb, O_DB) && !db_of(hdb)) return ERROR_INVALID_HANDLE;
+    if (!tt_mem_writable(phrec, sizeof(*phrec))) return ERROR_INVALID_PARAMETER;
     ustr wt;
     int pr = msi_probe_astr_to_u16(table, wt);
     if (pr) return pr == -2 ? 14 : ERROR_INVALID_PARAMETER;
@@ -802,9 +810,10 @@ static WINAPI UINT tt_MsiRecordDataSize(DWORD h, UINT i)
 }
 static WINAPI UINT tt_MsiRecordReadStream(DWORD h, UINT i, char *buf, DWORD *len)
 {
-    if (!len || !tt_mem_writable(len, sizeof(*len))) return ERROR_INVALID_PARAMETER;
+    if (!len) return ERROR_INVALID_PARAMETER;
     Ptr<Record> r = get<Record>(h, O_RECORD);
     if (!r) return ERROR_INVALID_HANDLE;
+    if (!tt_mem_writable(len, sizeof(*len))) return ERROR_INVALID_PARAMETER;
     if (!r->in(i)) return ERROR_INVALID_PARAMETER;
     DWORD req = buf ? *len : 0;
     size_t probed = 0;
@@ -941,6 +950,7 @@ static UINT record_set_stream_u16(DWORD h, UINT i, const ustr &wp)
 }
 static WINAPI UINT tt_MsiRecordSetStreamW(DWORD h, UINT i, const WCHAR *path)
 {
+    if (!get<Record>(h, O_RECORD)) return ERROR_INVALID_HANDLE;
     if (!path) return record_set_stream(h, i, nullptr, true);
     ustr wp;
     int pr = msi_probe_wstr(path, wp);
@@ -949,6 +959,7 @@ static WINAPI UINT tt_MsiRecordSetStreamW(DWORD h, UINT i, const WCHAR *path)
 }
 static WINAPI UINT tt_MsiRecordSetStreamA(DWORD h, UINT i, const char *path)
 {
+    if (!get<Record>(h, O_RECORD)) return ERROR_INVALID_HANDLE;
     if (!path) return record_set_stream(h, i, nullptr, true);
     ustr wp;
     int pr = msi_probe_astr_to_u16(path, wp);
@@ -1036,15 +1047,20 @@ static std::shared_ptr<SummaryInfo> make_tracked_suminfo(const SummaryInfo &src)
 
 static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
 {
-    if (!ph || !tt_mem_writable(ph, sizeof(*ph))) return ERROR_INVALID_PARAMETER;
+    if (!ph) return ERROR_INVALID_PARAMETER;
+    DWORD rh = remote_of(hdb, O_DB);
+    Ptr<Database> db;
+    if (hdb && !rh) {
+        db = db_of(hdb);
+        if (!db) return ERROR_INVALID_HANDLE;
+    }
+    if (!tt_mem_writable(ph, sizeof(*ph))) return ERROR_INVALID_PARAMETER;
     *ph = 0;
-    if (DWORD rh = remote_of(hdb, O_DB)) return r_suminfo(rh, updates, ph);
+    if (rh) return r_suminfo(rh, updates, ph);
     Ptr<SumInfoObj> s(new (std::nothrow) SumInfoObj());
     if (!s) return 14 /* ERROR_OUTOFMEMORY */;
     s->updates = updates;
     if (hdb) {
-        Ptr<Database> db = db_of(hdb);
-        if (!db) return ERROR_INVALID_HANDLE;
         tt::ScopedLock l(db->lock);
         if (db->suminfo_unreadable) return E_INSTALL_PACKAGE_INVALID;
         if (!db->suminfo) {
@@ -1094,8 +1110,11 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
 }
 static WINAPI UINT tt_MsiGetSummaryInformationW(DWORD hdb, const WCHAR *path, UINT updates, DWORD *ph)
 {
+    if (!ph) return ERROR_INVALID_PARAMETER;
+    if (hdb && !remote_of(hdb, O_DB) && !db_of(hdb)) return ERROR_INVALID_HANDLE;
+    if (!tt_mem_writable(ph, sizeof(*ph))) return ERROR_INVALID_PARAMETER;
     ustr wp;
-    if (path) {
+    if (!hdb && path) {
         int pr = msi_probe_wstr(path, wp);
         if (pr) return pr == -2 ? 14 : ERROR_INVALID_PARAMETER;
     }
@@ -1103,8 +1122,11 @@ static WINAPI UINT tt_MsiGetSummaryInformationW(DWORD hdb, const WCHAR *path, UI
 }
 static WINAPI UINT tt_MsiGetSummaryInformationA(DWORD hdb, const char *path, UINT updates, DWORD *ph)
 {
+    if (!ph) return ERROR_INVALID_PARAMETER;
+    if (hdb && !remote_of(hdb, O_DB) && !db_of(hdb)) return ERROR_INVALID_HANDLE;
+    if (!tt_mem_writable(ph, sizeof(*ph))) return ERROR_INVALID_PARAMETER;
     ustr wp;
-    if (path) {
+    if (!hdb && path) {
         int pr = msi_probe_astr_to_u16(path, wp);
         if (pr) return pr == -2 ? 14 : ERROR_INVALID_PARAMETER;
     }
