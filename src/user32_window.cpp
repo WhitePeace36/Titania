@@ -2,6 +2,7 @@
 #include "user32_internal.h"
 #include "controls_ref.h"
 #include "user_focus.h"
+#include "proclist.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/rwlock.h"
@@ -3839,7 +3840,20 @@ static WINAPI BOOL tt_EnumThreadWindows(DWORD tid, wndenum_fn fn, LPARAM lp)
     pthread_mutex_unlock(&win_lock);
     size_t local = list.size();
     if (list.empty()) foreign_thread_toplevels(tid, list);   /* a thread of another process */
-    if (list.empty()) return TRUE;
+    if (list.empty()) {
+        bool alive = false;
+        if (tid) {
+            tt::ScopedRdLock rlk(tt_threads_lock);
+            for (tt_thread *t = tt_threads; t; t = t->next)
+                if ((DWORD)t->tid == tid) { alive = true; break; }
+        }
+        if (!alive && tid) {
+            pid_t owner = 0;
+            alive = tt_thread_scope(tid, &owner) != TT_SCOPE_NONE;
+        }
+        if (!alive) tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return TRUE;
+    }
     for (size_t i = 0; i < list.size(); i++) if ((i < local ? tt_window_get(list[i]) != NULL : tt_xwin_owner(list[i], NULL) != 0) && !fn(list[i], lp)) return FALSE;
     return TRUE;
 }

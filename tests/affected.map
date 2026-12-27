@@ -17212,3 +17212,10 @@ src/profile.cpp                      ^test_golden_reds_p156_1440\b
 src/seh.cpp                          ^test_golden_reds_p156_1440\b
 src/seh32.cpp                        ^test_golden_reds_p156_1440\b
 tests/test_golden_reds_p156_1440.c   ^test_golden_reds_p156_1440\b
+# Sweep 126 Wave 1 (S126-OPEN-1, 2, 4, 7, 8)
+src/rtl_path.cpp                     ^test_s126_w1_1440\b
+src/process_env.cpp                  ^test_s126_w1_1440\b
+src/user32_ext.cpp                   ^test_s126_w1_1440\b
+src/shlwapi_str.cpp                  ^test_s126_w1_1440\b
+src/user32_window.cpp                ^test_s126_w1_1440\b
+tests/test_s126_w1_1440.c            ^test_s126_w1_1440\b

@@ -1626,9 +1626,13 @@ static void test_rtl_path(void)
     CHECK(full(L"c:/test/file", 26, buf, &fp) == 24 && !wcscmp(buf, L"c:\\test\\file") && fp == buf + 8);
     CHECK(full(L"COM1", 16, buf, NULL) == 18 && full(L"COM1", 18, buf, NULL) == 16 && !wcscmp(buf, L"\\\\.\\COM1"));
     CHECK(full(L"c:/test/file", 26, buf, NULL) == 24);   /* no file part pointer */
-    /* another drive's current directory: the "=X:" variable, else its root */
+    /* another drive's current directory: "=X:" is used only if the directory exists on disk (Win11 26100 S126-RP-01), else root */
     CHECK(SetEnvironmentVariableW(L"=Q:", L"Q:\\games\\x"));
-    CHECK(full(L"q:foo\\..\\bar", sizeof buf, buf, &fp) == wcslen(L"Q:\\games\\x\\bar") * 2 && !wcscmp(buf, L"Q:\\games\\x\\bar") && !wcscmp(fp, L"bar"));
+    CHECK(full(L"q:foo\\..\\bar", sizeof buf, buf, &fp) == wcslen(L"Q:\\bar") * 2 && !wcscmp(buf, L"Q:\\bar") && !wcscmp(fp, L"bar"));
+    CHECK(DefineDosDeviceW(0, L"Q:", L"C:\\windows"));
+    CHECK(SetEnvironmentVariableW(L"=Q:", L"Q:\\system32"));
+    CHECK(full(L"q:foo\\..\\bar", sizeof buf, buf, &fp) == wcslen(L"Q:\\system32\\bar") * 2 && !wcscmp(buf, L"Q:\\system32\\bar") && !wcscmp(fp, L"bar"));
+    CHECK(DefineDosDeviceW(DDD_REMOVE_DEFINITION, L"Q:", NULL));
     CHECK(SetEnvironmentVariableW(L"=Q:", NULL));
     CHECK(full(L"q:foo", sizeof buf, buf, &fp) == 12 && !wcscmp(buf, L"Q:\\foo"));
     CHECK(full(L"q:..", sizeof buf, buf, &fp) == 6 && !wcscmp(buf, L"Q:\\") && !fp);

@@ -5728,13 +5728,14 @@ int wmain(int argc, wchar_t **argv)
         char buf[256];
         SetEnvironmentVariableA("TT_EXPAND", "val");
         CHECK(ExpandEnvironmentStringsA("a%TT_EXPAND%b", buf, sizeof buf) == 6 && !strcmp(buf, "avalb"));
-        /* bug: an unknown %NAME% kept only its first '%' and the scan restarted inside it, so its
-         * closing '%' opened a new variable: Windows copies %NAME% verbatim */
-        CHECK(ExpandEnvironmentStringsA("%TT_NOPE%TT_EXPAND%", buf, sizeof buf) == 20 && !strcmp(buf, "%TT_NOPE%TT_EXPAND%"));
+        /* Win11 26100 (S121-LC-29, S126-RP-04): an unknown %NAME% keeps "%NAME" and its closing '%' may open the next variable */
+        CHECK(ExpandEnvironmentStringsA("%TT_NOPE%TT_EXPAND%", buf, sizeof buf) == 12 && !strcmp(buf, "%TT_NOPEval"));
         CHECK(ExpandEnvironmentStringsA("%TT_NOPE%%TT_EXPAND%", buf, sizeof buf) == 13 && !strcmp(buf, "%TT_NOPE%val"));
+        CHECK(ExpandEnvironmentStringsA("%TT_NOPE% %% %TT_EXPAND%", buf, sizeof buf) == 17 && !strcmp(buf, "%TT_NOPE% %% val"));
         CHECK(ExpandEnvironmentStringsA("50% off", buf, sizeof buf) == 8 && !strcmp(buf, "50% off"));   /* unfinished name */
         WCHAR wb[64];
-        CHECK(ExpandEnvironmentStringsW(L"%TT_NOPE%TT_EXPAND%", wb, 64) == 20 && !wcscmp(wb, L"%TT_NOPE%TT_EXPAND%"));
+        CHECK(ExpandEnvironmentStringsW(L"%TT_NOPE%TT_EXPAND%", wb, 64) == 12 && !wcscmp(wb, L"%TT_NOPEval"));
+        CHECK(ExpandEnvironmentStringsW(L"%TT_NOPE% %% %TT_EXPAND%", wb, 64) == 17 && !wcscmp(wb, L"%TT_NOPE% %% val"));
         SetEnvironmentVariableA("TT_EXPAND", NULL);
     }
     /* bug: a buffer too small got nothing at all and the A function returned the plain size. Windows

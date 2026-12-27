@@ -113,10 +113,11 @@ size_t unc_root(const WCHAR *p, bool *share)
  * of the whole path, in place; nothing before mark (the root) is touched, ".." never goes above it. is_unc:
  * collapse doubled separators right after "\\" first, then compute the UNC root and strip a trailing "\\" when a
  * final ".." reaches "\\server\share\" ("\\f\b\.." -> "\\f\b", Win11 26100). */
-void collapse(WCHAR *path, size_t mark, bool is_unc = false)
+void collapse(WCHAR *path, size_t mark, bool is_unc = false, size_t keep_sep = 0)
 {
     for (WCHAR *p = path; *p; p++) if (*p == '/') *p = '\\';
-    WCHAR *w = path + (is_unc ? 2 : (mark > 1 ? mark : 1));
+    size_t s0 = is_unc ? 2 : (mark > 1 ? mark : 1);
+    WCHAR *w = path + (keep_sep > s0 ? keep_sep : s0);
     for (WCHAR *p = w; *p; p++) if (*p != '\\' || w[-1] != '\\') *w++ = *p;
     *w = 0;
     bool unc_share = false;
@@ -187,14 +188,28 @@ WCHAR *full_name(const WCHAR *name, ULONG type, size_t *raw)
         if (!(cwd = cwd_dir())) return NULL;
         skip = 2;
         if (up(cwd[0]) != up(name[0]) || cwd[1] != ':') {
-            /* another drive: its current directory from "=X:", else its root */
+            /* another drive: "=X:" is used only when the target directory exists on disk (Win11 26100 S126-RP-01), else root */
+            static __thread bool checking_env_dir = false;
             char var[4] = { '=', (char)(name[0] < 0x80 ? name[0] : '?'), ':', 0 };
-            char *v = name[0] < 0x80 ? tt_env_get(var) : NULL;
-            if (v && v[0]) {
-                WCHAR *e = tt_u2w(v, -1);
-                size_t l = e ? wlen(e) : 0;
-                if (e && (env = (WCHAR *)malloc((l + 2) * sizeof(WCHAR)))) { memcpy(env, e, l * sizeof(WCHAR)); if (!l || env[l - 1] != '\\') env[l++] = '\\'; env[l] = 0; pre = env; prelen = l; }
-                free(e);
+            char *v = (!checking_env_dir && name[0] < 0x80) ? tt_env_get(var) : NULL;
+            if (v && ((v[0] >= 'A' && v[0] <= 'Z') || (v[0] >= 'a' && v[0] <= 'z')) && v[1] == ':' && (v[2] == '\\' || v[2] == '/')) {
+                checking_env_dir = true;
+                char *u = tt_win_to_unix(v);
+                checking_env_dir = false;
+                struct stat st;
+                bool ok = u && !stat(u, &st) && S_ISDIR(st.st_mode);
+                free(u);
+                if (ok) {
+                    WCHAR *e = tt_u2w(v, -1);
+                    size_t l = e ? wlen(e) : 0;
+                    if (e && (env = (WCHAR *)malloc((l + 2) * sizeof(WCHAR)))) {
+                        memcpy(env, e, l * sizeof(WCHAR));
+                        if (!l || l > 3 || !sep(env[l - 1])) env[l++] = '\\';
+                        env[l] = 0;
+                        pre = env; prelen = l;
+                    }
+                    free(e);
+                }
             }
             free(v);
             if (!env) { drive[0] = up(name[0]); drive[1] = ':'; drive[2] = '\\'; pre = drive; prelen = 3; }
@@ -221,7 +236,7 @@ WCHAR *full_name(const WCHAR *name, ULONG type, size_t *raw)
         memcpy(out + prelen, name + skip, (rest + 1) * sizeof(WCHAR));
         if (mark > prelen + rest) mark = prelen + rest;
         *raw = prelen + rest;
-        collapse(out, mark, type == PT_UNC);
+        collapse(out, mark, type == PT_UNC, env ? prelen : 0);
     }
     free(cwd); free(env);
     return out;

@@ -563,7 +563,8 @@ static void test_str_family(void)
     CHECK(StrFromTimeIntervalA(a, sizeof a, 150999850, 3) == 13 && !strcmp(a, " 41 hr 50 min"));
     CHECK(StrFromTimeIntervalW(w, 64, 3999997, 7) == 18 && WEQ(w, L" 1 hr 6 min 40 sec"));
     CHECK(StrFromTimeIntervalA(a, sizeof a, 1, 1) == 6 && !strcmp(a, " 0 sec") && StrFromTimeIntervalA(a, sizeof a, 149999851, 7) && !strcmp(a, " 41 hr 40 min 0 sec"));
-    CHECK(StrFromTimeIntervalA(a, 5, 1000000, 2) == 4 && !strcmp(a, " 16 ") && StrFromTimeIntervalA(NULL, 9, 1, 1) == 0 && StrFromTimeIntervalW(w, 0, 1, 1) == 0);
+    CHECK(StrFromTimeIntervalA(a, 5, 1000000, 2) == 4 && !strcmp(a, " 16 ") && StrFromTimeIntervalA(NULL, 9, 1, 1) == 0 && StrFromTimeIntervalW(w, 0, 1, 1) == 18 && WEQ(w, L" 1 hr 6 min 40 sec") && StrFromTimeIntervalA(a, 0, 1, 1) == 4 && !strcmp(a, " 16 "));
+    w[0] = 0; CHECK(StrFromTimeIntervalW(w, 0, 1, 1) == 0);
 
     /* STRRET */
     {

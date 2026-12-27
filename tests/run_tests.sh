@@ -7698,6 +7698,7 @@ run "test_s125_w2_sh_cab_1440 (Sweep 125 Wave 2: S125-OPEN-8/19/20/21 FCIAddFile
 run "test_h20_s1_core_d_1440 (Bug Hunt 20 Slice 1 Final P2: H20-S1-27..29,31..38 uncapped tables/sizes & OOM/TOCTOU safety)" "TEST_H20_S1_CORE_D_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h20_s1_core_d_1440.exe
 run "test_h20_s6_rodata_1440 (Bug Hunt 20 Slice 6+2: H20-S6-38 .rodata GUID staging across MF/DShow/DXVA2/COM + H20-S2-42 DXVA2 caps)" "TEST_H20_S6_RODATA_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h20_s6_rodata_1440.exe
 run "test_golden_reds_p156_1440 (Push 156 golden reds: NormalizeString query probe order, GetPrivateProfileStructW probe order, nested VEH fiber swap)" "TEST_GOLDEN_REDS_P156_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_golden_reds_p156_1440.exe
+run "test_s126_w1_1440 (Sweep-126 Wave 1: S126-OPEN-1/2/4/7/8 =X: path, ExpandEnv, LoadStringA, StrFromTimeInterval, EnumThreadWindows Win11 26100 parity)" "TEST_S126_W1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s126_w1_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

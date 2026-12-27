@@ -9,6 +9,7 @@
 #include "shlwapi_int.h"
 #include "util/com_alloc.h"
 #include "util/guid.h"
+#include "util/peek_len.h"
 #include <vector>
 
 using namespace shl;
@@ -462,15 +463,21 @@ static WINAPI BOOL tt_StrToInt64ExW(const WCHAR *s, DWORD f, LONGLONG *o) { retu
 
 static WINAPI int tt_StrFromTimeIntervalW(WCHAR *buf, UINT cch, DWORD ms, int digits)
 {
-    if (!buf || !cch) return 0;
+    if (!buf || bad_ptr(buf)) return 0;
+    if (!cch) { size_t n = 0; return tt_peek_len(buf, &n) ? (int)n : 0; }
     wstr r = time_interval(ms, digits);
+    size_t n = r.size() < cch ? r.size() : (size_t)cch - 1;
+    if (!tt_mem_writable(buf, (n + 1) * sizeof(WCHAR))) return 0;
     put(buf, r.c_str(), r.size(), cch);
     return (int)slen(buf);
 }
 static WINAPI int tt_StrFromTimeIntervalA(char *buf, UINT cch, DWORD ms, int digits)
 {
-    if (!buf || !cch) return 0;
+    if (!buf || bad_ptr(buf)) return 0;
+    if (!cch) { size_t n = 0; return tt_peek_len(buf, &n) ? (int)n : 0; }
     std::string r = to_a(time_interval(ms, digits).c_str());
+    size_t n = r.size() < cch ? r.size() : (size_t)cch - 1;
+    if (!tt_mem_writable(buf, n + 1)) return 0;
     put(buf, r.c_str(), r.size(), cch);
     return (int)slen(buf);
 }

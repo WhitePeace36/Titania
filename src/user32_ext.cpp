@@ -82,12 +82,15 @@ static WINAPI int tt_LoadStringA(HINSTANCE inst, UINT id, LPSTR buf, int n)
     int len = 0;
     const WCHAR *s = find_string(inst, id, &len);
     if (!buf || n < 0) return 0;
-    if (n == 0) return -1;
     if (!s || !len) {
-        if (!tt_mem_writable(buf, 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-        buf[0] = 0;
+        if (n > 0) {
+            if (!tt_mem_writable(buf, 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+            buf[0] = 0;
+        }
+        if (s) tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */);
         return 0;
     }
+    if (n == 0) return -1;
     std::u16string w((const char16_t *)s, (size_t)len);
     size_t cap = std::min<size_t>((size_t)n, (size_t)len * 4 + 1);
     std::vector<char> tmp(cap, 0);
