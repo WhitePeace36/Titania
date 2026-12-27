@@ -707,10 +707,12 @@ void schedule_endpoint_registry_sync()
         }
     };
     if (notify_post(job)) return;
-    if (tt_thread_has_teb() && notify_start() && notify_post(job)) return;
-    /* TEB-less backend thread before any notification client started notify_main: keep g_reg_sync_dirty set
-     * so the next tt_audio_ensure_mmdevices_registry() refreshes synchronously on a TEB-bearing thread. */
     __atomic_store_n(&g_reg_sync_queued, false, __ATOMIC_SEQ_CST);
+    /* No notification client has started notify_main yet (do not call notify_start() here or
+     * notify_guess() would arm spurious default-fallback timers before anyone listens): flush
+     * synchronously on TEB-bearing threads, and keep g_reg_sync_dirty set on TEB-less backend
+     * threads so tt_audio_ensure_mmdevices_registry() refreshes on the next TEB-bearing call. */
+    if (tt_thread_has_teb()) sync_endpoint_registry(true);
 }
 
 } // namespace

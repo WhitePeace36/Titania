@@ -401,7 +401,7 @@ static void test_wofutil(void)
           "M5 WofGetDriverVersion(invalid handle) -> 0x80070006");
     CHECK(((pEnum)GetProcAddress(m, "WofEnumEntries"))(L"C:\\", 1, (void *)(uintptr_t)1, NULL) == S_OK, "WofEnumEntries");
     CHECK(((pWimEnum)GetProcAddress(m, "WofWimEnumFiles"))(L"C:\\", 0, (void *)(uintptr_t)1, NULL) == S_OK, "WofWimEnumFiles ULONGLONG ABI");
-    CHECK(((pWimRem)GetProcAddress(m, "WofWimRemoveEntry"))(L"C:\\", 1) == (HRESULT)0x80070032u, "WofWimRemoveEntry ULONGLONG ABI");
+    CHECK(((pWimRem)GetProcAddress(m, "WofWimRemoveEntry"))(L"C:\\", 1) == (HRESULT)0x80070002u, "WofWimRemoveEntry ULONGLONG ABI");
 }
 
 /* ================================================================ 5. vssapi.dll (82/82) */

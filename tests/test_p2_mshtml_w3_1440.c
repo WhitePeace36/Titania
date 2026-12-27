@@ -474,8 +474,8 @@ static void test_dom_events(void)
                       "get_recordset round-trip");
                 if (rs_out) IDispatch_Release(rs_out);
                 IHTMLDataTransfer *dt = (IHTMLDataTransfer *)0x1;
-                CHECK(IHTMLEventObj2_get_dataTransfer(eobj2, &dt) == E_NOTIMPL && dt == NULL,
-                      "get_dataTransfer -> E_NOTIMPL, NULL");
+                CHECK(IHTMLEventObj2_get_dataTransfer(eobj2, &dt) == S_OK && dt == NULL,
+                      "get_dataTransfer -> S_OK, NULL (non-dnd/clipboard event)");
                 IHTMLEventObj2_Release(eobj2);
             }
             IDispatchEx *edex = NULL;

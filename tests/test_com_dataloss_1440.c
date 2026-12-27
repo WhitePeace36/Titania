@@ -1161,9 +1161,20 @@ static void test_scro4(void)
         VariantClear(&v);
         CHECK(disp_get(rs, L"Sort", &r) == S_OK && r.vt == VT_BSTR && r.bstrVal && wcscmp(r.bstrVal, L"ColA ASC") == 0, "scro4 RS.get Sort");
         VariantClear(&r);
-        CHECK(disp_get(rs, L"RecordCount", &r) == S_OK && r.vt == VT_I4,
-              "scro4 RS.RecordCount must narrow ADO_LONGPTR to VT_I4 (vt=%u)", r.vt);
-        VariantClear(&r);
+        {
+            DISPID rcId = DISPID_UNKNOWN;
+            DISPPARAMS rcDp = { NULL, NULL, 0, 0 };
+            EXCEPINFO rcEi;
+            memset(&rcEi, 0, sizeof(rcEi));
+            VariantInit(&r);
+            CHECK(disp_id(rs, L"RecordCount", &rcId) == S_OK, "scro4 RS.RecordCount DISPID");
+            HRESULT rcHr = IDispatch_Invoke(rs, rcId, &IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYGET,
+                                            &rcDp, &r, &rcEi, NULL);
+            CHECK(rcHr == DISP_E_EXCEPTION && rcEi.scode == (HRESULT)0x800A0E78u,
+                  "scro4 closed RS.RecordCount -> DISP_E_EXCEPTION/0x800A0E78 (hr=0x%08lx scode=0x%08lx)",
+                  (unsigned long)rcHr, (unsigned long)rcEi.scode);
+            VariantClear(&r);
+        }
 
         VARIANT fields;
         CHECK(disp_get(rs, L"Fields", &fields) == S_OK && fields.vt == VT_DISPATCH && fields.pdispVal, "scro4 RS.Fields");
@@ -1203,6 +1214,12 @@ static void test_scro4(void)
                       "scro4 Field.ActualSize must narrow ADO_LONGPTR to VT_I4 (vt=%u)", fv.vt);
                 VariantClear(&fv);
             }
+            VariantClear(&r);
+
+            /* Open in-memory Recordset and verify RecordCount narrows ADO_LONGPTR to VT_I4 */
+            CHECK(disp_call(rs, L"Open", NULL, 0, NULL) == S_OK, "scro4 RS.Open");
+            CHECK(disp_get(rs, L"RecordCount", &r) == S_OK && r.vt == VT_I4,
+                  "scro4 RS.RecordCount must narrow ADO_LONGPTR to VT_I4 (vt=%u)", r.vt);
             VariantClear(&r);
         }
         VariantClear(&fields);
