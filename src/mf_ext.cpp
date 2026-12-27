@@ -5273,6 +5273,13 @@ static WINAPI HRESULT tt_MFCreateStagingSurfaceWrapper(void *a1, void *a2, void 
     if (!a1) return E_POINTER;
     auto *unk = static_cast<tt::IUnknown *>(a1);
     if (!tt_probe_com_iface(unk, 3, true)) return E_INVALIDARG;
+    /* Win11 26100 (Wave F9 / #40b): staging surface wrapper requires IDXGISurface (E_NOINTERFACE on ID3D11Texture2D-only mocks). */
+    tt::IUnknown *dxgi_surf = nullptr;
+    HRESULT shr;
+    { tt::AppCall app; shr = unk->QueryInterface(StackGuid(tt_mfx_iface::IID_IDXGISurface_mfx), (void **)&dxgi_surf); }
+    if (shr < 0 || !dxgi_surf) return shr < 0 ? shr : E_NOINTERFACE;
+    tt::CallRefs surf_refs;
+    surf_refs.hold(dxgi_surf, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     /* Delegate real ID3D11Texture2D objects directly to DxgiBuffer so Lock2D/Lock/ContiguousCopy
      * read and write the actual GPU/staging texture pixels instead of a disconnected shadow buffer. */
     IMFMediaBuffer_ *dxgi_buf = nullptr;
@@ -5303,8 +5310,8 @@ static WINAPI HRESULT tt_MFCreateStagingSurfaceWrapper(void *a1, void *a2, void 
             }
         }
     } else {
-        { tt::AppCall app; hr = unk->QueryInterface(StackGuid(tt_mfx_iface::IID_IDXGISurface_mfx), (void **)&held); }
-        if (hr < 0 || !held) return hr < 0 ? hr : E_NOINTERFACE;
+        held = dxgi_surf;
+        surf_refs.give(dxgi_surf);
     }
     auto *ref = new (std::nothrow) GuestObjRef<tt::IUnknown>(held);
     if (!ref) { tt::com_release_safe(held); return E_OUTOFMEMORY; }
@@ -5322,9 +5329,12 @@ static WINAPI HRESULT tt_MFCreateTelemetrySession(void *a1, void *a2, void *a3, 
 }
 static WINAPI HRESULT tt_MFCreateVideoDecryptorContext(const GUID *sys_id, void *dev, const void *cfg, void **out)
 { (void)sys_id; (void)dev; (void)cfg; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+extern bool tt_mf_sockets_started(void);
 static WINAPI HRESULT tt_MFWrapSocket(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void **out)
 {
     (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    /* Win11 26100 (Wave F9 / #40a): requires MFStartup without MFSTARTUP_NOSOCKET before checking args. */
+    if (!tt_mf_sockets_started()) return (HRESULT)0xC00D36B0u /* MF_E_PLATFORM_NOT_INITIALIZED */;
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
     SOCKET_mfx orig = (SOCKET_mfx)(uintptr_t)a1;

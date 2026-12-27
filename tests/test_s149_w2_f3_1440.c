@@ -482,9 +482,11 @@ static void test_dmo_mft(void)
     HMODULE hmf = LoadLibraryA("mfplat.dll");
     typedef HRESULT (WINAPI *fn_cs)(void **);
     typedef HRESULT (WINAPI *fn_cmb)(DWORD, void **);
+    typedef HRESULT (WINAPI *fn_cmt)(void **);
     fn_cs pCS = hmf ? (fn_cs)(void *)GetProcAddress(hmf, "MFCreateSample") : NULL;
     fn_cmb pCMB = hmf ? (fn_cmb)(void *)GetProcAddress(hmf, "MFCreateMemoryBuffer") : NULL;
-    if (pCS && pCMB) {
+    fn_cmt pCMT = hmf ? (fn_cmt)(void *)GetProcAddress(hmf, "MFCreateMediaType") : NULL;
+    if (pCS && pCMB && pCMT) {
         void *in_s = NULL, *in_b = NULL, *out_s = NULL, *out_b = NULL;
         pCS(&in_s); pCMB(32, &in_b);
         pCS(&out_s); pCMB(32, &out_b);
@@ -498,7 +500,17 @@ static void test_dmo_mft(void)
 
         CHECK(mv->ProcessInput(mft, 99, in_s, 0) == (HRESULT)0xC00D36B3,
               "ProcessInput(99, valid) -> MF_E_INVALIDSTREAMNUMBER");
-        CHECK(mv->ProcessInput(mft, 0, in_s, 0) == S_OK, "ProcessInput(0, valid) -> S_OK");
+        /* Win11 26100 (Wave F9 / #40c): ProcessInput before input/output types set -> MF_E_TRANSFORM_TYPE_NOT_SET */
+        CHECK(mv->ProcessInput(mft, 0, in_s, 0) == (HRESULT)0xC00D6D60,
+              "ProcessInput(0, valid) before types -> MF_E_TRANSFORM_TYPE_NOT_SET");
+        void *mt = NULL;
+        pCMT(&mt);
+        if (mt) {
+            VSLOT(mft, 15, HRESULT (WINAPI *)(void *, DWORD, void *, DWORD))(mft, 0, mt, 0); /* SetInputType */
+            VSLOT(mft, 16, HRESULT (WINAPI *)(void *, DWORD, void *, DWORD))(mft, 0, mt, 0); /* SetOutputType */
+            ((IUnknown *)mt)->lpVtbl->Release((IUnknown *)mt);
+        }
+        CHECK(mv->ProcessInput(mft, 0, in_s, 0) == S_OK, "ProcessInput(0, valid) after types -> S_OK");
         MFT_OUT_BUF_T odb = { 0, out_s, 0, NULL };
         DWORD st = 0;
         CHECK(mv->ProcessOutput(mft, 0, 1, &odb, &st) == S_OK, "ProcessOutput -> S_OK");

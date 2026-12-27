@@ -1025,39 +1025,26 @@ static void test_msdelta_pa30(void)
             free(wrapped);
         }
 
-        /* Test DCD\x01 + CRC32 wrapped legacy 128-byte PA30_HDR_ blob */
+        /* Win11 26100 (Wave F9 / #41c): synthetic legacy 128-byte PA30_HDR_ blobs are rejected with ERROR_INVALID_DATA */
         {
-            /* Target = "hi" (2B), MD5("hi") = 49f68a5c8493ec2c0bf489821c21fc3b */
             static const BYTE md5_hi[16] = { 0x49,0xf6,0x8a,0x5c,0x84,0x93,0xec,0x2c,0x0b,0xf4,0x89,0x82,0x1c,0x21,0xfc,0x3b };
             BYTE leg[8 + 128 + 7];
             memset(leg, 0, sizeof leg);
             memcpy(leg, "DCD\x01", 4);
             BYTE *lh = leg + 8;
             memcpy(lh, "PA30", 4);
-            wr32(lh + 4, 1);         /* version = 1 */
-            wr32(lh + 8, 1);         /* file_type_set = 1 */
-            wr32(lh + 16, 1);        /* file_type = 1 */
-            wr32(lh + 32, 2);        /* target_size = 2 */
-            wr32(lh + 48, 0x8003u);  /* CALG_MD5 */
-            wr32(lh + 52, 16);       /* hash_size = 16 */
-            memcpy(lh + 56, md5_hi, 16);
-            wr32(lh + 96, 1);        /* op_count = 1 */
-            /* payload: op=0x01 (literal), len=2, "hi" */
+            wr32(lh + 4, 1); wr32(lh + 8, 1); wr32(lh + 16, 1); wr32(lh + 32, 2);
+            wr32(lh + 48, 0x8003u); wr32(lh + 52, 16); memcpy(lh + 56, md5_hi, 16);
+            wr32(lh + 96, 1);
             BYTE *lp = lh + 128;
             lp[0] = 0x01; wr32(lp + 1, 2); lp[5] = 'h'; lp[6] = 'i';
-            /* IEEE CRC32 of lp[0..6] */
-            DWORD crc = 0xFFFFFFFFu;
-            for (int i = 0; i < 7; i++) {
-                crc ^= lp[i];
-                for (int b = 0; b < 8; b++) crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
-            }
-            wr32(lh + 100, ~crc);
             T_DIN lin = { leg, sizeof leg, FALSE };
             T_DHDR linfo; memset(&linfo, 0, sizeof linfo);
             T_DOUT lout = {0};
-            CHECK(pInfoB(lin, &linfo) && linfo.TargetSize == 2, "GetDeltaInfoB DCD-wrapped legacy PA30");
-            CHECK(pApplyB(0, ein, lin, &lout) && lout.lpStart && lout.uSize == 2 && memcmp(lout.lpStart, "hi", 2) == 0,
-                  "ApplyDeltaB DCD-wrapped legacy PA30 (err=%lu)", (unsigned long)GetLastError());
+            SetLastError(0);
+            CHECK(!pInfoB(lin, &linfo) && GetLastError() == ERROR_INVALID_DATA, "Legacy 128B PA30 GetDeltaInfoB rejected");
+            SetLastError(0);
+            CHECK(!pApplyB(0, ein, lin, &lout) && GetLastError() == ERROR_INVALID_DATA, "Legacy 128B PA30 ApplyDeltaB rejected");
             if (lout.lpStart) pFree(lout.lpStart);
         }
 
@@ -1072,20 +1059,20 @@ static void test_msdelta_pa30(void)
             free(corrupt);
         }
 
-        /* Legacy 128B PA30_HDR_ with CRC32 hash_alg_id=32 parsed via unaligned GetDeltaInfoB */
+        /* Real PA30 with CRC32 hash_alg_id=32 parsed via unaligned GetDeltaInfoB */
         {
-            BYTE leg32[128]; memset(leg32, 0, sizeof leg32);
-            memcpy(leg32, "PA30", 4);
-            wr32(leg32 + 4, 1); wr32(leg32 + 8, 1); wr32(leg32 + 16, 1);
-            wr32(leg32 + 32, 4321); wr32(leg32 + 48, 32); wr32(leg32 + 52, 4);
-            leg32[56] = 0xDE; leg32[57] = 0xAD; leg32[58] = 0xBE; leg32[59] = 0xEF;
-            BYTE ubuf[sizeof(T_DHDR) + 8]; memset(ubuf, 0xAA, sizeof ubuf);
-            T_DIN lin = { leg32, sizeof leg32, FALSE };
-            BOOL uok = pInfoB(lin, (T_DHDR *)(ubuf + 1));
-            T_DHDR got; memcpy(&got, ubuf + 1, sizeof got);
-            CHECK(uok && got.TargetSize == 4321 && got.TargetHashAlgId == 32 && got.TargetHash.HashSize == 4 &&
-                  got.TargetHash.HashValue[0] == 0xDE && got.TargetHash.HashValue[3] == 0xEF,
-                  "Legacy 128B PA30 CRC32 alg=32 unaligned GetDeltaInfoB");
+            T_DOUT d32 = {0};
+            if (pCreateB(1, 0, 0, sin, tin, ein, ein, ein, &ft, 32 /* ALG_ID CRC32 */, &d32) && d32.lpStart) {
+                BYTE ubuf[sizeof(T_DHDR) + 8]; memset(ubuf, 0xAA, sizeof ubuf);
+                T_DIN lin = { d32.lpStart, d32.uSize, FALSE };
+                BOOL uok = pInfoB(lin, (T_DHDR *)(ubuf + 1));
+                T_DHDR got; memcpy(&got, ubuf + 1, sizeof got);
+                CHECK(uok && got.TargetSize == strlen(tgt) && got.TargetHashAlgId == 32 && got.TargetHash.HashSize == 4,
+                      "Real PA30 CRC32 alg=32 unaligned GetDeltaInfoB");
+                pFree(d32.lpStart);
+            } else {
+                CHECK(0, "CreateDeltaB CRC32 alg=32 failed");
+            }
         }
 
         /* Multi-block (>64 KiB, 4 LZX blocks) PA30 round-trip exercises 64-bit LZX bit_buf */

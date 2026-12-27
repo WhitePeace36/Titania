@@ -14295,6 +14295,13 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
             SelfPin pin(p_);
             if (!sample || !tt_probe_com_slots(sample, {})) return E_POINTER;
             if (id >= p_->num_in_) return (HRESULT)0xC00D36B3;
+            {
+                pthread_mutex_lock(&p_->mu_);
+                bool in_set = (id < p_->mft_in_types_.size() && p_->mft_in_types_[id] && p_->mft_in_types_[id]->ptr);
+                bool out_set = (p_->num_out_ == 0u || (!p_->mft_out_types_.empty() && p_->mft_out_types_[0] && p_->mft_out_types_[0]->ptr));
+                pthread_mutex_unlock(&p_->mu_);
+                if (!in_set || !out_set) return MF_E_TRANSFORM_TYPE_NOT_SET_;
+            }
             static constexpr GUID kIID_IMFSample = { 0xc40a00f2, 0xb93a, 0x4d80, { 0xae,0x8c,0x5a,0x1c,0x63,0x4f,0x58,0xe4 } };
             IUnknown *smp = nullptr;
             if (qi_guest_hr(sample, kIID_IMFSample, &smp) < 0 || !smp) return E_INVALIDARG;
@@ -14332,13 +14339,15 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
             size_t sbytes = 0;
             if (!tt::checked_mul((size_t)count, sizeof(MFT_OUTPUT_DATA_BUFFER_), &sbytes)) return E_INVALIDARG;
             if (!samples || !tt_mem_writable(samples, sbytes)) return E_POINTER;
-            if (p_->has_prop_store_) {
+            {
                 pthread_mutex_lock(&p_->mu_);
-                bool out_set = !p_->mft_out_types_.empty() && p_->mft_out_types_[0] && p_->mft_out_types_[0]->ptr;
+                bool in_set = (p_->num_in_ == 0u || (!p_->mft_in_types_.empty() && p_->mft_in_types_[0] && p_->mft_in_types_[0]->ptr));
+                bool out_set = (p_->num_out_ == 0u || (!p_->mft_out_types_.empty() && p_->mft_out_types_[0] && p_->mft_out_types_[0]->ptr));
                 pthread_mutex_unlock(&p_->mu_);
-                if (!out_set) return (HRESULT)0xC00D6D60; /* MF_E_TRANSFORM_TYPE_NOT_SET */
-                return (HRESULT)0x80070490; /* E_PROP_ID_UNSUPPORTED: no capture input device */
+                if (!in_set || !out_set) return MF_E_TRANSFORM_TYPE_NOT_SET_;
             }
+            if (p_->has_prop_store_)
+                return (HRESULT)0x80070490; /* E_PROP_ID_UNSUPPORTED: no capture input device */
             if (!tt::locked_copy(p_->mu_, p_->has_queued_))
                 return MF_E_TRANSFORM_NEED_MORE_INPUT_;
 

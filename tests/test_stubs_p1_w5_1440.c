@@ -188,13 +188,12 @@ static void test_dshow_fullscreen(void)
                         CHECK(IVideoWindow_get_FullScreenMode(vw, NULL) == E_POINTER, "connected get_FullScreenMode(NULL)");
                         CHECK(IVideoWindow_get_FullScreenMode(vw, &v) == S_OK && v == OAFALSE,
                               "connected initial get_FullScreenMode v=%ld", (long)v);
-                        CHECK(IVideoWindow_put_FullScreenMode(vw, 7) == E_INVALIDARG, "connected put_FullScreenMode(7)");
-                        CHECK(IVideoWindow_put_FullScreenMode(vw, OATRUE) == S_OK, "connected put_FullScreenMode(OATRUE)");
-                        CHECK(IVideoWindow_get_FullScreenMode(vw, &v) == S_OK && v == OATRUE,
-                              "connected get_FullScreenMode after OATRUE v=%ld", (long)v);
-                        CHECK(IVideoWindow_put_FullScreenMode(vw, OAFALSE) == S_OK, "connected put_FullScreenMode(OAFALSE)");
+                        /* Win11 26100 (Wave F9 / #39b): standalone VideoRenderer put_FullScreenMode -> E_NOTIMPL */
+                        CHECK(IVideoWindow_put_FullScreenMode(vw, 7) == E_NOTIMPL, "connected put_FullScreenMode(7) -> E_NOTIMPL");
+                        CHECK(IVideoWindow_put_FullScreenMode(vw, OATRUE) == E_NOTIMPL, "connected put_FullScreenMode(OATRUE) -> E_NOTIMPL");
+                        CHECK(IVideoWindow_put_FullScreenMode(vw, OAFALSE) == E_NOTIMPL, "connected put_FullScreenMode(OAFALSE) -> E_NOTIMPL");
                         CHECK(IVideoWindow_get_FullScreenMode(vw, &v) == S_OK && v == OAFALSE,
-                              "connected get_FullScreenMode after OAFALSE v=%ld", (long)v);
+                              "connected get_FullScreenMode stays OAFALSE v=%ld", (long)v);
                         IPin_Disconnect(inpin);
                     }
                     IPin_Release(inpin);
@@ -324,8 +323,8 @@ static void test_wmvcore(void)
         CHECK(IWMMetadataEditor_Close(ed) == S_OK, "Editor::Close before open -> S_OK");
         CHECK(IWMMetadataEditor_Open(ed, miss_path) == NS_E_FILE_OPEN_FAILED,
               "Editor::Open(missing) -> 0xC00D001D");
-        CHECK(IWMMetadataEditor_Open(ed, nonasf_path) == NS_E_INVALID_DATA,
-              "Editor::Open(non-ASF) -> 0xC00D002F");
+        CHECK(IWMMetadataEditor_Open(ed, nonasf_path) == (HRESULT)0xC00D0026L,
+              "Editor::Open(non-ASF) -> NS_E_UNRECOGNIZED_STREAM_TYPE (0xC00D0026)");
 
         HRESULT hr = IWMMetadataEditor_Open(ed, asf_path);
         CHECK(hr == S_OK, "Editor::Open(asf) hr=0x%lx", (unsigned long)hr);
@@ -669,20 +668,15 @@ static void test_qedit(void)
                 /* Mutate original buffer to prove sample was cloned independently */
                 memset(fs.data, 0xAA, 12);
 
-                cur = NULL;
+                cur = (IMediaSample *)(uintptr_t)1;
                 hr = sg->v->GetCurrentSample(sg, &cur);
-                CHECK(hr == S_OK && cur != NULL, "GetCurrentSample after Receive hr=0x%lx", (unsigned long)hr);
-                if (cur) {
-                    BYTE *p = NULL;
-                    REFERENCE_TIME s0 = 0, e0 = 0;
-                    CHECK(IMediaSample_GetActualDataLength(cur) == 12, "cloned sample len");
-                    CHECK(IMediaSample_GetPointer(cur, &p) == S_OK && p && memcmp(p, "P1W5GRAB1234", 12) == 0,
-                          "cloned sample payload preserved");
-                    CHECK(IMediaSample_GetTime(cur, &s0, &e0) == S_OK && s0 == 10000 && e0 == 20000,
-                          "cloned sample timestamps");
-                    CHECK(IMediaSample_IsSyncPoint(cur) == S_OK, "cloned sample sync point");
-                    IMediaSample_Release(cur);
-                }
+                /* Win11 26100 (Wave F9 / #39a): ISampleGrabber::GetCurrentSample -> E_NOTIMPL even after Receive */
+                CHECK(hr == E_NOTIMPL && cur == NULL, "GetCurrentSample after Receive -> E_NOTIMPL hr=0x%lx", (unsigned long)hr);
+                LONG blen = 0;
+                BYTE bdata[32] = {0};
+                CHECK(sg->v->GetCurrentBuffer(sg, &blen, NULL) == S_OK && blen == 12, "GetCurrentBuffer size=12");
+                CHECK(sg->v->GetCurrentBuffer(sg, &blen, (LONG *)bdata) == S_OK && memcmp(bdata, "P1W5GRAB1234", 12) == 0,
+                      "GetCurrentBuffer payload preserved");
                 IMemInputPin_Release(mip);
             }
             IPin_Release(inpin);
@@ -749,10 +743,11 @@ typedef struct {
 } FakeTex2DVtbl;
 struct FakeTex2D { const FakeTex2DVtbl *v; LONG ref; MY_TEX2D_DESC desc; };
 
+static const GUID kIID_IDXGISurface_w5 = { 0xcafcb56c, 0x6ac3, 0x4889, { 0xbf,0x47,0x9e,0x23,0xbb,0xd2,0x60,0xec } };
 static HRESULT WINAPI ft2d_QI(FakeTex2D *t, REFIID r, void **o)
 {
     if (!o) return E_POINTER;
-    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &kIID_ID3D11Texture2D)) {
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &kIID_ID3D11Texture2D) || IsEqualIID(r, &kIID_IDXGISurface_w5)) {
         *o = t; InterlockedIncrement(&t->ref); return S_OK;
     }
     *o = NULL; return E_NOINTERFACE;
@@ -847,6 +842,10 @@ static void test_mf_ext(void)
     }
 
     if (pWS) {
+        /* Win11 26100 (Wave F9 / #40a): under MFSTARTUP_NOSOCKET, MFWrapSocket returns MF_E_PLATFORM_NOT_INITIALIZED (0xC00D36B0) */
+        CHECK(pWS(NULL, NULL, NULL, NULL, NULL, NULL, NULL) == (HRESULT)0xC00D36B0L,
+              "MFWrapSocket(NOSOCKET) -> MF_E_PLATFORM_NOT_INITIALIZED");
+        MFStartup(MF_VERSION, MFSTARTUP_FULL);
         CHECK(pWS(NULL, NULL, NULL, NULL, NULL, NULL, NULL) == E_POINTER, "MFWrapSocket(NULL out)");
         void *outp = (void *)(uintptr_t)1;
         CHECK(FAILED(pWS((void *)(uintptr_t)INVALID_SOCKET, NULL, NULL, NULL, NULL, NULL, &outp)) && outp == NULL,
@@ -912,6 +911,7 @@ static void test_mf_ext(void)
         }
         if (srv != INVALID_SOCKET) closesocket(srv);
         WSACleanup();
+        MFShutdown();
     }
     FreeLibrary(hm);
 }

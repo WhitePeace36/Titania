@@ -2660,16 +2660,11 @@ static WINAPI DWORD tt_CM_Duplicate_PowerScheme(const GUID_ *src, GUID_ **dst, v
     (void)src; (void)dst; (void)ctx;
     return CR_CALL_NOT_IMPLEMENTED_;
 }
+/* Win11 26100 (Wave F9 / #37): retired cfgmgr32 power scheme stub returns CR_CALL_NOT_IMPLEMENTED (52). */
 static WINAPI DWORD tt_CM_Import_PowerScheme(const WCHAR *path, GUID_ **dst, void *ctx)
 {
-    (void)ctx;
-    std::u16string tmp;
-    if (!path || !probe_read_wstr(path, MAX_CM_STR_LEN, tmp) || !dst || !tt_mem_writable(dst, sizeof(*dst)))
-        return ERROR_INVALID_PARAMETER;
-    typedef DWORD (WINAPI *fn_t)(HANDLE, const WCHAR *, GUID_ **);
-    auto fn = lookup_fn<fn_t>("powrprof", "PowerImportPowerScheme");
-    if (!fn) { *dst = nullptr; return ERROR_CALL_NOT_IMPLEMENTED; }
-    return fn(nullptr, path, dst);
+    (void)path; (void)dst; (void)ctx;
+    return CR_CALL_NOT_IMPLEMENTED_;
 }
 static pthread_mutex_t g_cm_power_lock = PTHREAD_MUTEX_INITIALIZER;
 static GUID_ g_cm_active_power_scheme = { 0x381b4222u, 0xf694u, 0x41f0u, { 0x96u, 0x85u, 0xffu, 0x5bu, 0xb2u, 0x60u, 0xdfu, 0x2eu } };

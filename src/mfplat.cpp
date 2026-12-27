@@ -35,14 +35,46 @@ extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* 
 
 /* ================================================================== startup */
 
+static pthread_mutex_t g_mf_sock_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<bool> g_mf_sock_stack;
+static uint32_t g_mf_sock_refs = 0;
+
 bool tt_mf_started(void) { return tt_rtwq_started(); }
+bool tt_mf_sockets_started(void)
+{
+    if (!tt_rtwq_started()) return false;
+    tt::ScopedLock l(g_mf_sock_lock);
+    return g_mf_sock_refs > 0;
+}
 static WINAPI HRESULT tt_MFStartup(ULONG version, DWORD flags)
 {
-    (void)flags;
     if ((version >> 16) > 2) return MF_E_BAD_STARTUP_VERSION;
-    return tt_rtwq_startup();
+    HRESULT hr = tt_rtwq_startup();
+    if (hr >= 0) {
+        bool sock = !(flags & 1u /* MFSTARTUP_NOSOCKET */);
+        tt::ScopedLock l(g_mf_sock_lock);
+        g_mf_sock_stack.push_back(sock);
+        if (sock) g_mf_sock_refs++;
+    }
+    return hr;
 }
-static WINAPI HRESULT tt_MFShutdown(void) { return tt_rtwq_shutdown(); }
+static WINAPI HRESULT tt_MFShutdown(void)
+{
+    HRESULT hr = tt_rtwq_shutdown();
+    if (hr >= 0) {
+        tt::ScopedLock l(g_mf_sock_lock);
+        if (!g_mf_sock_stack.empty()) {
+            bool sock = g_mf_sock_stack.back();
+            g_mf_sock_stack.pop_back();
+            if (sock && g_mf_sock_refs > 0) g_mf_sock_refs--;
+        }
+        if (!tt_rtwq_started()) {
+            g_mf_sock_stack.clear();
+            g_mf_sock_refs = 0;
+        }
+    }
+    return hr;
+}
 static WINAPI HRESULT tt_MFLockPlatform(void) { return tt_rtwq_lock_platform(); }
 static WINAPI HRESULT tt_MFUnlockPlatform(void) { return tt_rtwq_unlock_platform(); }
 

@@ -18507,3 +18507,18 @@ src/imm.cpp                          ^test_s150_tail_1440\b
 src/oleclip.cpp                      ^test_s150_tail_1440\b
 src/mfreader.cpp                     ^test_s150_tail_1440\b
 tests/test_s150_tail_1440.c          ^test_s150_tail_1440\b
+# test_fuzz_f9_1440: Pass-1 Win11 26100 Wave F9 (Media / DShow / MF / WMVCore / CfgMgr32 / WOF / SetupAPI / MSDelta)
+src/cfgmgr32_ext.cpp                 ^test_fuzz_f9_1440\b
+src/p3_kernel_sat.cpp                ^test_fuzz_f9_1440\b
+src/qedit.cpp                        ^test_fuzz_f9_1440\b
+src/dshow_render.cpp                 ^test_fuzz_f9_1440\b
+src/quartz.cpp                       ^test_fuzz_f9_1440\b
+src/mfplat.cpp                       ^test_fuzz_f9_1440\b
+src/mf_ext.cpp                       ^test_fuzz_f9_1440\b
+src/mfplay.cpp                       ^test_fuzz_f9_1440\b
+src/p4_com_classes.cpp               ^test_fuzz_f9_1440\b
+src/wmvcore.cpp                      ^test_fuzz_f9_1440\b
+src/mfsource.cpp                     ^test_fuzz_f9_1440\b
+src/p3_zero_empty.cpp                ^test_fuzz_f9_1440\b
+src/setupapi_inf.cpp                 ^test_fuzz_f9_1440\b
+tests/test_fuzz_f9_1440.c            ^test_fuzz_f9_1440\b

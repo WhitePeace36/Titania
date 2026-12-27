@@ -1553,27 +1553,6 @@ static void normalize_pe_inplace(uint8_t *buf, size_t len, DELTA_FILE_TYPE_ ftyp
         memset(buf + pe_off + 24u + 64u, 0, 4);
 }
 
-/* Legacy 128-byte Titania PA30 container header (retained read-only for backward compat) */
-#pragma pack(push, 1)
-struct PA30_HDR_ {
-    char     magic[4];       /* "PA30" */
-    uint32_t version;        /* 1 */
-    int64_t  file_type_set;
-    int64_t  file_type;
-    int64_t  flags;
-    uint64_t target_size;
-    FILETIME_ target_time;
-    uint32_t hash_alg_id;
-    uint32_t hash_size;
-    uint8_t  target_hash[32];
-    uint64_t source_size;
-    uint32_t op_count;
-    uint32_t payload_crc32;
-    uint8_t  reserved[24];
-};
-#pragma pack(pop)
-static_assert(sizeof(PA30_HDR_) == 128, "PA30_HDR_ size");
-
 static pthread_mutex_t g_delta_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<void *> g_delta_allocs;
 
@@ -1602,14 +1581,6 @@ static WINAPI BOOL tt_DeltaFree(void *lpMemory)
     pthread_mutex_unlock(&g_delta_alloc_mu);
     tt_heap_free(lpMemory);
     return TRUE;
-}
-
-static bool decode_u32_le(const uint8_t *buf, size_t len, size_t &pos, uint32_t &out)
-{
-    if (pos > len || len - pos < 4) return false;
-    out = tt_rd32_le(buf + pos);
-    pos += 4;
-    return true;
 }
 
 /* ---- Real MS-Delta PA30 outer LSB-first bitstream + nibble varints + LZXD codec ---- */
@@ -2115,32 +2086,12 @@ struct Pa30Lzxd {
 };
 
 struct Pa30Parsed {
-    bool is_legacy = false;
     DELTA_HEADER_INFO_ info = {};
     const uint8_t *preproc = nullptr;
     size_t preproc_len = 0;
     const uint8_t *patch = nullptr;
     size_t patch_len = 0;
-    PA30_HDR_ legacy_hdr = {};
-    const uint8_t *legacy_pay = nullptr;
-    size_t legacy_pay_len = 0;
 };
-
-static bool is_valid_delta_alg(DWORD alg)
-{
-    return alg == 0u || alg == 32u || alg == 0x8000u || alg == CALG_MD5_ || alg == CALG_SHA1_;
-}
-
-static bool is_legacy_pa30(const uint8_t *delta, size_t dlen, bool check_crc, PA30_HDR_ &hdr)
-{
-    if (!delta || dlen < sizeof(PA30_HDR_) || memcmp(delta, "PA30", 4) != 0) return false;
-    memcpy(&hdr, delta, sizeof hdr);
-    if (hdr.version != 1u || hdr.hash_size > DELTA_MAX_HASH_SZ_ || !is_valid_delta_alg(hdr.hash_alg_id))
-        return false;
-    for (uint8_t b : hdr.reserved) if (b != 0) return false;
-    if (!check_crc) return true;
-    return tt_crc32(delta + sizeof(PA30_HDR_), dlen - sizeof(PA30_HDR_)) == hdr.payload_crc32;
-}
 
 /* Strip optional 4-byte CBS/WinSxS DCD/DCN/DCS + 4-byte CRC32 wrapper if present */
 static void unwrap_pa30_container(const uint8_t *&delta, size_t &dlen)
@@ -2158,22 +2109,6 @@ static bool parse_pa30_header(const uint8_t *delta, size_t dlen, bool need_paylo
     if (!delta || dlen < 13) return false;
     unwrap_pa30_container(delta, dlen);
     if (dlen < 13 || memcmp(delta, "PA30", 4) != 0) return false;
-
-    /* Backward compatibility for legacy 128-byte Titania PA30_HDR_ blobs */
-    if (is_legacy_pa30(delta, dlen, need_payload, out.legacy_hdr)) {
-        out.is_legacy = true;
-        out.legacy_pay = delta + sizeof(PA30_HDR_);
-        out.legacy_pay_len = dlen - sizeof(PA30_HDR_);
-        out.info.FileTypeSet = out.legacy_hdr.file_type_set;
-        out.info.FileType = out.legacy_hdr.file_type;
-        out.info.Flags = out.legacy_hdr.flags;
-        out.info.TargetSize = (SIZE_T)out.legacy_hdr.target_size;
-        out.info.TargetFileTime = out.legacy_hdr.target_time;
-        out.info.TargetHashAlgId = out.legacy_hdr.hash_alg_id;
-        out.info.TargetHash.HashSize = std::min<DWORD>(out.legacy_hdr.hash_size, DELTA_MAX_HASH_SZ_);
-        if (out.info.TargetHash.HashSize) memcpy(out.info.TargetHash.HashValue, out.legacy_hdr.target_hash, out.info.TargetHash.HashSize);
-        return true;
-    }
 
     /* Real MS-Delta PA30 header: "PA30" + 8-byte LE FILETIME + LSB-first outer bitstream */
     out.info.TargetFileTime.dwLowDateTime = tt_rd32_le(delta + 4);
@@ -2213,62 +2148,28 @@ static bool apply_pa30_bytes(const uint8_t *src, size_t slen,
         tt_set_last_error(ERR_INVALID_DATA_);
         return false;
     }
-    if (parsed.is_legacy) {
-        const PA30_HDR_ &hdr = parsed.legacy_hdr;
-        if (hdr.target_size > SIZE_MAX || (hdr.op_count == 0u && hdr.target_size > 0u)) {
-            tt_set_last_error(ERR_INVALID_DATA_);
-            return false;
-        }
-        const uint8_t *pay = parsed.legacy_pay;
-        size_t pay_len = parsed.legacy_pay_len;
-        size_t target_sz = (size_t)hdr.target_size;
-        size_t pos = 0;
-        for (uint32_t i = 0; i < hdr.op_count; i++) {
-            if (pos >= pay_len) { tt_set_last_error(ERR_INVALID_DATA_); out = tt::TryBuf(); return false; }
-            uint8_t op = pay[pos++];
-            if (op == 0x01u) {
-                uint32_t n = 0;
-                if (!decode_u32_le(pay, pay_len, pos, n) || n > pay_len - pos || n > target_sz - out.size()) {
-                    tt_set_last_error(ERR_INVALID_DATA_); out = tt::TryBuf(); return false;
-                }
-                if (!out.append(pay + pos, n)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); out = tt::TryBuf(); return false; }
-                pos += n;
-            } else if (op == 0x02u) {
-                uint32_t soff = 0, mlen = 0;
-                if (!decode_u32_le(pay, pay_len, pos, soff) || !decode_u32_le(pay, pay_len, pos, mlen) ||
-                    !src || soff > slen || mlen > slen - soff || mlen > target_sz - out.size()) {
-                    tt_set_last_error(ERR_INVALID_DATA_); out = tt::TryBuf(); return false;
-                }
-                if (!out.append(src + soff, mlen)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); out = tt::TryBuf(); return false; }
-            } else {
-                tt_set_last_error(ERR_INVALID_DATA_); out = tt::TryBuf(); return false;
-            }
-        }
-        if (out.size() != target_sz) { tt_set_last_error(ERR_INVALID_DATA_); out = tt::TryBuf(); return false; }
-    } else {
-        size_t target_sz = parsed.info.TargetSize;
-        if (target_sz > 0) {
-            if (!parsed.patch || parsed.patch_len < 1) { tt_set_last_error(ERR_INVALID_DATA_); return false; }
-            uint8_t mode = parsed.patch[0];
-            if (mode == 0x01u /* LZXD delta */) {
-                if (parsed.patch_len < 2) { tt_set_last_error(ERR_INVALID_DATA_); return false; }
-                uint32_t wbits = parsed.patch[1];
-                std::unique_ptr<uint8_t[]> dst(new (std::nothrow) uint8_t[target_sz]);
-                if (!dst) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return false; }
-                std::unique_ptr<Pa30Lzxd> dec(new (std::nothrow) Pa30Lzxd);
-                if (!dec) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return false; }
-                if (!dec->decode(parsed.patch + 2, parsed.patch_len - 2, src, slen, dst.get(), target_sz, wbits)) {
-                    tt_set_last_error(ERR_INVALID_DATA_);
-                    return false;
-                }
-                if (!out.append(dst.get(), target_sz)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return false; }
-            } else if (mode == 0x00u /* raw uncompressed */) {
-                if (parsed.patch_len - 1 != target_sz) { tt_set_last_error(ERR_INVALID_DATA_); return false; }
-                if (!out.append(parsed.patch + 1, target_sz)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return false; }
-            } else {
+    size_t target_sz = parsed.info.TargetSize;
+    if (target_sz > 0) {
+        if (!parsed.patch || parsed.patch_len < 1) { tt_set_last_error(ERR_INVALID_DATA_); return false; }
+        uint8_t mode = parsed.patch[0];
+        if (mode == 0x01u /* LZXD delta */) {
+            if (parsed.patch_len < 2) { tt_set_last_error(ERR_INVALID_DATA_); return false; }
+            uint32_t wbits = parsed.patch[1];
+            std::unique_ptr<uint8_t[]> dst(new (std::nothrow) uint8_t[target_sz]);
+            if (!dst) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return false; }
+            std::unique_ptr<Pa30Lzxd> dec(new (std::nothrow) Pa30Lzxd);
+            if (!dec) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return false; }
+            if (!dec->decode(parsed.patch + 2, parsed.patch_len - 2, src, slen, dst.get(), target_sz, wbits)) {
                 tt_set_last_error(ERR_INVALID_DATA_);
                 return false;
             }
+            if (!out.append(dst.get(), target_sz)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return false; }
+        } else if (mode == 0x00u /* raw uncompressed */) {
+            if (parsed.patch_len - 1 != target_sz) { tt_set_last_error(ERR_INVALID_DATA_); return false; }
+            if (!out.append(parsed.patch + 1, target_sz)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return false; }
+        } else {
+            tt_set_last_error(ERR_INVALID_DATA_);
+            return false;
         }
     }
     DELTA_HASH_ check{};

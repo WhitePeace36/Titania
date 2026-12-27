@@ -20,6 +20,7 @@
 #include "util/file_url.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
+#include "util/endian.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/io_threads.h"
@@ -1729,12 +1730,92 @@ public:
     void shutdown() { shutdown_queue(); }
 };
 
+/* Thin wrapper that masks a >= 2^31 Hz WAV sample rate to 48 kHz for FFmpeg's signed-int wavdec. */
+class WavSrPatchStream final : public tt::Com<WavSrPatchStream, IMFByteStream_> {
+    ComRef<IMFByteStream_> inner_;
+    size_t sr_off_;
+public:
+    WavSrPatchStream(const ComRef<IMFByteStream_> &in, size_t sr_off) : inner_(in), sr_off_(sr_off) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFByteStream }); }
+    HRESULT WINAPI GetCapabilities(DWORD *caps) override { tt::AppCall a; return inner_.get()->GetCapabilities(caps); }
+    HRESULT WINAPI GetLength(QWORD *len) override { tt::AppCall a; return inner_.get()->GetLength(len); }
+    HRESULT WINAPI SetLength(QWORD len) override { tt::AppCall a; return inner_.get()->SetLength(len); }
+    HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { tt::AppCall a; return inner_.get()->GetCurrentPosition(pos); }
+    HRESULT WINAPI SetCurrentPosition(QWORD pos) override { tt::AppCall a; return inner_.get()->SetCurrentPosition(pos); }
+    HRESULT WINAPI IsEndOfStream(BOOL *eos) override { tt::AppCall a; return inner_.get()->IsEndOfStream(eos); }
+    HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override
+    {
+        QWORD pos = 0;
+        HRESULT phr;
+        { tt::AppCall a; phr = inner_.get()->GetCurrentPosition(&pos); }
+        HRESULT hr;
+        { tt::AppCall a; hr = inner_.get()->Read(buf, n, got); }
+        if (phr >= 0 && hr >= 0 && buf && got && *got > 0) {
+            static constexpr BYTE kSafeSr[4] = { 0x80, 0xBB, 0x00, 0x00 }; /* 48000 Hz LE */
+            ULONG actual = *got > n ? n : *got;
+            for (size_t i = 0; i < 4; ++i) {
+                QWORD k = (QWORD)sr_off_ + i;
+                if (k >= pos && k - pos < actual) buf[k - pos] = kSafeSr[i];
+            }
+        }
+        return hr;
+    }
+    HRESULT WINAPI BeginRead(BYTE *, ULONG, IMFAsyncCallback_ *, tt::IUnknown *) override { return E_NOTIMPL; }
+    HRESULT WINAPI EndRead(IMFAsyncResult_ *, ULONG *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Write(const BYTE *, ULONG, ULONG *) override { return E_NOTIMPL; }
+    HRESULT WINAPI BeginWrite(const BYTE *, ULONG, IMFAsyncCallback_ *, tt::IUnknown *) override { return E_NOTIMPL; }
+    HRESULT WINAPI EndWrite(IMFAsyncResult_ *, ULONG *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Seek(int origin, LONGLONG offset, DWORD flags, QWORD *pos) override { tt::AppCall a; return inner_.get()->Seek(origin, offset, flags, pos); }
+    HRESULT WINAPI Flush() override { tt::AppCall a; return inner_.get()->Flush(); }
+    HRESULT WINAPI Close() override { tt::AppCall a; return inner_.get()->Close(); }
+};
+
+static void inspect_pcm_wav_hdr(const std::vector<uint8_t> &buf, bool &bad_pcm, size_t &sr_off, uint32_t &raw_sr)
+{
+    bad_pcm = false;
+    sr_off = SIZE_MAX;
+    raw_sr = 0;
+    if (buf.size() < 12 || memcmp(buf.data(), "RIFF", 4) != 0 || memcmp(buf.data() + 8, "WAVE", 4) != 0)
+        return;
+    bool have_fmt = false, have_data = false;
+    uint16_t tag = 0, ch = 0, bps = 0;
+    uint32_t sr = 0;
+    size_t fmt_sr_off = SIZE_MAX;
+    for (size_t p = 12; p + 8 <= buf.size(); ) {
+        uint32_t csz = tt_rd32_le(buf.data() + p + 4);
+        if (memcmp(buf.data() + p, "fmt ", 4) == 0 && csz >= 16 && buf.size() - p >= 24) {
+            tag = tt_rd16_le(buf.data() + p + 8);
+            ch  = tt_rd16_le(buf.data() + p + 10);
+            sr  = tt_rd32_le(buf.data() + p + 12);
+            bps = tt_rd16_le(buf.data() + p + 22);
+            have_fmt = true;
+            fmt_sr_off = p + 12;
+        } else if (memcmp(buf.data() + p, "data", 4) == 0) {
+            have_data = true;
+        }
+        uint64_t step = 8ull + (uint64_t)csz + ((uint64_t)csz & 1ull);
+        if (step > buf.size() - p) break;
+        p += (size_t)step;
+    }
+    if (have_fmt && tag == 1u /* WAVE_FORMAT_PCM */) {
+        if (ch == 0 || sr == 0 || (bps != 8u && bps != 16u && bps != 24u && bps != 32u)) {
+            bad_pcm = true;
+            return;
+        }
+        if (have_data && sr > 0x7FFFFFFFu) {
+            sr_off = fmt_sr_off;
+            raw_sr = sr;
+        }
+    }
+}
+
 class MediaSource final : public EventGen<MediaSource, IOrigin> {
 public:
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     enum State { STOPPED, STARTED, PAUSED, SHUTDOWN } state_ = STOPPED;
     std::string url_;
     ComRef<IMFByteStream_> bytes_;
+    ComRef<IMFByteStream_> io_bytes_;
     AVFormatContext *fmt_ = nullptr;
     AVIOContext *io_ = nullptr;
     std::vector<pthread_t> io_tids_;
@@ -1773,6 +1854,7 @@ public:
         if (d3d_mgr_) d3d_mgr_->Release();
         tt_mf_ifaces::delete_source_ext_state(ext_);
         tt_av_close(&fmt_, &io_);
+        io_bytes_.reset();
         bytes_.reset();
     }
     HRESULT open(const char *url, IMFByteStream_ *bs)
@@ -1824,7 +1906,20 @@ public:
                 }
             }
         }
+        bool bad_pcm_wav = false;
+        size_t wav_sr_off = SIZE_MAX;
+        uint32_t wav_raw_sr = 0, wav_patched_sr = 0;
+        inspect_pcm_wav_hdr(hdr_buf, bad_pcm_wav, wav_sr_off, wav_raw_sr);
+        if (bad_pcm_wav) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
         HRESULT hr = tt_av_open(url, bs, &fmt_, &io_);
+        if (hr == MF_E_UNSUPPORTED_BYTESTREAM_TYPE && wav_sr_off != SIZE_MAX && bytes_) {
+            WavSrPatchStream *pbs = new (std::nothrow) WavSrPatchStream(bytes_, wav_sr_off);
+            if (pbs && ComRef<IMFByteStream_>::adopt(pbs, io_bytes_)) {
+                hr = tt_av_open(nullptr, io_bytes_.get(), &fmt_, &io_);
+                if (hr >= 0) wav_patched_sr = wav_raw_sr;
+                else io_bytes_.reset();
+            }
+        }
         if (hr < 0) return hr;
         std::vector<unsigned> ids;
         bool ids_ok = true;
@@ -1956,6 +2051,8 @@ public:
             s->annexb.init(cp->codec_id, cp->extradata, cp->extradata_size);
             IMFMediaType_ *t = tt_av_native_type(st, &s->annexb);
             if (!t) { delete s; return E_OUTOFMEMORY; }
+            if (wav_patched_sr && cp->codec_type == AVMEDIA_TYPE_AUDIO)
+                t->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, wav_patched_sr);
             DWORD id = ids_ok ? (DWORD)st->id : n;   /* MP4 track IDs, like Windows' MPEG-4 source */
             if (tt_mf_create_stream_descriptor(id, 1, &t, &s->sd) < 0 || !s->sd) {
                 t->Release();
@@ -2151,6 +2248,7 @@ public:
         AVFormatContext *drop_fmt = nullptr;
         AVIOContext *drop_io = nullptr;
         ComRef<IMFByteStream_> drop_bs;
+        ComRef<IMFByteStream_> drop_io_bs;
         {
             tt::CallLock l(&lock_);
             if (!pending_close_ || !io_tids_.empty()) return;
@@ -2158,6 +2256,7 @@ public:
             drop_fmt = fmt_; fmt_ = nullptr;
             drop_io = io_; io_ = nullptr;
             drop_bs = std::move(bytes_);
+            drop_io_bs = std::move(io_bytes_);
         }
         tt_av_close(&drop_fmt, &drop_io);
     }
@@ -2295,6 +2394,7 @@ public:
         AVFormatContext *drop_fmt = nullptr;
         AVIOContext *drop_io = nullptr;
         ComRef<IMFByteStream_> drop_bs;
+        ComRef<IMFByteStream_> drop_io_bs;
         {
             tt::UnwindLock l(lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
@@ -2314,6 +2414,7 @@ public:
                 drop_fmt = fmt_; fmt_ = nullptr;
                 drop_io = io_; io_ = nullptr;
                 drop_bs = std::move(bytes_);
+                drop_io_bs = std::move(io_bytes_);
             }
         }
         tt_av_close(&drop_fmt, &drop_io);

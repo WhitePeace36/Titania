@@ -3754,8 +3754,9 @@ HRESULT VideoWindow::put_FullScreenMode(LONG v)
                 tt::CallLock l(&g->lock_);
                 g->fs_.active = true;
                 g->fs_.delegated = true;
+                return out_hr;
             }
-            return out_hr;
+            if (out_hr != E_NOTIMPL) return out_hr;
         }
         Graph::FullscreenState fs{};
         LONG as = 0;

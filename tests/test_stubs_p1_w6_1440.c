@@ -557,8 +557,9 @@ static void test_cfgmgr32(void)
 
     GUID *imp_g = NULL;
     rc = pImpPwr(L"C:\\Windows\\Temp\\scheme_p1w6.pow", &imp_g, NULL);
-    CHECK(rc == ERROR_SUCCESS && imp_g != NULL, "CM_Import_PowerScheme rc=%lu ptr=%p", (unsigned long)rc, imp_g);
-    if (imp_g) LocalFree(imp_g);
+    CHECK(rc == 52u /* CR_CALL_NOT_IMPLEMENTED */ && imp_g == NULL,
+          "CM_Import_PowerScheme -> CR_CALL_NOT_IMPLEMENTED (Win11 26100 Wave F9) rc=%lu ptr=%p", (unsigned long)rc, imp_g);
+    CHECK(pImpPwr(NULL, NULL, NULL) == 52u, "CM_Import_PowerScheme(NULL) -> 52");
 
     /* CM_Move_DevNode (Win11 26100 S147-OPEN-8 / S147-RP-09: retired API returns CR_CALL_NOT_IMPLEMENTED = 52) */
     DWORD root = 0, dn_a = 0, dn_b = 0;

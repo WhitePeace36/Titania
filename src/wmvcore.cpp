@@ -66,11 +66,13 @@ enum : HRESULT {
     NS_E_NO_MORE_SAMPLES = (HRESULT)0xC00D0BCF, NS_E_INVALID_REQUEST = (HRESULT)0xC00D002B,
     NS_E_INVALID_OUTPUT_FORMAT = (HRESULT)0xC00D0BBB, NS_E_AUDIO_CODEC_NOT_INSTALLED = (HRESULT)0xC00D0BC2,
     NS_E_VIDEO_CODEC_NOT_INSTALLED = (HRESULT)0xC00D0BC4, NS_E_INCOMPATIBLE_FORMAT = (HRESULT)0xC00D0041,
+    NS_E_FILE_READ = (HRESULT)0xC00D0019,
     NS_E_INVALID_NAME = (HRESULT)0xC00D001C, NS_E_FILE_OPEN_FAILED = (HRESULT)0xC00D001D,
     NS_E_NO_STREAM = (HRESULT)0xC00D0033,
     NS_E_UNRECOGNIZED_STREAM_TYPE = (HRESULT)0xC00D0026,
     NS_E_INVALID_DATA = (HRESULT)0xC00D002F,
-    ASF_E_BUFFERTOOSMALL = (HRESULT)0xC00D07D1, ASF_E_NOTFOUND = (HRESULT)0xC00D07F0, ASF_E_BADMEDIATYPE = (HRESULT)0xC00D0807,
+    ASF_E_BUFFERTOOSMALL = (HRESULT)0xC00D07D1, ASF_E_INVALIDHEADER = (HRESULT)0xC00D07E2,
+    ASF_E_NOTFOUND = (HRESULT)0xC00D07F0, ASF_E_BADMEDIATYPE = (HRESULT)0xC00D0807,
 };
 enum : int { T_DWORD = 0, T_STRING = 1, T_BINARY = 2, T_BOOL = 3, T_QWORD = 4, T_WORD = 5, T_GUID = 6 };
 enum : int { WMT_OPENED = 1, WMT_EOF = 4, WMT_END_OF_STREAMING = 6, WMT_STARTED = 11, WMT_STOPPED = 12, WMT_CLOSED = 13, WMT_INDEX_PROGRESS = 16 };
@@ -5163,6 +5165,7 @@ public:
 
 /* ASF header metadata parser & serializer for IWMMetadataEditor::Open / Flush */
 static const BYTE kAsfHdrGuid[16]     = { 0x30,0x26,0xB2,0x75,0x8E,0x66,0xCF,0x11,0xA6,0xD9,0x00,0xAA,0x00,0x62,0xCE,0x6C };
+static const BYTE kAsfDataGuid[16]    = { 0x36,0x26,0xB2,0x75,0x8E,0x66,0xCF,0x11,0xA6,0xD9,0x00,0xAA,0x00,0x62,0xCE,0x6C };
 static const BYTE kAsfFPropGuid[16]   = { 0xA1,0xDC,0xAB,0x8C,0x47,0xA9,0xCF,0x11,0x8E,0xE4,0x00,0xC0,0x0C,0x20,0x53,0x65 };
 static const BYTE kAsfCDescGuid[16]   = { 0x33,0x26,0xB2,0x75,0x8E,0x66,0xCF,0x11,0xA6,0xD9,0x00,0xAA,0x00,0x62,0xCE,0x6C };
 static const BYTE kAsfExtDescGuid[16] = { 0x40,0xA4,0xD0,0xD2,0x07,0xE3,0xD2,0x11,0x97,0xF0,0x00,0xA0,0xC9,0x5E,0xA8,0x50 };
@@ -5564,22 +5567,38 @@ public:
             return (e == ENOENT || e == ENOTDIR) ? NS_E_FILE_OPEN_FAILED : NS_E_INVALID_DATA;
         }
         struct stat sb{};
-        if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 30) {
+        if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
             ::close(fd);
             free(u);
             return NS_E_INVALID_DATA;
+        }
+        uint64_t file_sz = (uint64_t)sb.st_size;
+        if (file_sz < 16) {
+            ::close(fd);
+            free(u);
+            return NS_E_FILE_READ;
         }
         BYTE head30[30];
-        if (!tt_pread_all(fd, head30, 30, 0) || memcmp(head30, kAsfHdrGuid, 16) != 0) {
+        if (!tt_pread_all(fd, head30, 16, 0)) {
             ::close(fd);
             free(u);
-            return NS_E_INVALID_DATA;
+            return NS_E_FILE_READ;
+        }
+        if (memcmp(head30, kAsfHdrGuid, 16) != 0) {
+            ::close(fd);
+            free(u);
+            return NS_E_UNRECOGNIZED_STREAM_TYPE;
+        }
+        if (file_sz < 30 || !tt_pread_all(fd, head30 + 16, 14, 16)) {
+            ::close(fd);
+            free(u);
+            return ASF_E_INVALIDHEADER;
         }
         uint64_t hdr_sz = tt_rd64_le(head30 + 16);
-        if (hdr_sz < 30 || hdr_sz > (uint64_t)sb.st_size || hdr_sz > (uint64_t)SIZE_MAX) {
+        if (hdr_sz < 30 || hdr_sz > file_sz || hdr_sz > (uint64_t)SIZE_MAX) {
             ::close(fd);
             free(u);
-            return NS_E_INVALID_DATA;
+            return ASF_E_INVALIDHEADER;
         }
         std::vector<BYTE> hdr;
         if (!tt::try_alloc_probe((size_t)hdr_sz)) {
@@ -5589,8 +5608,52 @@ public:
         }
         hdr.resize((size_t)hdr_sz);
         bool rd_ok = tt_pread_all(fd, hdr.data(), hdr.size(), 0);
+        if (!rd_ok) { ::close(fd); free(u); return NS_E_FILE_READ; }
+        /* Validate ASF Header sub-objects, Data Object, and any trailing top-level objects (Win11 26100 parity). */
+        uint32_t nobj = tt_rd32_le(hdr.data() + 24);
+        size_t pos = 30;
+        bool broadcast = false;
+        for (uint32_t oi = 0; oi < nobj; oi++) {
+            if (pos + 24 > hdr.size()) { ::close(fd); free(u); return ASF_E_BUFFERTOOSMALL; }
+            uint64_t osz = tt_rd64_le(hdr.data() + pos + 16);
+            if (osz < 24 || osz > hdr.size() - pos) { ::close(fd); free(u); return ASF_E_BUFFERTOOSMALL; }
+            if (memcmp(hdr.data() + pos, kAsfFPropGuid, 16) == 0 && osz >= 104)
+                broadcast = (tt_rd32_le(hdr.data() + pos + 88) & 1u) != 0;
+            pos += (size_t)osz;
+        }
+        if (file_sz - hdr_sz < 50) { ::close(fd); free(u); return ASF_E_INVALIDHEADER; }
+        BYTE obj24[24];
+        if (!tt_pread_all(fd, obj24, 24, (off_t)hdr_sz) || memcmp(obj24, kAsfDataGuid, 16) != 0) {
+            ::close(fd);
+            free(u);
+            return ASF_E_INVALIDHEADER;
+        }
+        uint64_t dsz = tt_rd64_le(obj24 + 16);
+        uint64_t top_pos = file_sz;
+        if (dsz == 0 && broadcast) {
+            top_pos = file_sz;
+        } else if (dsz < 50 || dsz > file_sz - hdr_sz) {
+            ::close(fd);
+            free(u);
+            return ASF_E_INVALIDHEADER;
+        } else {
+            top_pos = hdr_sz + dsz;
+        }
+        while (top_pos < file_sz) {
+            if (file_sz - top_pos < 24 || !tt_pread_all(fd, obj24, 24, (off_t)top_pos)) {
+                ::close(fd);
+                free(u);
+                return ASF_E_INVALIDHEADER;
+            }
+            uint64_t osz = tt_rd64_le(obj24 + 16);
+            if (osz < 24 || osz > file_sz - top_pos) {
+                ::close(fd);
+                free(u);
+                return ASF_E_INVALIDHEADER;
+            }
+            top_pos += osz;
+        }
         ::close(fd);
-        if (!rd_ok) { free(u); return NS_E_INVALID_DATA; }
         /* Open via FFmpeg core when available (populates streams/duration/markers), then overlay exact ASF metadata */
         (void)core_.open(u, nullptr, false);
         asf_parse_header_metadata(hdr.data(), hdr.size(), core_);

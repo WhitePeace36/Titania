@@ -1412,7 +1412,7 @@ static void test_editor(void)
     WORD size = sizeof title, stream = 0;
 
     pWMCreateEditor(&ed);
-    CHECK_HR(IWMMetadataEditor_Open(ed, notmedia), NS_E_INVALID_DATA);
+    CHECK_HR(IWMMetadataEditor_Open(ed, notmedia), NS_E_UNRECOGNIZED_STREAM_TYPE);
     CHECK_HR(IWMMetadataEditor_Open(ed, clip), S_OK);
     CHECK_HR(IWMMetadataEditor_Open(ed, clip), NS_E_INVALID_REQUEST);
     CHECK_HR(IWMMetadataEditor_QueryInterface(ed, &IID_IWMHeaderInfo3, (void **)&h), S_OK);

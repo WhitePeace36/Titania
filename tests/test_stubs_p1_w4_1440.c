@@ -1477,25 +1477,27 @@ static void test_setupapi(void)
         load_dev_icon_t pDevIcon = (load_dev_icon_t)(void *)GetProcAddress(sp, "SetupDiLoadDeviceIcon");
 
         FILETIME ft = { 0 };
-        CHECK(pDate && pDate(hinf, NULL, &ft), "pSetupGetDriverDate err=%lu", (unsigned long)GetLastError());
+        CHECK(pDate && !pDate(hinf, NULL, &ft), "pSetupGetDriverDate(NULL section) -> FALSE (Win11 26100)");
+        CHECK(pDate && pDate(hinf, L"Version", &ft), "pSetupGetDriverDate(Version) err=%lu", (unsigned long)GetLastError());
         SYSTEMTIME st = { 0 };
         FileTimeToSystemTime(&ft, &st);
         CHECK(st.wYear == 2024 && st.wMonth == 6 && st.wDay == 15,
               "pSetupGetDriverDate = %u-%02u-%02u", st.wYear, st.wMonth, st.wDay);
 
         uint64_t ver64 = 0;
-        CHECK(pVer && pVer(hinf, NULL, &ver64) && ver64 == 0x000A0014001E0028ULL,
+        CHECK(pVer && !pVer(hinf, NULL, &ver64), "pSetupGetDriverVersion(NULL section) -> FALSE (Win11 26100)");
+        CHECK(pVer && pVer(hinf, L"Version", &ver64) && ver64 == 0x000A0014001E0028ULL,
               "pSetupGetDriverVersion = 0x%016llx", (unsigned long long)ver64);
 
-        /* Trailing junk in DriverVer date/version must fail with ERROR_INVALID_DATA */
+        /* Trailing junk in DriverVer date/version; Win11 accepts 4-component '1.2.3.4.' */
         FILETIME bad_ft = { 0 };
         uint64_t bad_ver = 0;
         CHECK(!pDate(hinf, L"BadVer1", &bad_ft) && GetLastError() == ERROR_INVALID_DATA,
               "pSetupGetDriverDate trailing junk err=%lu", (unsigned long)GetLastError());
         CHECK(!pVer(hinf, L"BadVer1", &bad_ver) && GetLastError() == ERROR_INVALID_DATA,
               "pSetupGetDriverVersion '1.bad' err=%lu", (unsigned long)GetLastError());
-        CHECK(!pVer(hinf, L"BadVer2", &bad_ver) && GetLastError() == ERROR_INVALID_DATA,
-              "pSetupGetDriverVersion '1.2.3.4.' err=%lu", (unsigned long)GetLastError());
+        CHECK(pVer(hinf, L"BadVer2", &bad_ver) && bad_ver == 0x0001000200030004ULL,
+              "pSetupGetDriverVersion '1.2.3.4.' -> TRUE (Win11 26100) ver=0x%016llx", (unsigned long long)bad_ver);
 
         /* SetupDiLoadDeviceIcon */
         HDEVINFO di = SetupDiCreateDeviceInfoList(NULL, NULL);

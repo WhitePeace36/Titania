@@ -9919,9 +9919,9 @@ static bool find_driver_ver_ctx(void *hinf, const WCHAR *sec, INFCONTEXT &ctx, b
     Inf *h = hsp.get();
     if (!h) { set_error(zero_bad_handle_err ? 0u : ERR_INVALID_HANDLE); return false; }
     ustr s;
-    if (!probe_opt_wstr(sec, s)) { set_error(ERR_INVALID_PARAMETER); return false; }
+    if (!sec || !probe_opt_wstr(sec, s) || s.empty()) { set_error(ERR_INVALID_PARAMETER); return false; }
     ustr key = u"DriverVer";
-    if (!s.empty() && find_first(h, s, &key, &ctx)) return true;
+    if (find_first(h, s, &key, &ctx)) return true;
     ustr ver = u"Version";
     if (find_first(h, ver, &key, &ctx)) return true;
     set_error(2u /* ERROR_FILE_NOT_FOUND */);
@@ -9983,10 +9983,11 @@ static WINAPI BOOL tt_pSetupGetDriverVersion(void *hinf, const WCHAR *sec, uint6
         if (!parse_u16_dec(p, parts[cnt])) { cnt = 0; break; }
         cnt++;
         if (*p == '\0') break;
-        if (*p != '.' || cnt == 4) { cnt = 0; break; }
+        if (*p != '.') { cnt = 0; break; }
         p++;
+        if (cnt == 4) break; /* Win11 26100: stops after 4 version components even if trailing '.' follows. */
     }
-    if (cnt < 1 || *p != '\0') {
+    if (cnt < 1 || (cnt < 4 && *p != '\0')) {
         set_error(ERR_INVALID_DATA);
         return FALSE;
     }

@@ -118,31 +118,33 @@ static void test_msdelta(void)
     CHECK(hm != NULL, "LoadLibrary(msdelta.dll)");
     if (!hm) return;
 
+    typedef BOOL (WINAPI *create_b_fn)(int64_t, int64_t, int64_t, T_DELTA_INPUT, T_DELTA_INPUT,
+                                       T_DELTA_INPUT, T_DELTA_INPUT, T_DELTA_INPUT, const FILETIME *, DWORD, T_DELTA_OUTPUT *);
     typedef BOOL (WINAPI *get_info_b_fn)(T_DELTA_INPUT, T_DELTA_HEADER_INFO *);
     typedef BOOL (WINAPI *apply_b_fn)(int64_t, T_DELTA_INPUT, T_DELTA_INPUT, T_DELTA_OUTPUT *);
     typedef BOOL (WINAPI *free_fn)(LPVOID);
+    create_b_fn pCreateB = (create_b_fn)(void *)GetProcAddress(hm, "CreateDeltaB");
     get_info_b_fn pGetInfoB = (get_info_b_fn)(void *)GetProcAddress(hm, "GetDeltaInfoB");
     apply_b_fn pApplyB = (apply_b_fn)(void *)GetProcAddress(hm, "ApplyDeltaB");
     free_fn pDeltaFree = (free_fn)(void *)GetProcAddress(hm, "DeltaFree");
-    CHECK(pGetInfoB && pApplyB && pDeltaFree, "msdelta exports");
-    if (!pGetInfoB || !pApplyB) return;
+    CHECK(pCreateB && pGetInfoB && pApplyB && pDeltaFree, "msdelta exports");
+    if (!pCreateB || !pGetInfoB || !pApplyB || !pDeltaFree) return;
 
-    /* H13Z-23: GetDeltaInfoB single-snapshot write under concurrent HashSize mutation + unaligned struct */
-    T_PA30_HDR hdr;
-    memset(&hdr, 0, sizeof(hdr));
-    memcpy(hdr.magic, "PA30", 4);
-    hdr.version = 1;
-    hdr.file_type_set = 1;
-    hdr.file_type = 1;
-    hdr.target_size = 1234;
-    hdr.hash_alg_id = 32;
-    hdr.hash_size = 4;
-    hdr.target_hash[0] = 0x11; hdr.target_hash[1] = 0x22;
-    hdr.target_hash[2] = 0x33; hdr.target_hash[3] = 0x44;
+    /* H13Z-23: GetDeltaInfoB single-snapshot write under concurrent HashSize mutation + unaligned struct (real PA30) */
+    static const char kSrc[] = "H13Z_SRC_PAYLOAD_0123456789";
+    static const char kTgt[] = "H13Z_TGT_PAYLOAD_0123456789_PATCHED!";
+    T_DELTA_INPUT sin = { { kSrc }, sizeof(kSrc) - 1, FALSE };
+    T_DELTA_INPUT tin = { { kTgt }, sizeof(kTgt) - 1, FALSE };
+    T_DELTA_INPUT ein = { { NULL }, 0, FALSE };
+    FILETIME ft = { 0x11223344u, 0x01DB0000u };
+    T_DELTA_OUTPUT created = { NULL, 0 };
+    CHECK(pCreateB(1, 0, 0, sin, tin, ein, ein, ein, &ft, 32 /* CRC32 */, &created) && created.lpStart != NULL,
+          "H13Z-23: CreateDeltaB real PA30");
+    if (!created.lpStart) return;
 
     T_DELTA_INPUT din;
-    din.lpcStart = &hdr;
-    din.uSize = sizeof(hdr);
+    din.lpcStart = created.lpStart;
+    din.uSize = created.uSize;
     din.Editable = FALSE;
 
     BYTE unaligned_buf[sizeof(T_DELTA_HEADER_INFO) + 16];
@@ -151,8 +153,8 @@ static void test_msdelta(void)
     CHECK(pGetInfoB(din, info_u) == TRUE, "H13Z-23: unaligned GetDeltaInfoB");
     T_DELTA_HEADER_INFO copy_u;
     memcpy(&copy_u, info_u, sizeof(copy_u));
-    CHECK(copy_u.TargetSize == 1234 && copy_u.TargetHash.HashSize == 4 &&
-          copy_u.TargetHash.HashValue[0] == 0x11 && copy_u.TargetHash.HashValue[3] == 0x44,
+    CHECK(copy_u.TargetSize == sizeof(kTgt) - 1 && copy_u.TargetHash.HashSize == 4 &&
+          copy_u.TargetHashAlgId == 32,
           "H13Z-23: unaligned fields match");
 
     T_DELTA_HEADER_INFO info;
@@ -167,6 +169,7 @@ static void test_msdelta(void)
     InterlockedExchange(&g_delta_stop, 1);
     if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
     CHECK(1, "H13Z-23: GetDeltaInfoB survived concurrent HashSize mutation");
+    pDeltaFree(created.lpStart);
 
     /* H13Z-52: 128-byte PA30 header claiming 256MiB target_size with op_count=0 must fail fast */
     T_PA30_HDR big_hdr;
