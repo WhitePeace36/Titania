@@ -1856,17 +1856,12 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         return io->Status = s;
     }
     case 22: {                                                                                          /* FileStreamInformation */
-        if (S_ISDIR(fi.st.st_mode)) { io->Information = 0; return io->Status = ST_SUCCESS; }
-        static const char16_t sname[] = u"::$DATA";
-        const ULONG nbytes = 14, total = 24 + nbytes;
-        memset(b, 0, 24);
-        tt_wr32_le(b + 4, nbytes);
-        tt_wr64_le(b + 8, (uint64_t)fi.st.st_size);
-        tt_wr64_le(b + 16, (uint64_t)((fi.st.st_size + 4095) & ~4095LL));
-        ULONG copy = len >= total ? nbytes : (len - 24) & ~1u;
-        if (copy) memcpy(b + 24, sname, copy);
-        io->Information = 24 + copy;
-        return io->Status = len >= total ? ST_SUCCESS : ST_BUFFER_OVERFLOW;
+        extern bool tt_serialize_file_streams(const char *unix_path, const struct stat *st, void *buf, uint32_t len, uint32_t *written, bool *overflow);
+        uint32_t written = 0;
+        bool overflow = false;
+        tt_serialize_file_streams(fi.path.empty() ? nullptr : fi.path.c_str(), &fi.st, b, len, &written, &overflow);
+        io->Information = written;
+        return io->Status = overflow ? ST_BUFFER_OVERFLOW : ST_SUCCESS;
     }
     case 28: {                                                                                          /* FileCompressionInformation */
         if (!need(16)) return io->Status;

@@ -4215,16 +4215,18 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         tt_wr64_le((uint8_t *)buf + 8, (uint64_t)st.st_ino);
     } else if (cls == 23) {                /* FileCaseSensitiveInfo */
         tt_wr32_le(buf, 0);
-    } else if (cls == 7) {                 /* FileStreamInfo: a file's one unnamed data stream; a directory has none */
-        static const char16_t name[] = u"::$DATA";
-        if (S_ISDIR(st.st_mode)) { ok = FALSE; tt_set_last_error(38 /* ERROR_HANDLE_EOF */); }
-        else if (size < 24 + sizeof name - 2) { ok = FALSE; tt_set_last_error(ERROR_MORE_DATA); }
-        else {
-            uint8_t *b = (uint8_t *)buf;
-            LONGLONG sz = st.st_size, alloc = (LONGLONG)st.st_blocks * 512;
-            memset(b, 0, 8); tt_wr32_le(b + 4, sizeof name - 2);
-            memcpy(b + 8, &sz, 8); memcpy(b + 16, &alloc, 8); memcpy(b + 24, name, sizeof name - 2);
-        }
+    } else if (cls == 7) {                 /* FileStreamInfo: unnamed "::$DATA" (files) + named ADS sidecars (files & dirs) */
+        extern bool tt_fd_path(int fd, std::string *out);
+        extern bool tt_serialize_file_streams(const char *unix_path, const struct stat *st, void *buf, uint32_t len, uint32_t *written, bool *overflow);
+        std::string cur;
+        bool have_fd = !o->u.file.link && tt_fd_path(fd, &cur);
+        tt::Malloc<char> fp(have_fd ? nullptr : tt_file_path_dup(o.get()));
+        const char *use_p = have_fd ? cur.c_str() : fp.get();
+        uint32_t written = 0;
+        bool overflow = false;
+        tt_serialize_file_streams(use_p, &st, buf, size, &written, &overflow);
+        if (written == 0 && !overflow) { ok = FALSE; tt_set_last_error(38 /* ERROR_HANDLE_EOF */); }
+        else if (overflow) { ok = FALSE; tt_set_last_error(ERROR_MORE_DATA); }
     } else if (cls == 8) {                 /* FileCompressionInfo: LZNT1 where FSCTL_SET_COMPRESSION set the host's flag */
         int fl = 0;
         bool lznt1 = !ioctl(fd, FS_IOC_GETFLAGS, &fl) && (fl & FS_COMPR_FL);

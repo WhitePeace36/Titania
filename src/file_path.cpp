@@ -753,7 +753,7 @@ static bool sd_denies_dir_write(const void *sa)
     }
     return true;
 }
-static BOOL u8_CreateDirectory(LPCSTR p, const void *sa, struct stat *made = nullptr)   /* made: the new directory */
+static BOOL u8_CreateDirectory(LPCSTR p, const void *sa, struct stat *made = nullptr, std::string *out_unix = nullptr)   /* made: the new directory */
 {
     tt_sa_copy own;   /* the check, what the directory keeps and its mode: one state of the program's descriptor */
     const DWORD refused = own.check(sa);
@@ -822,13 +822,101 @@ static BOOL u8_CreateDirectory(LPCSTR p, const void *sa, struct stat *made = nul
         }
         if (sd_denies_dir_write(sa)) chmod(u, 0555);
         tt_dirwatch_flush(false);   /* (what is made in it before its watch is found later) */
+        if (out_unix) *out_unix = u;
     }
     free(u);
     return r;
 }
+static BOOL u8_CreateDirectoryEx(LPCSTR t, LPCSTR p, const void *sa)
+{
+    if (!t) return u8_CreateDirectory(p, sa);
+    if (!*t) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    if (path_has_wildcards(t)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
+    char *tu = nullptr;
+    bool t_ads = false;
+    if (DWORD err = tt_ads_resolve_unix(t, &tu, nullptr, &t_ads)) { tt_set_last_error(err); return FALSE; }
+    size_t tlen = strlen(t);
+    bool t_def_stream = tlen > 7 && strcasecmp(t + tlen - 7, "::$DATA") == 0;
+    if (t_ads || t_def_stream) { free(tu); tt_set_last_error(267 /* ERROR_DIRECTORY */); return FALSE; }
+    if (!tu || !*tu) { free(tu); tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    struct stat tst{};
+    if (stat(tu, &tst)) {
+        int e = errno;
+        tt_set_last_error(tt_path_error(tu, e));
+        free(tu);
+        return FALSE;
+    }
+    if (!S_ISDIR(tst.st_mode)) {
+        free(tu);
+        tt_set_last_error(267 /* ERROR_DIRECTORY */);
+        return FALSE;
+    }
+    std::string du;
+    if (!u8_CreateDirectory(p, sa, nullptr, &du)) {
+        free(tu);
+        return FALSE;
+    }
+    /* Copy DOS attributes (without template creation time), FS_COMPR_FL, and custom user.titania.* xattrs */
+    tt_dos_attrib td{};
+    if (tt_dos_attrib_get(tu, &td)) {
+        tt_dos_attrib nd{ (td.attrs & ~0x00000410u /* ~REPARSE_POINT & ~DIRECTORY */) | 0x10u, 0 };
+        tt_dos_attrib_set(du.c_str(), nd);
+    }
+    int tfd = open(tu, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (tfd >= 0) {
+        int tfl = 0;
+        if (!ioctl(tfd, FS_IOC_GETFLAGS, &tfl) && (tfl & FS_COMPR_FL)) {
+            int dfd = open(du.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (dfd >= 0) {
+                int dfl = 0;
+                if (!ioctl(dfd, FS_IOC_GETFLAGS, &dfl)) {
+                    dfl |= FS_COMPR_FL;
+                    (void)ioctl(dfd, FS_IOC_SETFLAGS, &dfl);
+                }
+                close(dfd);
+            }
+        }
+        std::vector<char> names;
+        ssize_t nlen = tt_xattr_names(names, [&](char *l, size_t n) { return flistxattr(tfd, l, n); });
+        if (nlen > 0) {
+            for (ssize_t pos = 0; pos < nlen; ) {
+                const char *xn = names.data() + pos;
+                size_t xl = strlen(xn);
+                pos += (ssize_t)xl + 1;
+                if (!xl || strncmp(xn, "user.titania.", 13) != 0) continue;
+                if (!strcmp(xn, "user.titania.sd") || !strcmp(xn, "user.titania.ads") ||
+                    !strcmp(xn, "user.titania.left") || !strcmp(xn, "user.titania.streams") ||
+                    !strcmp(xn, "user.titania.dosattrs") || !strncmp(xn, "user.titania.reparse.", 21) ||
+                    !strncmp(xn, "user.titania.rtarget.", 21))
+                    continue;
+                ssize_t vn = fgetxattr(tfd, xn, nullptr, 0);
+                if (vn < 0) continue;
+                if (vn == 0) {
+                    (void)setxattr(du.c_str(), xn, "", 0, 0);
+                } else {
+                    std::unique_ptr<char, decltype(&free)> val((char *)malloc((size_t)vn), &free);
+                    if (!val) continue;
+                    ssize_t vn2 = fgetxattr(tfd, xn, val.get(), (size_t)vn);
+                    if (vn2 >= 0) (void)setxattr(du.c_str(), xn, val.get(), (size_t)vn2, 0);
+                }
+            }
+        }
+        close(tfd);
+    }
+    free(tu);
+    return TRUE;
+}
 BOOL tt_dir_create_w(const WCHAR *p, void *sa, struct stat *made) { char *a = tt_w2u(p, -1); BOOL r = u8_CreateDirectory(a, sa, made); free(a); return r; }
 static WINAPI BOOL tt_CreateDirectoryW(LPCWSTR p, void *sa) { return tt_dir_create_w(p, sa, nullptr); }
-static WINAPI BOOL tt_CreateDirectoryExW(LPCWSTR t, LPCWSTR p, void *sa) { (void)t; return tt_CreateDirectoryW(p, sa); }
+static WINAPI BOOL tt_CreateDirectoryExW(LPCWSTR t, LPCWSTR p, void *sa)
+{
+    char *tu = t ? tt_w2u(t, -1) : nullptr;
+    char *pu = p ? tt_w2u(p, -1) : nullptr;
+    BOOL r = u8_CreateDirectoryEx(tu, pu, sa);
+    free(tu);
+    free(pu);
+    return r;
+}
 
 /* "\\.\" / "\\?\", also written with '/' ("//./nul", "\\?\NUL") */
 static inline bool local_device_prefix(const char *p)
@@ -3555,6 +3643,92 @@ static WINAPI BOOL tt_FindNextStreamW(HANDLE h, void *data)
     return TRUE;
 }
 
+/* Shared ADS enumeration & FILE_STREAM_INFO(RMATION) serializer for GetFileInformationByHandleEx(7) and NtQueryInformationFile(22). */
+bool tt_serialize_file_streams(const char *unix_path, const struct stat *st, void *buf, uint32_t len, uint32_t *written, bool *overflow)
+{
+    *written = 0;
+    *overflow = false;
+    struct stream_rec { int64_t size, alloc; std::u16string name; };
+    std::string base_owned;
+    const char *base_path = (unix_path && *unix_path) ? unix_path : nullptr;
+    struct stat use_st = *st;
+    if (base_path && tt_is_stream(base_path)) {
+        const char *sl = strrchr(base_path, '/');
+        const char *c = strchr(sl ? sl + 1 : base_path, ':');
+        if (c && c > (sl ? sl + 1 : base_path)) {
+            base_owned.assign(base_path, (size_t)(c - base_path));
+            struct stat bst{};
+            if (stat(base_owned.c_str(), &bst) == 0) {
+                base_path = base_owned.c_str();
+                use_st = bst;
+            }
+        }
+    }
+    auto alloc_of = [](const struct stat &s) -> int64_t {
+        if (s.st_blocks > 0 || s.st_size == 0) return (int64_t)s.st_blocks * 512;
+        return ((int64_t)s.st_size + 4095LL) & ~4095LL;
+    };
+    std::vector<stream_rec> items;
+    if (!S_ISDIR(use_st.st_mode))
+        items.push_back({ (int64_t)use_st.st_size, alloc_of(use_st), u"::$DATA" });
+    if (base_path) {
+        each_stream(base_path, [&](const std::string &spath, const char *stream) {
+            struct stat sst{};
+            if (lstat(spath.c_str(), &sst) == 0 && S_ISREG(sst.st_mode) && tt_ads_sidecar_ours(spath.c_str())) {
+                tt::U16 ws((":" + std::string(stream) + ":$DATA").c_str());
+                items.push_back({ (int64_t)sst.st_size, alloc_of(sst), std::u16string((const char16_t *)ws.c_str()) });
+            }
+            return false;
+        });
+    }
+    if (items.size() > (size_t)(!S_ISDIR(use_st.st_mode))) {
+        std::sort(items.begin() + !S_ISDIR(use_st.st_mode), items.end(), [](const stream_rec &a, const stream_rec &b) {
+            return std::lexicographical_compare(a.name.begin(), a.name.end(), b.name.begin(), b.name.end(),
+                [](char16_t x, char16_t y) { return tt_upcase16(x) < tt_upcase16(y); });
+        });
+    }
+    if (items.empty()) return true;
+    uint8_t *b = (uint8_t *)buf;
+    size_t off = 0, prev_off = 0, prev_end = 0;
+    bool have_prev = false;
+    for (size_t i = 0; i < items.size(); i++) {
+        size_t name_bytes = items[i].name.size() * 2;
+        if (have_prev) {
+            size_t next_off = (prev_end + 7u) & ~7u;
+            if (next_off + 24 > len) {
+                *overflow = true;
+                *written = (uint32_t)prev_end;
+                return true;
+            }
+            if (next_off > prev_end) memset(b + prev_end, 0, next_off - prev_end);
+            tt_wr32_le(b + prev_off, (uint32_t)(next_off - prev_off));
+            off = next_off;
+        }
+        if (off + 24 > len) {
+            *overflow = true;
+            *written = (uint32_t)off;
+            return true;
+        }
+        tt_wr32_le(b + off + 0, 0);
+        tt_wr32_le(b + off + 4, (uint32_t)name_bytes);
+        tt_wr64_le(b + off + 8, (uint64_t)items[i].size);
+        tt_wr64_le(b + off + 16, (uint64_t)items[i].alloc);
+        if (off + 24 + name_bytes > len) {
+            size_t copy = (len - off - 24) & ~1u;
+            if (copy) memcpy(b + off + 24, items[i].name.data(), copy);
+            *overflow = true;
+            *written = (uint32_t)(off + 24 + copy);
+            return true;
+        }
+        if (name_bytes) memcpy(b + off + 24, items[i].name.data(), name_bytes);
+        prev_off = off;
+        prev_end = off + 24 + name_bytes;
+        have_prev = true;
+    }
+    *written = (uint32_t)prev_end;
+    return true;
+}
+
 /* ------------------------------------------------------------------ the A functions: the file code page (ANSI, or OEM after
  * SetFileApisToOEM) to and from the UTF-8 of the implementations above */
 #define FCP tt_file_cp()
@@ -3563,9 +3737,10 @@ static WINAPI BOOL tt_RemoveDirectoryA(LPCSTR p) { return u8_RemoveDirectory(tt:
 static WINAPI BOOL tt_CreateDirectoryA(LPCSTR p, void *sa) { return u8_CreateDirectory(tt::AU(p, FCP), sa); }
 static WINAPI BOOL tt_CreateDirectoryExA(LPCSTR t, LPCSTR p, void *sa)
 {
-    (void)t;
     if (!p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
-    return u8_CreateDirectory(tt::AU(p, FCP), sa);
+    if (!t) return u8_CreateDirectory(tt::AU(p, FCP), sa);
+    tt::AU tu(t, FCP), pu(p, FCP);
+    return u8_CreateDirectoryEx(tu, pu, sa);
 }
 static WINAPI DWORD tt_GetFileAttributesA(LPCSTR p) { return u8_GetFileAttributes(tt::AU(p, FCP)); }
 static WINAPI BOOL tt_SetFileAttributesA(LPCSTR p, DWORD a) { return u8_SetFileAttributes(tt::AU(p, FCP), a); }

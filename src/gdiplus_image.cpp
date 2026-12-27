@@ -577,22 +577,43 @@ TT_GUID(EncoderTransformation, 0x8d0eb2d1, 0xa58e, 0x4ea8, 0xaa, 0x14, 0x10, 0x8
 TT_GUID(EncoderQuality_, 0x1d5be4b5, 0xfa4a, 0x452d, 0x9c, 0xdd, 0x5d, 0xb3, 0x51, 0x05, 0xe7, 0xeb);
 TT_GUID(EncoderLuminanceTable, 0xedb33bce, 0x0266, 0x4a77, 0xb9, 0x04, 0x27, 0x21, 0x60, 0x99, 0xe7, 0x17);
 TT_GUID(EncoderChrominanceTable, 0xf2e455dc, 0x09b3, 0x4316, 0x82, 0x60, 0x67, 0x6a, 0xda, 0x32, 0x48, 0x1c);
+TT_GUID(EncoderCompression_, 0xe09d739d, 0xccd4, 0x44ee, 0x8e, 0xba, 0x3f, 0xbf, 0x8b, 0xe4, 0xfc, 0x58);
+TT_GUID(EncoderColorDepth_, 0x66087055, 0xad66, 0x4c7c, 0x9a, 0x18, 0x38, 0xa2, 0x31, 0x0b, 0x83, 0x37);
 TT_GUID(EncoderSaveFlag, 0x292266fc, 0xac40, 0x47bf, 0x8c, 0xfc, 0xa8, 0x5b, 0x89, 0xa6, 0x55, 0xde);
 TT_GUID(EncoderImageItems, 0x63875e13, 0x1f1d, 0x45ab, 0x91, 0x95, 0xa2, 0x9b, 0x60, 0x66, 0xa6, 0x50);
 struct EncParam { GUID Guid; ULONG NumberOfValues, Type; void *Value; };
 struct EncParams { UINT Count; EncParam Parameter[1]; };
 enum { EncoderParameterValueTypeShort = 3, EncoderParameterValueTypeLong = 4, EncoderParameterValueTypeLongRange = 6,
        EncoderParameterValueTypePointer = 9 };
-/* The lists of GDI+ 1.1 (Windows 7+). JPEG: the documented four (Transformation with 5 values, Quality 0-100, the
- * two tables), then ImageItems; PNG: ImageItems alone (.NET's System.Drawing tests expect both lists). ImageItems'
- * Type (Pointer, no values) is inferred, not observed. Unverified: BMP, GIF and TIFF (NotImplemented here). */
+/* GDI+ 1.1 encoder parameter lists (verified on Win11 26100 S142-RP-05):
+ * JPEG: Transformation (5), Quality (0-100), LuminanceTable, ChrominanceTable, ImageItems (200B x64 / 172B x86).
+ * TIFF: Compression (5), ColorDepth (5), SaveFlag (MultiFrame, Flush), ImageItems (184B x64 / 164B x86).
+ * GIF: SaveFlag (MultiFrame), ImageItems (80B x64 / 64B x86).
+ * PNG: ImageItems alone (40B x64 / 32B x86).
+ * BMP: NotImplemented with *size = 0 (pinned in tests/gdiplusext.c and S142-RP-05). */
 const ULONG jpeg_transforms[5] = { 13, 14, 15, 16, 17 };   /* EncoderValueTransformRotate90 .. TransformFlipVertical */
 const ULONG jpeg_quality[2] = { 0, 100 };
+const ULONG tiff_compressions[5] = { 2, 3, 4, 5, 6 };      /* LZW, CCITT3, CCITT4, Rle, None */
+const ULONG tiff_color_depths[5] = { 1, 4, 8, 24, 32 };
+const ULONG tiff_save_flags[2] = { 18, 20 };               /* EncoderValueMultiFrame, EncoderValueFlush */
+const ULONG gif_save_flags[1] = { 18 };                    /* EncoderValueMultiFrame */
 /* parameters of this encoder's list, 0: none (NotImplemented) */
-UINT enc_param_count(const GUID &c) { return c == GUID_ContainerFormatJpeg ? 5 : c == GUID_ContainerFormatPng ? 1 : 0; }
+UINT enc_param_count(const GUID &c)
+{
+    if (c == GUID_ContainerFormatJpeg) return 5;
+    if (c == GUID_ContainerFormatTiff) return 4;
+    if (c == GUID_ContainerFormatGif) return 2;
+    if (c == GUID_ContainerFormatPng) return 1;
+    return 0;
+}
 size_t enc_param_size(UINT n)
 {
-    return offsetof(EncParams, Parameter) + n * sizeof(EncParam) + (n == 5 ? sizeof jpeg_transforms + sizeof jpeg_quality : 0);
+    size_t extra = n == 5 ? sizeof jpeg_transforms + sizeof jpeg_quality
+                 : n == 4 ? sizeof tiff_compressions + sizeof tiff_color_depths + sizeof tiff_save_flags
+                 : n == 2 ? sizeof gif_save_flags
+                 : 0;
+    size_t raw = offsetof(EncParams, Parameter) + n * sizeof(EncParam) + extra;
+    return (raw + sizeof(void *) - 1) & ~(sizeof(void *) - 1);
 }
 }
 static WINAPI GpStatus tt_GdipGetEncoderParameterListSize(GpImage *img, const GUID *clsid, UINT *size)
@@ -600,8 +621,9 @@ static WINAPI GpStatus tt_GdipGetEncoderParameterListSize(GpImage *img, const GU
     if (!img || !clsid || !size) return InvalidParameter;
     const GUID *c = gp_encoder_container(*clsid);
     if (!c) return FileNotFound;   /* no such encoder (inferred) */
+    if (!tt_mem_writable(size, sizeof *size)) return InvalidParameter;
     UINT n = enc_param_count(*c);
-    if (!n) return NotImplemented;
+    if (!n) { *size = 0; return NotImplemented; }
     *size = (UINT)enc_param_size(n);
     return Ok;
 }
@@ -618,6 +640,20 @@ static WINAPI GpStatus tt_GdipGetEncoderParameterList(GpImage *img, const GUID *
     out->Parameter[n - 1] = EncParam{ EncoderImageItems, 0, EncoderParameterValueTypePointer, nullptr };
     if (n == 1) return Ok;
     ULONG *vals = (ULONG *)&out->Parameter[n];
+    if (n == 2) {
+        memcpy(vals, gif_save_flags, sizeof gif_save_flags);
+        out->Parameter[0] = EncParam{ EncoderSaveFlag, 1, EncoderParameterValueTypeLong, vals };
+        return Ok;
+    }
+    if (n == 4) {
+        memcpy(vals, tiff_compressions, sizeof tiff_compressions);
+        memcpy(vals + 5, tiff_color_depths, sizeof tiff_color_depths);
+        memcpy(vals + 10, tiff_save_flags, sizeof tiff_save_flags);
+        out->Parameter[0] = EncParam{ EncoderCompression_, 5, EncoderParameterValueTypeLong, vals };
+        out->Parameter[1] = EncParam{ EncoderColorDepth_, 5, EncoderParameterValueTypeLong, vals + 5 };
+        out->Parameter[2] = EncParam{ EncoderSaveFlag, 2, EncoderParameterValueTypeLong, vals + 10 };
+        return Ok;
+    }
     memcpy(vals, jpeg_transforms, sizeof jpeg_transforms);
     memcpy(vals + 5, jpeg_quality, sizeof jpeg_quality);
     out->Parameter[0] = EncParam{ EncoderTransformation, 5, EncoderParameterValueTypeLong, vals };

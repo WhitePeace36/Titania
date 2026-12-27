@@ -1788,7 +1788,34 @@ static WINAPI NTSTATUS tt_RtlIsPartialPlaceholderFileHandle(HANDLE h, BOOLEAN *i
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlIsPartialPlaceholderFileInfo(const void *info, ULONG cls, BOOLEAN *is_partial)
-{ (void)info; (void)cls; if (!is_partial) return ST_INVALID_PARAMETER; *is_partial = FALSE; return ST_SUCCESS; }
+{
+    NTSTATUS pst = 0;
+    if (!is_partial) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(is_partial, sizeof *is_partial, &pst)) return pst;
+    if (!info) return ST_INVALID_PARAMETER;
+    size_t attr_off = 0;
+    int tag_off = -1;
+    switch (cls) {
+    case 1:  /* FileDirectoryInformation */          attr_off = 56; break;
+    case 2:  /* FileFullDirectoryInformation */
+    case 3:  /* FileBothDirectoryInformation */
+    case 37: /* FileIdBothDirectoryInformation */
+    case 38: /* FileIdFullDirectoryInformation */    attr_off = 56; tag_off = 64; break;
+    case 4:  /* FileBasicInformation */              attr_off = 32; break;
+    case 34: /* FileNetworkOpenInformation */        attr_off = 48; break;
+    case 35: /* FileAttributeTagInformation */       attr_off = 0;  tag_off = 4; break;
+    case 60: /* FileIdExtdDirectoryInformation */
+    case 63: /* FileIdExtdBothDirectoryInformation */
+    case 81: /* FileIdAllExtdDirectoryInformation */
+    case 82: /* FileIdAllExtdBothDirectoryInformation */ attr_off = 56; tag_off = 68; break;
+    default: return ST_INVALID_PARAMETER;
+    }
+    ULONG attrs = 0, tag = 0;
+    if (!tt_probe_read_val((const ULONG *)((const uint8_t *)info + attr_off), &attrs, &pst)) return pst;
+    if (tag_off >= 0 && !tt_probe_read_val((const ULONG *)((const uint8_t *)info + (size_t)tag_off), &tag, &pst)) return pst;
+    *is_partial = tt_RtlIsPartialPlaceholder(attrs, tag);
+    return ST_SUCCESS;
+}
 static constexpr size_t TEB_PHCM_OFF        = TT_64 ? 0x0280 : 0x0174;
 static constexpr size_t PEB_PHCM_OFF        = TT_64 ? 0x07B0 : 0x0468;
 static constexpr size_t TEB_PROXIED_PID_OFF = TT_64 ? 0x028C : 0x0180;
@@ -1885,7 +1912,87 @@ static WINAPI NTSTATUS tt_RtlGetSessionProperties(ULONG flags, ULONG *props)
 { (void)flags; if (!props) return ST_INVALID_PARAMETER; *props = 0; return ST_SUCCESS; }
 static WINAPI TT_NOSP ULONG tt_RtlGetSuiteMask(void) { return kuser_u32(0x7FFE02D0u, 0x100u /* VER_SUITE_SINGLEUSERTS */); }
 static WINAPI NTSTATUS tt_RtlGetSystemGlobalData(ULONG id, void *buf, ULONG size)
-{ (void)id; if (!buf || !size) return ST_INVALID_PARAMETER; memset(buf, 0, size); return ST_SUCCESS; }
+{
+    constexpr NTSTATUS ST_INVALID_BUFFER_SIZE = (NTSTATUS)0xC0000206u;
+    if (!__atomic_load_n(&tt_kuser_mapped, __ATOMIC_ACQUIRE)) tt_kuser_page();
+    auto probe_buf = [&](ULONG need) -> NTSTATUS {
+        if (!buf) return ST_INVALID_PARAMETER;
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(buf, need, &pst)) return pst;
+        return ST_SUCCESS;
+    };
+    auto copy_kuser = [&](uintptr_t off, ULONG need) -> NTSTATUS {
+        if (size != need) return ST_INVALID_BUFFER_SIZE;
+        NTSTATUS pst = probe_buf(need);
+        if (pst != ST_SUCCESS) return pst;
+        uint8_t tmp[16] = {};
+        if (!tt_peek_copy(tmp, (const void *)(uintptr_t)(0x7FFE0000u + off), need)) return (NTSTATUS)0xC0000001u;
+        memcpy(buf, tmp, need);
+        return ST_SUCCESS;
+    };
+    auto copy_ksys = [&](uintptr_t off) -> NTSTATUS {
+        if (size != 8 && size != 12) return ST_INVALID_BUFFER_SIZE;
+        NTSTATUS pst = probe_buf(size);
+        if (pst != ST_SUCCESS) return pst;
+        uint64_t v = tt_ksystem_time((const volatile uint32_t *)(uintptr_t)(0x7FFE0000u + off));
+        if (size == 12) {
+            uint32_t ks[3] = { (uint32_t)v, (uint32_t)(v >> 32), (uint32_t)(v >> 32) };
+            memcpy(buf, ks, 12);
+        } else {
+            memcpy(buf, &v, 8);
+        }
+        return ST_SUCCESS;
+    };
+    switch (id) {
+    case 1: /* GlobalDataIdRngSeedVersion */ {
+        if (size != 8) return ST_INVALID_BUFFER_SIZE;
+        NTSTATUS pst = probe_buf(8);
+        if (pst != ST_SUCCESS) return pst;
+        uint64_t v = 0;
+        (void)tt_peek_copy(&v, (const void *)(uintptr_t)0x7FFE0710u, 8);
+        if (!v) v = 1;
+        memcpy(buf, &v, 8);
+        return ST_SUCCESS;
+    }
+    case 2:  /* GlobalDataIdInterruptTime */            return copy_ksys(0x008u);
+    case 3:  /* GlobalDataIdTimeZoneBias */             return copy_ksys(0x020u);
+    case 4:  /* GlobalDataIdImageNumberLow */           return copy_kuser(0x02Cu, 2);
+    case 5:  /* GlobalDataIdImageNumberHigh */          return copy_kuser(0x02Eu, 2);
+    case 6:  /* GlobalDataIdTimeZoneId */               return copy_kuser(0x240u, 4);
+    case 7:  /* GlobalDataIdNtMajorVersion */           return copy_kuser(0x26Cu, 4);
+    case 8:  /* GlobalDataIdNtMinorVersion */           return copy_kuser(0x270u, 4);
+    case 9:  /* GlobalDataIdSystemExpirationDate */     return copy_kuser(0x2C8u, 8);
+    case 10: /* GlobalDataIdKdDebuggerEnabled */        return copy_kuser(0x2D4u, 1);
+    case 11: /* GlobalDataIdCyclesPerYield */           return copy_kuser(0x2D6u, 2);
+    case 12: /* GlobalDataIdSafeBootMode */ {
+        if (size != 1 && size != 4) return ST_INVALID_BUFFER_SIZE;
+        NTSTATUS pst = probe_buf(size);
+        if (pst != ST_SUCCESS) return pst;
+        uint8_t sb = 0;
+        (void)tt_peek_copy(&sb, (const void *)(uintptr_t)0x7FFE02ECu, 1);
+        if (size == 1) { memcpy(buf, &sb, 1); return ST_SUCCESS; }
+        uint32_t v = sb;
+        memcpy(buf, &v, 4);
+        return ST_SUCCESS;
+    }
+    case 13: /* GlobalDataIdLastSystemRITEventTickCount */ return copy_kuser(0x2E4u, 4);
+    case 14: /* GlobalDataIdConsoleSharedDataFlags */   return copy_kuser(0x2F0u, 4);
+    case 15: /* GlobalDataIdNtSystemRootDrive / Root */ {
+        if (size != 2 && size != 520u) return ST_INVALID_BUFFER_SIZE;
+        NTSTATUS pst = probe_buf(size);
+        if (pst != ST_SUCCESS) return pst;
+        uint8_t tmp[520] = {};
+        if (!tt_peek_copy(tmp, (const void *)(uintptr_t)0x7FFE0030u, size)) return (NTSTATUS)0xC0000001u;
+        memcpy(buf, tmp, size);
+        return ST_SUCCESS;
+    }
+    case 16: /* GlobalDataIdQpcBypassEnabled */         return copy_kuser(0x3C6u, 1);
+    case 17: /* GlobalDataIdQpcData */                  return copy_kuser(0x3C6u, 2);
+    case 18: /* GlobalDataIdQpcBias */                  return copy_kuser(0x3B8u, 8);
+    case 19: /* GlobalDataIdConsoleSessionId */         return copy_kuser(0x2D8u, 4);
+    default: return ST_INVALID_PARAMETER;
+    }
+}
 
 static WINAPI BOOLEAN tt_RtlIsApiSetImplemented(const char *contract)
 {
@@ -2140,19 +2247,222 @@ static WINAPI NTSTATUS tt_RtlCreateUserProcessEx(const UNICODE_STRING *img, void
 
 static WINAPI NTSTATUS tt_RtlCreateProcessParametersWithTemplate(void **out, const void *tmpl, ULONG flags)
 {
-    (void)tmpl; (void)flags;
+    struct RUPP_CURDIR_ { UNICODE_STRING DosPath; HANDLE Handle; };
+    struct RUPP_DL_ { USHORT Flags, Length; ULONG TimeStamp; UNICODE_STRING DosPath; };
+    struct RUPP_FULL_ {
+        ULONG MaximumLength, Length, Flags, DebugFlags;
+        HANDLE ConsoleHandle;
+        ULONG ConsoleFlags;
+        TT_PAD64(pad0)
+        HANDLE StandardInput, StandardOutput, StandardError;
+        RUPP_CURDIR_ CurrentDirectory;
+        UNICODE_STRING DllPath, ImagePathName, CommandLine;
+        PVOID Environment;
+        ULONG StartingX, StartingY, CountX, CountY, CountCharsX, CountCharsY, FillAttribute, WindowFlags, ShowWindowFlags;
+        TT_PAD64(pad1)
+        UNICODE_STRING WindowTitle, DesktopInfo, ShellInfo, RuntimeData;
+        RUPP_DL_ CurrentDirectores[32];
+        ULONG_PTR EnvironmentSize, EnvironmentVersion;
+        PVOID PackageDependencyData;
+        ULONG ProcessGroupId, LoaderThreads;
+    };
+    static_assert(offsetof(RUPP_FULL_, ImagePathName) == (TT_64 ? 0x60 : 0x38));
+    static_assert(offsetof(RUPP_FULL_, Environment) == (TT_64 ? 0x80 : 0x48));
+    static_assert(sizeof(RUPP_FULL_) == (TT_64 ? 0x410 : 0x2A4));
+
     NTSTATUS pst = 0;
     if (!out) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
     *out = nullptr;
-    return ST_NOT_SUPPORTED_P;
+    if (!tmpl) return ST_INVALID_PARAMETER;
+
+    auto hdr = std::unique_ptr<RUPP_FULL_, decltype(&free)>((RUPP_FULL_ *)calloc(1, sizeof(RUPP_FULL_)), &free);
+    if (!hdr) return ST_NO_MEMORY;
+    constexpr size_t min_tmpl = offsetof(RUPP_FULL_, RuntimeData) + sizeof(UNICODE_STRING);
+    if (!tt_probe_read_range(tmpl, min_tmpl, &pst)) return pst;
+    size_t copy_len = min_tmpl;
+    ULONG tlen = 0, tmax = 0;
+    if (!tt_peek_copy(&tmax, tmpl, 4) || !tt_peek_copy(&tlen, (const uint8_t *)tmpl + 4, 4)) return ST_ACCESS_VIOLATION;
+    if (tlen >= sizeof(RUPP_FULL_) && tt_mem_readable(tmpl, sizeof(RUPP_FULL_))) copy_len = sizeof(RUPP_FULL_);
+    if (!tt_peek_copy(hdr.get(), tmpl, copy_len)) return ST_ACCESS_VIOLATION;
+
+    const bool norm = (hdr->Flags & 1u) != 0;
+    auto resolve_u = [&](UNICODE_STRING &u) -> bool {
+        if (!u.Buffer) { u.Length = 0; return true; }
+        if (!norm) {
+            uintptr_t off = (uintptr_t)u.Buffer;
+            if (off >= hdr->MaximumLength || u.Length > hdr->MaximumLength - off) return false;
+            u.Buffer = (WCHAR *)((const uint8_t *)tmpl + off);
+        }
+        return true;
+    };
+    if (!resolve_u(hdr->CurrentDirectory.DosPath) || !resolve_u(hdr->DllPath) || !resolve_u(hdr->ImagePathName) ||
+        !resolve_u(hdr->CommandLine) || !resolve_u(hdr->WindowTitle) || !resolve_u(hdr->DesktopInfo) ||
+        !resolve_u(hdr->ShellInfo) || !resolve_u(hdr->RuntimeData))
+        return ST_INVALID_PARAMETER;
+
+    struct pp_tmpl_sc { UNICODE_STRING img, dll, curdir, cmd, title, desk, shell, rt; void *out_res; };
+    tt::GuestScratch<pp_tmpl_sc> sc;
+    if (!sc.ptr) return ST_NO_MEMORY;
+    sc->img = hdr->ImagePathName;
+    sc->dll = hdr->DllPath;
+    sc->curdir = hdr->CurrentDirectory.DosPath;
+    sc->cmd = hdr->CommandLine;
+    sc->title = hdr->WindowTitle;
+    sc->desk = hdr->DesktopInfo;
+    sc->shell = hdr->ShellInfo;
+    sc->rt = hdr->RuntimeData;
+    sc->out_res = nullptr;
+
+    PAPI(fn, "ntdll", RtlCreateProcessParametersEx,
+         WINAPI NTSTATUS (*RtlCreateProcessParametersEx_t)(void **, const UNICODE_STRING *, const UNICODE_STRING *,
+             const UNICODE_STRING *, const UNICODE_STRING *, void *, const UNICODE_STRING *,
+             const UNICODE_STRING *, const UNICODE_STRING *, const UNICODE_STRING *, ULONG));
+    if (!fn) return ST_NOT_SUPPORTED_P;
+
+    tt::UnwindUndo undo_sc(sc.heap ? (void *)sc.ptr : nullptr, tt_heap_free);
+    NTSTATUS st = fn(&sc->out_res, &sc->img,
+                     sc->dll.Length ? &sc->dll : nullptr,
+                     sc->curdir.Length ? &sc->curdir : nullptr,
+                     sc->cmd.Length ? &sc->cmd : nullptr,
+                     hdr->Environment,
+                     sc->title.Length ? &sc->title : nullptr,
+                     sc->desk.Length ? &sc->desk : nullptr,
+                     sc->shell.Length ? &sc->shell : nullptr,
+                     sc->rt.Length ? &sc->rt : nullptr,
+                     flags);
+    void *created = sc->out_res;
+    undo_sc.end();
+    if (st == ST_SUCCESS && created) {
+        auto *res = (RUPP_FULL_ *)created;
+        res->Flags = (hdr->Flags & ~1u) | (res->Flags & 1u);
+        res->DebugFlags = hdr->DebugFlags;
+        res->ConsoleHandle = hdr->ConsoleHandle;
+        res->ConsoleFlags = hdr->ConsoleFlags;
+        res->StandardInput = hdr->StandardInput;
+        res->StandardOutput = hdr->StandardOutput;
+        res->StandardError = hdr->StandardError;
+        res->CurrentDirectory.Handle = hdr->CurrentDirectory.Handle;
+        res->StartingX = hdr->StartingX;
+        res->StartingY = hdr->StartingY;
+        res->CountX = hdr->CountX;
+        res->CountY = hdr->CountY;
+        res->CountCharsX = hdr->CountCharsX;
+        res->CountCharsY = hdr->CountCharsY;
+        res->FillAttribute = hdr->FillAttribute;
+        res->WindowFlags = hdr->WindowFlags;
+        res->ShowWindowFlags = hdr->ShowWindowFlags;
+        res->ProcessGroupId = hdr->ProcessGroupId;
+        res->LoaderThreads = hdr->LoaderThreads;
+        if (!tt_poke(out, created)) {
+            PAPI(dest, "ntdll", RtlDestroyProcessParameters, WINAPI NTSTATUS (*RtlDestroyProcessParameters_t)(void *));
+            if (dest) dest(created);
+            return ST_ACCESS_VIOLATION;
+        }
+    }
+    return st;
 }
 
 static WINAPI NTSTATUS tt_RtlCreateEnvironmentEx(void *src_env, void **out_env, ULONG flags)
 {
-    PAPI(fn, "ntdll", RtlCreateEnvironment, WINAPI NTSTATUS (*RtlCreateEnvironment_t)(BOOLEAN, void **));
-    (void)src_env;
-    return fn ? fn((BOOLEAN)((flags & 1u) != 0), out_env) : ST_NOT_SUPPORTED_P;
+    NTSTATUS pst = 0;
+    if (!out_env) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(out_env, sizeof *out_env, &pst)) return pst;
+
+    constexpr ULONG ENV_TRANSLATE = 1u;
+    constexpr ULONG ENV_FROM_OEM = 2u;
+    constexpr ULONG ENV_EMPTY = 4u;
+    constexpr NTSTATUS ST_INVALID_PARAMETER_3 = (NTSTATUS)0xC00000F1u;
+
+    /* Win11 26100 (S142-RP-06): reject unknown flags and FROM_OEM (0x2) without TRANSLATE (0x1) */
+    if ((flags & ~(ENV_TRANSLATE | ENV_FROM_OEM | ENV_EMPTY)) ||
+        ((flags & ENV_FROM_OEM) && !(flags & ENV_TRANSLATE)))
+        return ST_INVALID_PARAMETER_3;
+
+    if (flags & ENV_EMPTY) {
+        void *b = tt_heap_alloc(2 * sizeof(WCHAR), true);
+        if (!b) return ST_NO_MEMORY;
+        *out_env = b;
+        return ST_SUCCESS;
+    }
+    if (!src_env) {
+        PAPI(fn, "ntdll", RtlCreateEnvironment, WINAPI NTSTATUS (*RtlCreateEnvironment_t)(BOOLEAN, void **));
+        return fn ? fn(TRUE, out_env) : ST_NOT_SUPPORTED_P;
+    }
+
+    tt::TryBuf out;
+    if (flags & ENV_TRANSLATE) {
+        PAPI(mb2wc, "kernel32", MultiByteToWideChar, WINAPI int (*MultiByteToWideChar_t)(UINT, DWORD, const char *, int, WCHAR *, int));
+        UINT cp = (flags & ENV_FROM_OEM) ? 1u /* CP_OEMCP */ : 0u /* CP_ACP */;
+        const char *p = (const char *)src_env;
+        char chunk[256];
+        for (;;) {
+            tt::TryBuf line;
+            for (;;) {
+                size_t n = 0;
+                if (!tt_safe_cstrnlen(p, 65536u, &n)) return ST_ACCESS_VIOLATION;
+                size_t off = 0;
+                while (off < n) {
+                    size_t take = std::min<size_t>(n - off, sizeof chunk);
+                    if (!tt_peek_copy(chunk, p + off, take)) return ST_ACCESS_VIOLATION;
+                    if (!line.append(chunk, take)) return ST_NO_MEMORY;
+                    off += take;
+                }
+                p += n;
+                if (n < 65536u) { p++; break; }
+            }
+            if (line.size() == 0) break;
+            if (line.size() > 0x7FFFFFFFu) return ST_NO_MEMORY;
+            if (mb2wc) {
+                KeepLastError keep;
+                int wn = mb2wc(cp, 0, (const char *)line.data(), (int)line.size(), nullptr, 0);
+                if (wn <= 0) return (NTSTATUS)0xC0000001u;
+                std::unique_ptr<WCHAR[], decltype(&free)> wb((WCHAR *)malloc((size_t)wn * sizeof(WCHAR)), &free);
+                if (!wb) return ST_NO_MEMORY;
+                int wn2 = mb2wc(cp, 0, (const char *)line.data(), (int)line.size(), wb.get(), wn);
+                if (wn2 <= 0) return (NTSTATUS)0xC0000001u;
+                if (!out.append(wb.get(), (size_t)wn2 * sizeof(WCHAR))) return ST_NO_MEMORY;
+            } else {
+                for (size_t i = 0; i < line.size(); i++) {
+                    WCHAR wc = (unsigned char)line.data()[i];
+                    if (!out.append(&wc, sizeof wc)) return ST_NO_MEMORY;
+                }
+            }
+            WCHAR nul = 0;
+            if (!out.append(&nul, sizeof nul)) return ST_NO_MEMORY;
+        }
+    } else {
+        const WCHAR *p = (const WCHAR *)src_env;
+        WCHAR chunk[256];
+        for (;;) {
+            size_t len = 0;
+            for (;;) {
+                size_t n = 0;
+                if (!tt_safe_wcsnlen(p, 65536u, &n)) return ST_ACCESS_VIOLATION;
+                size_t off = 0;
+                while (off < n) {
+                    size_t take = std::min<size_t>(n - off, 256u);
+                    if (!tt_peek_copy(chunk, p + off, take * sizeof(WCHAR))) return ST_ACCESS_VIOLATION;
+                    if (!out.append(chunk, take * sizeof(WCHAR))) return ST_NO_MEMORY;
+                    off += take;
+                }
+                len += n;
+                p += n;
+                if (n < 65536u) { p++; break; }
+            }
+            if (len == 0) break;
+            WCHAR nul = 0;
+            if (!out.append(&nul, sizeof nul)) return ST_NO_MEMORY;
+        }
+    }
+    WCHAR nul = 0;
+    if (!out.append(&nul, sizeof nul)) return ST_NO_MEMORY;
+    if (out.size() == sizeof(WCHAR) && !out.append(&nul, sizeof nul)) return ST_NO_MEMORY;
+    void *mem = tt_heap_alloc(out.size(), false);
+    if (!mem) return ST_NO_MEMORY;
+    memcpy(mem, out.data(), out.size());
+    *out_env = mem;
+    return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_RtlSetEnvironmentStrings(WCHAR *new_env, SIZE_T size)

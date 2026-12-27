@@ -2546,6 +2546,124 @@ HRESULT wic_create_image_encoder_impl(IWICImagingFactory_ *fac, tt::IUnknown *de
     return S_OK;
 }
 
+class WicFastMetadataEncoder final : public tt::Com<WicFastMetadataEncoder, IWICFastMetadataEncoder_> {
+    IWICMetadataQueryWriter_ *qw_ = nullptr;
+    IStream_ *stream_ = nullptr;
+    std::vector<std::pair<std::u16string, uint64_t>> init_sig_;
+    static std::vector<std::pair<std::u16string, uint64_t>> snapshot_sig(IWICMetadataQueryWriter_ *qw)
+    {
+        std::vector<std::pair<std::u16string, PROPVARIANT>> items;
+        std::vector<std::pair<std::u16string, uint64_t>> out;
+        if (!qw) return out;
+        wic_query_writer_items(qw, items);
+        out.reserve(items.size());
+        for (auto &it : items) {
+            uint64_t h = (uint64_t)it.second.vt * 0x9e3779b97f4a7c15ull;
+            if (it.second.vt == VT_LPSTR || it.second.vt == VT_LPWSTR) {
+                if (it.second.pwszVal) {
+                    const BYTE *p = (const BYTE *)it.second.pwszVal;
+                    size_t n = it.second.vt == VT_LPSTR ? strlen((const char *)p) : tt_wcslen(it.second.pwszVal) * 2;
+                    h = (h ^ (uint64_t)n) * 1099511628211ull;
+                    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
+                }
+            } else if (it.second.vt == VT_BLOB) {
+                h = (h ^ (uint64_t)it.second.blob.cbSize) * 1099511628211ull;
+                if (it.second.blob.pBlobData) {
+                    for (ULONG i = 0; i < it.second.blob.cbSize; i++)
+                        h = (h ^ it.second.blob.pBlobData[i]) * 1099511628211ull;
+                }
+            } else {
+                h ^= it.second.uhVal;
+            }
+            out.emplace_back(std::move(it.first), h);
+            wic_pv_clear(&it.second);
+        }
+        return out;
+    }
+public:
+    WicFastMetadataEncoder(IWICMetadataQueryWriter_ *qw, IStream_ *s) : qw_(qw), stream_(s)
+    {
+        init_sig_ = snapshot_sig(qw_);
+    }
+    ~WicFastMetadataEncoder()
+    {
+        if (qw_) qw_->Release();
+        if (stream_) { tt::AppCall app; stream_->Release(); }
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
+    {
+        return qi(iid, o, { &IID_IWICFastMetadataEncoder });
+    }
+    HRESULT WINAPI Commit() override
+    {
+        if (!qw_) return WINCODEC_ERR_WRONGSTATE;
+        auto cur = snapshot_sig(qw_);
+        if (cur == init_sig_) return S_OK;
+        if (!stream_) return (HRESULT)0x88982f8cu; /* WINCODEC_ERR_INSUFFICIENTBUFFER */
+        /* Verify stream is writable; modified metadata without reserved padding requires full re-encode */
+        ULONG wr = 0;
+        HRESULT hr;
+        { tt::AppCall app; hr = stream_->Write("", 0, &wr); }
+        if (FAILED(hr)) return WINCODEC_ERR_STREAMWRITE;
+        return (HRESULT)0x88982f8cu; /* WINCODEC_ERR_INSUFFICIENTBUFFER */
+    }
+    HRESULT WINAPI GetMetadataQueryWriter(IWICMetadataQueryWriter_ **w) override
+    {
+        if (!w || !tt_mem_writable(w, sizeof(*w))) return E_INVALIDARG;
+        *w = nullptr;
+        if (!qw_) return WINCODEC_ERR_WRONGSTATE;
+        qw_->AddRef();
+        *w = qw_;
+        return S_OK;
+    }
+};
+
+extern IStream_ *wic_decoder_backing_stream(IWICBitmapDecoder_ *d);
+extern IStream_ *wic_frame_backing_stream(IWICBitmapFrameDecode_ *f);
+
+static HRESULT wic_create_fast_meta_encoder_from_qr(IWICMetadataQueryReader_ *qr, IStream_ *backing, IWICFastMetadataEncoder_ **e)
+{
+    tt::UnwindUndo b_undo(backing, [](void *p) { if (p) tt::com_release_safe((IStream_ *)p); });
+    if (!tt_probe_com_slots(qr, { 3, 5, 6 })) { b_undo.end(); if (backing) tt::com_release_safe(backing); return E_INVALIDARG; }
+    GUID container = {};
+    HRESULT hr;
+    { tt::AppCall app; hr = qr->GetContainerFormat(&container); }
+    if (FAILED(hr)) { b_undo.end(); if (backing) tt::com_release_safe(backing); return hr; }
+    IWICMetadataQueryWriter_ *qw = wic_query_writer(container);
+    if (!qw) { b_undo.end(); if (backing) tt::com_release_safe(backing); return E_OUTOFMEMORY; }
+    tt::UnwindUndo qw_undo(qw, [](void *p) { if (p) ((IWICMetadataQueryWriter_ *)p)->Release(); });
+    IEnumString_ *en = nullptr;
+    { tt::AppCall app; hr = qr->GetEnumerator(&en); }
+    if (SUCCEEDED(hr) && en && tt_probe_com_slots(en, { 3 })) {
+        tt::UnwindUndo en_undo(en, [](void *p) { tt::com_release_safe((IEnumString_ *)p); });
+        for (;;) {
+            WCHAR *name = nullptr;
+            ULONG got = 0;
+            { tt::AppCall app; hr = en->Next(1, &name, &got); }
+            if (hr != S_OK || !got || !name) break;
+            tt::UnwindUndo name_undo(name, [](void *p) { if (p) tt_CoTaskMemFree(p); });
+            PROPVARIANT pv = {};
+            HRESULT ghr;
+            { tt::AppCall app; ghr = qr->GetMetadataByName(name, &pv); }
+            if (SUCCEEDED(ghr) && pv.vt != VT_UNKNOWN && pv.vt != VT_EMPTY)
+                (void)qw->SetMetadataByName(name, &pv);
+            wic_pv_clear(&pv);
+            name_undo.end();
+            tt_CoTaskMemFree(name);
+        }
+        en_undo.end();
+        tt::com_release_safe(en);
+    } else if (SUCCEEDED(hr) && en) {
+        tt::com_release_safe(en);
+    }
+    auto *fme = new (std::nothrow) WicFastMetadataEncoder(qw, backing);
+    if (!fme) { qw_undo.end(); qw->Release(); b_undo.end(); if (backing) tt::com_release_safe(backing); return E_OUTOFMEMORY; }
+    qw_undo.end();
+    b_undo.end();
+    *e = fme;
+    return S_OK;
+}
+
 namespace { /* reopen anonymous namespace for Factory */
 static std::atomic<bool> g_wic_cache_warm{false};
 class Factory final : public tt::Com<Factory, IWICComponentFactory_> {
@@ -2958,18 +3076,45 @@ public:
     }
     HRESULT WINAPI CreateFastMetadataEncoderFromDecoder(IWICBitmapDecoder_ *d, IWICFastMetadataEncoder_ **e) override
     {
-        if (!d || !e) return E_INVALIDARG;
+        if (!e || !tt_mem_writable(e, sizeof(*e))) return E_INVALIDARG;
         *e = nullptr;
-        return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+        if (!tt_probe_com_iface(d, 11, true)) return E_INVALIDARG;
+        IWICMetadataQueryReader_ *qr = nullptr;
+        HRESULT hr;
+        { tt::AppCall app; hr = d->GetMetadataQueryReader(&qr); }
+        if (FAILED(hr) || !qr) return FAILED(hr) ? hr : WINCODEC_ERR_UNSUPPORTEDOPERATION;
+        tt::UnwindUndo qr_undo(qr, [](void *p) { tt::com_release_safe((IWICMetadataQueryReader_ *)p); });
+        hr = wic_create_fast_meta_encoder_from_qr(qr, wic_decoder_backing_stream(d), e);
+        qr_undo.end();
+        tt::com_release_safe(qr);
+        return hr;
     }
     HRESULT WINAPI CreateFastMetadataEncoderFromFrameDecode(IWICBitmapFrameDecode_ *f, IWICFastMetadataEncoder_ **e) override
     {
-        if (!f || !e) return E_INVALIDARG;
+        if (!e || !tt_mem_writable(e, sizeof(*e))) return E_INVALIDARG;
         *e = nullptr;
-        return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+        if (!tt_probe_com_iface(f, 11, true)) return E_INVALIDARG;
+        IWICMetadataQueryReader_ *qr = nullptr;
+        HRESULT hr;
+        { tt::AppCall app; hr = f->GetMetadataQueryReader(&qr); }
+        if (FAILED(hr) || !qr) return FAILED(hr) ? hr : WINCODEC_ERR_UNSUPPORTEDOPERATION;
+        tt::UnwindUndo qr_undo(qr, [](void *p) { tt::com_release_safe((IWICMetadataQueryReader_ *)p); });
+        hr = wic_create_fast_meta_encoder_from_qr(qr, wic_frame_backing_stream(f), e);
+        qr_undo.end();
+        tt::com_release_safe(qr);
+        return hr;
     }
     HRESULT WINAPI CreateQueryWriter(const GUID *fmt, const GUID *vendor, IWICMetadataQueryWriter_ **w) override
     {
+        if (!fmt || !w || !tt_mem_writable(w, sizeof(*w)) || !tt_mem_readable(fmt, sizeof(*fmt))) return E_INVALIDARG;
+        *w = nullptr;
+        GUID g{};
+        memcpy(&g, fmt, sizeof g);
+        /* Win11 26100 (S141-OPEN-7): CreateQueryWriter requires a metadata format GUID, not a container format GUID */
+        if (g == GUID_ContainerFormatBmp || g == GUID_ContainerFormatPng || g == GUID_ContainerFormatIco ||
+            g == GUID_ContainerFormatJpeg || g == GUID_ContainerFormatTiff || g == GUID_ContainerFormatGif ||
+            g == GUID_ContainerFormatWmp || g == GUID_ContainerFormatDds)
+            return WINCODEC_ERR_COMPONENTNOTFOUND;
         return wic_create_query_writer_for_format(fmt, vendor, w);
     }
     HRESULT WINAPI CreateQueryWriterFromReader(IWICMetadataQueryReader_ *r, const GUID *vendor, IWICMetadataQueryWriter_ **w) override
@@ -3147,22 +3292,108 @@ static WINAPI HRESULT tt_WICMapSchemaToName(const GUID *fmt, const WCHAR *schema
 {
     return wic_map_schema_to_name(fmt, schema, cch, name, actual);
 }
+static const GUID IID_IPersistStream_WIC = { 0x00000109, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+
+static HRESULT wic_query_persist_stream(tt::IUnknown *w, IWICPersistStream_ **out, bool *is_wic_ps)
+{
+    *out = nullptr;
+    *is_wic_ps = false;
+    GUID iid = IID_IWICPersistStream;
+    HRESULT hr;
+    { asm volatile("" : "+m"(iid)); tt::AppCall app; hr = w->QueryInterface(iid, (void **)out); }
+    if (SUCCEEDED(hr) && *out) { *is_wic_ps = true; return S_OK; }
+    iid = IID_IPersistStream_WIC;
+    { asm volatile("" : "+m"(iid)); tt::AppCall app; hr = w->QueryInterface(iid, (void **)out); }
+    if (SUCCEEDED(hr) && *out) return S_OK;
+    return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+}
+
 static WINAPI HRESULT tt_WICGetMetadataContentSize(const GUID *fmt, tt::IUnknown *w, uint64_t *size)
 {
-    if (!fmt || !w || !size) return E_INVALIDARG;
-    return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+    if (!fmt || !tt_mem_readable(fmt, sizeof(*fmt)) || !size || !tt_mem_writable(size, sizeof(*size))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(w, 3, true)) return E_INVALIDARG;
+    GUID container{};
+    memcpy(&container, fmt, sizeof container);
+    IWICPersistStream_ *ps = nullptr;
+    bool is_wic_ps = false;
+    HRESULT hr = wic_query_persist_stream(w, &ps, &is_wic_ps);
+    if (FAILED(hr) || !ps) return hr;
+    tt::UnwindUndo ps_undo(ps, [](void *p) { tt::com_release_safe((IWICPersistStream_ *)p); });
+    uint64_t sz = 0;
+    if (!tt_probe_com_slots(ps, { 7 })) { ps_undo.end(); tt::com_release_safe(ps); return E_INVALIDARG; }
+    { tt::AppCall app; hr = ps->GetSizeMax(&sz); }
+    ps_undo.end();
+    tt::com_release_safe(ps);
+    if (FAILED(hr)) return hr;
+    if (!tt_poke_copy(size, &sz, sizeof sz)) return E_INVALIDARG;
+    return S_OK;
 }
 static WINAPI HRESULT tt_WICMatchMetadataContent(const GUID *fmt, const GUID *vendor, IStream_ *s, GUID *out)
 {
-    (void)vendor;
-    if (!fmt || !s || !out) return E_INVALIDARG;
-    return WINCODEC_ERR_COMPONENTNOTFOUND;
+    if (!fmt || !tt_mem_readable(fmt, sizeof(*fmt)) || !out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    if (vendor && !tt_mem_readable(vendor, sizeof(*vendor))) return E_INVALIDARG;
+    if (!tt_probe_com_slots(s, { 3, 5 })) return E_INVALIDARG;
+    GUID container{}, vend{};
+    memcpy(&container, fmt, sizeof container);
+    bool has_vendor = false;
+    if (vendor) {
+        memcpy(&vend, vendor, sizeof vend);
+        static const GUID zero_g = {};
+        has_vendor = (vend != zero_g);
+    }
+    uint64_t saved = 0, np = 0;
+    { tt::AppCall app; (void)s->Seek(0, 1, &saved); }
+    std::vector<tt::IUnknown *> items;
+    wic_enum_metadata_handlers(WICMetadataReader, items);
+    GUID found = {};
+    bool matched = false;
+    for (int pass = has_vendor ? 0 : 1; pass < 2 && !matched; pass++) {
+        for (tt::IUnknown *u : items) {
+            IWICMetadataReaderInfo_ *ri = nullptr;
+            GUID iid = IID_IWICMetadataReaderInfo;
+            if (FAILED(u->QueryInterface(iid, (void **)&ri)) || !ri) continue;
+            if (pass == 0) {
+                GUID vg = {};
+                if (FAILED(ri->GetVendorGUID(&vg)) || vg != vend) { ri->Release(); continue; }
+            }
+            { tt::AppCall app; (void)s->Seek((int64_t)saved, 0, &np); }
+            BOOL ok = FALSE;
+            HRESULT hr = ri->MatchesPattern(&container, s, &ok);
+            if (SUCCEEDED(hr) && ok) {
+                if (SUCCEEDED(ri->GetMetadataFormat(&found))) matched = true;
+            }
+            ri->Release();
+            if (matched) break;
+        }
+    }
+    for (tt::IUnknown *u : items) u->Release();
+    { tt::AppCall app; (void)s->Seek((int64_t)saved, 0, &np); }
+    if (!matched) {
+        GUID z = {};
+        (void)tt_poke_copy(out, &z, sizeof z);
+        return WINCODEC_ERR_COMPONENTNOTFOUND;
+    }
+    return tt_poke_copy(out, &found, sizeof found) ? S_OK : E_INVALIDARG;
 }
 static WINAPI HRESULT tt_WICSerializeMetadataContent(const GUID *fmt, tt::IUnknown *w, DWORD opt, IStream_ *s)
 {
-    (void)opt;
-    if (!fmt || !w || !s) return E_INVALIDARG;
-    return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+    if (!fmt || !tt_mem_readable(fmt, sizeof(*fmt))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(w, 3, true) || !tt_probe_com_iface(s, 6, true)) return E_INVALIDARG;
+    IWICPersistStream_ *ps = nullptr;
+    bool is_wic_ps = false;
+    HRESULT hr = wic_query_persist_stream(w, &ps, &is_wic_ps);
+    if (FAILED(hr) || !ps) return hr;
+    tt::UnwindUndo ps_undo(ps, [](void *p) { tt::com_release_safe((IWICPersistStream_ *)p); });
+    if (is_wic_ps) {
+        if (!tt_probe_com_slots(ps, { 9 })) { ps_undo.end(); tt::com_release_safe(ps); return E_INVALIDARG; }
+        { tt::AppCall app; hr = ps->SaveEx(s, opt, TRUE); }
+    } else {
+        if (!tt_probe_com_slots(ps, { 6 })) { ps_undo.end(); tt::com_release_safe(ps); return E_INVALIDARG; }
+        { tt::AppCall app; hr = ps->Save(s, TRUE); }
+    }
+    ps_undo.end();
+    tt::com_release_safe(ps);
+    return hr;
 }
 static WINAPI HRESULT tt_WICSetEncoderFormat_Proxy(IWICBitmapSource_ *src, IWICPalette_ *pal, IWICBitmapFrameEncode_ *frame, IWICBitmapSource_ **out)
 {
