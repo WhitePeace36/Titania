@@ -16905,3 +16905,6 @@ src/process_thread.cpp               ^test_s123_w5_nt_file_1440\b
 src/file_lock.cpp                    ^test_s123_w5_nt_file_1440\b
 src/sync.cpp                         ^test_s123_w5_nt_file_1440\b
 tests/test_s123_w5_nt_file_1440.c    ^test_s123_w5_nt_file_1440\b
+# Sweep-124 Wave 3 (S124-OPEN-14/15/16/17/37 tlhelp32/psapi/userenv Win11 26100 parity)
+src/kernel32_ext.cpp                 ^test_s124_w3_psapi_1440\b
+tests/test_s124_w3_psapi_1440.c      ^test_s124_w3_psapi_1440\b

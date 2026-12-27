@@ -214,9 +214,9 @@ static void test_live_peb_ldr(void)
 
     CHECK(bn > 0 && _wcsicmp(bname, L"ntdll.dll") == 0,
           "K32GetModuleBaseNameW(NULL) did not read live PEB->ImageBaseAddress (got %ls)", bname);
-    CHECK(gi && mi.lpBaseOfDll == (void *)ntdll,
-          "K32GetModuleInformation(NULL) did not read live PEB->ImageBaseAddress (got %p vs %p)",
-          mi.lpBaseOfDll, (void *)ntdll);
+    CHECK(gi && mi.lpBaseOfDll == NULL && mi.SizeOfImage > 0,
+          "K32GetModuleInformation(NULL) expected NULL lpBaseOfDll with live module size (got base=%p sz=%lu)",
+          mi.lpBaseOfDll, (unsigned long)mi.SizeOfImage);
 
     /* 2. Mutate first LDR_DATA_TABLE_ENTRY SizeOfImage and BaseDllName/FullDllName temporarily */
     size_t ldr_off = (sizeof(void *) == 8) ? 0x18 : 0x0C;

@@ -301,7 +301,7 @@ static void test_userenv_size_query(void)
             CHECK(!pUser(tok, small_u, &sz) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && sz > 3);
             char buf[MAX_PATH] = { 0 };
             DWORD cap = sizeof(buf);
-            CHECK(pUser(tok, buf, &cap) == TRUE && cap == sz && strlen(buf) + 1 == cap);
+            CHECK(pUser(tok, buf, &cap) == (BOOL)cap && cap == sz && strlen(buf) + 1 == cap);
             CloseHandle(tok);
         }
         DWORD psz = 0;

@@ -1993,8 +1993,9 @@ static snapshot *snap(HANDLE h, tt::Ref &ref)
 static WINAPI BOOL tt_Process32NextW(HANDLE h, PROCESSENTRY32W_ *pe)
 {
     tt::Ref r; snapshot *s = snap(h, r);
-    if (!s || !pe) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (pe->dwSize < sizeof *pe) return set_error_ret(ERROR_BAD_LENGTH, FALSE);   /* (Windows: 24, not 87) */
+    if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    if (!pe) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (pe->dwSize != sizeof *pe) return set_error_ret(ERROR_BAD_LENGTH, FALSE);   /* (Windows: 24, exact size) */
     if (s->pi >= s->nprocs) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
     *pe = s->procs[s->pi++];
     return TRUE;
@@ -2002,8 +2003,10 @@ static WINAPI BOOL tt_Process32NextW(HANDLE h, PROCESSENTRY32W_ *pe)
 static WINAPI BOOL tt_Process32FirstW(HANDLE h, PROCESSENTRY32W_ *pe) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->pi = 0; return tt_Process32NextW(h, pe); }
 static WINAPI BOOL tt_Process32Next(HANDLE h, PROCESSENTRY32_ *pe)
 {
+    tt::Ref r; snapshot *s = snap(h, r);
+    if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (!pe) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (pe->dwSize < sizeof *pe) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
+    if (pe->dwSize != sizeof *pe) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
     PROCESSENTRY32W_ w; w.dwSize = sizeof w;
     if (!tt_Process32NextW(h, &w)) return FALSE;
     memcpy(pe, &w, offsetof(PROCESSENTRY32W_, szExeFile)); pe->dwSize = sizeof *pe;
@@ -2014,7 +2017,8 @@ static WINAPI BOOL tt_Process32First(HANDLE h, PROCESSENTRY32_ *pe) { tt::Ref r;
 static WINAPI BOOL tt_Module32NextW(HANDLE h, MODULEENTRY32W_ *me)
 {
     tt::Ref r; snapshot *s = snap(h, r);
-    if (!s || !me) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    if (!me) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (me->dwSize < sizeof *me) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
     if (s->mi >= s->nmods) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
     *me = s->mods[s->mi++];
@@ -2023,6 +2027,8 @@ static WINAPI BOOL tt_Module32NextW(HANDLE h, MODULEENTRY32W_ *me)
 static WINAPI BOOL tt_Module32FirstW(HANDLE h, MODULEENTRY32W_ *me) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->mi = 0; return tt_Module32NextW(h, me); }
 static WINAPI BOOL tt_Module32Next(HANDLE h, MODULEENTRY32_ *me)
 {
+    tt::Ref r; snapshot *s = snap(h, r);
+    if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (!me) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (me->dwSize < sizeof *me) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
     MODULEENTRY32W_ w; w.dwSize = sizeof w;
@@ -2036,7 +2042,8 @@ static WINAPI BOOL tt_Module32First(HANDLE h, MODULEENTRY32_ *me) { tt::Ref r; s
 static WINAPI BOOL tt_Thread32Next(HANDLE h, THREADENTRY32_ *te)
 {
     tt::Ref r; snapshot *s = snap(h, r);
-    if (!s || !te) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    if (!te) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (te->dwSize < sizeof *te) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
     if (s->ti >= s->nthreads) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
     *te = s->threads[s->ti++];
@@ -2596,9 +2603,9 @@ static WINAPI DWORD tt_K32GetModuleFileNameExW(HANDLE p, HMODULE h, WCHAR *buf, 
     WCHAR *w = w_sbo;
     DWORD cap = 512;
     DWORD n = psapi_module_filename_w(p, h, w, cap);
-    while (n >= cap - 1 && cap < len && cap <= 0x40000000u && (size_t)cap <= SIZE_MAX / (2 * sizeof(WCHAR))) {
+    while (n >= cap - 1 && cap <= len && cap <= 0x40000000u && (size_t)cap <= SIZE_MAX / (2 * sizeof(WCHAR))) {
         DWORD next_cap = cap * 2;
-        if (next_cap > len) next_cap = len;
+        if (len < 0xFFFFFFFFu && next_cap > len + 1) next_cap = len + 1;
         w_dyn.reset(new (std::nothrow) WCHAR[next_cap]);
         if (!w_dyn) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
         w = w_dyn.get();
@@ -2612,7 +2619,7 @@ static WINAPI DWORD tt_K32GetModuleFileNameExW(HANDLE p, HMODULE h, WCHAR *buf, 
     if (cp) memcpy(buf, w, (size_t)cp * sizeof(WCHAR));
     buf[cp] = 0;
     tt_set_last_error(saved);
-    return cp;
+    return n < len ? n : len;
 }
 static WINAPI DWORD tt_K32GetModuleFileNameExA(HANDLE p, HMODULE h, char *buf, DWORD len)
 {
@@ -2632,7 +2639,6 @@ static WINAPI DWORD tt_K32GetModuleFileNameExA(HANDLE p, HMODULE h, char *buf, D
         n = psapi_module_filename_w(p, h, w, cap);
     }
     if (!n) return 0;
-    if (len == 1) { tt_set_last_error(saved); return 0; }
     if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
     char *u = tt_w2acp(w, -1);
     if (!u) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
@@ -2643,7 +2649,7 @@ static WINAPI DWORD tt_K32GetModuleFileNameExA(HANDLE p, HMODULE h, char *buf, D
     buf[cp] = 0;
     free(u);
     tt_set_last_error(saved);
-    return (DWORD)cp;
+    return l < (size_t)len ? (DWORD)l : len;
 }
 /* GetProcessImageFileName: the NT name ("\Device\HarddiskVolumeN\..."), as NtQueryInformationProcess(ProcessImageFileName)
  * and QueryDosDevice name the drive (bug, review 136 F1: the DOS name); too small a buffer: 0, ERROR_INSUFFICIENT_BUFFER */
@@ -2822,7 +2828,7 @@ static WINAPI BOOL tt_K32GetModuleInformation(HANDLE p, HMODULE h, MODULEINFO_ *
         }
 #endif
         if (rm) {
-            info.lpBaseOfDll = rm->me.modBaseAddr;
+            info.lpBaseOfDll = h ? rm->me.modBaseAddr : nullptr;   /* Win11 K32GetModuleInformation writes hModule directly */
             info.SizeOfImage = rm->me.modBaseSize;
             info.EntryPoint = rm->entry_point;
             found = true;
@@ -2830,7 +2836,7 @@ static WINAPI BOOL tt_K32GetModuleInformation(HANDLE p, HMODULE h, MODULEINFO_ *
     } else {
         auto copy_info = [&](tt_module *m) -> bool {
             if (!m) return false;
-            info.lpBaseOfDll = m->base;
+            info.lpBaseOfDll = h ? m->base : nullptr;   /* Win11 K32GetModuleInformation writes hModule directly */
             info.SizeOfImage = tt_module_size(m);
             info.EntryPoint = tt_module_entry(m);
             return true;
@@ -2862,8 +2868,17 @@ static WINAPI BOOL tt_K32EnumProcesses(DWORD *pids, DWORD cb, DWORD *needed)
     memcpy(needed, &filled, sizeof filled);
     return TRUE;
 }
-struct PROCESS_MEMORY_COUNTERS_EX_ { DWORD cb, PageFaultCount; SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage,
-    QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage; };
+struct PROCESS_MEMORY_COUNTERS_EX2_ {
+    DWORD cb, PageFaultCount;
+    SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage,
+        QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage,
+        PrivateUsage, PrivateWorkingSetSize;
+    alignas(8) uint64_t SharedCommitUsage;
+};
+static_assert(offsetof(PROCESS_MEMORY_COUNTERS_EX2_, PrivateUsage) == (TT_64 ? 72 : 40));
+static_assert(offsetof(PROCESS_MEMORY_COUNTERS_EX2_, PrivateWorkingSetSize) == (TT_64 ? 80 : 44));
+static_assert(offsetof(PROCESS_MEMORY_COUNTERS_EX2_, SharedCommitUsage) == (TT_64 ? 88 : 48));
+static_assert(sizeof(PROCESS_MEMORY_COUNTERS_EX2_) == (TT_64 ? 96 : 56));
 /* the values (bytes) of n lines of /proc/<pid>/status (pid 0: this process), read once; a missing one: 0 */
 alignas(8) static uint64_t self_status;   /* tt_proc_kept_fd's */
 template <int n> static void status_kb_pid(pid_t pid, const std::string_view (&names)[n], SIZE_T (&out)[n])
@@ -2916,10 +2931,13 @@ static uint64_t private_peak(bool self, uint64_t peak)
     return peak > m ? peak : m;
 }
 extern bool tt_spawn_ended(HANDLE h);   /* spawn.cpp */
-static WINAPI BOOL tt_K32GetProcessMemoryInfo(HANDLE p, PROCESS_MEMORY_COUNTERS_EX_ *c, DWORD cb)
+static WINAPI BOOL tt_K32GetProcessMemoryInfo(HANDLE p, PROCESS_MEMORY_COUNTERS_EX2_ *c, DWORD cb)
 {
+    constexpr DWORD sz_pmc = (DWORD)offsetof(PROCESS_MEMORY_COUNTERS_EX2_, PrivateUsage);
+    constexpr DWORD sz_ex  = (DWORD)offsetof(PROCESS_MEMORY_COUNTERS_EX2_, PrivateWorkingSetSize);
+    constexpr DWORD sz_ex2 = (DWORD)sizeof(PROCESS_MEMORY_COUNTERS_EX2_);
     if (!c) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (cb < offsetof(PROCESS_MEMORY_COUNTERS_EX_, PrivateUsage)) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
+    if (cb < sz_pmc) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
     pid_t pid = 0;
     if (p != (HANDLE)(LONG_PTR)-1) {
         DWORD granted; tt::Ref o = tt_ref_rights(p, TT_OBJ_PROCESS, &granted);
@@ -2928,17 +2946,20 @@ static WINAPI BOOL tt_K32GetProcessMemoryInfo(HANDLE p, PROCESS_MEMORY_COUNTERS_
             return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
         if (!tt_process_is_self(o.get())) pid = tt_spawn_ended(p) ? 0x7FFFFFFF /* no process: its memory is gone, all 0 */ : o->u.process.pid;
     }
-    PROCESS_MEMORY_COUNTERS_EX_ m = {};
-    m.cb = cb >= sizeof m ? (DWORD)sizeof m : cb;
+    PROCESS_MEMORY_COUNTERS_EX2_ m = {};
+    m.cb = cb >= sz_ex2 ? sz_ex2 : (cb >= sz_ex ? sz_ex : sz_pmc);
+    if (!tt_mem_writable(c, m.cb)) return set_error_ret(ERROR_NOACCESS, FALSE);
     m.PageFaultCount = proc_page_faults(pid);
-    static constexpr std::string_view names[] = { "VmHWM:", "VmRSS:", "RssAnon:", "VmSwap:" };
-    SIZE_T v[4];
+    static constexpr std::string_view names[] = { "VmHWM:", "VmRSS:", "RssAnon:", "VmSwap:", "RssShmem:" };
+    SIZE_T v[5];
     status_kb_pid(pid, names, v);
     m.WorkingSetSize = v[1]; m.PeakWorkingSetSize = v[0];
     m.PagefileUsage = m.PrivateUsage = v[2] + v[3];
     /* the working set's peak was one of private memory: files do not come and go like that (bug: VmPeak, the address space:
      * 138 TB for every x64 program) */
     m.PeakPagefileUsage = (SIZE_T)private_peak(!pid, m.PagefileUsage + (v[0] > v[1] ? v[0] - v[1] : 0));
+    m.PrivateWorkingSetSize = v[2];
+    m.SharedCommitUsage = (uint64_t)v[4];
     memcpy(c, &m, m.cb);
     return TRUE;
 }
@@ -6198,11 +6219,12 @@ static WINAPI BOOL tt_GetUserProfileDirectoryA(HANDLE token, char *buf, DWORD *s
     if (*size > 0x7FFF0000u) return FALSE;
     WCHAR tmp[MAX_PATH] = {};
     DWORD wlen = MAX_PATH;
-    if (tt_GetUserProfileDirectoryW(token, tmp, &wlen)) return userenv_copy_adir(tmp, buf, size) ? TRUE : FALSE;
+    /* Win11 GetUserProfileDirectoryA returns the stored byte count (including NUL), not 1. */
+    if (tt_GetUserProfileDirectoryW(token, tmp, &wlen)) return userenv_copy_adir(tmp, buf, size) ? (BOOL)*size : FALSE;
     if (tt_get_last_error() != ERROR_INSUFFICIENT_BUFFER || !wlen || wlen > 32768u) return FALSE;
     std::vector<WCHAR> dyn(wlen);
     if (!tt_GetUserProfileDirectoryW(token, dyn.data(), &wlen)) return FALSE;
-    return userenv_copy_adir(dyn.data(), buf, size) ? TRUE : FALSE;
+    return userenv_copy_adir(dyn.data(), buf, size) ? (BOOL)*size : FALSE;
 }
 
 static WINAPI BOOL tt_GetAllUsersProfileDirectoryW(WCHAR *buf, DWORD *size)
@@ -6214,9 +6236,11 @@ static WINAPI BOOL tt_GetAllUsersProfileDirectoryW(WCHAR *buf, DWORD *size)
 
 static WINAPI BOOL tt_GetAllUsersProfileDirectoryA(char *buf, DWORD *size)
 {
+    if (!size || !tt_mem_writable(size, sizeof(*size)) || !buf) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     static const WCHAR var[] = { 'A','L','L','U','S','E','R','S','P','R','O','F','I','L','E',0 };
     std::u16string d = userenv_env_or(var, u"C:\\ProgramData");
-    return userenv_copy_adir((const WCHAR *)d.c_str(), buf, size) ? TRUE : FALSE;
+    /* Win11 GetAllUsersProfileDirectoryA returns the stored byte count (including NUL), not 1. */
+    return userenv_copy_adir((const WCHAR *)d.c_str(), buf, size) ? (BOOL)*size : FALSE;
 }
 
 static WINAPI BOOL tt_GetDefaultUserProfileDirectoryW(WCHAR *buf, DWORD *size)
