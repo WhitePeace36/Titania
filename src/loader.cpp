@@ -6644,6 +6644,13 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     return m;
 }
 static void builtin_load_deps(tt_module *m, const char *lname);
+static void builtin_richedit_attach(const char *lname)
+{
+    if (!strcmp(lname, "riched20") || !strcmp(lname, "riched32") || !strcmp(lname, "msftedit")) {
+        extern void tt_richedit_attach(const char *lname);
+        tt_richedit_attach(lname);
+    }
+}
 /* one reference more to a builtin; from 0 it is loaded anew */
 static void builtin_ref(tt_module *m, bool dependency)
 {
@@ -6659,6 +6666,7 @@ static void builtin_ref(tt_module *m, bool dependency)
     char lname[64];
     base_name_lower(m->name, lname, sizeof lname, true);
     if (m != __atomic_load_n(&comctl32_v6_mod, __ATOMIC_ACQUIRE)) builtin_load_deps(m, lname);
+    builtin_richedit_attach(lname);
     __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
 }
 /* The DLLs that Windows loads with the builtin m (builtin_deps), in that order; m holds one reference to each until its own
@@ -6695,6 +6703,7 @@ static void builtin_load_deps(tt_module *m, const char *lname)
         char dl[64];
         base_name_lower(t->name, dl, sizeof dl, true);
         builtin_load_deps(t, dl);
+        builtin_richedit_attach(dl);
     }
     if (!strcmp(lname, "shell32")) {   /* its import of user32.dll!WaitForInputIdle: sh_import_dir_fill may run in a fault handler */
         if (tt_module *u32 = builtin_by_lname("user32"))
@@ -8175,6 +8184,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             new_builtin = true;
             if (m) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
             if (m) builtin_load_deps(m, blname);
+            if (m) builtin_richedit_attach(blname);
         }
     } else {
         *err = ERROR_MOD_NOT_FOUND;
@@ -8203,11 +8213,6 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     }
     if (new_builtin) __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
     if (!(keep_locked && m && !m->builtin)) pthread_mutex_unlock(&tt_loader_lock);
-    /* what a builtin's DllMain would do, outside the loader lock */
-    if (new_builtin && (!strcmp(lname, "riched20") || !strcmp(lname, "riched32") || !strcmp(lname, "msftedit"))) {
-        extern void tt_richedit_attach(const char *lname);
-        tt_richedit_attach(lname);
-    }
     /* dcomp.dll loaded by a running program: composition swapchains are ours from now on (Godot makes its swapchain
      * before its DComp device: review 107 R-L7). For a load-time import (before processes_attached), defer until
      * tt_process_attach_all finishes and releases tt_loader_lock (GFX-22). */

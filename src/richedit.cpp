@@ -396,7 +396,7 @@ void re_ole_draw(re *e, HDC dc, int char_idx, int x, int y);
 /* the kind dispatch hands our procedure its messages in: the class's, not the window's (IsWindowUnicode), which a program
  * changes when it subclasses the control with the other API (bug: the text was cut after the first character) */
 LRESULT WINAPI re20_proc(HWND h, UINT m, WPARAM wp, LPARAM lp);
-bool unicode_window(HWND h) { tt_window *w = tt_window_get(h); return !w || tt_user32::runtime_takes_unicode(w, (const void *)re20_proc, w->proc_unicode, 0x000C /* WM_SETTEXT */); }
+bool unicode_window(HWND h) { tt_window *w = tt_window_get(h); return !w || tt_user32::runtime_takes_unicode(w, (const void *)re20_proc, w->cls ? w->cls->unicode : w->proc_unicode, 0x000C /* WM_SETTEXT */); }
 bool multiline(HWND h) { return !h || (style_of(h) & ES_MULTILINE) != 0; }
 bool is_multiline(const re *e) { return e->windowless ? (e->wl_props & 2 /* TXTBIT_MULTILINE */) != 0 : multiline(e->hwnd); }
 bool readonly(const re *e) { return (e->options & ES_READONLY) != 0; }
@@ -3519,12 +3519,25 @@ void register_one(const char *name, wndproc_t proc, bool unicode)
     wc.cursor = LoadCursorW_(nullptr, (const WCHAR *)(ULONG_PTR)32513 /* IDC_IBEAM */);
     if (unicode) {
         WCHAR *w = tt_u2w(name, -1);
-        wc.name = w;
-        RegisterClassW_(&wc);
-        free(w);
+        if (w) {
+            wc.name = w;
+            RegisterClassW_(&wc);
+            free(w);
+        }
     } else {
         wc.name = name;
         RegisterClassA_(&wc);
+    }
+}
+void unregister_one(const char *name, bool unicode)
+{
+    UI("user32", UnregisterClassW, BOOL (WINAPI *)(const WCHAR *, HINSTANCE));
+    UI("user32", UnregisterClassA, BOOL (WINAPI *)(const char *, HINSTANCE));
+    if (unicode) {
+        WCHAR *w = tt_u2w(name, -1);
+        if (w) { UnregisterClassW_(w, nullptr); free(w); }
+    } else {
+        UnregisterClassA_(name, nullptr);
     }
 }
 
@@ -3577,34 +3590,53 @@ WINAPI __attribute__((noinline, cold)) void tt_richedit_flush_scroll_if_dirty(HW
     tt_set_last_error(saved_err);
 }
 
+static pthread_mutex_t g_re_cls_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_re_done_20, g_re_done_32, g_re_done_50;
 
 /* the loader calls this when riched20, riched32 or msftedit is loaded */
 void tt_richedit_attach(const char *lname)
 {
-    if (!strcmp(lname, "riched20") && !__atomic_exchange_n(&g_re_done_20, 1, __ATOMIC_ACQ_REL)) {
+    if (!tt_thread_has_teb()) return;
+    DWORD saved_err = tt_get_last_error();
+    tt::ScopedLock lk(g_re_cls_mu);
+    if (!strcmp(lname, "riched20") && !g_re_done_20) {
         register_one("RichEdit20W", re20_proc, true);
         register_one("RichEdit20A", re20_proc, false);
-    } else if (!strcmp(lname, "msftedit") && !__atomic_exchange_n(&g_re_done_50, 1, __ATOMIC_ACQ_REL)) {
+        g_re_done_20 = 1;
+    } else if (!strcmp(lname, "msftedit") && !g_re_done_50) {
         register_one("RICHEDIT50W", re50_proc, true);
-    } else if (!strcmp(lname, "riched32") && !__atomic_exchange_n(&g_re_done_32, 1, __ATOMIC_ACQ_REL)) {
+        g_re_done_50 = 1;
+    } else if (!strcmp(lname, "riched32") && !g_re_done_32) {
         register_one("RichEdit", re10_proc, false);
+        g_re_done_32 = 1;
     }
+    tt_set_last_error(saved_err);
 }
 
-/* class lookup for controls.cpp's tt_system_class_proc */
-WNDPROC tt_richedit_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
+/* the loader calls this when riched20, riched32 or msftedit unloads (refcount -> 0) */
+void tt_richedit_detach(const char *name)
 {
-    auto is = [&](const char *s) {
-        size_t i = 0;
-        for (; s[i] && name[i]; i++) if (tt_downcase16_hot(name[i]) != (wint_t)tt_ascii_tolower((unsigned char)s[i])) return false;
-        return !s[i] && !name[i];
-    };
-    WNDPROC p = is("RichEdit20W") || is("RichEdit20A") ? (WNDPROC)re20_proc
-              : (is("RICHEDIT50W") && __atomic_load_n(&g_re_done_50, __ATOMIC_ACQUIRE)) ? (WNDPROC)re50_proc
-              : (is("RichEdit") && __atomic_load_n(&g_re_done_32, __ATOMIC_ACQUIRE)) ? (WNDPROC)re10_proc : nullptr;
-    if (p) { *wnd_extra = (int)sizeof(void *); *style = 0x8 | 0x3; }   /* only for its own classes: another lookup goes on with them */
-    return p;
+    if (!tt_thread_has_teb()) return;
+    DWORD saved_err = tt_get_last_error();
+    tt::ScopedLock lk(g_re_cls_mu);
+    if ((!strcmp(name, "riched20") || !strcmp(name, "riched20.dll")) && g_re_done_20) {
+        g_re_done_20 = 0;
+        unregister_one("RichEdit20W", true);
+        unregister_one("RichEdit20A", false);
+    } else if ((!strcmp(name, "msftedit") || !strcmp(name, "msftedit.dll")) && g_re_done_50) {
+        g_re_done_50 = 0;
+        unregister_one("RICHEDIT50W", true);
+    } else if ((!strcmp(name, "riched32") || !strcmp(name, "riched32.dll")) && g_re_done_32) {
+        g_re_done_32 = 0;
+        unregister_one("RichEdit", false);
+    }
+    tt_set_last_error(saved_err);
+}
+
+/* RichEdit classes exist only while riched20/msftedit/riched32 is loaded (Win11 26100 sweep119). */
+WNDPROC tt_richedit_class_proc(const WCHAR *, int *, UINT *)
+{
+    return nullptr;
 }
 
 /* exported IIDs (riched20 & msftedit ordinals 2,3,5,6,7) */

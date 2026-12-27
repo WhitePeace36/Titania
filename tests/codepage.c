@@ -1372,15 +1372,18 @@ static int test_awmsg(UINT cp, WCHAR ch)
         SetLastError(0xdeadbeef);
         CHECK(!RegisterClassA(&bc) && GetLastError() == ERROR_INVALID_PARAMETER);
     }
-    /* RichEdit made before riched20 is loaded: its kind goes by the class name, not the creating API
-     * (review 99 N2: an ANSI-made RichEdit20W was ANSI) */
+    /* RichEdit window kind goes by class name, not creating API (review 99 N2: an ANSI-made RichEdit20W was ANSI);
+     * Win11 26100 (sweep119_win26100_{x64,x86}.tsv): RichEdit20W/A are registered by riched20.dll on load. */
     {
+        HMODULE hre = LoadLibraryW(L"riched20.dll");
+        CHECK(hre != NULL);
         HWND r1 = CreateWindowExA(0, "RichEdit20W", "", WS_CHILD, 0, 0, 50, 20, ha, NULL, inst, NULL);
         HWND r2 = CreateWindowExW(0, L"RichEdit20A", L"", WS_CHILD, 0, 0, 50, 20, hw, NULL, inst, NULL);
         CHECK(r1 && IsWindowUnicode(r1) && r2 && !IsWindowUnicode(r2));
         SetWindowTextA(r1, ta);
         CHECK(GetWindowTextW(r1, w, 64) == 2 && !lstrcmpW(w, tw));
         DestroyWindow(r1); DestroyWindow(r2);
+        if (hre) FreeLibrary(hre);
     }
 
     DestroyWindow(hw); DestroyWindow(ha);

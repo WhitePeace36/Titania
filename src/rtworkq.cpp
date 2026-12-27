@@ -269,6 +269,21 @@ void ar_pool_free(AsyncResult *self)
     ar_free_head = self;
 }
 
+bool rtwq_com_mta_enter(void)
+{
+    if (!tt_thread_has_teb()) return false;
+    typedef HRESULT (WINAPI *coinit_t)(void *, DWORD);
+    static const coinit_t fn = (coinit_t)tt_builtin_lookup("ole32", "CoInitializeEx");
+    return fn && fn(nullptr, 0 /* COINIT_MULTITHREADED */) >= 0;
+}
+void rtwq_com_mta_leave(void *p)
+{
+    if (!p || !tt_thread_has_teb()) return;
+    typedef void (WINAPI *couninit_t)(void);
+    static const couninit_t fn = (couninit_t)tt_builtin_lookup("ole32", "CoUninitialize");
+    if (fn) fn();
+}
+
 struct Work { void (*fn)(void *); void *ctx; };
 WINAPI DWORD work_thunk(void *p)
 {
@@ -276,7 +291,10 @@ WINAPI DWORD work_thunk(void *p)
     void (*fn)(void *) = w->fn;
     void *ctx = w->ctx;
     delete w;
+    bool com_ok = rtwq_com_mta_enter();
+    tt::UnwindUndo com_undo(com_ok ? (void *)1 : nullptr, rtwq_com_mta_leave);
     fn(ctx);
+    if (com_ok) { com_undo.end(); rtwq_com_mta_leave((void *)1); }
     return 0;
 }
 
@@ -831,6 +849,8 @@ void window_queue(void *p)
             unref_queue_host_only(uq);
     }, true);
     const Win32 &w = w32();
+    bool com_ok = rtwq_com_mta_enter();
+    tt::UnwindUndo com_undo(com_ok ? (void *)1 : nullptr, rtwq_com_mta_leave);
     struct MsgBuf { alignas(8) unsigned char b[64]; };   /* MSG */
     {
         tt::GuestScratch<MsgBuf> msg;
@@ -848,6 +868,7 @@ void window_queue(void *p)
             }
         }
     }
+    if (com_ok) { com_undo.end(); rtwq_com_mta_leave((void *)1); }
     host_ended.end();
     guest_ended.end();
     unref_queue(q);
@@ -1289,6 +1310,8 @@ WINAPI void periodic_cb(void *, void *ctx, void *)
     if (!it) return;
     PeriodicFrame frame{ it, nullptr };
     {
+        bool com_ok = rtwq_com_mta_enter();
+        tt::UnwindUndo com_undo(com_ok ? (void *)1 : nullptr, rtwq_com_mta_leave);
         tt::UnwindUndo pf_undo([&] { return (void *)(frame.prev = periodic_frames); },
                                [](void *p) { periodic_frames = (PeriodicFrame *)p; });
         periodic_frames = &frame;
@@ -1303,6 +1326,7 @@ WINAPI void periodic_cb(void *, void *ctx, void *)
         if (free_now) free_item(it);
         pf_undo.back();
         periodic_frames = frame.prev;
+        if (com_ok) { com_undo.end(); rtwq_com_mta_leave((void *)1); }
     }
     {
         tt::ScopedLock l(timed_lock);

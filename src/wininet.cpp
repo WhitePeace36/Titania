@@ -848,7 +848,9 @@ bool start(inet *h, std::string_view extra_headers, const void *body, DWORD body
     DWORD sec_f = h->sec_flags.load(std::memory_order_acquire);
     r->https_to_http = true;   /* Windows 11 follows it also without INTERNET_FLAG_IGNORE_REDIRECT_TO_HTTP (q1440.wininet.*.https_to_http.*) */
     tt_http_apply_sec_flags(r, sec_f | (h->flags & 0x00003000u));
-    r->decompress = h->decoding;
+    r->decompress = false;
+    r->decompress_mask = h->decoding ? tt_http_ae_mask(r->headers) : 0u;
+    r->decompress_inject_ae = false;
     r->connect_ms = h->connect_ms; r->recv_ms = h->recv_ms;
     r->send_ms = h->send_ms; r->data_send_ms = h->data_send_ms; r->data_recv_ms = h->data_recv_ms;
     { pthread_mutex_lock(&g_opt_mu); r->max_conns = g_max_conns[0]; pthread_mutex_unlock(&g_opt_mu); }
@@ -2344,23 +2346,24 @@ template <class C> static BOOL query_info(void *r, DWORD level, void *buf, DWORD
         tt_set_last_error(h->send_ex_failed.load(std::memory_order_acquire) ? ERROR_HTTP_HEADER_NOT_FOUND : ERROR_INTERNET_INCORRECT_HANDLE_STATE);
         return FALSE;
     }
-    if (!reqh && h->decoding && (level & 0xFFFF) == 5 /* HTTP_QUERY_CONTENT_LENGTH */) {
-        std::string ce;
-        if (tt_http_query(h->req, 29 /* HTTP_QUERY_CONTENT_ENCODING */, "", nullptr, ce) == 0 && !ce.empty()) {
-            tt_set_last_error(ERROR_HTTP_HEADER_NOT_FOUND);
-            return FALSE;
-        }
-    }
     if ((len && !tt_mem_writable(len, sizeof *len)) || (index && !tt_mem_writable(index, sizeof *index))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     std::string custom;
-    if ((level & 0xFFFF) == 0xFFFF && buf) {
+    DWORD qid = level & 0xFFFFu;
+    if (qid == 0xFFFFu && buf) {
         size_t slen = 0;
         bool ok_s = sizeof(C) == 1 ? tt_safe_cstrnlen((const char *)buf, 8192, &slen)
                                    : tt_safe_cwcsnlen((const WCHAR *)buf, 8192, &slen);
         if (!ok_s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         custom = sizeof(C) == 1 ? araw((const char *)buf) : u8((const WCHAR *)buf);
+    }
+    bool decomp = !reqh && tt_http_decompressed(h->req);
+    if (decomp && (qid == 5 /* HTTP_QUERY_CONTENT_LENGTH */ || qid == 29 /* HTTP_QUERY_CONTENT_ENCODING */ ||
+                   (qid == 0xFFFFu && (!tt_ascii_strcasecmp(custom.c_str(), "Content-Length") ||
+                                       !tt_ascii_strcasecmp(custom.c_str(), "Content-Encoding"))))) {
+        tt_set_last_error(ERROR_HTTP_HEADER_NOT_FOUND);
+        return FALSE;
     }
     tt_http_req tmp;
     tt_http_req *q = h->req;
@@ -2375,6 +2378,31 @@ template <class C> static BOOL query_info(void *r, DWORD level, void *buf, DWORD
     std::string v;
     int rc = tt_http_query(q, level, custom.c_str(), &idx, v);
     if (rc) { tt_set_last_error(rc == 2 ? ERROR_HTTP_INVALID_QUERY_REQUEST : ERROR_HTTP_HEADER_NOT_FOUND); return FALSE; }
+    if (decomp && (qid == 21 /* HTTP_QUERY_RAW_HEADERS */ || qid == 22 /* HTTP_QUERY_RAW_HEADERS_CRLF */)) {
+        bool nul_sep = (qid == 21);
+        std::string out;
+        out.reserve(v.size());
+        size_t a = 0;
+        bool first = true;
+        while (a < v.size()) {
+            size_t e = nul_sep ? v.find('\0', a) : v.find("\r\n", a);
+            if (e == std::string::npos) e = v.size();
+            if (e > a) {
+                size_t col = v.find(':', a);
+                bool strip = !first && col != std::string::npos && col < e &&
+                             ((col - a == 14 && !tt_ascii_strncasecmp(v.data() + a, "Content-Length", 14)) ||
+                              (col - a == 16 && !tt_ascii_strncasecmp(v.data() + a, "Content-Encoding", 16)));
+                if (!strip) {
+                    out.append(v, a, e - a);
+                    out += nul_sep ? std::string_view("\0", 1) : std::string_view("\r\n", 2);
+                }
+                first = false;
+            }
+            a = e + (nul_sep ? 1 : 2);
+        }
+        if (!nul_sep) out += "\r\n";
+        v.swap(out);
+    }
     BOOL ok;
     if (level & 0x20000000u) {   /* FLAG_NUMBER */
         if (!buf || !len || *len < 4) { if (len) *len = 4; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }

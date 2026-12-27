@@ -16656,3 +16656,14 @@ src/sync.cpp                    ^test_s120_wsa_sync_1440\b
 src/schannel.cpp                ^test_s120_wsa_sync_1440\b
 src/winsqlite3.cpp              ^test_s120_wsa_sync_1440\b
 tests/test_s120_wsa_sync_1440.c ^test_s120_wsa_sync_1440\b
+# Sweep-119 Wave 3 (S119-OPEN-3/5/10/11 WinHTTP/WinINet decomp, Rtwq explicit MTA, MFCreateMediaSession shutdown, RichEdit class lifetime)
+include/http.h               ^test_s119_wave3_1440\b
+src/http.cpp                 ^test_s119_wave3_1440\b
+src/winhttp.cpp              ^test_s119_wave3_1440\b
+src/wininet.cpp              ^test_s119_wave3_1440\b
+src/rtworkq.cpp              ^test_s119_wave3_1440\b
+src/mfsession.cpp            ^test_s119_wave3_1440\b
+src/richedit.cpp             ^test_s119_wave3_1440\b
+src/loader.cpp               ^test_s119_wave3_1440\b
+src/loader_api.cpp           ^test_s119_wave3_1440\b
+tests/test_s119_wave3_1440.c ^test_s119_wave3_1440\b

@@ -1287,6 +1287,8 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     r->cookies = !(h->disabled & 1);
     tt_http_apply_sec_flags(r, h->sec_flags);
     r->decompress = h->decompress != 0;
+    r->decompress_mask = h->decompress & 3u;
+    r->decompress_inject_ae = true;
     r->resolve_ms = (h->resolve_ms == 0 || h->resolve_ms == 0xFFFFFFFFu) ? 0 : (long)std::min(h->resolve_ms, (DWORD)INT_MAX);
     r->connect_ms = (h->connect_ms == 0 || h->connect_ms == 0xFFFFFFFFu) ? 0 : (long)std::min(h->connect_ms, (DWORD)INT_MAX);
     r->send_ms = (h->send_ms == 0 || h->send_ms == 0xFFFFFFFFu) ? 0 : (long)std::min(h->send_ms, (DWORD)INT_MAX);
@@ -1738,14 +1740,7 @@ static int wh_known_resp_hdr_id(const std::string &line)
 }
 static bool wh_is_decompressed(tt_http_req *q)
 {
-    if (!q || !q->decompress) return false;
-    std::string ce;
-    if (tt_http_query(q, 29 /* WINHTTP_QUERY_CONTENT_ENCODING */, "", nullptr, ce) != 0) return false;
-    size_t a = 0, b = ce.size();
-    while (a < b && (ce[a] == ' ' || ce[a] == '\t')) a++;
-    while (b > a && (ce[b - 1] == ' ' || ce[b - 1] == '\t')) b--;
-    if (a == b) return false;
-    return tt_ascii_strcasecmp(ce.substr(a, b - a).c_str(), "identity") != 0;
+    return tt_http_decompressed(q);
 }
 static bool wh_is_decomp_stripped_line(const std::string &line)
 {
@@ -2585,7 +2580,7 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
             }
         } break;
         case 118:
-            if (!readable4 || len != sizeof(DWORD)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            if (!readable4 || len != sizeof(DWORD) || (v & ~3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             h->decompress = v;
             break;
         case 133: /* WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL */

@@ -54,6 +54,8 @@ struct tt_http_conn_info {
 constexpr size_t TT_HTTP_UPLOAD_MAX = 256u << 20;
 constexpr size_t TT_HTTP_UPLOAD_WAIT = 4u << 20;             /* so much of a body in pieces may lie here unsent, then the writer waits */
 
+enum { TT_HTTP_DECOMP_GZIP = 1u, TT_HTTP_DECOMP_DEFLATE = 2u };
+
 struct tt_http_req {
     /* request: set before tt_http_start */
     std::string method = "GET", url, agent, proxy, noproxy;   /* proxy "": environment, "-": none */
@@ -62,6 +64,8 @@ struct tt_http_req {
     unsigned auth = 0, proxy_auth = 0;                        /* WINHTTP_AUTH_SCHEME_* the credentials answer; 0: any (WinINet) */
     tt_http_share *share = nullptr;
     bool follow = true, verify = true, cookies = true, decompress = false, https_to_http = false;
+    unsigned decompress_mask = 0;                             /* TT_HTTP_DECOMP_* bitmask (0: fallback to decompress ? GZIP|DEFLATE : 0) */
+    bool decompress_inject_ae = true;                         /* true (WinHTTP/XHR): inject/append Accept-Encoding; false (WinINet): never inject */
     bool refused_is_answer = false;                           /* !https_to_http: the refused redirect is the answer, else TT_HTTP_HTTPS_TO_HTTP */
     unsigned ignore_cert = 0;                                 /* with verify: TT_CERT_IGNORE_* checks skipped */
     long connect_ms = 60000, recv_ms = 0;                     /* 0: no limit */
@@ -87,6 +91,7 @@ struct tt_http_req {
     bool upload_eof = false;                                  /* chunked_upload: WinHttpReceiveResponse signaled end of request body */
     bool cut_short = false;                                   /* this answer is the last although libcurl would go on: it is stopped */
     bool auth_wait = false;                                   /* a 401/407 libcurl may still answer: published at body or end */
+    bool decompressed = false;                                /* final response matched active decompression */
     void *multi = nullptr;   /* the transfer's CURLM while it runs: a cancel wakes its poll at once (bug: closing an
                                 in-flight request blocked up to 1 s) */
     tt_http_err err = TT_HTTP_OK; std::string errtext;
@@ -139,6 +144,8 @@ uint64_t tt_http_content_length(tt_http_req *r);       /* ~0ull: unknown */
 void tt_http_send_go(tt_http_req *r);                  /* hold_send: the request may go out now */
 bool tt_http_tls_peer(tt_http_req *r, tt_http_tls &out);   /* copy of r->tls; false: no TLS peer (yet) */
 bool tt_http_conn_peer(tt_http_req *r, tt_http_conn_info &out);   /* copy of r->conn_info; false: not connected (yet) */
+unsigned tt_http_ae_mask(const std::vector<std::pair<std::string, std::string>> &headers);
+bool tt_http_decompressed(tt_http_req *r);
 
 /* WebSocket connection after a 101 upgrade (WinHTTP): raw bytes through libcurl (TLS included); the
  * framing is the caller's. Sends and receives may run at the same time on two threads. */

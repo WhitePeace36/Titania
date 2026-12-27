@@ -291,11 +291,22 @@ static void test_unknown_class(void)
     HWND h = mk(L"t585none", WS_POPUP, NULL);
     CHECK(h && DestroyWindow(h) && UnregisterClassW(L"t585none", NULL));
     static const WCHAR *const known[] = { L"MDIClient", L"IME", L"Message", L"#32769", L"#32770", (const WCHAR *)32770, L"#32771", L"#32772", L"SysListView32",
-        L"msctls_progress32", L"tooltips_class32", L"ReBarWindow32", L"ListBox", L"ComboBox", L"ComboLBox", L"Edit", L"Static", L"RichEdit20W" };
+        L"msctls_progress32", L"tooltips_class32", L"ReBarWindow32", L"ListBox", L"ComboBox", L"ComboLBox", L"Edit", L"Static" };
     for (unsigned i = 0; i < sizeof known / sizeof *known; i++) {
         h = mk(known[i], WS_POPUP, NULL);
         if (!h) { printf("FAIL: no class %u\n", i); fails++; }
         DestroyWindow(h);
+    }
+    /* Win11 26100 (sweep119_win26100_{x64,x86}.tsv): RichEdit20W is registered only while riched20.dll is loaded */
+    FAILS_WITH(mk(L"RichEdit20W", WS_POPUP, NULL), ERROR_CANNOT_FIND_WND_CLASS);
+    {
+        HMODULE hre = LoadLibraryW(L"riched20.dll");
+        CHECK(hre != NULL);
+        h = mk(L"RichEdit20W", WS_POPUP, NULL);
+        CHECK(h != NULL);
+        DestroyWindow(h);
+        if (hre) FreeLibrary(hre);
+        FAILS_WITH(mk(L"RichEdit20W", WS_POPUP, NULL), ERROR_CANNOT_FIND_WND_CLASS);
     }
     h = CreateWindowExA(0, "MDICLIENT", "a", WS_POPUP, 0, 0, 1, 1, NULL, NULL, NULL, NULL);
     CHECK(h && !IsWindowUnicode(h) && SetWindowTextA(h, "abc") && GetWindowTextLengthA(h) == 3 && DestroyWindow(h));

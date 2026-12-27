@@ -21,6 +21,7 @@ unsigned tt_tls_trust_generation(void);                                         
 DWORD tt_tls_revocation(const std::vector<std::string> &ders);   /* src/crypt_chain.cpp */
 unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std::string> &disallowed);   /* src/crypt32.cpp */
 #include <curl/curl.h>
+#include <zlib.h>
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <unordered_map>
@@ -986,6 +987,10 @@ struct xfer {
     tt_http_req *r; CURL *h; tt_http_share *sh;
     bool full_in_mem = false, prereq_ck = false, has_app_ck = false, ck_set = false, seen_https = false, jar_enabled = true, in_head = false, hopped = false;
     bool resolved = false;
+    unsigned decomp_mask = 0;
+    int decomp_mode = 0;       /* 0: none, 1: gzip, 2: deflate (RFC 1950 zlib with RFC 1951 raw fallback) */
+    z_stream zs{};
+    bool zs_init = false, zs_raw_fallback = false, zs_done = false, zs_member_end = false;
     uint64_t start_ms = 0, ul_ms = 0, ul_chk_ms = 0, resp_start_ms = 0;
     long resp_hdr_ms = 0;
     curl_off_t last_ul = 0, last_dl = 0;
@@ -994,7 +999,57 @@ struct xfer {
     size_t hdr_lines = 0;    /* total non-status header lines in current response (colon + folded/colon-less) */
     std::string ck, app_ck_val, ck_url;   /* ck_url: cookie_url of this hop */
     curl_slist *hl = nullptr, *hop_hl = nullptr;   /* the request's headers; for a hop to another origin */
+    xfer(tt_http_req *r_, CURL *h_, tt_http_share *sh_) : r(r_), h(h_), sh(sh_) {}
+    void reset_decomp()
+    {
+        if (zs_init) { inflateEnd(&zs); zs_init = false; }
+        memset(&zs, 0, sizeof(zs));
+        decomp_mode = 0;
+        zs_raw_fallback = zs_done = zs_member_end = false;
+    }
+    ~xfer() { reset_decomp(); }
 };
+bool ae_q_is_zero(std::string_view params)
+{
+    size_t i = 0, n = params.size();
+    while (i < n) {
+        while (i < n && (params[i] == ';' || params[i] == ' ' || params[i] == '\t')) i++;
+        size_t s = i;
+        while (i < n && params[i] != ';') i++;
+        std::string_view kv = trim_view(params.substr(s, i - s));
+        if (kv.size() >= 2 && (kv[0] == 'q' || kv[0] == 'Q')) {
+            size_t eq = kv.find('=');
+            if (eq != std::string_view::npos && trim_view(kv.substr(0, eq)).size() == 1) {
+                std::string_view qv = trim_view(kv.substr(eq + 1));
+                bool any_digit = false, nonzero = false;
+                for (char c : qv) {
+                    if (c >= '0' && c <= '9') { any_digit = true; if (c != '0') nonzero = true; }
+                    else if (c != '.') { any_digit = false; break; }
+                }
+                if (any_digit && !nonzero) return true;
+            }
+        }
+    }
+    return false;
+}
+bool ae_has_token(std::string_view val, const char *tok, bool check_q)
+{
+    size_t tlen = strlen(tok);
+    size_t i = 0, n = val.size();
+    while (i < n) {
+        size_t c = val.find(',', i);
+        if (c == std::string_view::npos) c = n;
+        std::string_view item = val.substr(i, c - i);
+        size_t semi = item.find(';');
+        std::string_view name = trim_view(semi == std::string_view::npos ? item : item.substr(0, semi));
+        if (name.size() == tlen && !tt_ascii_strncasecmp(name.data(), tok, tlen)) {
+            if (!check_q || semi == std::string_view::npos || !ae_q_is_zero(item.substr(semi)))
+                return true;
+        }
+        i = c + (c < n ? 1 : 0);
+    }
+    return false;
+}
 /* Per-origin active transfer limiter for INTERNET_OPTION_MAX_CONNS_PER_SERVER (SNU-16). */
 struct HostSlots {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1149,8 +1204,9 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
     else if (is_blank) ((xfer *)u)->in_head = false;
     std::string line(p, len);
     if (is_status) {   /* a new response (interim, redirect or final) */
+        ((xfer *)u)->reset_decomp();
         chunk_track().reset(r);
-        r->raw = line; r->resp.clear(); r->auth_wait = false;
+        r->raw = line; r->resp.clear(); r->auth_wait = false; r->decompressed = false;
         size_t a = line.find(' ');
         r->version = trim(line.substr(0, a));
         if (r->version.size() > 5 && r->version.find('.') == std::string::npos) r->version += ".0";   /* "HTTP/2" */
@@ -1223,18 +1279,51 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             x->start_ms = now_ms();
             x->resp_start_ms = (cu_version >= 0x075000) ? 0 : x->start_ms;
         } else if (!interim) {
-            bool is_chunked = false, is_encoded = false;
+            xfer *x = (xfer *)u;
+            bool is_chunked = false;
+            std::string ce_tok;
+            int ce_cnt = 0;
             for (const auto &h : r->resp) {
                 if (ieq(h.first, "Transfer-Encoding") && strcasestr(h.second.c_str(), "chunked"))
                     is_chunked = true;
-                if (ieq(h.first, "Content-Encoding") && !h.second.empty() && !ieq(h.second, "identity"))
-                    is_encoded = true;
+                if (ieq(h.first, "Content-Encoding")) {
+                    std::string_view sv = h.second;
+                    size_t i = 0, n = sv.size();
+                    while (i < n) {
+                        size_t c = sv.find(',', i);
+                        if (c == std::string_view::npos) c = n;
+                        std::string_view t = trim_view(sv.substr(i, c - i));
+                        if (!t.empty() && !(t.size() == 8 && !tt_ascii_strncasecmp(t.data(), "identity", 8))) {
+                            if (ce_cnt == 0) ce_tok.assign(t.data(), t.size());
+                            ce_cnt++;
+                        }
+                        i = c + (c < n ? 1 : 0);
+                    }
+                }
             }
-            if (is_chunked && !(r->decompress && is_encoded)) chunk_track().set_chunked(r);
+            int dmode = 0;
+            if (ce_cnt == 1 && x->decomp_mask) {
+                if ((ieq(ce_tok, "gzip") || ieq(ce_tok, "x-gzip")) && (x->decomp_mask & TT_HTTP_DECOMP_GZIP)) dmode = 1;
+                else if (ieq(ce_tok, "deflate") && (x->decomp_mask & TT_HTTP_DECOMP_DEFLATE)) dmode = 2;
+            }
+            if (dmode) {
+                x->reset_decomp();
+                if (inflateInit2(&x->zs, dmode == 1 ? (16 + MAX_WBITS) : MAX_WBITS) != Z_OK) {
+                    r->err = TT_HTTP_OTHER;
+                    r->errtext = "zlib inflateInit2 failed";
+                    pthread_mutex_unlock(&r->mu);
+                    return 0;
+                }
+                x->zs_init = true;
+                x->decomp_mode = dmode;
+                x->zs_raw_fallback = (dmode == 2);
+                r->decompressed = true;
+            }
+            if (is_chunked && !r->decompressed) chunk_track().set_chunked(r);
             char *eff = nullptr;
-            cu.easy_getinfo(((xfer *)u)->h, CURLINFO_EFFECTIVE_URL, &eff);
+            cu.easy_getinfo(x->h, CURLINFO_EFFECTIVE_URL, &eff);
             if (eff) r->effective_url = eff;   /* after redirects: the URL this response came from */
-            record_http_proto(((xfer *)u)->h, r);
+            record_http_proto(x->h, r);
             r->last_data_ms = now_ms();
             if (auth_wait) r->auth_wait = true;
             else { r->headers_done = true; r->sent = true; pthread_cond_broadcast(&r->cv); }
@@ -1283,19 +1372,114 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
 }
 size_t on_body(char *p, size_t sz, size_t n, void *u)
 {
-    tt_http_req *r = ((xfer *)u)->r;
+    xfer *x = (xfer *)u;
+    tt_http_req *r = x->r;
     size_t len = sz * n;
+    if (!x->decomp_mode) {
+        pthread_mutex_lock(&r->mu);
+        if (r->cancel) { pthread_mutex_unlock(&r->mu); return 0; }
+        if (r->auth_wait) { r->auth_wait = false; r->headers_done = true; r->sent = true; }   /* a final 401/407 */
+        if (r->body.size() - r->body_pos >= BODY_MAX) { r->paused = true; pthread_mutex_unlock(&r->mu); return CURL_WRITEFUNC_PAUSE; }
+        if (r->body_pos > (1u << 20) && r->body_pos * 2 > r->body.size()) { r->body.erase(0, r->body_pos); r->body_pos = 0; }
+        r->body.append(p, len);
+        r->received += len;
+        if (len) chunk_track().record(r, r->received);
+        r->last_data_ms = now_ms();
+        pthread_cond_broadcast(&r->cv);
+        pthread_mutex_unlock(&r->mu);
+        return len;
+    }
     pthread_mutex_lock(&r->mu);
     if (r->cancel) { pthread_mutex_unlock(&r->mu); return 0; }
-    if (r->auth_wait) { r->auth_wait = false; r->headers_done = true; r->sent = true; }   /* a final 401/407 */
+    if (r->auth_wait) { r->auth_wait = false; r->headers_done = true; r->sent = true; pthread_cond_broadcast(&r->cv); }
     if (r->body.size() - r->body_pos >= BODY_MAX) { r->paused = true; pthread_mutex_unlock(&r->mu); return CURL_WRITEFUNC_PAUSE; }
-    if (r->body_pos > (1u << 20) && r->body_pos * 2 > r->body.size()) { r->body.erase(0, r->body_pos); r->body_pos = 0; }
-    r->body.append(p, len);
-    r->received += len;
-    if (len) chunk_track().record(r, r->received);
-    r->last_data_ms = now_ms();
-    pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
+    if (!len || x->zs_done) return len;
+    char out[2048];
+    size_t off = 0;
+    while (off < len && !x->zs_done) {
+        if (x->zs_member_end) {
+            if (x->decomp_mode == 1 && (unsigned char)p[off] == 0x1f) {
+                if (inflateReset(&x->zs) != Z_OK) {
+                    pthread_mutex_lock(&r->mu);
+                    if (r->err == TT_HTTP_OK) { r->err = TT_HTTP_PROTOCOL; r->errtext = "decompression reset failed"; }
+                    pthread_mutex_unlock(&r->mu);
+                    return 0;
+                }
+                x->zs_member_end = false;
+            } else {
+                x->zs_done = true;
+                break;
+            }
+        }
+        uInt step = (uInt)std::min(len - off, (size_t)0x40000000u);
+        x->zs.next_in = (Bytef *)(p + off);
+        x->zs.avail_in = step;
+        while (x->zs.avail_in > 0 && !x->zs_done) {
+            x->zs.next_out = (Bytef *)out;
+            x->zs.avail_out = (uInt)sizeof(out);
+            int rc = inflate(&x->zs, Z_NO_FLUSH);
+            if (rc == Z_DATA_ERROR && x->zs_raw_fallback) {
+                x->zs_raw_fallback = false;
+                inflateEnd(&x->zs);
+                memset(&x->zs, 0, sizeof(x->zs));
+                if (inflateInit2(&x->zs, -MAX_WBITS) != Z_OK) {
+                    x->zs_init = false;
+                    pthread_mutex_lock(&r->mu);
+                    if (r->err == TT_HTTP_OK) { r->err = TT_HTTP_OTHER; r->errtext = "zlib raw init failed"; }
+                    pthread_mutex_unlock(&r->mu);
+                    return 0;
+                }
+                x->zs.next_in = (Bytef *)(p + off);
+                x->zs.avail_in = step;
+                continue;
+            }
+            if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) {
+                pthread_mutex_lock(&r->mu);
+                if (r->err == TT_HTTP_OK) { r->err = TT_HTTP_PROTOCOL; r->errtext = "decompression failed"; }
+                pthread_mutex_unlock(&r->mu);
+                return 0;
+            }
+            x->zs_raw_fallback = false;
+            size_t produced = sizeof(out) - x->zs.avail_out;
+            if (produced) {
+                pthread_mutex_lock(&r->mu);
+                while (!r->cancel && r->body.size() - r->body_pos >= BODY_MAX)
+                    pthread_cond_wait(&r->cv, &r->mu);
+                if (r->cancel) { pthread_mutex_unlock(&r->mu); return 0; }
+                if (r->body_pos > (1u << 20) && r->body_pos * 2 > r->body.size()) { r->body.erase(0, r->body_pos); r->body_pos = 0; }
+                r->body.append(out, produced);
+                r->received += produced;
+                r->last_data_ms = now_ms();
+                pthread_cond_broadcast(&r->cv);
+                pthread_mutex_unlock(&r->mu);
+            }
+            if (rc == Z_STREAM_END) {
+                if (x->decomp_mode == 1) {
+                    if (x->zs.avail_in > 0 && x->zs.next_in[0] == 0x1f) {
+                        if (inflateReset(&x->zs) != Z_OK) {
+                            pthread_mutex_lock(&r->mu);
+                            if (r->err == TT_HTTP_OK) { r->err = TT_HTTP_PROTOCOL; r->errtext = "decompression reset failed"; }
+                            pthread_mutex_unlock(&r->mu);
+                            return 0;
+                        }
+                    } else if (x->zs.avail_in == 0) {
+                        x->zs_member_end = true;
+                        break;
+                    } else {
+                        x->zs_done = true;
+                        break;
+                    }
+                } else {
+                    x->zs_done = true;
+                    break;
+                }
+            } else if (rc == Z_BUF_ERROR && !produced) {
+                break;
+            }
+        }
+        off += step;
+    }
     return len;
 }
 /* (r->mu) What went out is kept, for a 401 or a redirect that wants it again, until it is more than 4 MB and half of all: each byte
@@ -1821,10 +2005,13 @@ void transfer_one(tt_http_req *r)
         return;
     }
     xfer x{ r, h, sh };
+    unsigned dmask = r->decompress_mask ? r->decompress_mask : (r->decompress ? (TT_HTTP_DECOMP_GZIP | TT_HTTP_DECOMP_DEFLATE) : 0u);
+    x.decomp_mask = dmask;
     x.seen_https = !strncasecmp(r->url.c_str(), "https:", 6);
     x.jar_enabled = r->cookies && !manual_ck;
     curl_slist *hl = nullptr;
     bool has_ua = false, has_ct = false, app_ck = false;
+    std::string ae_val;
     bool use_prereq_ck = (x.jar_enabled || manual_ck) && sh && cu_version >= 0x075000;
     /* the session's cookies and the caller's (manual_ck) share one Cookie line (RFC 6265 5.4), without libcurl's
      * cookie engine: on_prereq makes it anew per hop so cookies never leak across redirects and
@@ -1833,6 +2020,14 @@ void transfer_one(tt_http_req *r)
     std::string manual_app_ck;
     for (auto &kv : r->headers) {
         if (r->chunked_upload && ieq(kv.first, "Content-Length")) continue;
+        if (dmask && r->decompress_inject_ae && ieq(kv.first, "Accept-Encoding")) {
+            std::string_view tv = trim_view(kv.second);
+            if (!tv.empty()) {
+                if (!ae_val.empty()) ae_val += ", ";
+                ae_val.append(tv.data(), tv.size());
+            }
+            continue;
+        }
         if (ieq(kv.first, "Cookie")) {
             if (use_prereq_ck) {
                 x.has_app_ck = true;
@@ -1874,6 +2069,17 @@ void transfer_one(tt_http_req *r)
     } else if (x.jar_enabled && sh && !app_ck && !lc.empty()) {
         /* shortcut: libcurl < 7.80 (no PREREQFUNCTION) gets a second Cookie line beside the jar's; drop once 7.80 is the floor */
         hl = cu.slist_append(hl, ("Cookie: " + lc).c_str());
+    }
+    if (dmask && r->decompress_inject_ae) {
+        if ((dmask & TT_HTTP_DECOMP_GZIP) && !ae_has_token(ae_val, "gzip", false) && !ae_has_token(ae_val, "x-gzip", false)) {
+            if (!ae_val.empty()) ae_val += ", ";
+            ae_val += "gzip";
+        }
+        if ((dmask & TT_HTTP_DECOMP_DEFLATE) && !ae_has_token(ae_val, "deflate", false)) {
+            if (!ae_val.empty()) ae_val += ", ";
+            ae_val += "deflate";
+        }
+        if (!ae_val.empty()) hl = cu.slist_append(hl, ("Accept-Encoding: " + ae_val).c_str());
     }
     if (!has_ct) hl = cu.slist_append(hl, "Content-Type:");   /* suppress libcurl's default form-urlencoded on POST/PUT/PATCH */
     x.hl = hl = cu.slist_append(hl, "Expect:");   /* no 100-continue round trip */
@@ -1960,7 +2166,6 @@ void transfer_one(tt_http_req *r)
             cu.easy_setopt(h, CURLOPT_SSL_CTX_DATA, (void *)(uintptr_t)chain);
         }
     }
-    if (r->decompress) cu.easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
     cu.easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, r->connect_ms > 0 ? r->connect_ms : 0L);
     if (r->total_ms > 0) cu.easy_setopt(h, CURLOPT_TIMEOUT_MS, r->total_ms);
     if (r->proxy == "-") cu.easy_setopt(h, CURLOPT_PROXY, "");
@@ -2674,7 +2879,7 @@ bool tt_http_start(tt_http_req *r)
     unsigned tgen = ready ? ossl_sync_trust() : 0;
     pthread_mutex_lock(&r->mu);
     r->started = false; r->joined = false;
-    r->sent = r->send_go = r->headers_done = r->done = r->cancel = r->paused = r->timed_out = r->upload_eof = r->cut_short = false;
+    r->sent = r->send_go = r->headers_done = r->done = r->cancel = r->paused = r->timed_out = r->upload_eof = r->cut_short = r->decompressed = false;
     r->err = TT_HTTP_OK; r->errtext.clear(); r->status = 0; r->status_text.clear(); r->raw.clear(); r->resp.clear();
     r->body.clear(); r->body_pos = 0; r->received = 0; r->up_base = 0; r->up_sent = 0; r->last_data_ms = 0;
     chunk_track().reset(r);
@@ -2798,6 +3003,26 @@ bool tt_http_conn_peer(tt_http_req *r, tt_http_conn_info &out)
     out = r->conn_info;
     pthread_mutex_unlock(&r->mu);
     return !out.remote_ip.empty();
+}
+unsigned tt_http_ae_mask(const std::vector<std::pair<std::string, std::string>> &headers)
+{
+    unsigned mask = 0;
+    for (const auto &kv : headers) {
+        if (!ieq(kv.first, "Accept-Encoding")) continue;
+        if (ae_has_token(kv.second, "gzip", true) || ae_has_token(kv.second, "x-gzip", true))
+            mask |= TT_HTTP_DECOMP_GZIP;
+        if (ae_has_token(kv.second, "deflate", true))
+            mask |= TT_HTTP_DECOMP_DEFLATE;
+    }
+    return mask;
+}
+bool tt_http_decompressed(tt_http_req *r)
+{
+    if (!r) return false;
+    pthread_mutex_lock(&r->mu);
+    bool d = r->decompressed;
+    pthread_mutex_unlock(&r->mu);
+    return d;
 }
 bool tt_http_wait_headers(tt_http_req *r)
 {

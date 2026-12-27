@@ -4,6 +4,7 @@
 #include "nt_hook_call.h"
 
 extern bool tt_kernelbase_patched;   /* loader.cpp */
+extern void tt_richedit_detach(const char *name);   /* richedit.cpp */
 WINAPI void *tt_kb_hooked_slow(void **slot, const char *name);
 static inline void *tt_kb_hooked(void **slot, const char *name)
 {
@@ -158,6 +159,8 @@ again:
                 hooked_builtin_drop(m);
                 if (m->refcount > 0 && module_unref(m) == 0) {
                     ldr_sync_refs(m);
+                    if (!strcmp(m->name, "riched20.dll") || !strcmp(m->name, "riched32.dll") || !strcmp(m->name, "msftedit.dll"))
+                        ::tt_richedit_detach(m->name);
                     notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
                     builtin_listed(m, false);
                     if (m->ldr) m->ldr->EntryPoint = m->entry;
@@ -1008,6 +1011,8 @@ bool tt_loader::release_module(tt_module *m)
                 dllmain_t fn = (dllmain_t)m->ldr->EntryPoint;
                 { tt::AppCall app; fn((HMODULE)m->base, 0 /* DLL_PROCESS_DETACH */, nullptr); }
             }
+            if (!strcmp(m->name, "riched20.dll") || !strcmp(m->name, "riched32.dll") || !strcmp(m->name, "msftedit.dll"))
+                ::tt_richedit_detach(m->name);
             notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
             builtin_listed(m, false);
             pe_unload_info pe = read_pe_unload_info(m->base, m->size);
