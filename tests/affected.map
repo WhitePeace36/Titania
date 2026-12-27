@@ -16640,3 +16640,10 @@ src/mfplat.cpp                       ^test_post140_h19_fifo_1440\b
 src/gdiplus_image.cpp                ^test_post140_h19_fifo_1440\b
 src/rpc_rt.cpp                       ^test_post140_h19_fifo_1440\b
 tests/test_post140_h19_fifo_1440.c   ^test_post140_h19_fifo_1440\b
+# Post-141 mop-up: SIB-ELIDED-MALLOC-9/10/12, SIB-H19B5-OLEDRAG-1024, SIB-MTA-5
+src/crypt32.cpp                  ^test_post141_mopup_1440\b
+src/crypt32_ext.cpp              ^test_post141_mopup_1440\b
+src/crypto.cpp                   ^test_post141_mopup_1440\b
+src/oledrag.cpp                  ^test_post141_mopup_1440\b
+src/p4_com_classes.cpp           ^test_post141_mopup_1440\b
+tests/test_post141_mopup_1440.c  ^test_post141_mopup_1440\b

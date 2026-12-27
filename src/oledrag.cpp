@@ -372,25 +372,6 @@ bool bitmap_pixels(HANDLE bmp, DWORD key, int *w, int *h, std::unique_ptr<uint32
 /* drops an image; its data object is released by the caller after drop_lock (the app's Release may run
  * its destructor, which may wait for a thread that registers a drop target) */
 IDataObject_ *forget_image_locked(size_t i) { IDataObject_ *d = drag_images[i].data; drag_images.erase(drag_images.begin() + (long)i); return d; }
-/* the compositor shows drag icons up to 1024x1024 (wayland.cpp): a larger image is scaled down to fit */
-bool fit_drag_image(drag_image &d)
-{
-    const int max = 1024;
-    if (d.w <= max && d.h <= max) return true;
-    int big = d.w > d.h ? d.w : d.h;
-    int w = (int)((int64_t)d.w * max / big), h = (int)((int64_t)d.h * max / big);
-    if (w < 1) w = 1;
-    if (h < 1) h = 1;
-    std::unique_ptr<uint32_t[]> px(new (std::nothrow) uint32_t[(size_t)w * (size_t)h]);
-    if (!px) return false;
-    for (int y = 0; y < h; y++) {
-        const uint32_t *row = &d.px[(size_t)((int64_t)y * d.h / h) * (size_t)d.w];
-        for (int x = 0; x < w; x++) px[(size_t)y * (size_t)w + (size_t)x] = row[(size_t)((int64_t)x * d.w / w)];
-    }
-    d.hot.x = (LONG)((int64_t)d.hot.x * w / d.w); d.hot.y = (LONG)((int64_t)d.hot.y * h / d.h);
-    d.w = w; d.h = h; d.px = std::move(px);
-    return true;
-}
 
 /* ---- our DoDragDrop (one per process at a time) ---- */
 struct source_state {
@@ -1008,7 +989,6 @@ struct DragHelper final : tt::Com<DragHelper, IDragSourceHelper2_> {
         drag_image d = {};
         if (!bitmap_pixels(snap.bmp, snap.key, &d.w, &d.h, d.px)) return E_FAIL;
         d.hot = snap.offset;
-        if (!fit_drag_image(d)) return E_OUTOFMEMORY;
         { tt::AppCall app; data->AddRef(); }
         d.data = data;
         IDataObject_ *gone[2] = {};

@@ -1070,6 +1070,14 @@ static bool tls1_p_hash(const char *md_name, const unsigned char *sec, size_t se
     EVP_MAC_free(mac);
     return ok;
 }
+static inline bool try_alloc_probe_local(size_t n) noexcept
+{
+    void *p = malloc(n ? n : 1);
+    __asm__ volatile("" : "+r"(p) :: "memory");
+    if (!p) return false;
+    free(p);
+    return true;
+}
 static bool tls1_prf(const unsigned char *sec, size_t sec_len,
                      const unsigned char *label, size_t label_len,
                      const unsigned char *seed, size_t seed_len,
@@ -1077,24 +1085,23 @@ static bool tls1_prf(const unsigned char *sec, size_t sec_len,
 {
     if (!out_len) return true;
     size_t half = (sec_len + 1) / 2;
-    size_t ls_len = 0, p_tot = 0;
-    if (!tt::checked_add(label_len, seed_len, &ls_len) || !tt::checked_mul(out_len, (size_t)2, &p_tot)) return false;
-    void *ls_probe = ls_len ? malloc(ls_len) : nullptr;
-    if (ls_len && !ls_probe) return false;
-    free(ls_probe);
-    void *p_probe = malloc(p_tot);
-    if (!p_probe) return false;
-    free(p_probe);
-    std::vector<unsigned char> ls;
-    ls.reserve(ls_len);
-    if (label_len) ls.insert(ls.end(), label, label + label_len);
-    if (seed_len) ls.insert(ls.end(), seed, seed + seed_len);
-    std::vector<unsigned char> p1(out_len), p2(out_len);
-    bool ok = tls1_p_hash("MD5", sec, half, ls.data(), ls.size(), p1.data(), out_len) &&
-              tls1_p_hash("SHA1", sec + (sec_len - half), half, ls.data(), ls.size(), p2.data(), out_len);
+    size_t ls_len = 0, p_tot = 0, total = 0;
+    if (!tt::checked_add(label_len, seed_len, &ls_len) ||
+        !tt::checked_mul(out_len, (size_t)2, &p_tot) ||
+        !tt::checked_add(ls_len, p_tot, &total))
+        return false;
+    unsigned char *buf = (unsigned char *)malloc(total);
+    if (!buf) return false;
+    unsigned char *p1 = buf;
+    unsigned char *p2 = buf + out_len;
+    unsigned char *ls = buf + p_tot;
+    if (label_len) memcpy(ls, label, label_len);
+    if (seed_len) memcpy(ls + label_len, seed, seed_len);
+    bool ok = tls1_p_hash("MD5", sec, half, ls_len ? ls : nullptr, ls_len, p1, out_len) &&
+              tls1_p_hash("SHA1", sec + (sec_len - half), half, ls_len ? ls : nullptr, ls_len, p2, out_len);
     if (ok) for (size_t i = 0; i < out_len; i++) out[i] = p1[i] ^ p2[i];
-    OPENSSL_cleanse(p1.data(), p1.size());
-    OPENSSL_cleanse(p2.data(), p2.size());
+    OPENSSL_cleanse(buf, total);
+    free(buf);
     return ok;
 }
 static WINAPI BOOL tt_CryptCreateHash(ULONG_PTR prov, DWORD algid, ULONG_PTR key, DWORD flags, ULONG_PTR *out)
@@ -1192,9 +1199,7 @@ static WINAPI BOOL tt_CryptSetHashParam(ULONG_PTR hh, DWORD param, const BYTE *d
             return fail(ERROR_INVALID_PARAMETER);
         std::vector<unsigned char> staged;
         if (b.cbData) {
-            void *probe = malloc(b.cbData);
-            if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            free(probe);
+            if (!try_alloc_probe_local(b.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
             staged.resize(b.cbData);
             if (!tt_peek_copy(staged.data(), b.pbData, b.cbData)) return fail(ERROR_INVALID_PARAMETER);
         }
@@ -1212,17 +1217,13 @@ static WINAPI BOOL tt_CryptSetHashParam(ULONG_PTR hh, DWORD param, const BYTE *d
         std::vector<unsigned char> inner, outer;
         if (hi.cbInnerString) {
             if (!hi.pbInnerString || !tt_mem_readable(hi.pbInnerString, hi.cbInnerString)) return fail(ERROR_INVALID_PARAMETER);
-            void *probe = malloc(hi.cbInnerString);
-            if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            free(probe);
+            if (!try_alloc_probe_local(hi.cbInnerString)) return fail(ERROR_NOT_ENOUGH_MEMORY);
             inner.resize(hi.cbInnerString);
             if (!tt_peek_copy(inner.data(), hi.pbInnerString, hi.cbInnerString)) return fail(ERROR_INVALID_PARAMETER);
         }
         if (hi.cbOuterString) {
             if (!hi.pbOuterString || !tt_mem_readable(hi.pbOuterString, hi.cbOuterString)) return fail(ERROR_INVALID_PARAMETER);
-            void *probe = malloc(hi.cbOuterString);
-            if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            free(probe);
+            if (!try_alloc_probe_local(hi.cbOuterString)) return fail(ERROR_NOT_ENOUGH_MEMORY);
             outer.resize(hi.cbOuterString);
             if (!tt_peek_copy(outer.data(), hi.pbOuterString, hi.cbOuterString)) return fail(ERROR_INVALID_PARAMETER);
         }
@@ -1532,11 +1533,7 @@ static WINAPI BOOL sym_CryptImportKey(ULONG_PTR prov, const BYTE *data, DWORD le
     }
     capi_key *k = new (std::nothrow) capi_key();
     if (!k) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    if (kl) {
-        void *probe = malloc(kl);
-        if (!probe) { delete k; return fail(ERROR_NOT_ENOUGH_MEMORY); }
-        free(probe);
-    }
+    if (kl && !try_alloc_probe_local(kl)) { delete k; return fail(ERROR_NOT_ENOUGH_MEMORY); }
     k->algid = algid; k->flags = flags; k->key.assign(data + 12, data + 12 + kl);   /* HMAC keys (CRYPT_IPSEC_HMAC_KEY), unbounded */
     k->prov_id = pv->id;
     capi_reg(k);
@@ -3019,9 +3016,7 @@ static WINAPI NTSTATUS_ tt_BCryptCreateMultiHash(void *alg, void **out, ULONG nH
 
     size_t vec_bytes = 0;
     if (!tt::checked_mul((size_t)nHashes, sizeof(void *), &vec_bytes)) return ST_NO_MEMORY;
-    void *vprobe = malloc(vec_bytes);
-    if (!vprobe) return ST_NO_MEMORY;
-    free(vprobe);
+    if (!try_alloc_probe_local(vec_bytes)) return ST_NO_MEMORY;
     auto mh = tt::try_make_shared<cng_multihash>();
     if (!mh) return ST_NO_MEMORY;
     mh->hash_len = a->d->hash_len;

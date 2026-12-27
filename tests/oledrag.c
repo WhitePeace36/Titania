@@ -385,8 +385,8 @@ int main(void)
         CHECK(r.calls >= 3 && r.calls < 300);
         if (r.calls < 3 || r.calls >= 300) printf("refused drag: %d calls\n", r.calls);
         wltp(top, 0, 0, 7, FALSE, 0);
-        /* start_drag sent (the compositor refuses the serial): an image over 1024x1024 is scaled to fit (bug:
-         * accepted and never shown); the icon gets its commit after start_drag (tests/dragicon.awk) */
+        /* start_drag sent (the compositor refuses the serial): images over 1024x1024 keep their full
+         * dimensions without an artificial downscale cap; the icon gets its commit after start_drag (tests/dragicon.awk) */
         IDragSourceHelper *sh = NULL;
         if (getenv("OLEDRAG_SEAT") && CoCreateInstance(&CLSID_DragDropHelper, NULL, CLSCTX_INPROC_SERVER, &IID_IDragSourceHelper, (void **)&sh) == S_OK) {
             SHDRAGIMAGE big = { { 2048, 1024 }, { 1000, 10 }, make_bitmap(2048, 1024), CLR_NONE };
@@ -395,7 +395,7 @@ int main(void)
             rsource r2 = { { &rsource_vtbl }, 1, 0, top, wltp };
             CHECK(wltp(top, 50, 50, 0x110, TRUE, 4244));
             CHECK(DoDragDrop(&d.iface, &r2.iface, DROPEFFECT_COPY, &eff) == DRAGDROP_S_CANCEL);
-            CHECK(wltp(top, 0, 0, 8, FALSE, 0) == (1024 << 16 | 512));
+            CHECK(wltp(top, 0, 0, 8, FALSE, 0) == (2048 << 16 | 1024));
         }
     }
     DestroyWindow(inner);

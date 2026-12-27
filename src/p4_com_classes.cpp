@@ -75,6 +75,7 @@ extern bool tt_process_only_exiter(void);
 #include <algorithm>
 #include <unordered_map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -19146,8 +19147,7 @@ class SpVoiceObj final : public ISpVoice_ {
     DWORD worker_tid_ = 0;
     DWORD speaking_tid_ = 0;
     SharedBox<SpCancelFlag> cur_cancel_;
-    void *mta_cookie_ = nullptr;
-    bool mta_inited_ = false;
+    std::optional<tt_com_mta_hold> mta_;
     ULONGLONG interest_ = 0;
     ULONGLONG queued_interest_ = 0;
     VARIANT_BOOL allow_fmt_chg_ = VARIANT_TRUE;
@@ -19229,21 +19229,8 @@ class SpVoiceObj final : public ISpVoice_ {
 
     void ensure_mta()
     {
-        pthread_mutex_lock(&mu_);
-        bool need = !mta_inited_;
-        if (need) mta_inited_ = true;
-        pthread_mutex_unlock(&mu_);
-        if (!need) return;
-        using fn_inc = HRESULT (WINAPI *)(void **);
-        auto inc = lookup_fn<fn_inc>("ole32", "CoIncrementMTAUsage");
-        if (inc) {
-            void *cookie = nullptr;
-            if (inc(&cookie) >= 0) {
-                pthread_mutex_lock(&mu_);
-                mta_cookie_ = cookie;
-                pthread_mutex_unlock(&mu_);
-            }
-        }
+        tt::PlainLock l(mu_);
+        if (!mta_) mta_.emplace();
     }
 
     /* Returns with mu_ held. Returns true if idle, false if caller is the active speaker/worker or ExitProcess is active. */
@@ -19923,12 +19910,7 @@ public:
         voice_tok_.reset();
         out_tok_.reset();
         out_stream_.reset();
-        if (mta_cookie_) {
-            using fn_dec = HRESULT (WINAPI *)(void *);
-            auto dec = lookup_fn<fn_dec>("ole32", "CoDecrementMTAUsage");
-            if (dec) dec(mta_cookie_);
-            mta_cookie_ = nullptr;
-        }
+        mta_.reset();
         pthread_cond_destroy(&cv_);
         pthread_mutex_destroy(&mu_);
     }

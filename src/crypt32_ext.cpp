@@ -29,6 +29,15 @@ using namespace cr;
 
 namespace {
 
+static inline bool try_alloc_probe_local(size_t n) noexcept
+{
+    void *p = malloc(n ? n : 1);
+    __asm__ volatile("" : "+r"(p) :: "memory");
+    if (!p) return false;
+    free(p);
+    return true;
+}
+
 template <class F> inline F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
 
 constexpr DWORD CERT_SYS_STORE_RELOCATE_FLAG_   = 0x80000000u;
@@ -239,9 +248,7 @@ static bool lru_extract_key(const BLOB *id, std::vector<BYTE> &key)
     memcpy(&b, id, sizeof b);
     if (b.cbData > 0) {
         if (!b.pbData || !tt_mem_readable(b.pbData, b.cbData)) return false;
-        void *probe = malloc(b.cbData);
-        if (!probe) return false;
-        free(probe);
+        if (!try_alloc_probe_local(b.cbData)) return false;
         key.assign(b.pbData, b.pbData + b.cbData);
     } else {
         key.clear();
@@ -398,9 +405,7 @@ static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD fla
         return fail(E_INVALIDARG_);
     std::vector<BYTE> open_params;
     if (snap.OpenParameters.cbData > 0) {
-        void *probe = malloc(snap.OpenParameters.cbData);
-        if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        free(probe);
+        if (!try_alloc_probe_local(snap.OpenParameters.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         open_params.resize(snap.OpenParameters.cbData);
         memcpy(open_params.data(), snap.OpenParameters.pbData, snap.OpenParameters.cbData);
     }
@@ -650,9 +655,7 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
             return fail(E_INVALIDARG_);
         if (!tt::checked_mul((size_t)su_snap.cUsageIdentifier, sizeof(std::string), &vec_bytes))
             return fail(ERROR_NOT_ENOUGH_MEMORY);
-        void *probe = malloc(vec_bytes);
-        if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        free(probe);
+        if (!try_alloc_probe_local(vec_bytes)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         usage_oids.reserve(su_snap.cUsageIdentifier);
         for (DWORD u = 0; u < su_snap.cUsageIdentifier; u++) {
             const char *oid_p = su_snap.rgpszUsageIdentifier[u];
@@ -667,9 +670,7 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
         if (!para_snap.ListIdentifier.pbData ||
             !tt_mem_readable(para_snap.ListIdentifier.pbData, para_snap.ListIdentifier.cbData))
             return fail(E_INVALIDARG_);
-        void *probe = malloc(para_snap.ListIdentifier.cbData);
-        if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        free(probe);
+        if (!try_alloc_probe_local(para_snap.ListIdentifier.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         list_id.assign(para_snap.ListIdentifier.pbData, para_snap.ListIdentifier.pbData + para_snap.ListIdentifier.cbData);
     }
     std::vector<void *> signer_stores;
@@ -678,9 +679,7 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
         if (!para_snap.rghSignerStore || !tt::checked_mul((size_t)para_snap.cSignerStore, sizeof(void *), &ss_bytes) ||
             !tt_mem_readable(para_snap.rghSignerStore, ss_bytes))
             return fail(E_INVALIDARG_);
-        void *probe = malloc(ss_bytes);
-        if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        free(probe);
+        if (!try_alloc_probe_local(ss_bytes)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         signer_stores.assign(para_snap.rghSignerStore, para_snap.rghSignerStore + para_snap.cSignerStore);
     }
 
@@ -715,9 +714,7 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
         if (!any.SubjectIdentifier.pbData || !any.SubjectIdentifier.cbData ||
             !tt_mem_readable(any.SubjectIdentifier.pbData, any.SubjectIdentifier.cbData))
             return fail(E_INVALIDARG_);
-        void *probe = malloc(any.SubjectIdentifier.cbData);
-        if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        free(probe);
+        if (!try_alloc_probe_local(any.SubjectIdentifier.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         subj_raw.assign(any.SubjectIdentifier.pbData, any.SubjectIdentifier.pbData + any.SubjectIdentifier.cbData);
     }   /* another type is in no list */
 
@@ -729,9 +726,7 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
         if (!para_snap.rghCtlStore || !tt::checked_mul((size_t)para_snap.cCtlStore, sizeof(void *), &cs_bytes) ||
             !tt_mem_readable(para_snap.rghCtlStore, cs_bytes))
             return fail(E_INVALIDARG_);
-        void *probe = malloc(cs_bytes);
-        if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        free(probe);
+        if (!try_alloc_probe_local(cs_bytes)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         stores.reserve(para_snap.cCtlStore);
         for (DWORD i = 0; i < para_snap.cCtlStore; i++) if (para_snap.rghCtlStore[i]) stores.push_back(para_snap.rghCtlStore[i]);
     } else {
@@ -963,9 +958,7 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         if (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData)))
             return fail(E_INVALIDARG_);
         if (b.cbData) {
-            void *probe = malloc(b.cbData);
-            if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            free(probe);
+            if (!try_alloc_probe_local(b.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
             payload.assign(b.pbData, b.pbData + b.cbData);
         }
     }
@@ -2001,9 +1994,7 @@ static WINAPI CTL_ENTRY *tt_CertFindSubjectInCTL(DWORD dwEncodingType, DWORD dwS
         memcpy(&si, pvSubject, sizeof(si));
         if (si.SubjectIdentifier.cbData > 0 && si.SubjectIdentifier.pbData &&
             tt_mem_readable(si.SubjectIdentifier.pbData, si.SubjectIdentifier.cbData)) {
-            void *probe = malloc(si.SubjectIdentifier.cbData);
-            if (!probe) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-            free(probe);
+            if (!try_alloc_probe_local(si.SubjectIdentifier.cbData)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
             id_bytes.assign(si.SubjectIdentifier.pbData, si.SubjectIdentifier.pbData + si.SubjectIdentifier.cbData);
         }
     } else {
@@ -2522,9 +2513,7 @@ static WINAPI BOOL tt_CryptGetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         return fail(ERROR_INVALID_PARAMETER);
     std::vector<BYTE> kid_bytes;
     if (kid.cbData) {
-        void *probe = malloc(kid.cbData);
-        if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        free(probe);
+        if (!try_alloc_probe_local(kid.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         kid_bytes.resize(kid.cbData);
         memcpy(kid_bytes.data(), kid.pbData, kid.cbData);
     }
@@ -2780,9 +2769,7 @@ static WINAPI BOOL tt_CertFindSubjectInSortedCTL(const BLOB *subj_id, const CTL_
         return fail(ERROR_INVALID_PARAMETER);
     std::vector<BYTE> subj_bytes;
     if (subj.cbData) {
-        void *probe = malloc(subj.cbData);
-        if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        free(probe);
+        if (!try_alloc_probe_local(subj.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         subj_bytes.resize(subj.cbData);
         memcpy(subj_bytes.data(), subj.pbData, subj.cbData);
     }
@@ -3090,9 +3077,7 @@ static WINAPI BOOL tt_I_CryptAddSmartCardCertToStore(void *store, const BLOB *ce
         return fail(ERROR_INVALID_PARAMETER);
     std::vector<BYTE> cbytes;
     if (csnap.cbData) {
-        void *probe = malloc(csnap.cbData);
-        if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        free(probe);
+        if (!try_alloc_probe_local(csnap.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         cbytes.resize(csnap.cbData);
         memcpy(cbytes.data(), csnap.pbData, csnap.cbData);
     }

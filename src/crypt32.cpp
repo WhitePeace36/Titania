@@ -2075,6 +2075,7 @@ static WINAPI BOOL tt_CertSetStoreProperty(void *h, DWORD id, DWORD flags, const
         if (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))) return fail(E_INVALIDARG_);
         if (b.cbData) {
             void *probe = malloc(b.cbData);
+            __asm__ volatile("" : "+r"(probe) :: "memory");
             if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
             free(probe);
             payload.assign(b.pbData, b.pbData + b.cbData);
@@ -2338,6 +2339,7 @@ bool kpi_flatten(const KEY_PROV_INFO *k, std::vector<BYTE> &o)
         }
     }
     void *probe = malloc(size ? size : 1);
+    __asm__ volatile("" : "+r"(probe) :: "memory");
     if (!probe) { free(params); return false; }
     free(probe);
     o.assign(size, 0);
@@ -2671,6 +2673,7 @@ BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
         if (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))) return fail(E_INVALIDARG_);
         if (b.cbData) {
             void *probe = malloc(b.cbData);
+            __asm__ volatile("" : "+r"(probe) :: "memory");
             if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
             free(probe);
             v.assign(b.pbData, b.pbData + b.cbData);
@@ -2680,6 +2683,7 @@ BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
         if (data) {
             if (!v.empty()) {
                 void *probe = malloc(v.size());
+                __asm__ volatile("" : "+r"(probe) :: "memory");
                 if (!probe) return false;
                 free(probe);
             }
