@@ -207,22 +207,34 @@ template <class C> static const C *parse_fmt_spec(const C *q, std::type_identity
 {
     s = {};
     while (*q == '-' || *q == '+' || *q == ' ' || *q == '#' || *q == '0') q++;
-    if (*q == '*') { s.stars++; q++; } else while (*q >= '0' && *q <= '9') q++;
-    if (*q == '.') { q++; if (*q == '*') { s.stars++; q++; } else while (*q >= '0' && *q <= '9') q++; }
+    bool wstar = false, pstar = false;
+    while (*q == '*' || (*q >= '0' && *q <= '9')) { if (*q == '*') wstar = true; q++; }
+    if (*q == '.') {
+        q++;
+        while (*q == '*' || (*q >= '0' && *q <= '9')) { if (*q == '*') pstar = true; q++; }
+    }
+    s.stars = (int)wstar + (int)pstar;
     if (len_start) *len_start = q;
     for (;;) {
-        if (*q == 'h') { s.is_h = true; q++; }
-        else if (*q == 'l') {
-            if (q[1] == 'l') { s.is_64 = true; s.lcount += 2; q += 2; }
+        uint32_t c = sizeof(C) == 1 ? (uint32_t)(unsigned char)*q : (uint32_t)*q;
+        if (c == 'h') { s.is_h = true; q++; }
+        else if (c == 'l') {
+            if (q[1] == 'l') { s.is_64 = true; s.is_lw = false; s.lcount += 2; q += 2; }
             else { s.is_lw = true; s.lcount++; q++; }
-        } else if (*q == 'w') { s.is_w = s.is_lw = true; q++; }
-        else if (*q == 'I') {
-            q++;
-            if (q[0] == '6' && q[1] == '4') { s.is_64 = true; q += 2; }
-            else if (q[0] == '3' && q[1] == '2') q += 2;
-        } else if (*q == 'j') { s.is_64 = true; q++; }
-        else if (*q == 'z' || *q == 't' || *q == 'L' || *q == 'T') q++;
-        else break;
+        } else if (c == 'w') { s.is_w = s.is_lw = true; q++; }
+        else if (c == 'j') { s.is_64 = true; q++; }
+        else if (c == 'L' || c == 'N') { q++; }
+        else if (c == 'I' || c == 'z' || c == 't') {
+            if (c == 'I' && q[1] == '6' && q[2] == '4') { s.is_64 = true; q += 3; }
+            else if (c == 'I' && q[1] == '3' && q[2] == '2') { s.is_64 = false; q += 3; }
+            else {
+                uint32_t n = sizeof(C) == 1 ? (uint32_t)(unsigned char)q[1] : (uint32_t)q[1];
+                if (n == 'd' || n == 'i' || n == 'o' || n == 'u' || n == 'x' || n == 'X' || (c != 'I' && n == 'n')) {
+                    s.is_64 = TT_64;
+                    q++;
+                } else break;
+            }
+        } else break;
     }
     s.conv = sizeof(C) == 1 ? (uint32_t)(unsigned char)*q : (uint32_t)*q;
     return q;
@@ -293,8 +305,10 @@ static WINAPI int tt_wvnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, uint64_t
                 fmt2.append(done, len_start).append((const WCHAR *)u"lc", 2);
                 done = q + 1;
             } else if (rewrite_args) {
-                for (int i = 0; i < s.stars; i++) copy_arg(kSlot);
-                if (size_t arg_sz = spec_arg_bytes(s)) copy_arg(arg_sz);
+                if (size_t arg_sz = spec_arg_bytes(s)) {
+                    for (int i = 0; i < s.stars; i++) copy_arg(kSlot);
+                    copy_arg(arg_sz);
+                }
             }
             p = q + 1;
         }
@@ -350,9 +364,9 @@ static WINAPI int tt_wvnsprintfA(char *buf, int cap, const char *fmt, uint64_t *
                 const char *q = parse_fmt_spec(p + 1, nullptr, s);
                 if (!s.conv) break;
                 if (is_float_conv(s.conv)) src += (size_t)s.stars * kSlot;
-                else {
+                else if (size_t arg_sz = spec_arg_bytes(s)) {
                     for (int i = 0; i < s.stars; i++) copy_arg(kSlot);
-                    if (size_t arg_sz = spec_arg_bytes(s)) copy_arg(arg_sz);
+                    copy_arg(arg_sz);
                 }
                 p = q + 1;
             }

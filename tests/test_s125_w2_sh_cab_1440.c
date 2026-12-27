@@ -188,9 +188,14 @@ static void test_s125_open19_wsprintf(void)
     r = wsprintfW(wb, L"[%*f|%d]", 5, 99);
     CHECK(r == 6 && !wcscmp(wb, L"[f|99]"), "wsprintfW [%%*f|%%d] got r=%d \"%ls\"", r, wb);
 
-    /* NULL va_list safe when float specifier is stripped */
+    /* NULL va_list safe when float specifier is stripped (incl. N/I/z/t/T modifiers & mixed '*' + digits) */
     r = wvsprintfW(wb, L"[%f]", NULL);
     CHECK(r == 3 && !wcscmp(wb, L"[f]"), "wvsprintfW(NULL) got r=%d \"%ls\"", r, wb);
+    r = wvsprintfW(wb, L"[%Nf|%N%f|%N%%f|%I%f|%z%f|%t%f|%T%f|%*1f|%1*f|%.*1f]", NULL);
+    CHECK(r == 27 && !wcscmp(wb, L"[f|%f|%f|If|zf|tf|Tf|f|f|f]"),
+          "wvsprintfW(NULL) modifier/width edge cases got r=%d \"%ls\"", r, wb);
+    r = wsprintfW(wb, L"[%*q|%*f|%d]", 5, 99);
+    CHECK(r == 8 && !wcscmp(wb, L"[q|f|99]"), "wsprintfW [%%*q|%%*f|%%d] got r=%d \"%ls\"", r, wb);
 
     /* ANSI wsprintfA / wvsprintfA parity */
     r = wsprintfA(ab, "[%f]", 1.5);
@@ -207,6 +212,11 @@ static void test_s125_open19_wsprintf(void)
 
     r = wvsprintfA(ab, "[%f]", NULL);
     CHECK(r == 3 && !strcmp(ab, "[f]"), "wvsprintfA(NULL) got r=%d \"%s\"", r, ab);
+    r = wvsprintfA(ab, "[%Nf|%N%f|%N%%f|%I%f|%z%f|%t%f|%T%f|%*1f|%1*f|%.*1f]", NULL);
+    CHECK(r == 27 && !strcmp(ab, "[f|%f|%f|If|zf|tf|Tf|f|f|f]"),
+          "wvsprintfA(NULL) modifier/width edge cases got r=%d \"%s\"", r, ab);
+    r = wsprintfA(ab, "[%*q|%*f|%d]", 5, 99);
+    CHECK(r == 8 && !strcmp(ab, "[q|f|99]"), "wsprintfA [%%*q|%%*f|%%d] got r=%d \"%s\"", r, ab);
 
     /* Preserved string/integer formatting from WO-51 */
     r = wsprintfW(wb, L"%hs|%ls|%S|%I64d", "ab", L"cd", "ef", (long long)-42);
