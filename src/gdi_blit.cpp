@@ -1043,6 +1043,7 @@ static WINAPI __attribute__((noinline)) BOOL bitblt_slow(HDC hd, int x, int y, i
     gdi_dc *sdc = gdi_get_dc_locked(hs);
     src_info si;
     if (!sdc || !source_of(dc, sdc, &si)) return FALSE;
+    if (w < 0 || h < 0) return TRUE;
     /* BitBlt does not stretch: the source has the destination's device size, signed along sdc's axes */
     RECT lr = blit_rect(x, y, w, h), d = gdi_rect_to_dev(dc, &lr);
     double ax, ay, ux, uy;

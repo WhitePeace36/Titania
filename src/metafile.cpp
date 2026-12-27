@@ -676,6 +676,7 @@ bool tt_mf_dib_checked(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, i
         if (!tt::checked_add((uint64_t)80u, (uint64_t)bmi_pad, &rec_sz) ||
             !tt::checked_add(rec_sz, (uint64_t)nbits, &rec_sz) ||
             rec_sz > (uint64_t)UINT32_MAX || rec_sz > (uint64_t)SIZE_MAX ||
+            (bits && !tt_mem_readable(bits, nbits)) ||
             !room(m->d, (size_t)rec_sz))
             return false;
         begin(m, 81, 0, &s);
@@ -689,6 +690,7 @@ bool tt_mf_dib_checked(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, i
         if (!tt::checked_add((uint64_t)28u, (uint64_t)bmi, &rec_sz) ||
             !tt::checked_add(rec_sz, (uint64_t)nbits, &rec_sz) ||
             rec_sz > (uint64_t)UINT32_MAX || rec_sz > (uint64_t)SIZE_MAX ||
+            (bits && !tt_mem_readable(bits, nbits)) ||
             !room(m->d, (size_t)rec_sz))
             return false;
         begin(m, 0, 0x0F43, &s);
@@ -740,6 +742,7 @@ bool tt_mf_setdibits_checked(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx,
         if (!tt::checked_add((uint64_t)76u, (uint64_t)bmi_pad, &rec_sz) ||
             !tt::checked_add(rec_sz, (uint64_t)nbits, &rec_sz) ||
             rec_sz > (uint64_t)UINT32_MAX || rec_sz > (uint64_t)SIZE_MAX ||
+            (bits && !tt_mem_readable(bits, nbits)) ||
             !room(m->d, (size_t)rec_sz))
             return false;
         begin(m, 80, 0, &s);
@@ -757,6 +760,7 @@ bool tt_mf_setdibits_checked(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx,
         if (!tt::checked_add((uint64_t)24u, (uint64_t)bmi, &rec_sz) ||
             !tt::checked_add(rec_sz, (uint64_t)nbits, &rec_sz) ||
             rec_sz > (uint64_t)UINT32_MAX || rec_sz > (uint64_t)SIZE_MAX ||
+            (bits && !tt_mem_readable(bits, nbits)) ||
             !room(m->d, (size_t)rec_sz))
             return false;
         begin(m, 0, 0x0D33, &s);

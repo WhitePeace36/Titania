@@ -16784,3 +16784,10 @@ src/gdi_misc.cpp                 ^test_s120_gdi_ui_ctl_1440\b
 src/metafile.cpp                 ^test_s120_gdi_ui_ctl_1440\b
 src/comctl32.cpp                 ^test_s120_gdi_ui_ctl_1440\b
 tests/test_s120_gdi_ui_ctl_1440.c ^test_s120_gdi_ui_ctl_1440\b
+# GDI/Geom S120+S121 (GetDIBits 44B guard, S121-OPEN-23/24/25/29/42, DrawEdge BF_ADJUST RO, metafile huge)
+src/gdi.cpp                        ^test_gdi_s120_s121_1440\b
+src/gdi_blit.cpp                   ^test_gdi_s120_s121_1440\b
+src/gdi_misc.cpp                   ^test_gdi_s120_s121_1440\b
+src/metafile.cpp                   ^test_gdi_s120_s121_1440\b
+src/user32_geom.cpp                ^test_gdi_s120_s121_1440\b
+tests/test_gdi_s120_s121_1440.c    ^test_gdi_s120_s121_1440\b

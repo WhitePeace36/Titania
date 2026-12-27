@@ -7644,6 +7644,7 @@ run "test_sib_partial_p2_1440 (P2 SIB-PARTIAL-WRITE: GDI+ metafile/brush/image, 
 run "test_s121_nt_iocp_1440 (Sweep-121 Wave 2: S121-OPEN-11/12/27/31/32/36)" "TEST_S121_NT_IOCP_1440 OK" ../titania test_s121_nt_iocp_1440.exe
 run "test_s121_u32_misc_1440 (Sweep-121 Wave 3: S121-OPEN-5/6/7/8/26/33/34/35/41 user32/stdctrls Win11 26100 parity)" "TEST_S121_U32_MISC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s121_u32_misc_1440.exe
 run "test_s120_gdi_ui_ctl_1440 (Sweep-120 Wave B: S120-OPEN-2/3/13/14/24/25 SetActiveWindow child, SaveDC bmp pin, DeleteObject selected, InitCommonControlsEx hi, DeleteDC/PatBlt GLE)" "TEST_S120_GDI_UI_CTL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s120_gdi_ui_ctl_1440.exe
+run "test_gdi_s120_s121_1440 (GDI/Geom S120+S121: GetDIBits 44B guard, S121-OPEN-23/24/25/29/42, DrawEdge BF_ADJUST RO, metafile huge)" "TEST_GDI_S120_S121_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_gdi_s120_s121_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -83,7 +83,8 @@ static WINAPI BOOL tt_SetWindowTextA(HWND h, LPCSTR t)
 /* the stored title (DefWindowProc's WM_GETTEXT / WM_GETTEXTLENGTH) */
 int tt_user32::title_text_w(HWND h, LPWSTR buf, int n)
 {
-    if (n <= 0 || !buf) return 0;
+    if (n == 0 || !buf) return 0;
+    size_t cap = (size_t)(UINT)n;
     WCHAR small[256];
     WCHAR *heap = NULL;
     const WCHAR *src = small;
@@ -93,7 +94,7 @@ int tt_user32::title_text_w(HWND h, LPWSTR buf, int n)
     if (!w) { pthread_mutex_unlock(&win_lock); return 0; }
     if (w->title) {
         size_t wlen = tt_wcslen(w->title);
-        l = wlen >= (size_t)n ? n - 1 : (int)wlen;
+        l = wlen >= cap ? (int)(cap - 1) : (int)wlen;
         if (l > 0) {
             if (l <= (int)(sizeof(small) / sizeof(small[0]))) memcpy(small, w->title, (size_t)l * sizeof(WCHAR));
             else {
@@ -112,14 +113,15 @@ int tt_user32::title_text_w(HWND h, LPWSTR buf, int n)
 }
 int tt_user32::title_text_a(HWND h, LPSTR buf, int n)
 {
-    if (n <= 0 || !buf) return 0;
+    if (n == 0 || !buf) return 0;
+    size_t cap = (size_t)(UINT)n;
     pthread_mutex_lock(&win_lock);
     tt_window *w = tt_window_get(h);
     char *s = !w ? NULL : (w->title ? tt_w2acp(w->title, -1) : strdup(""));
     pthread_mutex_unlock(&win_lock);
     if (!s) return 0;
     size_t slen = strlen(s);
-    int l = slen >= (size_t)n ? n - 1 : (int)slen;
+    int l = slen >= cap ? (int)(cap - 1) : (int)slen;
     if (!tt_mem_writable(buf, (size_t)l + 1)) { free(s); return 0; }
     if ((l && !tt_poke_copy(buf, s, (size_t)l)) || !tt_poke_zero(buf + l, 1)) { free(s); return 0; }
     free(s);
@@ -153,12 +155,13 @@ static int foreign_text(HWND h, void *buf, int n, bool ansi, bool length)
     std::vector<WCHAR> t;
     if (!foreign_strings(h, NULL, &t)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (length) return ansi ? tt_utf16_to_acp(t.data(), (int)t.size() - 1, NULL, 0) : (int)t.size() - 1;
-    if (n <= 0 || !buf) return 0;
+    if (n == 0 || !buf) return 0;
+    int cap = n < 0 ? INT_MAX : n;
     size_t need = ansi
-        ? (size_t)std::min(tt_utf16_to_acp(t.data(), (int)t.size() - 1, NULL, 0), n - 1) + 1
-        : ((size_t)std::min((int)t.size() - 1, n - 1) + 1) * sizeof(WCHAR);
+        ? (size_t)std::min(tt_utf16_to_acp(t.data(), (int)t.size() - 1, NULL, 0), cap - 1) + 1
+        : ((size_t)std::min((int)t.size() - 1, cap - 1) + 1) * sizeof(WCHAR);
     if (!tt_mem_writable(buf, need)) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
-    return text_back(t.data(), (int)t.size() - 1, buf, n, ansi, true);
+    return text_back(t.data(), (int)t.size() - 1, buf, cap, ansi, true);
 }
 /* Win11 26100 (sweep143 cb2): GetWindowText swallows exceptions out of WM_GETTEXT and returns 0 / ERROR_INVALID_WINDOW_HANDLE */
 static int send_wm_gettext_guarded(HWND h, WPARAM n, LPARAM buf, uint8_t from)
@@ -179,17 +182,17 @@ static WINAPI int tt_GetWindowTextW(HWND h, LPWSTR buf, int n)
     tt_window *w = tt_window_get(h);
     if (!w) {
         if (h == tt_GetDesktopWindow() || h == HWND_FROM_INDEX(MESSAGE_INDEX)) {   /* no title */
-            if (n > 0 && buf && tt_mem_writable(buf, sizeof(WCHAR))) buf[0] = 0;
+            if (n != 0 && buf && tt_mem_writable(buf, sizeof(WCHAR))) buf[0] = 0;
             return 0;
         }
         if (tt_xwin_owner(h, NULL)) return foreign_text(h, buf, n, false, false);
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return 0;
     }
-    if (n <= 0 || !buf) return 0;
+    if (n == 0 || !buf) return 0;
     if (!tt_mem_writable(buf, sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
     buf[0] = 0;
-    return send_wm_gettext_guarded(h, (WPARAM)n, (LPARAM)buf, 2);
+    return send_wm_gettext_guarded(h, (WPARAM)(UINT)n, (LPARAM)buf, 2);
 }
 void tt_trace_text_a(const char *what, HWND h, const char *buf, int r, const void *ra);   /* user32.cpp */
 static WINAPI int tt_GetWindowTextA(HWND h, LPSTR buf, int n)
@@ -197,7 +200,7 @@ static WINAPI int tt_GetWindowTextA(HWND h, LPSTR buf, int n)
     tt_window *w = tt_window_get(h);
     if (!w) {
         if (h == tt_GetDesktopWindow() || h == HWND_FROM_INDEX(MESSAGE_INDEX)) {   /* no title */
-            if (n > 0 && buf && tt_mem_writable(buf, 1)) buf[0] = 0;
+            if (n != 0 && buf && tt_mem_writable(buf, 1)) buf[0] = 0;
             return 0;
         }
         if (tt_xwin_owner(h, NULL)) {
@@ -208,10 +211,10 @@ static WINAPI int tt_GetWindowTextA(HWND h, LPSTR buf, int n)
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return 0;
     }
-    if (n <= 0 || !buf) return 0;
+    if (n == 0 || !buf) return 0;
     if (!tt_mem_writable(buf, 1)) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
     buf[0] = 0;
-    int r = send_wm_gettext_guarded(h, (WPARAM)n, (LPARAM)buf, 1);
+    int r = send_wm_gettext_guarded(h, (WPARAM)(UINT)n, (LPARAM)buf, 1);
     if (__builtin_expect(tt_debug >= 2, 0)) tt_trace_text_a("GetWindowTextA", h, buf, r, __builtin_return_address(0));
     return r;
 }
@@ -799,8 +802,10 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
             client_event(0x8004 /* EVENT_OBJECT_REORDER */, pw);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
     }
-    if (flags & SWP_SHOWWINDOW) show_window(h, (flags & SWP_NOACTIVATE) ? 8 /* SW_SHOWNA */ : SW_SHOWNORMAL, true, &show_size);
-    else if (flags & SWP_HIDEWINDOW) show_window(h, -1 /* SW_HIDE + no_activate */, true, nullptr);
+    if ((flags & SWP_HIDEWINDOW) && (!(flags & SWP_SHOWWINDOW) || was_visible))
+        show_window(h, -1 /* SW_HIDE + no_activate */, true, nullptr);
+    else if (flags & SWP_SHOWWINDOW)
+        show_window(h, (flags & SWP_NOACTIVATE) ? 8 /* SW_SHOWNA */ : SW_SHOWNORMAL, true, &show_size);
     if (w->destroyed) return TRUE;
     bool now_visible = w->visible && !w->no_redraw;
     if (check_unlinked && now_visible && !was_visible) w->need_size = false;
@@ -3060,7 +3065,7 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         xcall(h, XC_SETLONG, (uint64_t)(int64_t)idx, (uint64_t)(int64_t)v, size, 0, &r, false);
         return (LONG_PTR)r;
     }
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (!w) { tt_set_last_error(h == tt_GetDesktopWindow() ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (size < sizeof(LONG_PTR) && ptr_only_window_index(idx)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
     if (!w->thread && (idx == GWL_WNDPROC || idx == GWLP_HINSTANCE)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
     LONG_PTR old = get_window_long(h, idx, size, unicode);

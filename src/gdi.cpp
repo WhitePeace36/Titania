@@ -596,7 +596,11 @@ uint32_t gdi_dc_pixel(gdi_dc *dc, COLORREF c, bool fg)
         uint32_t i = c & 0xFFFF;
         if (!b || b->bpp > 8) return 0;
         return b->pal[i < (1u << b->bpp) ? i : 0] & 0xFFFFFF;
-    } else rgb = gdi_pixel(c & 0xFFFFFF);
+    } else if ((c >> 24) == 0x00 || (c >> 24) == 0x02) {
+        rgb = gdi_pixel(c & 0xFFFFFF);
+    } else {
+        rgb = 0;
+    }
     if (!fg || !b || b->bpp != 1) return rgb;
     if (rgb == (b->pal[0] & 0xFFFFFF)) return rgb;
     if (rgb == (b->pal[1] & 0xFFFFFF)) return rgb;
@@ -1775,7 +1779,9 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
                 if (b->bpp == (int)bpp && b->bitfields) memcpy(m, b->masks, msz);
                 else if (bpp == 32) { m[0] = 0xFF0000; m[1] = 0x00FF00; m[2] = 0x0000FF; }
                 else { m[0] = 0x7C00; m[1] = 0x03E0; m[2] = 0x001F; }
-                if (!tt_mem_writable((uint8_t *)bi + 40, msz) || !tt_poke_copy((uint8_t *)bi + 40, m, msz)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+                if (!tt_mem_writable((uint8_t *)bi + 40, msz) || !tt_poke_copy((uint8_t *)bi + 40, m, msz)) {
+                    if (!bits) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+                }
             }
         }
         memcpy(out.masks, m, 16);

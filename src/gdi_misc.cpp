@@ -841,6 +841,7 @@ static WINAPI BOOL tt_SetColorAdjustment(HDC h, const void *ca)
 static WINAPI BOOL tt_DrawEdge(HDC h, RECT *r, UINT edge, UINT flags)
 {
     RECT rc = rect_arg(r);   /* NULL is the program's access violation (sweep112) */
+    if ((flags & 0x2000 /* BF_ADJUST */) && !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     typedef DWORD (WINAPI *gsc_t)(int);
     static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
     /* COLOR_3DHILIGHT 20, COLOR_3DLIGHT 22, COLOR_3DSHADOW 16, COLOR_3DDKSHADOW 21 */
@@ -863,7 +864,9 @@ static WINAPI BOOL tt_DrawEdge(HDC h, RECT *r, UINT edge, UINT flags)
     ring(raised_out || sunken_out, outer_tl, outer_br);
     ring(raised_in || sunken_in, inner_tl, inner_br);
     if (flags & 0x800 /* BF_MIDDLE */) line(gsc(15), rc.left, rc.top, rc.right, rc.bottom);
-    if (flags & 0x2000 /* BF_ADJUST */) *r = rc;
+    if (flags & 0x2000 /* BF_ADJUST */) {
+        if (!tt_mem_writable(r, sizeof *r) || !tt_poke_copy(r, &rc, sizeof rc)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    }
     return TRUE;
 }
 /* a filled triangle pointing up (0), down (1), left (2) or right (3), `n` rows deep, its tip at the
