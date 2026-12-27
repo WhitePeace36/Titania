@@ -1975,7 +1975,7 @@ static void test_process_accounting(void)
         WORD lang = st[0]; st[1] = 0;
         CHECK(EnumResourceLanguagesExA(dlg, (LPCSTR)RT_DIALOG, MAKEINTRESOURCEA(100), reslang_proc, (LONG_PTR)st, RESOURCE_ENUM_LN, lang) && st[1] == 1);
         st[1] = 0;
-        CHECK(EnumResourceLanguagesExA(dlg, (LPCSTR)RT_DIALOG, MAKEINTRESOURCEA(100), reslang_proc, (LONG_PTR)st, RESOURCE_ENUM_LN, (WORD)(lang ^ 0x400)) && st[1] == 0);
+        CHECK(EnumResourceLanguagesExA(dlg, (LPCSTR)RT_DIALOG, MAKEINTRESOURCEA(100), reslang_proc, (LONG_PTR)st, RESOURCE_ENUM_LN, (WORD)(lang ^ 0x400)) && st[1] == 1);
         st[1] = 0;
         CHECK(EnumResourceLanguagesExW(dlg, (LPCWSTR)RT_DIALOG, MAKEINTRESOURCEW(100), reslang_proc_w, (LONG_PTR)st, RESOURCE_ENUM_MUI, 0) && st[1] == 0);
         CHECK(EnumResourceLanguagesExW(dlg, (LPCWSTR)RT_DIALOG, MAKEINTRESOURCEW(100), reslang_proc_w, (LONG_PTR)st, 0, 0) && st[1] == 1);

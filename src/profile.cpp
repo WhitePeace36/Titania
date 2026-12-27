@@ -1442,8 +1442,8 @@ static WINAPI BOOL tt_GetVolumeInformationA(LPCSTR root, LPSTR name, DWORD nl, D
     if ((name && !un) || (fs && !uf)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
     size_t un_len = un ? strlen(un) : 0;
     size_t uf_len = uf ? strlen(uf) : 0;
-    if (fs && (size_t)fl < uf_len + 1) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return FALSE; }
-    if (name && (size_t)nl < un_len + 1) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return FALSE; }
+    if (fs && (size_t)fl < uf_len + 1) { tt_set_last_error(fl == 0 ? 234 /* ERROR_MORE_DATA */ : 24 /* ERROR_BAD_LENGTH */); return FALSE; }
+    if (name && (size_t)nl < un_len + 1) { tt_set_last_error(nl == 0 ? 234 /* ERROR_MORE_DATA */ : 24 /* ERROR_BAD_LENGTH */); return FALSE; }
     if (name && !tt_mem_writable(name, un_len + 1)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (fs && !tt_mem_writable(fs, uf_len + 1)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (serial && !tt_mem_writable(serial, sizeof *serial)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }

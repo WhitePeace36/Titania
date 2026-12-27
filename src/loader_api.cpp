@@ -3481,7 +3481,8 @@ static WINAPI BOOL tt_EnumResourceLanguagesExW(HMODULE h, LPCWSTR type, LPCWSTR 
 {
     if (flags & ~0xBu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!res_enum_ln(h, flags)) return TRUE;
-    return enum_langs_impl(h, type, name, lang != 0, lang, (void *)fn, p, false);
+    bool filter_lang = lang != 0 && !(flags & 1u) && (flags & 2u);
+    return enum_langs_impl(h, type, name, filter_lang, lang, (void *)fn, p, false);
 }
 static WINAPI BOOL tt_EnumResourceLanguagesExA(HMODULE h, LPCSTR type, LPCSTR name, void *fn, LONG_PTR p, DWORD flags, WORD lang)
 {
@@ -3499,7 +3500,8 @@ static WINAPI BOOL tt_EnumResourceLanguagesExA(HMODULE h, LPCSTR type, LPCSTR na
     } else {
         tt::UnwindUndo ut(((uintptr_t)type >> 16) ? (void *)t : nullptr, free_if_nonnull);
         tt::UnwindUndo un(((uintptr_t)name >> 16) ? (void *)n : nullptr, free_if_nonnull);
-        r = enum_langs_impl(h, t, n, lang != 0, lang, fn, p, true);
+        bool filter_lang = lang != 0 && !(flags & 1u) && (flags & 2u);
+        r = enum_langs_impl(h, t, n, filter_lang, lang, fn, p, true);
         un.end(); ut.end();
     }
     DWORD e = tt_get_last_error();

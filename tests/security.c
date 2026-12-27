@@ -616,8 +616,8 @@ static void test_sddl(void)
         { "D:(D;;GA;;;S-1-0-0)", 1, TRUE }, { "D:(D;;GA;;;WDANDSUCH)", 1, FALSE, ERROR_INVALID_ACL },
         { "D:(D;;GA;;;Nonexistent account)", 1, FALSE, ERROR_INVALID_ACL },
         /* more misuse */
-        { "D:(A;XX;GA;;;WD)", 1, FALSE, ERROR_INVALID_ACL }, { "D:(Q;;GA;;;WD)", 1, FALSE, ERROR_INVALID_ACL },
-        { "D:(A;;GA;;;WD", 1, FALSE, ERROR_INVALID_ACL }, { "D:(A;;GA;;WD)", 1, FALSE, ERROR_INVALID_ACL },
+        { "D:(A;XX;GA;;;WD)", 1, FALSE, ERROR_INVALID_ACL }, { "D:(Q;;GA;;;WD)", 1, FALSE, ERROR_INVALID_DATATYPE },
+        { "D:(A;;GA;;;WD", 1, FALSE, ERROR_INVALID_ACL }, { "D:(A;;GA;;WD)", 1, FALSE, ERROR_INVALID_PARAMETER },
         { "D:(A;;GA;ab721a53-1e2f-11d0-9819-00aa0040529b;;WD)", 1, FALSE, ERROR_INVALID_ACL },
         { "D:(OA;;CR;ab721a53-1e2f-11d0-9819-00aa0040529;;WD)", 1, FALSE, ERROR_INVALID_ACL },
         { "D:(A;;GA;;;WD)junk", 1, FALSE, ERROR_INVALID_ACL }, { "D:NO_ACCESS_CONTROL(A;;GA;;;WD)", 1, FALSE, ERROR_INVALID_ACL },
@@ -2133,7 +2133,7 @@ static void test_sddl_r2(void)
     /* malformed conditions */
     SetLastError(0xdeadbeef); CHECK(!ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(XA;;FA;;;WD;(@User.x ==))", 1, &sd, NULL) && GetLastError() == ERROR_INVALID_ACL);
     SetLastError(0xdeadbeef); CHECK(!ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(XA;;FA;;;WD;(Member_of {SID(BA)}", 1, &sd, NULL));
-    SetLastError(0xdeadbeef); CHECK(!ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;FA;;;WD;(Member_of {SID(BA)}))", 1, &sd, NULL) && GetLastError() == ERROR_INVALID_ACL);
+    SetLastError(0xdeadbeef); CHECK(!ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;FA;;;WD;(Member_of {SID(BA)}))", 1, &sd, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
     /* the aliases */
     PSID s = NULL;
     CHECK(ConvertStringSidToSidA("UD", &s) && !strcmp(sid_str(s), "S-1-5-84-0-0-0-0-0")); LocalFree(s);

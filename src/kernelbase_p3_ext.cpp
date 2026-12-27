@@ -1129,7 +1129,7 @@ static WINAPI BOOL enum_name_filter_w(HMODULE h, LPCWSTR type, LPWSTR name, LONG
         static void *s_erl;
         auto pERL = k32_fn<BOOL (WINAPI *)(HMODULE, LPCWSTR, LPCWSTR, BOOL (WINAPI *)(HMODULE, LPCWSTR, LPCWSTR, WORD, LONG_PTR), LONG_PTR, DWORD, WORD)>(&s_erl, "EnumResourceLanguagesExW");
         bool matched = false;
-        if (pERL) pERL(h, type, name, check_lang_match_w, (LONG_PTR)&matched, 1u, c->lang);
+        if (pERL) pERL(h, type, name, check_lang_match_w, (LONG_PTR)&matched, 2u /* RESOURCE_ENUM_MUI */, c->lang);
         if (!matched) return TRUE;
     }
     return c->fn(h, type, name, c->lp);
@@ -1147,7 +1147,7 @@ static WINAPI BOOL type_has_lang_name_w(HMODULE h, LPCWSTR type, LPWSTR name, LO
     static void *s_erl;
     auto pERL = k32_fn<BOOL (WINAPI *)(HMODULE, LPCWSTR, LPCWSTR, BOOL (WINAPI *)(HMODULE, LPCWSTR, LPCWSTR, WORD, LONG_PTR), LONG_PTR, DWORD, WORD)>(&s_erl, "EnumResourceLanguagesExW");
     bool matched = false;
-    if (pERL) pERL(h, type, name, check_lang_match_w, (LONG_PTR)&matched, 1u, pr->lang);
+    if (pERL) pERL(h, type, name, check_lang_match_w, (LONG_PTR)&matched, 2u /* RESOURCE_ENUM_MUI */, pr->lang);
     if (matched) { pr->found = true; return FALSE; }
     return TRUE;
 }
@@ -1200,7 +1200,7 @@ static WINAPI BOOL tt_EnumResourceTypesExW(HMODULE h, ENUMRESTYPEPROCW_ fn, LONG
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    if (!lang) return map_enum_types_err(pERT(h, fn, lp));
+    if (!lang || (flags & 1u) || !(flags & 2u)) return map_enum_types_err(pERT(h, fn, lp));
     EnumTypeLangCtxW ctx{ fn, lp, lang };
     return map_enum_types_err(pERT(h, enum_type_filter_w, (LONG_PTR)&ctx));
 }
@@ -1224,7 +1224,7 @@ static WINAPI BOOL enum_name_filter_a(HMODULE h, LPCSTR type, LPSTR name, LONG_P
         static void *s_erl;
         auto pERL = k32_fn<BOOL (WINAPI *)(HMODULE, LPCSTR, LPCSTR, BOOL (WINAPI *)(HMODULE, LPCSTR, LPCSTR, WORD, LONG_PTR), LONG_PTR, DWORD, WORD)>(&s_erl, "EnumResourceLanguagesExA");
         bool matched = false;
-        if (pERL) pERL(h, type, name, check_lang_match_a, (LONG_PTR)&matched, 1u, c->lang);
+        if (pERL) pERL(h, type, name, check_lang_match_a, (LONG_PTR)&matched, 2u /* RESOURCE_ENUM_MUI */, c->lang);
         if (!matched) return TRUE;
     }
     return c->fn(h, type, name, c->lp);
@@ -1242,7 +1242,7 @@ static WINAPI BOOL type_has_lang_name_a(HMODULE h, LPCSTR type, LPSTR name, LONG
     static void *s_erl;
     auto pERL = k32_fn<BOOL (WINAPI *)(HMODULE, LPCSTR, LPCSTR, BOOL (WINAPI *)(HMODULE, LPCSTR, LPCSTR, WORD, LONG_PTR), LONG_PTR, DWORD, WORD)>(&s_erl, "EnumResourceLanguagesExA");
     bool matched = false;
-    if (pERL) pERL(h, type, name, check_lang_match_a, (LONG_PTR)&matched, 1u, pr->lang);
+    if (pERL) pERL(h, type, name, check_lang_match_a, (LONG_PTR)&matched, 2u /* RESOURCE_ENUM_MUI */, pr->lang);
     if (matched) { pr->found = true; return FALSE; }
     return TRUE;
 }
@@ -1275,7 +1275,7 @@ static WINAPI BOOL tt_EnumResourceTypesExA(HMODULE h, ENUMRESTYPEPROCA_ fn, LONG
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    if (!lang) return map_enum_types_err(pERT(h, fn, lp));
+    if (!lang || (flags & 1u) || !(flags & 2u)) return map_enum_types_err(pERT(h, fn, lp));
     EnumTypeLangCtxA ctx{ fn, lp, lang };
     return map_enum_types_err(pERT(h, enum_type_filter_a, (LONG_PTR)&ctx));
 }
@@ -1298,7 +1298,7 @@ static WINAPI BOOL tt_EnumResourceNamesExW(HMODULE h, LPCWSTR type, ENUMRESNAMEP
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    if (!lang) return pERN(h, type, fn, lp);
+    if (!lang || (flags & 1u) || !(flags & 2u)) return pERN(h, type, fn, lp);
     EnumNameLangCtxW ctx{ fn, lp, lang };
     return pERN(h, type, enum_name_filter_w, (LONG_PTR)&ctx);
 }
@@ -1321,7 +1321,7 @@ static WINAPI BOOL tt_EnumResourceNamesExA(HMODULE h, LPCSTR type, ENUMRESNAMEPR
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    if (!lang) return pERN(h, type, fn, lp);
+    if (!lang || (flags & 1u) || !(flags & 2u)) return pERN(h, type, fn, lp);
     EnumNameLangCtxA ctx{ fn, lp, lang };
     return pERN(h, type, enum_name_filter_a, (LONG_PTR)&ctx);
 }

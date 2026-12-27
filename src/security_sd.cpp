@@ -115,55 +115,80 @@ static DWORD sddl_acl(const char *p, const char *e, bool sacl, std::vector<BYTE>
     BYTE rev = 2;
     WORD count = 0;
     while (p < e && *p == '(') {
-        p++;
-        skip_sp(p, e);
+        const char *ace_start = p + 1, *ace_end = nullptr, *first_semi = nullptr;
+        int depth = 0, semi = 0;
+        bool in_q = false;
+        for (const char *c = ace_start; c < e; c++) {
+            if (*c == '"') in_q = !in_q;
+            else if (!in_q) {
+                if (*c == '(') depth++;
+                else if (*c == ')') {
+                    if (depth == 0) { ace_end = c; break; }
+                    depth--;
+                } else if (depth == 0 && *c == ';') {
+                    if (!first_semi) first_semi = c;
+                    semi++;
+                }
+            }
+        }
+        if (!ace_end) return ERROR_INVALID_ACL;
+        if (semi < 5 || semi > 6) return ERROR_INVALID_PARAMETER;
+        p = ace_start;
+        skip_sp(p, first_semi);
         int t = -1;
-        for (auto &at : sddl_ace_types) { size_t l = strlen(at.n); if ((size_t)(e - p) >= l && !strncmp(p, at.n, l)) { t = at.v; p += l; break; } }
-        if (t < 0 || p >= e || *p != ';') return ERROR_INVALID_ACL;
-        p++;
+        for (auto &at : sddl_ace_types) {
+            size_t l = strlen(at.n);
+            if ((size_t)(first_semi - p) >= l && !strncmp(p, at.n, l)) {
+                if (p + l == first_semi) { t = at.v; break; }
+                if (p[l] == ' ') return ERROR_INVALID_ACL;
+            }
+        }
+        if (t < 0) return 1804 /* ERROR_INVALID_DATATYPE */;
+        if (semi == 6 && !is_callback_ace_type((BYTE)t)) return ERROR_INVALID_PARAMETER;
+        p = first_semi + 1;
         BYTE flags = 0;
-        skip_sp(p, e);
-        while (p < e && *p != ';') {
+        skip_sp(p, ace_end);
+        while (p < ace_end && *p != ';') {
             bool ok = false;
-            for (auto &f : sddl_ace_flags) if (e - p >= 2 && !strncmp(p, f.n, 2)) { flags |= f.v; p += 2; ok = true; break; }
+            for (auto &f : sddl_ace_flags) if (ace_end - p >= 2 && !strncmp(p, f.n, 2)) { flags |= f.v; p += 2; ok = true; break; }
             if (!ok) return ERROR_INVALID_ACL;
         }
-        if (p >= e) return ERROR_INVALID_ACL;
+        if (p >= ace_end) return ERROR_INVALID_ACL;
         p++;
         DWORD mask = 0;
-        skip_sp(p, e);
-        while (p < e && *p != ';') {
+        skip_sp(p, ace_end);
+        while (p < ace_end && *p != ';') {
             uint64_t v;
             if (sddl_num(p, &v, 0xFFFFFFFFu)) { mask |= (DWORD)v; continue; }
             bool ok = false;
-            for (auto &r : sddl_rights) if (e - p >= 2 && !strncmp(p, r.n, 2)) { mask |= r.v; p += 2; ok = true; break; }
+            for (auto &r : sddl_rights) if (ace_end - p >= 2 && !strncmp(p, r.n, 2)) { mask |= r.v; p += 2; ok = true; break; }
             if (!ok) return ERROR_INVALID_ACL;
         }
-        if (p >= e) return ERROR_INVALID_ACL;
+        if (p >= ace_end) return ERROR_INVALID_ACL;
         p++;
         BYTE guids[2][16]; bool has[2] = { false, false };
         for (int g = 0; g < 2; g++) {
-            skip_sp(p, e);
-            if (p < e && *p != ';') {
-                if (!is_object_ace_type((BYTE)t) || e - p < 36 || !sddl_guid(p, guids[g])) return ERROR_INVALID_ACL;
+            skip_sp(p, ace_end);
+            if (p < ace_end && *p != ';') {
+                if (!is_object_ace_type((BYTE)t) || ace_end - p < 36 || !sddl_guid(p, guids[g])) return ERROR_INVALID_ACL;
                 has[g] = true; p += 36;
-                skip_sp(p, e);
+                skip_sp(p, ace_end);
             }
-            if (p >= e || *p != ';') return ERROR_INVALID_ACL;
+            if (p >= ace_end || *p != ';') return ERROR_INVALID_ACL;
             p++;
         }
-        skip_sp(p, e);
+        skip_sp(p, ace_end);
         sid_buf sid;
-        if (!sddl_sid(p, &sid) || p > e) return ERROR_INVALID_ACL;
-        skip_sp(p, e);
+        if (!sddl_sid(p, &sid) || p > ace_end) return ERROR_INVALID_ACL;
+        skip_sp(p, ace_end);
         std::vector<BYTE> condbin;   /* a conditional ACE: ";(condition)" after the SID */
-        if (is_callback_ace_type((BYTE)t) && p < e && *p == ';') {
+        if (is_callback_ace_type((BYTE)t) && p < ace_end && *p == ';') {
             p++;
-            if (!cond::compile(p, e, condbin)) return ERROR_INVALID_ACL;
-            skip_sp(p, e);
+            if (!cond::compile(p, ace_end, condbin)) return ERROR_INVALID_ACL;
+            skip_sp(p, ace_end);
         }
-        if (p >= e || *p != ')') return ERROR_INVALID_ACL;
-        p++;
+        if (p != ace_end) return ERROR_INVALID_ACL;
+        p = ace_end + 1;
         size_t at = acl.size(), sl = sid_len(sid.b);
         size_t l = 8 + (is_object_ace_type((BYTE)t) ? 4 + 16 * (has[0] + has[1]) : 0) + sl + condbin.size();
         if (at + l > 0xFFFF) return ERROR_INVALID_ACL;

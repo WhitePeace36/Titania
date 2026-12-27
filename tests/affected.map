@@ -16999,3 +16999,9 @@ src/file.cpp                         ^test_s125_w6_nt_file_1440\b
 src/file_path.cpp                    ^test_s125_w6_nt_file_1440\b
 src/kernel32_more.cpp                ^test_s125_w6_nt_file_1440\b
 tests/test_s125_w6_nt_file_1440.c    ^test_s125_w6_nt_file_1440\b
+# Sweep-125 Wave 3A (S125-OPEN-1 SDDL, S125-OPEN-12 EnumResource*Ex, GetVolumeInformationA)
+src/security_sd.cpp                  ^test_s125_w3a_sec_ldr_1440\b
+src/loader_api.cpp                   ^test_s125_w3a_sec_ldr_1440\b
+src/kernelbase_p3_ext.cpp            ^test_s125_w3a_sec_ldr_1440\b
+src/profile.cpp                      ^test_s125_w3a_sec_ldr_1440\b
+tests/test_s125_w3a_sec_ldr_1440.c   ^test_s125_w3a_sec_ldr_1440\b
