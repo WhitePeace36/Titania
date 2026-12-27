@@ -15,6 +15,7 @@
 #include "util/copy_over.h"
 #include "util/readdir.h"
 #include "util/trash.h"
+#include "util/try_alloc.h"
 #include "util/url_pct.h"
 #include "util/volume.h"
 #include "util/win_path.h"
@@ -314,25 +315,34 @@ static const k32 &K()
 }
 static DWORD attrs(const ws &p) { return K().GetFileAttributesW(W(p)); }
 static bool is_dir_attr(DWORD a) { return a != NO_ATTR && (a & FA_DIR); }
-/* a double-NUL list copied in a single fault-safe pass ("" alone is empty), capped at 1M units */
+/* a double-NUL list copied in a single fault-safe pass ("" alone is empty) */
 static bool read_list_w(const void *l, std::vector<ws> &out)
 {
     out.clear();
     if (!l) return false;
     const uint16_t *p = (const uint16_t *)l;
-    size_t left = 1u << 20;
     for (;;) {
         ws cur;
         for (;;) {
-            if (!left) return false;
             uint16_t ch = 0;
             if (!tt_peek_u16(p, &ch)) return false;
             p++;
-            left--;
             if (!ch) break;
+            if (cur.size() == cur.capacity()) {
+                size_t next = cur.capacity() ? cur.capacity() * 2 : 32;
+                size_t bytes = 0;
+                if (next < cur.size() + 1 || !tt::checked_mul(next + 1, sizeof(char16_t), &bytes) || !tt::try_alloc_probe(bytes))
+                    return false;
+            }
             cur.push_back((char16_t)ch);
         }
         if (cur.empty()) return true;
+        if (out.size() == out.capacity()) {
+            size_t next = out.capacity() ? out.capacity() * 2 : 16;
+            size_t bytes = 0;
+            if (!tt::checked_mul(next, sizeof(ws), &bytes) || !tt::try_alloc_probe(bytes))
+                return false;
+        }
         out.push_back(std::move(cur));
     }
 }
@@ -341,28 +351,32 @@ static bool read_list_a(const void *l, WCHAR **out)
     *out = nullptr;
     if (!l) return false;
     const uint8_t *p = (const uint8_t *)l;
-    size_t left = 1u << 20;
-    std::u16string w;
+    tt::TryBuf wbytes;
     for (;;) {
-        std::string cur;
+        tt::TryBuf cur;
         for (;;) {
-            if (!left) return false;
             uint8_t ch = 0;
             if (!tt_peek_u8(p, &ch)) return false;
             p++;
-            left--;
             if (!ch) break;
-            cur.push_back((char)ch);
+            if (!cur.append(&ch, 1)) return false;
         }
-        if (cur.empty()) break;
-        WCHAR *s = tt_acp2w(cur.c_str(), -1);
-        if (s) w.append((const char16_t *)s, tt_wcslen(s));
+        if (!cur.size()) break;
+        char nul = 0;
+        if (!cur.append(&nul, 1)) return false;
+        WCHAR *s = tt_acp2w(cur.data(), -1);
+        if (!s) return false;
+        size_t slen = tt_wcslen(s);
+        bool ok = wbytes.append(s, (slen + 1) * sizeof(WCHAR));
         free(s);
-        w.push_back(0);
+        if (!ok) return false;
     }
-    WCHAR *r = (WCHAR *)calloc(w.size() + 2, sizeof(WCHAR));
+    size_t n = wbytes.size() / sizeof(WCHAR);
+    size_t total = 0;
+    if (!tt::checked_add<size_t>(n, 2, &total)) return false;
+    WCHAR *r = (WCHAR *)calloc(total, sizeof(WCHAR));
     if (!r) return false;
-    if (!w.empty()) memcpy(r, w.data(), w.size() * sizeof(WCHAR));
+    if (wbytes.size()) memcpy(r, wbytes.data(), wbytes.size());
     *out = r;
     return true;
 }
@@ -952,10 +966,26 @@ static DWORD copy_item(op_state &o, const ws &src, DWORD a, ws target, bool top,
 static DWORD copy_link(op_state &o, const ws &src, ws target, bool replace)
 {
     std::string us = ux(src);
-    char buf[4096];
-    ssize_t n = readlink(us.c_str(), buf, sizeof buf - 1);
-    if (n < 0) return fail(o, src, tt_errno_to_win(errno));
-    buf[n] = 0;
+    std::string link_buf;
+    {
+        char sbuf[512];
+        ssize_t n = readlink(us.c_str(), sbuf, sizeof sbuf);
+        if (n < 0) return fail(o, src, tt_errno_to_win(errno));
+        if ((size_t)n < sizeof sbuf) {
+            link_buf.assign(sbuf, (size_t)n);
+        } else {
+            for (size_t cap = 1024; ; ) {
+                char *dyn = (char *)malloc(cap);
+                if (!dyn) return fail(o, src, ERROR_NOT_ENOUGH_MEMORY);
+                n = readlink(us.c_str(), dyn, cap);
+                if (n < 0) { int e = errno; free(dyn); return fail(o, src, tt_errno_to_win(e)); }
+                if ((size_t)n < cap) { link_buf.assign(dyn, (size_t)n); free(dyn); break; }
+                free(dyn);
+                if (cap > SIZE_MAX / 2) return fail(o, src, ERROR_NOT_ENOUGH_MEMORY);
+                cap *= 2;
+            }
+        }
+    }
     std::string ut = ux(target);
     struct stat st;
     if (!lstat(ut.c_str(), &st)) {
@@ -971,7 +1001,7 @@ static DWORD copy_link(op_state &o, const ws &src, ws target, bool replace)
             tt_link_mark_drop(ut.c_str(), &st);   /* a replaced link's mark goes with it */
         }
     }
-    if (symlink(link_text(o, us, ut, buf).c_str(), ut.c_str())) return fail(o, target, tt_errno_to_win(errno));
+    if (symlink(link_text(o, us, ut, link_buf).c_str(), ut.c_str())) return fail(o, target, tt_errno_to_win(errno));
     tt_link_mark_copy(us.c_str(), nullptr, ut.c_str(), false);   /* a Windows-made link's copy is one too */
     return 0;
 }

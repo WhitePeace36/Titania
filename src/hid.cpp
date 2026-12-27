@@ -2163,7 +2163,7 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
                 /* Replug on the same port without a new SetupDi scan leaves evdev_joy_ids[di] stale:
                  * rescan live joysticks off-lock and match by HID path (ignoring \\?\ vs \\.\ prefix). */
                 ev_joy_id = 0;
-                tt_joy_list_buf js(16);
+                tt_joy_list_buf js;
                 int nj = js.n;
                 for (int i = 0; i < nj; i++) {
                     char jp[512];

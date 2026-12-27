@@ -32,6 +32,7 @@
 #include "util/endian.h"
 #include "util/fnv1a.h"
 #include "util/home_dir.h"
+#include "util/try_alloc.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -65,24 +66,30 @@ void mkdirs(const std::string &p)
     for (size_t i = 1; i < p.size(); i++) if (p[i] == '/') mkdir(p.substr(0, i).c_str(), 0755);
     mkdir(p.c_str(), 0755);
 }
-bool read_file(const std::string &p, std::string &out, size_t max = 16u << 20)
+bool read_file(const std::string &p, std::string &out)
 {
     int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return false;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
     out.clear();
-    std::vector<char> b(65536);
+    std::unique_ptr<char[]> b(new (std::nothrow) char[65536]);
+    if (!b) { close(fd); return false; }
+    tt::TryBuf tb;
     ssize_t n;
     for (;;) {
-        n = read(fd, b.data(), b.size());
+        n = read(fd, b.get(), 65536);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
-        out.append(b.data(), (size_t)n);
-        if (out.size() > max) break;
+        if (!tb.append(b.get(), (size_t)n)) { close(fd); return false; }
     }
     close(fd);
-    return n >= 0;
+    if (n < 0) return false;
+    if (tb.size()) {
+        if (!tt::try_alloc_probe(tb.size() + 1)) return false;
+        out.assign(tb.data(), tb.size());
+    }
+    return true;
 }
 /* write via a unique O_EXCL|O_NOFOLLOW temporary file and rename; unchanged content is left alone */
 bool write_file(const std::string &p, const std::string &data, mode_t mode = 0644)
@@ -226,8 +233,6 @@ struct Blob { const uint8_t *d = nullptr; size_t n = 0; };
 inline uint16_t rd16(const uint8_t *p) { return tt_rd16_le(p); }
 inline uint32_t rd32(const uint8_t *p) { return tt_rd32_le(p); }
 
-constexpr size_t MAX_ICON_BLOB_BYTES = 16u << 20;
-
 struct PE {
     int fd = -1;
     uint64_t fsize = 0;
@@ -318,7 +323,6 @@ struct PE {
         uint8_t deb[16];
         if (de == UINT64_MAX || !tt_pread_all(fd, deb, sizeof deb, de)) return false;
         uint32_t rva = rd32(deb), sz = rd32(deb + 4);
-        if (sz > MAX_ICON_BLOB_BYTES) return false;
         uint64_t o = off(rva, sz);
         if (o == UINT64_MAX) return false;
         *off_out = o; *sz_out = sz;
@@ -335,7 +339,7 @@ struct PE {
 struct IconPick { int w = -1; int bpp = 0; uint64_t off = 0; uint32_t sz = 0; bool found = false; };
 void consider(IconPick &best, int w, int bpp, uint64_t off, uint32_t sz)
 {
-    if (!sz || sz > MAX_ICON_BLOB_BYTES) return;
+    if (!sz) return;
     if (w == 0) w = 256;
     if (w > best.w || (w == best.w && bpp > best.bpp)) { best.w = w; best.bpp = bpp; best.off = off; best.sz = sz; best.found = true; }
 }
@@ -345,6 +349,7 @@ std::string icon_png(const Blob &img, int *px)
 {
     if (img.n >= 8 && !memcmp(img.d, "\x89PNG\r\n\x1a\n", 8)) {
         if (img.n >= 24) *px = (int)((uint32_t)img.d[16] << 24 | img.d[17] << 16 | img.d[18] << 8 | img.d[19]);
+        if (!tt::try_alloc_probe(img.n + 1)) return "";
         return std::string((const char *)img.d, img.n);
     }
     if (img.n < 40 || rd32(img.d) < 40) return "";
@@ -412,12 +417,11 @@ std::string extract_icon(const std::string &file, int index, int *px)
         unsigned cnt = rd16(head + 4);
         uint64_t max_cnt = (fsize - 6) / 16;
         if (cnt > max_cnt) cnt = (unsigned)max_cnt;
-        if (cnt > 4096) cnt = 4096;
         if (cnt) {
-            std::vector<uint8_t> dir((size_t)cnt * 16);
-            if (tt_pread_all(fd, dir.data(), dir.size(), 6)) {
+            std::unique_ptr<uint8_t[]> dir(new (std::nothrow) uint8_t[(size_t)cnt * 16]);
+            if (dir && tt_pread_all(fd, dir.get(), (size_t)cnt * 16, 6)) {
                 for (unsigned i = 0; i < cnt; i++) {
-                    const uint8_t *e = dir.data() + (size_t)i * 16;
+                    const uint8_t *e = dir.get() + (size_t)i * 16;
                     uint32_t sz = rd32(e + 8), o = rd32(e + 12);
                     if (o <= fsize && sz <= fsize - o) consider(best, e[0], rd16(e + 6), o, sz);
                 }
@@ -433,12 +437,12 @@ std::string extract_icon(const std::string &file, int index, int *px)
             else if (index < 0) { int64_t want = -(int64_t)index; for (auto &e : groups) if (e.id == want) { g = &e; break; } }
             if (!g && !groups.empty()) g = &groups[0];
             uint64_t goff = 0; uint32_t gsz = 0;
-            if (g && pe.leaf_range(*g, &goff, &gsz) && gsz >= 6 && gsz <= (1u << 20)) {
-                std::vector<uint8_t> gb(gsz);
-                if (tt_pread_all(fd, gb.data(), gsz, goff)) {
-                    unsigned cnt = rd16(gb.data() + 4);
+            if (g && pe.leaf_range(*g, &goff, &gsz) && gsz >= 6) {
+                std::unique_ptr<uint8_t[]> gb(new (std::nothrow) uint8_t[gsz]);
+                if (gb && tt_pread_all(fd, gb.get(), gsz, goff)) {
+                    unsigned cnt = rd16(gb.get() + 4);
                     for (unsigned i = 0; i < cnt && 6 + (size_t)(i + 1) * 14 <= gsz; i++) {
-                        const uint8_t *e = gb.data() + 6 + (size_t)i * 14;
+                        const uint8_t *e = gb.get() + 6 + (size_t)i * 14;
                         unsigned id = rd16(e + 12);
                         for (auto &ic : icons) {
                             if (ic.id == id) {
@@ -538,7 +542,7 @@ std::vector<std::pair<std::string, std::string>> owned_entries()
     if (!d) return r;
     while (struct dirent *de = readdir(d)) {
         std::string id = entry_id(de->d_name), text;
-        if (id.empty() || !read_file(apps_dir() + "/" + de->d_name, text, 1 << 20)) continue;
+        if (id.empty() || !read_file(apps_dir() + "/" + de->d_name, text)) continue;
         if (text.find("\nX-Titania-Owned=true\n") == std::string::npos) continue;
         r.push_back({ id, text });
     }
@@ -564,7 +568,7 @@ void collect(const Prefix &px, const std::string &dir, const std::string &rel, b
         if (!ends_ci(n, ".lnk")) continue;
         std::string img;
         tt_lnk l;
-        if (!read_file(p, img, 1 << 20) || !tt_lnk_parse((const uint8_t *)img.data(), img.size(), l)) continue;
+        if (!read_file(p, img) || !tt_lnk_parse((const uint8_t *)img.data(), img.size(), l)) continue;
         tt_wstr target = !l.env_target.empty() ? px.expand(l.env_target) : l.path;
         if (target.empty()) continue;   /* advertised (Windows Installer) and virtual-folder shortcuts */
         Entry e;
@@ -675,7 +679,7 @@ int open_file(const char *file)
     if (ends_ci(f, ".lnk")) {
         std::string img;
         tt_lnk l;
-        if (!read_file(f, img, 1 << 20) || !tt_lnk_parse((const uint8_t *)img.data(), img.size(), l)) {
+        if (!read_file(f, img) || !tt_lnk_parse((const uint8_t *)img.data(), img.size(), l)) {
             fprintf(stderr, "titania: %s is not a Windows shortcut\n", file);
             return 2;
         }

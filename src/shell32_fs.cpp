@@ -491,9 +491,10 @@ bool read_trashinfo_orig_path(const std::string &info_path, const std::string &t
     }
     FILE *f = fdopen(fd, "rb");
     if (!f) { close(fd); return false; }
-    char line[4096];
+    char *line = nullptr;
+    size_t cap = 0;
     bool found = false;
-    while (fgets(line, sizeof(line), f)) {
+    while (getline(&line, &cap, f) >= 0) {
         if (strncmp(line, "Path=", 5) == 0) {
             size_t n = strlen(line);
             while (n > 5 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
@@ -505,6 +506,7 @@ bool read_trashinfo_orig_path(const std::string &info_path, const std::string &t
             break;
         }
     }
+    free(line);
     fclose(f);
     return found;
 }

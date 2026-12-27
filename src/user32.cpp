@@ -4,6 +4,7 @@
  * are posted into the owner's queue, so WndProcs always run on the right thread.
  */
 #include "user32_internal.h"
+#include "util/guest_copy.h"
 #include "util/keep_errno.h"
 #include "monitor_list.h"
 #include "nls.h"
@@ -709,10 +710,18 @@ static bool menu_name_from(const void *name, bool unicode, menu_name *out)
     if (unicode ? !tt_safe_cwcsnlen((const WCHAR *)name, 32768, &n) : !tt_safe_cstrnlen((const char *)name, 32768, &n)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return false; }
     if (unicode) {
         out->w = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
-        if (out->w) { memcpy(out->w, name, n * sizeof(WCHAR)); out->w[n] = 0; out->a = tt::A8(out->w).release(); }
+        if (out->w) {
+            if (!tt_peek_copy(out->w, name, n * sizeof(WCHAR))) { free(out->w); out->w = nullptr; tt_set_last_error(998 /* ERROR_NOACCESS */); return false; }
+            out->w[n] = 0;
+            out->a = tt::A8(out->w).release();
+        }
     } else {
-        out->a = strdup((const char *)name);
-        if (out->a) out->w = tt::A16(out->a).release();
+        out->a = (char *)malloc(n + 1);
+        if (out->a) {
+            if (!tt_peek_copy(out->a, name, n)) { free(out->a); out->a = nullptr; tt_set_last_error(998 /* ERROR_NOACCESS */); return false; }
+            out->a[n] = 0;
+            out->w = tt::A16(out->a).release();
+        }
     }
     if (out->w && out->a) return true;
     free(out->w); free(out->a); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);

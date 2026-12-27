@@ -14,7 +14,6 @@
 #include "util/win_id.h"
 #include <limits.h>
 #include "proclist.h"
-#include <list>
 #include <map>
 #include <pthread.h>
 #include <string>
@@ -58,14 +57,10 @@ struct legacy_hook_rec { int id; void *fn; HANDLE hhook; DWORD tid; };
 std::vector<legacy_hook_rec> g_legacy_hooks;
 bool g_user_api_hook_set = false;
 std::vector<uint8_t> g_user_api_hook_bytes;
-std::list<HWND> g_delegated_input_lru;
-std::unordered_map<HWND, std::pair<HWND, std::list<HWND>::iterator>> g_delegated_input;
-std::list<DWORD> g_sys_thread_flags_lru;
-std::unordered_map<DWORD, std::pair<DWORD, std::list<DWORD>::iterator>> g_sys_thread_flags;
-std::list<DWORD> g_msg_queue_size_lru;
-std::unordered_map<DWORD, std::pair<int, std::list<DWORD>::iterator>> g_msg_queue_size;
-std::list<DWORD> g_launch_fg_policy_lru;
-std::unordered_map<DWORD, std::pair<DWORD, std::list<DWORD>::iterator>> g_launch_fg_policy;
+std::unordered_map<HWND, HWND> g_delegated_input;
+std::unordered_map<DWORD, DWORD> g_sys_thread_flags;
+std::unordered_map<DWORD, int> g_msg_queue_size;
+std::unordered_map<DWORD, DWORD> g_launch_fg_policy;
 std::map<ULONG_PTR, std::vector<DWORD>> g_saved_sys_colors;
 ULONG_PTR g_next_syscolor_handle = 1;
 DWORD g_app_compat_flags = 0;
@@ -122,19 +117,9 @@ extern "C" void tt_user32_ui_ext_window_destroyed(HWND h)
     g_shell_hooks.erase(h);
     g_sys_menus.erase(h);
     g_winnls_enabled.erase(h);
-    auto dit = g_delegated_input.find(h);
-    if (dit != g_delegated_input.end()) {
-        g_delegated_input_lru.erase(dit->second.second);
-        g_delegated_input.erase(dit);
-    }
-    for (auto it = g_delegated_input.begin(); it != g_delegated_input.end(); ) {
-        if (it->second.first == h) {
-            g_delegated_input_lru.erase(it->second.second);
-            it = g_delegated_input.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    g_delegated_input.erase(h);
+    for (auto it = g_delegated_input.begin(); it != g_delegated_input.end(); )
+        it = (it->second == h) ? g_delegated_input.erase(it) : std::next(it);
     g_print_redirected.erase(h);
     g_intercept_windows.erase(h);
     g_touchpad_windows.erase(h);
@@ -162,14 +147,8 @@ extern "C" void tt_user32_ui_ext_thread_exit(DWORD tid)
     if (!tid || !__atomic_load_n(&g_uext_tid_live, __ATOMIC_ACQUIRE)) return;
     tid = tt_win_id(tid);   /* (kept as GetCurrentThreadId gives it) */
     tt::ScopedLock l(uext_lock);
-    if (auto it = g_sys_thread_flags.find(tid); it != g_sys_thread_flags.end()) {
-        g_sys_thread_flags_lru.erase(it->second.second);
-        g_sys_thread_flags.erase(it);
-    }
-    if (auto it = g_msg_queue_size.find(tid); it != g_msg_queue_size.end()) {
-        g_msg_queue_size_lru.erase(it->second.second);
-        g_msg_queue_size.erase(it);
-    }
+    g_sys_thread_flags.erase(tid);
+    g_msg_queue_size.erase(tid);
     g_touchpad_threads.erase(tid);
     uext_erase_legacy_hooks_tid_locked(tid);
     uext_sync_tid_live_locked();
@@ -1507,26 +1486,18 @@ static WINAPI BOOL tt_DelegateInput(void *a, void *b, void *c, void *d, void *e,
     tt::ScopedLock l(uext_lock);
     auto existing = g_delegated_input.find(src);
     if (existing != g_delegated_input.end()) {
-        existing->second.first = dst;
-        g_delegated_input_lru.splice(g_delegated_input_lru.end(), g_delegated_input_lru, existing->second.second);
+        existing->second = dst;
         return TRUE;
     }
     if (g_delegated_input.size() >= 4096) {
         for (auto it = g_delegated_input.begin(); it != g_delegated_input.end();) {
-            if (!tt_window_get(it->first) || !tt_window_get(it->second.first)) {
-                g_delegated_input_lru.erase(it->second.second);
+            if (!tt_window_get(it->first) || !tt_window_get(it->second))
                 it = g_delegated_input.erase(it);
-            } else {
+            else
                 ++it;
-            }
-        }
-        if (g_delegated_input.size() >= 4096 && !g_delegated_input_lru.empty()) {
-            g_delegated_input.erase(g_delegated_input_lru.front());
-            g_delegated_input_lru.pop_front();
         }
     }
-    g_delegated_input_lru.push_back(src);
-    g_delegated_input.emplace(src, std::make_pair(dst, std::prev(g_delegated_input_lru.end())));
+    g_delegated_input.emplace(src, dst);
     uext_sync_hwnd_live_locked();
     return TRUE;
 }
@@ -1540,8 +1511,7 @@ static WINAPI BOOL tt_UndelegateInput(void *a, void *b)
     tt::ScopedLock l(uext_lock);
     auto it = g_delegated_input.find(src);
     if (it != g_delegated_input.end()) {
-        if (!b || it->second.first == (HWND)b) {
-            g_delegated_input_lru.erase(it->second.second);
+        if (!b || it->second == (HWND)b) {
             g_delegated_input.erase(it);
             uext_sync_hwnd_live_locked();
             return TRUE;
@@ -1735,18 +1705,7 @@ static WINAPI void tt_RegisterSystemThread(DWORD flags, DWORD reserved)
     DWORD tid = pGtid ? pGtid() : 0;
     tt::ScopedLock l(uext_lock);
     DWORD masked = flags & 3u /* RST_DONTATTACHQUEUE | RST_DONTJOURNALATTACH */;
-    auto it = g_sys_thread_flags.find(tid);
-    if (it != g_sys_thread_flags.end()) {
-        it->second.first = masked;
-        g_sys_thread_flags_lru.splice(g_sys_thread_flags_lru.end(), g_sys_thread_flags_lru, it->second.second);
-    } else {
-        if (g_sys_thread_flags.size() >= 4096 && !g_sys_thread_flags_lru.empty()) {
-            g_sys_thread_flags.erase(g_sys_thread_flags_lru.front());
-            g_sys_thread_flags_lru.pop_front();
-        }
-        g_sys_thread_flags_lru.push_back(tid);
-        g_sys_thread_flags.emplace(tid, std::make_pair(masked, std::prev(g_sys_thread_flags_lru.end())));
-    }
+    g_sys_thread_flags[tid] = masked;
     uext_sync_tid_live_locked();
 }
 static WINAPI BOOL tt_RegisterTasklist(HWND hwnd) { tt_SetTaskmanWindow(hwnd); return TRUE; }
@@ -1805,18 +1764,7 @@ static WINAPI BOOL tt_SetMessageQueue(int cMessagesMax)
     DWORD tid = pGtid ? pGtid() : 0;
     tt::ScopedLock l(uext_lock);
     int val = cMessagesMax ? cMessagesMax : 8;
-    auto it = g_msg_queue_size.find(tid);
-    if (it != g_msg_queue_size.end()) {
-        it->second.first = val;
-        g_msg_queue_size_lru.splice(g_msg_queue_size_lru.end(), g_msg_queue_size_lru, it->second.second);
-    } else {
-        if (g_msg_queue_size.size() >= 4096 && !g_msg_queue_size_lru.empty()) {
-            g_msg_queue_size.erase(g_msg_queue_size_lru.front());
-            g_msg_queue_size_lru.pop_front();
-        }
-        g_msg_queue_size_lru.push_back(tid);
-        g_msg_queue_size.emplace(tid, std::make_pair(val, std::prev(g_msg_queue_size_lru.end())));
-    }
+    g_msg_queue_size[tid] = val;
     uext_sync_tid_live_locked();
     return TRUE;
 }
@@ -1834,25 +1782,15 @@ static WINAPI BOOL tt_SetProcessLaunchForegroundPolicy(DWORD pid, DWORD policy)
         return FALSE;
     }
     tt::ScopedLock l(uext_lock);
-    auto it = g_launch_fg_policy.find(pid);
     if (policy == 0u) {
-        if (it != g_launch_fg_policy.end()) {
-            g_launch_fg_policy_lru.erase(it->second.second);
-            g_launch_fg_policy.erase(it);
-        }
+        g_launch_fg_policy.erase(pid);
         return TRUE;
     }
-    if (it != g_launch_fg_policy.end()) {
-        it->second.first = policy;
-        g_launch_fg_policy_lru.splice(g_launch_fg_policy_lru.end(), g_launch_fg_policy_lru, it->second.second);
-    } else {
-        if (g_launch_fg_policy.size() >= 4096 && !g_launch_fg_policy_lru.empty()) {
-            g_launch_fg_policy.erase(g_launch_fg_policy_lru.front());
-            g_launch_fg_policy_lru.pop_front();
-        }
-        g_launch_fg_policy_lru.push_back(pid);
-        g_launch_fg_policy.emplace(pid, std::make_pair(policy, std::prev(g_launch_fg_policy_lru.end())));
+    if (g_launch_fg_policy.size() >= 4096 && g_launch_fg_policy.find(pid) == g_launch_fg_policy.end()) {
+        for (auto it = g_launch_fg_policy.begin(); it != g_launch_fg_policy.end(); )
+            it = !tt_process_scope(tt_linux_id(it->first)) ? g_launch_fg_policy.erase(it) : std::next(it);
     }
+    g_launch_fg_policy[pid] = policy;
     return TRUE;
 }
 
@@ -1908,8 +1846,6 @@ static WINAPI ULONG_PTR tt_SetSysColorsTemp(const DWORD *pPens, const HBRUSH *pB
     }
     if (pSsc) pSsc((int)n, idx.data(), apply.data());
     tt::ScopedLock l(uext_lock);
-    if (g_saved_sys_colors.size() >= 256)
-        g_saved_sys_colors.erase(g_saved_sys_colors.begin());
     ULONG_PTR handle = ++g_next_syscolor_handle;
     g_saved_sys_colors[handle] = std::move(backup);
     return handle;
@@ -1999,8 +1935,6 @@ HANDLE set_windows_hook_impl(int idHook, void *lpfn, bool wide)
     HANDLE hh = pSwh(idHook, lpfn, nullptr, tid);
     if (hh) {
         tt::ScopedLock l(uext_lock);
-        if (g_legacy_hooks.size() >= 4096)
-            g_legacy_hooks.erase(g_legacy_hooks.begin());
         g_legacy_hooks.push_back({ idHook, lpfn, hh, tid });
         uext_sync_tid_live_locked();
     }
@@ -2064,14 +1998,8 @@ static WINAPI BOOL tt_UserClientDllInitialize(HINSTANCE hinst, DWORD reason, voi
         auto pGtid = u_fn<gtid_t>(&slot_, "kernel32", "GetCurrentThreadId");
         DWORD tid = pGtid ? pGtid() : 0;
         tt::ScopedLock l(uext_lock);
-        if (auto it = g_sys_thread_flags.find(tid); it != g_sys_thread_flags.end()) {
-            g_sys_thread_flags_lru.erase(it->second.second);
-            g_sys_thread_flags.erase(it);
-        }
-        if (auto it = g_msg_queue_size.find(tid); it != g_msg_queue_size.end()) {
-            g_msg_queue_size_lru.erase(it->second.second);
-            g_msg_queue_size.erase(it);
-        }
+        g_sys_thread_flags.erase(tid);
+        g_msg_queue_size.erase(tid);
         uext_erase_legacy_hooks_tid_locked(tid);
         uext_sync_tid_live_locked();
     }

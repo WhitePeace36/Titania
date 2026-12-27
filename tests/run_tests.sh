@@ -7689,6 +7689,7 @@ run "test_h20_s1_core_c_1440 vdf (Bug Hunt 20 Slice 1 Batch C: H20-S1-45 SteamVi
   i=0; while ! grep -q "FAKE STEAM PADS READY" "$D/srv.log" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
   WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D" SteamVirtualGamepadInfo="$VDF" ../titania test_h20_s1_core_c_1440.exe --vdf
 '
+run "test_h20_s3_ui_p2_1440 (Bug Hunt 20 Slice 3 P1+P2: H20-S3-08,13..24 shell_ext/joy/imm/dwm/u32/shlwapi/shfileop/print/shortcuts/cursoricon/tray)" "TEST_H20_S3_UI_P2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h20_s3_ui_p2_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

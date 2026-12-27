@@ -229,11 +229,13 @@ void handle_call(Icon *ic, DBusMessage *m)
     if (iface && !strcmp(iface, "org.freedesktop.DBus.Properties") && !strcmp(member, "Get")) {
         const char *i = get_s(m, 0), *p = get_s(m, 1);
         r = dbus.new_method_return(m);
+        if (!r) return;
         DBusMessageIter_ it; dbus.iter_init_append(r, &it);
         if (!p || !i || !sni_iface(i) || !append_prop(&it, ic, p)) { dbus.message_unref(r); r = dbus.new_error(m, "org.freedesktop.DBus.Error.UnknownProperty", "no such property"); }
     } else if (iface && !strcmp(iface, "org.freedesktop.DBus.Properties") && !strcmp(member, "GetAll")) {
         const char *i = get_s(m, 0);
         r = dbus.new_method_return(m);
+        if (!r) return;
         DBusMessageIter_ it, arr; dbus.iter_init_append(r, &it);
         dbus.iter_open_container(&it, T_ARRAY, "{sv}", &arr);
         if (i && sni_iface(i)) {
@@ -249,6 +251,7 @@ void handle_call(Icon *ic, DBusMessage *m)
         dbus.iter_close_container(&it, &arr);
     } else if (iface && !strcmp(iface, "org.freedesktop.DBus.Introspectable") && !strcmp(member, "Introspect")) {
         r = dbus.new_method_return(m);
+        if (!r) return;
         DBusMessageIter_ it; dbus.iter_init_append(r, &it); append_str(&it, INTROSPECT);
     } else if (iface && !strcmp(iface, "org.freedesktop.DBus.Peer") && !strcmp(member, "Ping")) {
         r = dbus.new_method_return(m);

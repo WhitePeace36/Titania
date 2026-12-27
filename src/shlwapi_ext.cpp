@@ -351,7 +351,7 @@ struct WrapperStream final : IStream_ {
                 return STG_E_INVALIDPOINTER_;
         }
         if (cb && (!pv || !tt_mem_writable(pv, cb))) return STG_E_INVALIDPOINTER_;
-        BYTE stack_tmp[4096];
+        BYTE stack_tmp[1024];
         BYTE *heap_tmp = nullptr;
         BYTE *tmp = stack_tmp;
         ULONG take = 0;
@@ -388,7 +388,7 @@ struct WrapperStream final : IStream_ {
         }
         if (cb && !pv) return STG_E_INVALIDPOINTER_;
         if (cb && !tt_mem_readable(pv, cb)) return STG_E_INVALIDPOINTER_;
-        tt::guest_array<BYTE, 4096> tmp(cb);
+        tt::guest_array<BYTE, 1024> tmp(cb);
         if (cb) {
             if (!tmp.p) return E_OUTOFMEMORY;
             if (!tmp.read(pv, cb)) return STG_E_INVALIDPOINTER_;
@@ -1923,7 +1923,9 @@ static WINAPI int tt_ShellMessageBoxInternal(BOOL fUnicode, HINSTANCE hInst, HWN
         return owner_title;
     };
     if (fUnicode) {
-        WCHAR tbuf[1024] = {}, cbuf[256] = {};
+        std::unique_ptr<WCHAR[]> tbuf(new (std::nothrow) WCHAR[1024]{});
+        WCHAR cbuf[256] = {};
+        if (!tbuf) return 0;
         auto load_w = [&](const void *src, WCHAR *dst, int cap) -> const WCHAR * {
             if (!src) return nullptr;
             if ((uintptr_t)src <= 0xFFFFu)
@@ -1935,7 +1937,7 @@ static WINAPI int tt_ShellMessageBoxInternal(BOOL fUnicode, HINSTANCE hInst, HWN
             dst[cp] = 0;
             return dst;
         };
-        const WCHAR *t = load_w(lpcText, tbuf, 1024);
+        const WCHAR *t = load_w(lpcText, tbuf.get(), 1024);
         const WCHAR *c = caption_or_owner(load_w(lpcTitle, cbuf, 256));
         WCHAR *msg = nullptr;
         if (t && pFmw) pFmw(fm_flags, t, 0, 0, (WCHAR *)&msg, 0, va_safe ? &va_safe : nullptr);
@@ -1943,7 +1945,9 @@ static WINAPI int tt_ShellMessageBoxInternal(BOOL fUnicode, HINSTANCE hInst, HWN
         if (msg) tt_LocalFree(msg);
         return r;
     }
-    char tbuf[1024] = {}, cbuf[256] = {};
+    std::unique_ptr<char[]> tbuf(new (std::nothrow) char[1024]{});
+    char cbuf[256] = {};
+    if (!tbuf) return 0;
     auto load_a = [&](const void *src, char *dst, int cap) -> const char * {
         if (!src) return nullptr;
         if ((uintptr_t)src <= 0xFFFFu)
@@ -1955,7 +1959,7 @@ static WINAPI int tt_ShellMessageBoxInternal(BOOL fUnicode, HINSTANCE hInst, HWN
         dst[cp] = 0;
         return dst;
     };
-    const char *t = load_a(lpcText, tbuf, 1024);
+    const char *t = load_a(lpcText, tbuf.get(), 1024);
     const char *c = load_a(lpcTitle, cbuf, 256);
     char *msg = nullptr;
     if (t && pFma) pFma(fm_flags, t, 0, 0, (char *)&msg, 0, va_safe ? &va_safe : nullptr);

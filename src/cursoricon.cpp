@@ -21,6 +21,7 @@
 #include "util/fd_io.h"
 #include "util/endian.h"
 #include "util/acp_cut.h"
+#include "util/try_alloc.h"
 #include <png.h>
 #include <algorithm>
 #include <atomic>
@@ -952,12 +953,41 @@ char *tt_image_file_path(LPCWSTR name)
 {
     static void *slot;
     auto sp = (DWORD (WINAPI *)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPWSTR, LPWSTR *))tt_cached_builtin(&slot, "kernel32", "SearchPathW");
-    WCHAR found[1024];
+    WCHAR found[512];
     DWORD saved = tt_get_last_error();
-    DWORD n = sp ? sp(nullptr, name, nullptr, 1024, found, nullptr) : 0;
+    DWORD n = sp ? sp(nullptr, name, nullptr, 512, found, nullptr) : 0;
+    if (n >= 512) {
+        size_t bytes = 0;
+        WCHAR *dyn = tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) ? (WCHAR *)malloc(bytes) : nullptr;
+        if (dyn) {
+            DWORD n2 = sp(nullptr, name, nullptr, n, dyn, nullptr);
+            tt_set_last_error(saved);
+            tt::U8 u(n2 && n2 < n ? dyn : name);
+            free(dyn);
+            return tt_win_to_unix(u.c_str());
+        }
+        n = 0;
+    }
     tt_set_last_error(saved);
-    tt::U8 u(n && n < 1024 ? found : name);
+    tt::U8 u(n && n < 512 ? found : name);
     return tt_win_to_unix(u.c_str());
+}
+static bool read_icon_file(const char *path, tt::TryBuf &out)
+{
+    struct stat st{};
+    int fd = tt_open_regular_ro(path, &st);
+    if (fd < 0) return false;
+    std::unique_ptr<uint8_t[]> chunk(new (std::nothrow) uint8_t[65536]);
+    if (!chunk) { close(fd); return false; }
+    bool ok = true;
+    for (;;) {
+        ssize_t r = tt_read_some_fd(fd, chunk.get(), 65536);
+        if (r < 0) { ok = false; break; }
+        if (r == 0) break;
+        if (!out.append(chunk.get(), (size_t)r)) { ok = false; break; }
+    }
+    close(fd);
+    return ok;
 }
 HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int cy, UINT flags)
 {
@@ -976,14 +1006,14 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
         LPCWSTR safe_path = path_snap.c_str();
         tt::U8 u(safe_path);
         char *p = tt_image_file_path(safe_path);
-        std::vector<BYTE> buf;
-        if (!p || !tt_read_regular_file(p, buf, 16u << 20)) {
+        tt::TryBuf buf;
+        if (!p || !read_icon_file(p, buf)) {
             if (__builtin_expect(tt_debug, 0)) log_cursor_create("LoadFromFile", nullptr, icon, cx, cy, 0, 0, p ? p : u.c_str());
             free(p);
             tt_set_last_error(ERROR_FILE_NOT_FOUND_); return nullptr;
         }
         tt_set_last_error(0);
-        HICON h = from_file_data(buf.data(), buf.size(), icon, cx, cy, flags);
+        HICON h = from_file_data((const BYTE *)buf.data(), buf.size(), icon, cx, cy, flags);
         if (!h) tt_set_last_error(0);
         if (__builtin_expect(tt_debug, 0)) {
             icon_ref o = get_icon(h);

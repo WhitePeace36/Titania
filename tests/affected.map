@@ -17095,3 +17095,23 @@ src/anticheat.cpp                    ^test_h20_s1_core_c_1440\b
 src/actctx.cpp                       ^test_h20_s1_core_c_1440\b
 src/util/steam_input_filter.h        ^test_h20_s1_core_c_1440\b
 tests/test_h20_s1_core_c_1440.c      ^test_h20_s1_core_c_1440\b
+# Bug Hunt 20 Slice 3 P1+P2 (H20-S3-08, 13..24)
+src/shell_ext.cpp                    ^test_h20_s3_ui_p2_1440\b
+src/user32_rawpads.cpp               ^test_h20_s3_ui_p2_1440\b
+src/user32_rawinput.cpp              ^test_h20_s3_ui_p2_1440\b
+src/dinput.cpp                       ^test_h20_s3_ui_p2_1440\b
+src/hid.cpp                          ^test_h20_s3_ui_p2_1440\b
+src/imm.cpp                          ^test_h20_s3_ui_p2_1440\b
+src/dwmapi_ext.cpp                   ^test_h20_s3_ui_p2_1440\b
+src/user32_ui_ext.cpp                ^test_h20_s3_ui_p2_1440\b
+src/user32_dwm_band_ext.cpp          ^test_h20_s3_ui_p2_1440\b
+src/shlwapi_ext.cpp                  ^test_h20_s3_ui_p2_1440\b
+src/shelllink.cpp                    ^test_h20_s3_ui_p2_1440\b
+src/shell32_fs.cpp                   ^test_h20_s3_ui_p2_1440\b
+src/shell_fileop.cpp                 ^test_h20_s3_ui_p2_1440\b
+src/comdlg_print.cpp                 ^test_h20_s3_ui_p2_1440\b
+src/shortcuts.cpp                    ^test_h20_s3_ui_p2_1440\b
+src/cursoricon.cpp                   ^test_h20_s3_ui_p2_1440\b
+src/user32.cpp                       ^test_h20_s3_ui_p2_1440\b
+src/trayicon.cpp                     ^test_h20_s3_ui_p2_1440\b
+tests/test_h20_s3_ui_p2_1440.c       ^test_h20_s3_ui_p2_1440\b

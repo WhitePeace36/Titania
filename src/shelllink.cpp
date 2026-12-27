@@ -193,10 +193,10 @@ tt_wstr search_path(const tt_wstr &p, const WCHAR *ext)
 tt_wstr expand(const tt_wstr &s)
 {
     auto fn = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("ExpandEnvironmentStringsW");
-    WCHAR b[2048];
-    DWORD n = fn(s.c_str(), b, 2048);
+    WCHAR b[512];
+    DWORD n = fn(s.c_str(), b, 512);
     if (!n) return s;
-    if (n <= 2048) return tt_wstr(b, n - 1);
+    if (n <= 512) return tt_wstr(b, n - 1);
     size_t bytes = 0;
     if (!tt::checked_mul<size_t>(n, sizeof(WCHAR), &bytes)) return s;
     WCHAR *dyn = (WCHAR *)malloc(bytes);

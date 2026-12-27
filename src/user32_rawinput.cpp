@@ -618,7 +618,7 @@ typedef struct { HANDLE hDevice; DWORD dwType; } RAWINPUTDEVICELIST;
  * (RAW_JOY_BASE + its joystick id), named like Windows names them (XInput pads with "IG_") */
 static std::vector<tt_joy_info> raw_joysticks(void)
 {
-    tt_joy_list_buf js(16);
+    tt_joy_list_buf js;
     if (!js.n) return {};
     return std::vector<tt_joy_info>(js.data.get(), js.data.get() + js.n);
 }

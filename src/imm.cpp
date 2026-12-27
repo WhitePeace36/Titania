@@ -4525,7 +4525,6 @@ static WINAPI void *tt_ImmLockImeDpi(void *hkl)
         it->second->cLockObj++;
         return it->second;
     }
-    if (g_ime_dpis.size() >= 64) return nullptr;
     IMEDPI_ *dpi = new (std::nothrow) IMEDPI_{};
     if (!dpi) return nullptr;
     dpi->hKL = hkl;

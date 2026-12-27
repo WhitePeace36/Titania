@@ -349,18 +349,18 @@ static int host_open_path(const std::u16string &win, int depth)
         struct stat ust = {};
         FILE *f = nullptr;
         if (ufd >= 0) {
-            if (fstat(ufd, &ust) == 0 && S_ISREG(ust.st_mode) && ust.st_size <= (1ll << 20))
+            if (fstat(ufd, &ust) == 0 && S_ISREG(ust.st_mode))
                 f = fdopen(ufd, "rb");
             if (!f) close(ufd);
         }
-        char line[4096]; bool sect = false; std::string url;
-        size_t total_lines = 0;
-        while (f && ++total_lines <= 4096 && fgets(line, sizeof line, f)) {
+        char *line = nullptr; size_t cap = 0; bool sect = false; std::string url;
+        while (f && getline(&line, &cap, f) >= 0) {
             char *s = line; while (*s == ' ' || *s == '\t') s++;
             size_t n = strcspn(s, "\r\n"); s[n] = 0;
             if (*s == '[') { sect = !strncasecmp(s, "[InternetShortcut]", 18); continue; }
             if (sect && !strncasecmp(s, "URL=", 4)) { url = s + 4; break; }
         }
+        free(line);
         if (f) fclose(f);
         tt::U16 w(url.c_str());
         std::u16string uw = (const char16_t *)w.c_str();
@@ -808,19 +808,69 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
     e->hProcess = nullptr;
     return 29; /* SE_ERR_DDEFAIL */
 }
+static std::u16string get_cwd_u16()
+{
+    auto gcd = k32<DWORD (WINAPI *)(DWORD, LPWSTR)>("GetCurrentDirectoryW");
+    if (!gcd) return {};
+    DWORD cap = gcd(0, nullptr);
+    while (cap) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)cap, sizeof(char16_t), &bytes) || !tt::try_alloc_probe(bytes))
+            return {};
+        std::u16string buf(cap, 0);
+        DWORD n = gcd(cap, (LPWSTR)buf.data());
+        if (!n) return {};
+        if (n < cap) { buf.resize(n); return buf; }
+        cap = n;
+    }
+    return {};
+}
+static bool expand_env_u16(const WCHAR *src, std::u16string &out)
+{
+    typedef DWORD (WINAPI *ees_t)(LPCWSTR, LPWSTR, DWORD);
+    ees_t ees = k32<ees_t>("ExpandEnvironmentStringsW");
+    if (!ees || !src) return false;
+    DWORD cap = ees(src, nullptr, 0);
+    while (cap) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)cap, sizeof(char16_t), &bytes) || !tt::try_alloc_probe(bytes))
+            return false;
+        std::u16string buf(cap, 0);
+        DWORD n = ees(src, (LPWSTR)buf.data(), cap);
+        if (!n) return false;
+        if (n <= cap) { buf.resize(n - 1); out = std::move(buf); return true; }
+        cap = n;
+    }
+    return false;
+}
 static int shell_execute(SEIW *e, int depth = 0)
 {
     /* no file name: the item lpIDList names (SEE_MASK_IDLIST / INVOKEIDLIST; audit2 3.5: "open the install folder"
      * of launchers built on PIDLs failed with SE_ERR_FNF). A PIDL without a file system path: not found. */
-    WCHAR idpath[1024];
+    wstr idpath;
     const WCHAR *fname = e->lpFile;
     if ((!fname || !*fname) && (e->fMask & SEE_MASK_IDLIST) && e->lpIDList) {
-        auto path_of = TT_BUILTIN_FN("shell32", SHGetPathFromIDListEx, BOOL, const void *, WCHAR *, DWORD, int);
-        if (path_of && path_of(e->lpIDList, idpath, 1024, 0) && idpath[0]) fname = idpath;
+        if (auto path_of = TT_BUILTIN_FN("shell32", SHGetPathFromIDListEx, BOOL, const void *, WCHAR *, DWORD, int)) {
+            for (DWORD cap = 512; ; ) {
+                size_t bytes = 0;
+                if (!tt::checked_mul((size_t)cap, sizeof(WCHAR), &bytes) || !tt::try_alloc_probe(bytes)) {
+                    idpath.clear();
+                    break;
+                }
+                idpath.assign(cap, 0);
+                if (path_of(e->lpIDList, &idpath[0], cap, 0) && idpath[0]) {
+                    idpath.resize(tt_wcslen(idpath.c_str()));
+                    fname = idpath.c_str();
+                    break;
+                }
+                if (!idpath[0] || cap > 0x40000000u) { idpath.clear(); break; }
+                cap *= 2;
+            }
+        }
         wstr url;   /* an item ID list of a URL */
-        if ((!fname || !*fname) && tt_shell::display_name(e->lpIDList, 0x80068000 /* SIGDN_URL */, url) >= 0 && url.size() < 1024) {
-            memcpy(idpath, url.c_str(), (url.size() + 1) * 2);
-            fname = idpath;
+        if ((!fname || !*fname) && tt_shell::display_name(e->lpIDList, 0x80068000 /* SIGDN_URL */, url) >= 0 && !url.empty()) {
+            idpath = std::move(url);
+            fname = idpath.c_str();
         }
     }
     if (!fname || !*fname) return 2;   /* SE_ERR_FNF */
@@ -830,19 +880,11 @@ static int shell_execute(SEIW *e, int depth = 0)
     a.show = e->nShow;
     bool has_dir = e->lpDirectory && *e->lpDirectory;
     if (has_dir) a.dir = (const char16_t *)e->lpDirectory;
-    else { WCHAR cwd[1024]; DWORD n = k32<DWORD (WINAPI *)(DWORD, LPWSTR)>("GetCurrentDirectoryW")(1024, cwd); if (n && n < 1024) a.dir = (const char16_t *)cwd; }
+    else a.dir = get_cwd_u16();
     if (e->fMask & 0x200 /* SEE_MASK_DOENVSUBST */) {
-        typedef DWORD (WINAPI *ees_t)(LPCWSTR, LPWSTR, DWORD);
-        ees_t ees = k32<ees_t>("ExpandEnvironmentStringsW");
-        if (ees) {
-            WCHAR exp[2048];
-            DWORD n = ees((LPCWSTR)file.c_str(), exp, 2048);
-            if (n && n < 2048) file.assign((const char16_t *)exp);
-            if (has_dir && !a.dir.empty()) {
-                n = ees((LPCWSTR)a.dir.c_str(), exp, 2048);
-                if (n && n < 2048) a.dir.assign((const char16_t *)exp);
-            }
-        }
+        expand_env_u16((LPCWSTR)file.c_str(), file);
+        if (has_dir && !a.dir.empty())
+            expand_env_u16((LPCWSTR)a.dir.c_str(), a.dir);
     }
     /* Strip trailing spaces before and after balanced outer double-quotes (e.g. "\"C:\\path\" " or "\"\"C:\\path\"\"");
      * internal quotes remain and are rejected below (review R3). Leading spaces are NOT stripped (Windows FNF). */
@@ -924,12 +966,8 @@ static int shell_execute(SEIW *e, int depth = 0)
             tt_lnk lnk;
             if (bytes.size() && tt_lnk_parse((const uint8_t *)bytes.data(), bytes.size(), lnk)) {
                 std::u16string tgt((const char16_t *)lnk.path.c_str());
-                if (tgt.empty() && !lnk.env_target.empty()) {
-                    typedef DWORD (WINAPI *ees_t)(LPCWSTR, LPWSTR, DWORD);
-                    WCHAR exp[2048] = {};
-                    DWORD en = k32<ees_t>("ExpandEnvironmentStringsW") ? k32<ees_t>("ExpandEnvironmentStringsW")(lnk.env_target.c_str(), exp, 2048) : 0;
-                    if (en && en < 2048) tgt.assign((const char16_t *)exp);
-                }
+                if (tgt.empty() && !lnk.env_target.empty())
+                    expand_env_u16(lnk.env_target.c_str(), tgt);
                 if (tgt.empty() && !lnk.relpath.empty()) {
                     size_t sl = file.find_last_of(u"\\/");
                     if (sl != std::u16string::npos)
@@ -5261,8 +5299,8 @@ std::string acc_lres_dir()
         std::string d = std::string(rt) + "/titania-oleacc-" + std::to_string((unsigned long)getuid());
         if (tt_private_dir(d.c_str())) return d;
     }
-    char b[4096];
-    return tt_tmp_private_dir("titania-oleacc", b, sizeof b) ? std::string(b) : std::string();
+    std::string b(4096, '\0');
+    return tt_tmp_private_dir("titania-oleacc", b.data(), b.size()) ? std::string(b.c_str()) : std::string();
 }
 
 std::string acc_lres_file_path(const std::string &dir, uint32_t tok)

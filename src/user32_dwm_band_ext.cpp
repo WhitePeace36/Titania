@@ -822,8 +822,12 @@ static WINAPI BOOL tt_GetDCompositionHwndBitmap(HWND hwnd, HANDLE *phBitmap)
     }
     int64_t bw64 = (int64_t)w->rect.right - (int64_t)w->rect.left;
     int64_t bh64 = (int64_t)w->rect.bottom - (int64_t)w->rect.top;
-    int bw = bw64 < 1 ? 1 : (bw64 > 4096 ? 4096 : (int)bw64);
-    int bh = bh64 < 1 ? 1 : (bh64 > 4096 ? 4096 : (int)bh64);
+    if (bw64 > INT_MAX || bh64 > INT_MAX) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    int bw = bw64 < 1 ? 1 : (int)bw64;
+    int bh = bh64 < 1 ? 1 : (int)bh64;
     typedef HANDLE (WINAPI *cb_t)(int, int, UINT, UINT, const void *);
     static void *slot = nullptr;
     auto fn = u32_fn<cb_t>(&slot, "gdi32", "CreateBitmap");

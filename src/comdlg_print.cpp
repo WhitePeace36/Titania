@@ -13,9 +13,11 @@
 #include "com.h"
 #include "controls_ref.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/sent_text.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <new>
 #include <unordered_map>
@@ -894,12 +896,11 @@ HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
     }
     if (!pd->hwndOwner || !owner_valid(pd->hwndOwner)) return E_HANDLE_;
     if (pd->nStartPage != 0xFFFFFFFFu /* START_PAGE_GENERAL */ && pd->nStartPage >= pd->nPropertyPages) return E_INVALIDARG_;
-    constexpr DWORD MAX_PRINT_PAGE_RANGES = 4096;
     DWORD n_ranges = pd->nPageRanges;
     DWORD max_ranges = pd->nMaxPageRanges;
     PRINTPAGERANGE_ *ranges_ptr = pd->lpPageRanges;
     if (!(f & PD_NOPAGENUMS)) {
-        if (n_ranges > max_ranges || !max_ranges || !ranges_ptr || n_ranges > MAX_PRINT_PAGE_RANGES)
+        if (n_ranges > max_ranges || !max_ranges || !ranges_ptr)
             return E_INVALIDARG_;
         if (n_ranges && !tt_probe_read_array(ranges_ptr, n_ranges, sizeof(PRINTPAGERANGE_)))
             return E_INVALIDARG_;
@@ -914,10 +915,14 @@ HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
     UserPin<print_state> own{ s, &s_undo };
     s->c = c; s->flags = f; s->ex = true;
     s->min_page = pd->nMinPage; s->max_page = pd->nMaxPage < pd->nMinPage ? pd->nMinPage : pd->nMaxPage;
-    s->max_ranges = max_ranges > MAX_PRINT_PAGE_RANGES ? MAX_PRINT_PAGE_RANGES : max_ranges;
+    s->max_ranges = max_ranges;
     if (!(f & PD_NOPAGENUMS) && n_ranges) {
-        s->ranges.reserve(n_ranges);
-        for (DWORD i = 0; i < n_ranges; i++) s->ranges.push_back(ranges_ptr[i]);
+        size_t rbytes = 0;
+        if (!tt::checked_mul((size_t)n_ranges, sizeof(PRINTPAGERANGE_), &rbytes) || !tt::try_alloc_probe(rbytes))
+            return E_OUTOFMEMORY_;
+        s->ranges.resize(n_ranges);
+        if (!tt_peek_copy(s->ranges.data(), ranges_ptr, rbytes))
+            return E_INVALIDARG_;
     }
     s->copies = pd->hDevMode && c.dm.dmCopies > 0 ? c.dm.dmCopies : pd->nCopies ? pd->nCopies : 1;
     s->collate = (f & PD_COLLATE) || (pd->hDevMode && (f & PD_USEDEVMODECOPIESANDCOLLATE) && c.dm.dmCollate == 1);
@@ -925,15 +930,31 @@ HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
     if (!tt_mem_writable(pd, sizeof(PRINTDLGEX_))) return E_INVALIDARG_;
     if (r != IDOK_) { pd->dwResultAction = 0 /* PD_RESULT_CANCEL */; return S_OK; }
     c = s->c;
-    pd->Flags = s->flags;
+    DWORD new_flags = s->flags;
+    DWORD new_copies;
+    if (f & PD_USEDEVMODECOPIESANDCOLLATE) {
+        c.dm.dmCopies = (short)s->copies;
+        c.dm.dmCollate = s->collate ? 1 : 0;
+        new_copies = 1;
+    } else {
+        c.dm.dmCopies = 1;
+        new_copies = (DWORD)s->copies;
+        if (s->collate) new_flags |= PD_COLLATE;
+    }
+    HANDLE new_dm = nullptr, new_dn = nullptr;
+    if (!choice_to_handles(c, &new_dm, &new_dn)) return E_OUTOFMEMORY_;
+    HANDLE old_dm = pd->hDevMode, old_dn = pd->hDevNames;
+    pd->Flags = new_flags;
     if ((s->flags & PD_PAGENUMS) && !(f & PD_NOPAGENUMS) && pd->lpPageRanges &&
         tt_probe_write_array(pd->lpPageRanges, s->ranges.size(), sizeof(PRINTPAGERANGE_))) {
         pd->nPageRanges = (DWORD)s->ranges.size();
         for (size_t i = 0; i < s->ranges.size(); i++) pd->lpPageRanges[i] = s->ranges[i];
     }
-    if (f & PD_USEDEVMODECOPIESANDCOLLATE) { c.dm.dmCopies = (short)s->copies; c.dm.dmCollate = s->collate ? 1 : 0; pd->nCopies = 1; }
-    else { c.dm.dmCopies = 1; pd->nCopies = (DWORD)s->copies; if (s->collate) pd->Flags |= PD_COLLATE; }
-    if (!choice_to_handles(c, &pd->hDevMode, &pd->hDevNames)) return E_OUTOFMEMORY_;
+    pd->nCopies = new_copies;
+    pd->hDevMode = new_dm;
+    pd->hDevNames = new_dn;
+    if (old_dm && old_dm != new_dm) gfree(old_dm);
+    if (old_dn && old_dn != new_dn) gfree(old_dn);
     if (f & (PD_RETURNDC | PD_RETURNIC)) pd->hDC = choice_dc(c, !(f & PD_RETURNDC));
     pd->dwResultAction = 1 /* PD_RESULT_PRINT */;
     return S_OK;

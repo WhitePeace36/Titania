@@ -467,7 +467,7 @@ std::string joy_place(const tt_joy_info &j)
 }
 std::vector<dev_desc> all_devices()
 {
-    tt_joy_list_buf js(16);
+    tt_joy_list_buf js;
     std::vector<dev_desc> v;
     v.reserve((size_t)(2 + js.n));
     desc_mouse_into(v.emplace_back());
@@ -883,7 +883,7 @@ bool Device::find_joy(tt_joy_info *out) const
 {
     uint32_t cur = __atomic_load_n(&d.joy_id, __ATOMIC_RELAXED);
     if (tt_joy_info_of(cur, out)) return true;
-    tt_joy_list_buf js(16);
+    tt_joy_list_buf js;
     int n = js.n;
     if (!place.empty()) {
         int before = 0;
@@ -2404,7 +2404,7 @@ Device *make_device(const dev_desc &d, DWORD version)
     v->build_objects();
     v->number = d.joy_id - 1;
     if (d.kind == JOY && !(v->place = joy_place(d.info)).empty()) {
-        tt_joy_list_buf js(16);
+        tt_joy_list_buf js;
         for (int i = 0; i < js.n; i++) if (js[i].id < d.joy_id && joy_product(js[i]) == d.product.d1 && joy_place(js[i]) == v->place) v->nth++;
     }
     return v;
@@ -3574,7 +3574,7 @@ void joy_type_name(const tt_joy_info &j, WCHAR *out)
 }
 bool joy_of_type(const WCHAR *type, tt_joy_info *out)
 {
-    tt_joy_list_buf js(16);
+    tt_joy_list_buf js;
     WCHAR t[256];
     for (int i = 0; i < js.n; i++) {
         joy_type_name(js[i], t);
@@ -3629,7 +3629,7 @@ public:
         tt::GuestScratch<TypeBuf> tb;
         if (!tb) return DIERR_OUTOFMEMORY;
         tt::UnwindUndo tb_undo(tb.heap ? (void *)tb.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
-        tt_joy_list_buf js(16);
+        tt_joy_list_buf js;
         std::vector<std::u16string> seen;
         seen.reserve((size_t)js.n);
         HRESULT hr = DI_OK;

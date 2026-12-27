@@ -158,9 +158,13 @@ static raw_pad_ref make_pad(const tt_joy_info &j)   /* null: it is open how the 
 static bool look_locked(void)                /* look_lock held; true: a pad is left out until it is known how it is read */
 {
     bool coming = false;
-    tt_joy_list_buf js(16);
+    tt_joy_list_buf js;
     int n = js.n;
-    bool there[16];
+    std::unique_ptr<uint8_t[]> there;
+    if (n > 0) {
+        there.reset(new (std::nothrow) uint8_t[(size_t)n]{});
+        if (!there) return true;
+    }
     {
         tt::ScopedLock l(pads_lock);
         std::erase_if(pads, [&](const raw_pad_ref &p) {
