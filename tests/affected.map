@@ -18080,3 +18080,9 @@ src/process.cpp                      ^test_cmdline_fullpath_1440\b
 src/spawn.cpp                        ^test_cmdline_fullpath_1440\b
 src/wine_preloader.c                 ^test_cmdline_fullpath_1440\b
 tests/test_cmdline_fullpath_1440.c   ^test_cmdline_fullpath_1440\b
+
+# Push-187 cross-device/cross-API graphics handoffs (H-2, H-5, H-6, H-7, H-10)
+src/vulkan.cpp                       ^test_gfx_handoffs_vk_1440\b
+src/opengl.cpp                       ^test_gfx_handoffs_vk_1440\b
+src/directml.cpp                     ^test_gfx_handoffs_vk_1440\b
+tests/test_gfx_handoffs_vk_1440.c    ^test_gfx_handoffs_vk_1440\b

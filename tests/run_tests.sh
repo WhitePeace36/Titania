@@ -8016,6 +8016,7 @@ if len("../titania") + 1 + len("test_cmdline_fullpath_1440.exe") + 1 < len("Z:" 
 must(["../titania", exe, "main_arg1", "main_arg2"], "TEST_CMDLINE_FULLPATH_1440 OK")
 print("TEST_CMDLINE_FULLPATH_1440 OK")
 '
+run "test_gfx_handoffs_vk_1440 (Push-187 H-2 sem/fence import re-export + H-5 multi-dev keyed-mutex + H-6 unnamed NT cache + H-7 GL LUID + H-10 DirectML DEFAULT heap)" "TEST_GFX_HANDOFFS_VK_1440 OK" ${NO_VK:+skip="TEST_GFX_HANDOFFS_VK_1440 SKIP"} env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED DXVK_LOG_LEVEL=none VKD3D_DEBUG=none WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_gfx_handoffs_vk_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

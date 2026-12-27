@@ -544,11 +544,46 @@ static void wrap_glImportSemaphoreWin32NameEXT(GLuint semaphore, GLenum handleTy
     gl_import_sem_win32(semaphore, handleType, nullptr, name);
 }
 static inline bool is_win32_mem_enum(GLenum pname) { return pname == 0x9599 /* GL_DEVICE_LUID_EXT */ || pname == 0x959A /* GL_DEVICE_NODE_MASK_EXT */; }
+extern void tt_display_primary_luid(DWORD *low, LONG *high);   /* display.cpp */
+template <typename T, bool IsBool = false>
+static bool gl_get_win32_mem_param(GLenum pname, bool indexed, GLuint index, T *p)
+{
+    if (!is_win32_mem_enum(pname) || !gl_ctx_has_win32_mem_ext()) return false;
+    if (indexed && index != 0) {
+        gl_set_pending_error(GL_INVALID_VALUE);
+        return true;
+    }
+    if (!p) return true;
+    if (pname == 0x959A /* GL_DEVICE_NODE_MASK_EXT */) {
+        T val = IsBool ? (T)GL_TRUE : (T)1;
+        (void)tt_poke_copy(p, &val, sizeof val);
+        return true;
+    }
+    DWORD lo = 0;
+    LONG hi = 0;
+    tt_display_primary_luid(&lo, &hi);
+    uint8_t luid[8];
+    memcpy(luid, &lo, 4);
+    memcpy(luid + 4, &hi, 4);
+    if constexpr (IsBool) {
+        GLboolean b[8];
+        for (int i = 0; i < 8; i++) b[i] = luid[i] ? GL_TRUE : GL_FALSE;
+        (void)tt_poke_copy(p, b, sizeof b);
+    } else if constexpr (sizeof(T) == 1) {
+        (void)tt_poke_copy(p, luid, sizeof luid);
+    } else {
+        T vals[8];
+        for (int i = 0; i < 8; i++) vals[i] = (T)luid[i];
+        (void)tt_poke_copy(p, vals, sizeof vals);
+    }
+    return true;
+}
 static void wrap_glGetIntegerv(GLenum pname, GLint *p)
 {
     GLint ov = 0;
     if (p && gl_override_state_int(pname, &ov)) { *p = ov; return; }
-    __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p);
+    if (gl_get_win32_mem_param<GLint>(pname, false, 0, p)) return;
+    __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) ? 0 : pname, p);
     if (p && pname == 0x821D /* GL_NUM_EXTENSIONS */ && cur_ctx)
         *p += gl_extra_ext_count();
     if (p && (pname == 0x821B /* GL_MAJOR_VERSION */ || pname == 0x821C /* GL_MINOR_VERSION */))
@@ -558,25 +593,29 @@ static void wrap_glGetInteger64v(GLenum pname, int64_t *p)
 {
     GLint ov = 0;
     if (p && gl_override_state_int(pname, &ov)) { *p = ov; return; }
-    __atomic_load_n(&real_glGetInteger64v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p);
+    if (gl_get_win32_mem_param<int64_t>(pname, false, 0, p)) return;
+    __atomic_load_n(&real_glGetInteger64v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) ? 0 : pname, p);
 }
 static void wrap_glGetBooleanv(GLenum pname, GLboolean *p)
 {
     GLint ov = 0;
     if (p && gl_override_state_int(pname, &ov)) { *p = ov ? GL_TRUE : GL_FALSE; return; }
-    __atomic_load_n(&real_glGetBooleanv, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p);
+    if (gl_get_win32_mem_param<GLboolean, true>(pname, false, 0, p)) return;
+    __atomic_load_n(&real_glGetBooleanv, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) ? 0 : pname, p);
 }
 static void wrap_glGetFloatv(GLenum pname, GLfloat *p)
 {
     GLint ov = 0;
     if (p && gl_override_state_int(pname, &ov)) { *p = (GLfloat)ov; return; }
-    __atomic_load_n(&real_glGetFloatv, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p);
+    if (gl_get_win32_mem_param<GLfloat>(pname, false, 0, p)) return;
+    __atomic_load_n(&real_glGetFloatv, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) ? 0 : pname, p);
 }
 static void wrap_glGetDoublev(GLenum pname, GLdouble *p)
 {
     GLint ov = 0;
     if (p && gl_override_state_int(pname, &ov)) { *p = (GLdouble)ov; return; }
-    __atomic_load_n(&real_glGetDoublev, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p);
+    if (gl_get_win32_mem_param<GLdouble>(pname, false, 0, p)) return;
+    __atomic_load_n(&real_glGetDoublev, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) ? 0 : pname, p);
 }
 static void wrap_glGetFramebufferParameteriv(GLenum target, GLenum pname, GLint *params)
 {
@@ -593,13 +632,41 @@ static void wrap_glGetNamedFramebufferParameteriv(GLuint fb, GLenum pname, GLint
     if (params && fb == 0 && pname == 0x0C32 /* GL_DOUBLEBUFFER */ && gl_is_wl_single_buf(false))
         *params = GL_FALSE;
 }
-static void wrap_glGetUnsignedBytevEXT(GLenum pname, GLubyte *p) { __atomic_load_n(&real_glGetUnsignedBytevEXT, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
-static void wrap_glGetIntegeri_v(GLenum target, GLuint index, GLint *p) { __atomic_load_n(&real_glGetIntegeri_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) && !gl_ctx_has_win32_mem_ext() ? 0 : target, index, p); }
-static void wrap_glGetInteger64i_v(GLenum target, GLuint index, int64_t *p) { __atomic_load_n(&real_glGetInteger64i_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) && !gl_ctx_has_win32_mem_ext() ? 0 : target, index, p); }
-static void wrap_glGetBooleani_v(GLenum target, GLuint index, GLboolean *p) { __atomic_load_n(&real_glGetBooleani_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) && !gl_ctx_has_win32_mem_ext() ? 0 : target, index, p); }
-static void wrap_glGetFloati_v(GLenum target, GLuint index, GLfloat *p) { __atomic_load_n(&real_glGetFloati_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) && !gl_ctx_has_win32_mem_ext() ? 0 : target, index, p); }
-static void wrap_glGetDoublei_v(GLenum target, GLuint index, GLdouble *p) { __atomic_load_n(&real_glGetDoublei_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) && !gl_ctx_has_win32_mem_ext() ? 0 : target, index, p); }
-static void wrap_glGetUnsignedBytei_vEXT(GLenum target, GLuint index, GLubyte *p) { __atomic_load_n(&real_glGetUnsignedBytei_vEXT, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) && !gl_ctx_has_win32_mem_ext() ? 0 : target, index, p); }
+static void wrap_glGetUnsignedBytevEXT(GLenum pname, GLubyte *p)
+{
+    if (gl_get_win32_mem_param<GLubyte>(pname, false, 0, p)) return;
+    __atomic_load_n(&real_glGetUnsignedBytevEXT, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) ? 0 : pname, p);
+}
+static void wrap_glGetIntegeri_v(GLenum target, GLuint index, GLint *p)
+{
+    if (gl_get_win32_mem_param<GLint>(target, true, index, p)) return;
+    __atomic_load_n(&real_glGetIntegeri_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) ? 0 : target, index, p);
+}
+static void wrap_glGetInteger64i_v(GLenum target, GLuint index, int64_t *p)
+{
+    if (gl_get_win32_mem_param<int64_t>(target, true, index, p)) return;
+    __atomic_load_n(&real_glGetInteger64i_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) ? 0 : target, index, p);
+}
+static void wrap_glGetBooleani_v(GLenum target, GLuint index, GLboolean *p)
+{
+    if (gl_get_win32_mem_param<GLboolean, true>(target, true, index, p)) return;
+    __atomic_load_n(&real_glGetBooleani_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) ? 0 : target, index, p);
+}
+static void wrap_glGetFloati_v(GLenum target, GLuint index, GLfloat *p)
+{
+    if (gl_get_win32_mem_param<GLfloat>(target, true, index, p)) return;
+    __atomic_load_n(&real_glGetFloati_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) ? 0 : target, index, p);
+}
+static void wrap_glGetDoublei_v(GLenum target, GLuint index, GLdouble *p)
+{
+    if (gl_get_win32_mem_param<GLdouble>(target, true, index, p)) return;
+    __atomic_load_n(&real_glGetDoublei_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) ? 0 : target, index, p);
+}
+static void wrap_glGetUnsignedBytei_vEXT(GLenum target, GLuint index, GLubyte *p)
+{
+    if (gl_get_win32_mem_param<GLubyte>(target, true, index, p)) return;
+    __atomic_load_n(&real_glGetUnsignedBytei_vEXT, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) ? 0 : target, index, p);
+}
 
 static void wrap_glClear(GLbitfield mask)
 {
@@ -1394,7 +1461,7 @@ static bool gl_ctx_has_win32_mem_ext()
 {
     if (!cur_ctx) return false;
     if (cur_ctx->win32_mem_ext >= 0) return cur_ctx->win32_mem_ext != 0;
-    bool has = gl_ctx_has_host_ext("GL_EXT_memory_object_win32");
+    bool has = gl_ctx_has_ext("GL_EXT_memory_object_win32");
     cur_ctx->win32_mem_ext = has ? 1 : 0;
     return has;
 }

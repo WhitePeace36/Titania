@@ -17,6 +17,7 @@
 #include "titania.h"
 #include "com.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/live_com.h"
@@ -153,6 +154,72 @@ TT_GUID(IID_IDMLDebugDevice,
 
 TT_GUID(IID_ID3D12Device,
         0x189819f1, 0x1db6, 0x4b57, 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7);
+TT_GUID(IID_ID3D12CommandQueue,
+        0x0ec870a6, 0x5d7e, 0x4c22, 0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed);
+TT_GUID(IID_ID3D12CommandAllocator,
+        0x6102dee4, 0xaf59, 0x4b09, 0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24);
+TT_GUID(IID_ID3D12GraphicsCommandList,
+        0x5b160d0f, 0xac1b, 0x4185, 0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55);
+TT_GUID(IID_ID3D12Fence,
+        0x0a753dcf, 0xc4d8, 0x4b91, 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76);
+TT_GUID(IID_ID3D12Resource,
+        0x696442be, 0xa72e, 0x4059, 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad);
+
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+
+struct D3D12_COMMAND_QUEUE_DESC_ {
+    UINT32 Type;
+    INT32  Priority;
+    UINT32 Flags;
+    UINT32 NodeMask;
+};
+static_assert(sizeof(D3D12_COMMAND_QUEUE_DESC_) == 16);
+
+struct D3D12_HEAP_PROPERTIES_ {
+    UINT32 Type;
+    UINT32 CPUPageProperty;
+    UINT32 MemoryPoolPreference;
+    UINT32 CreationNodeMask;
+    UINT32 VisibleNodeMask;
+};
+static_assert(sizeof(D3D12_HEAP_PROPERTIES_) == 20);
+
+struct D3D12_RESOURCE_DESC_ {
+    UINT32            Dimension;
+    alignas(8) UINT64 Alignment;
+    alignas(8) UINT64 Width;
+    UINT32            Height;
+    UINT16            DepthOrArraySize;
+    UINT16            MipLevels;
+    UINT32            Format;
+    UINT32            SampleCount;
+    UINT32            SampleQuality;
+    UINT32            Layout;
+    UINT32            Flags;
+};
+static_assert(sizeof(D3D12_RESOURCE_DESC_) == 56);
+
+enum : int {
+    D12R_Map = 8,
+    D12R_Unmap = 9,
+    D12D_CreateCommandQueue = 8,
+    D12D_CreateCommandAllocator = 9,
+    D12D_CreateCommandList = 12,
+    D12D_CreateCommittedResource = 27,
+    D12D_CreateFence = 36,
+    D12Q_ExecuteCommandLists = 10,
+    D12Q_Signal = 14,
+    D12A_Reset = 8,
+    D12L_Close = 9,
+    D12L_Reset = 10,
+    D12L_CopyBufferRegion = 15,
+    D12F_GetCompletedValue = 8,
+    D12F_SetEventOnCompletion = 9,
+};
 
 /* ---- ABI Structs (Windows 8-byte 64-bit alignment pinned on x64 & i386) ---- */
 
@@ -1176,24 +1243,34 @@ struct MappedBinding {
     UINT64                   offset = 0;
     UINT64                   size = 0;
     bool                     mapped = false;
+    bool                     staged = false;
+    std::vector<uint8_t>     staging_buf;
 };
 
 static bool map_binding(const tt::ComBox<tt::IUnknown> &res, UINT64 offset, UINT64 size,
-                        bool for_write, MappedBinding *out)
+                        bool for_write, MappedBinding *out, bool *out_try_stage = nullptr)
 {
-    if (!res) return false;
-    if (size == 0 || offset > (UINT64)SIZE_MAX || size > (UINT64)SIZE_MAX) return false;
+    if (out_try_stage) *out_try_stage = false;
+    if (!res || size == 0) return false;
     UINT64 end = 0;
-    if (__builtin_add_overflow(offset, size, &end) || end > (UINT64)SIZE_MAX) return false;
+    if (__builtin_add_overflow(offset, size, &end)) return false;
 
     tt::IUnknown *r = res.get();
     if (!tt_probe_com_iface(r, 10, true)) return false;
+    if (offset > (UINT64)SIZE_MAX || size > (UINT64)SIZE_MAX || end > (UINT64)SIZE_MAX) {
+        if (size <= (UINT64)SIZE_MAX && out_try_stage) *out_try_stage = true;
+        return false;
+    }
     auto fn_map = (HRESULT (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *, void **))com_vslot(r, 8);
     D3D12_RANGE range = { for_write ? 0 : (SIZE_T)offset, for_write ? 0 : (SIZE_T)end };
     void *ptr = nullptr;
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = fn_map(r, 0, &range, &ptr); }
-    if (hr < 0 || !ptr) return false;
+    if (hr < 0) {
+        if (out_try_stage) *out_try_stage = true;
+        return false;
+    }
+    if (!ptr) return false;
 
     uintptr_t p_addr = 0;
     bool ok = !__builtin_add_overflow((uintptr_t)ptr, (uintptr_t)offset, &p_addr);
@@ -1213,13 +1290,22 @@ static bool map_binding(const tt::ComBox<tt::IUnknown> &res, UINT64 offset, UINT
     out->offset = offset;
     out->size = size;
     out->mapped = true;
+    out->staged = false;
     return true;
 }
 
 static void unmap_binding(MappedBinding &mb, bool wrote)
 {
-    if (!mb.mapped || !mb.res) return;
+    if (!mb.mapped) return;
     mb.mapped = false;
+    if (mb.staged) {
+        mb.staged = false;
+        mb.data = nullptr;
+        mb.staging_buf.clear();
+        mb.res.reset();
+        return;
+    }
+    if (!mb.res) return;
     tt::IUnknown *r = mb.res.get();
     if (tt_probe_com_iface(r, 10, true)) {
         auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *))com_vslot(r, 9);
@@ -1228,6 +1314,177 @@ static void unmap_binding(MappedBinding &mb, bool wrote)
     }
     mb.res.reset();
 }
+
+/* Cached D3D12 READBACK/UPLOAD staging context for D3D12_HEAP_TYPE_DEFAULT GPU buffers
+ * whose ID3D12Resource::Map fails. Checked out off-lock from DmlDevice per dispatch. */
+struct DmlStaging {
+    tt::IUnknown *queue = nullptr;
+    tt::IUnknown *alloc = nullptr;
+    tt::IUnknown *list = nullptr;
+    tt::IUnknown *fence = nullptr;
+    tt::IUnknown *readback = nullptr;
+    tt::IUnknown *upload = nullptr;
+    UINT64        rb_cap = 0;
+    UINT64        up_cap = 0;
+    UINT64        fence_val = 0;
+    HANDLE        ev = nullptr;
+
+    ~DmlStaging()
+    {
+        if (ev) { tt_handle_close(ev); ev = nullptr; }
+        tt::com_release_safe(upload);
+        tt::com_release_safe(readback);
+        tt::com_release_safe(fence);
+        tt::com_release_safe(list);
+        tt::com_release_safe(alloc);
+        tt::com_release_safe(queue);
+    }
+
+    bool init(tt::IUnknown *dev)
+    {
+        if (!dev || !tt_probe_com_slots(dev, { D12D_CreateCommandQueue, D12D_CreateCommandAllocator,
+                                               D12D_CreateCommandList, D12D_CreateCommittedResource,
+                                               D12D_CreateFence }))
+            return false;
+        auto fn_q = (HRESULT (WINAPI *)(tt::IUnknown *, const D3D12_COMMAND_QUEUE_DESC_ *, const GUID &, void **))com_vslot(dev, D12D_CreateCommandQueue);
+        auto fn_a = (HRESULT (WINAPI *)(tt::IUnknown *, UINT32, const GUID &, void **))com_vslot(dev, D12D_CreateCommandAllocator);
+        auto fn_l = (HRESULT (WINAPI *)(tt::IUnknown *, UINT32, UINT32, tt::IUnknown *, tt::IUnknown *, const GUID &, void **))com_vslot(dev, D12D_CreateCommandList);
+        auto fn_f = (HRESULT (WINAPI *)(tt::IUnknown *, UINT64, UINT32, const GUID &, void **))com_vslot(dev, D12D_CreateFence);
+
+        D3D12_COMMAND_QUEUE_DESC_ qd = { 0 /* DIRECT */, 0, 0, 0 };
+        StackGuid g_q(IID_ID3D12CommandQueue), g_a(IID_ID3D12CommandAllocator),
+                  g_l(IID_ID3D12GraphicsCommandList), g_f(IID_ID3D12Fence);
+        void *tmp = nullptr;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = fn_q(dev, &qd, g_q, &tmp); }
+        if (hr < 0 || !tmp) return false;
+        if (!tt_probe_com_slots(tmp, { D12Q_ExecuteCommandLists, D12Q_Signal })) {
+            tt::com_release_safe(static_cast<tt::IUnknown *>(tmp));
+            return false;
+        }
+        queue = static_cast<tt::IUnknown *>(tmp);
+
+        tmp = nullptr;
+        { tt::AppCall app; hr = fn_a(dev, 0, g_a, &tmp); }
+        if (hr < 0 || !tmp) return false;
+        if (!tt_probe_com_slots(tmp, { D12A_Reset })) {
+            tt::com_release_safe(static_cast<tt::IUnknown *>(tmp));
+            return false;
+        }
+        alloc = static_cast<tt::IUnknown *>(tmp);
+
+        tmp = nullptr;
+        { tt::AppCall app; hr = fn_l(dev, 0, 0, alloc, nullptr, g_l, &tmp); }
+        if (hr < 0 || !tmp) return false;
+        if (!tt_probe_com_slots(tmp, { D12L_Close, D12L_Reset, D12L_CopyBufferRegion })) {
+            tt::com_release_safe(static_cast<tt::IUnknown *>(tmp));
+            return false;
+        }
+        list = static_cast<tt::IUnknown *>(tmp);
+        auto fn_close = (HRESULT (WINAPI *)(tt::IUnknown *))com_vslot(list, D12L_Close);
+        { tt::AppCall app; (void)fn_close(list); }
+
+        tmp = nullptr;
+        { tt::AppCall app; hr = fn_f(dev, 0, 0, g_f, &tmp); }
+        if (hr < 0 || !tmp) return false;
+        if (!tt_probe_com_slots(tmp, { D12F_GetCompletedValue, D12F_SetEventOnCompletion })) {
+            tt::com_release_safe(static_cast<tt::IUnknown *>(tmp));
+            return false;
+        }
+        fence = static_cast<tt::IUnknown *>(tmp);
+
+        auto fn_ce = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))tt_builtin_lookup("kernel32", "CreateEventW");
+        if (!fn_ce) return false;
+        { tt::AppCall app; ev = fn_ce(nullptr, FALSE, FALSE, nullptr); }
+        return ev != nullptr;
+    }
+
+    bool ensure_buf(tt::IUnknown *dev, bool is_upload, UINT64 need)
+    {
+        tt::IUnknown *&buf = is_upload ? upload : readback;
+        UINT64 &cap = is_upload ? up_cap : rb_cap;
+        if (buf && cap >= need) return true;
+        if (!dev || !tt_probe_com_slots(dev, { D12D_CreateCommittedResource })) return false;
+        UINT64 aligned = need < 4096 ? 4096 : need;
+        if (aligned <= UINT64_MAX - 255) aligned = (aligned + 255ull) & ~255ull;
+        D3D12_HEAP_PROPERTIES_ hp = { is_upload ? 2u /* UPLOAD */ : 3u /* READBACK */, 0, 0, 0, 0 };
+        D3D12_RESOURCE_DESC_ bd = {};
+        bd.Dimension = 1; /* D3D12_RESOURCE_DIMENSION_BUFFER */
+        bd.Width = aligned;
+        bd.Height = 1;
+        bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1;
+        bd.SampleCount = 1;
+        bd.Layout = 1; /* D3D12_TEXTURE_LAYOUT_ROW_MAJOR */
+        UINT32 state = is_upload ? 0xAC3u /* D3D12_RESOURCE_STATE_GENERIC_READ */ : 0x400u /* COPY_DEST */;
+        StackGuid g_r(IID_ID3D12Resource);
+        auto fn_cr = (HRESULT (WINAPI *)(tt::IUnknown *, const D3D12_HEAP_PROPERTIES_ *, UINT32,
+                                         const D3D12_RESOURCE_DESC_ *, UINT32, const void *,
+                                         const GUID &, void **))com_vslot(dev, D12D_CreateCommittedResource);
+        void *tmp = nullptr;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = fn_cr(dev, &hp, 0, &bd, state, nullptr, g_r, &tmp); }
+        if (hr < 0 || !tmp) return false;
+        if (!tt_probe_com_slots(tmp, { D12R_Map, D12R_Unmap })) {
+            tt::com_release_safe(static_cast<tt::IUnknown *>(tmp));
+            return false;
+        }
+        tt::IUnknown *old = buf;
+        buf = static_cast<tt::IUnknown *>(tmp);
+        cap = aligned;
+        tt::com_release_safe(old);
+        return true;
+    }
+
+    bool exec_and_wait()
+    {
+        auto fn_close = (HRESULT (WINAPI *)(tt::IUnknown *))com_vslot(list, D12L_Close);
+        auto fn_exec  = (void (WINAPI *)(tt::IUnknown *, UINT32, tt::IUnknown *const *))com_vslot(queue, D12Q_ExecuteCommandLists);
+        auto fn_sig   = (HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *, UINT64))com_vslot(queue, D12Q_Signal);
+        auto fn_val   = (UINT64 (WINAPI *)(tt::IUnknown *))com_vslot(fence, D12F_GetCompletedValue);
+        auto fn_ev    = (HRESULT (WINAPI *)(tt::IUnknown *, UINT64, HANDLE))com_vslot(fence, D12F_SetEventOnCompletion);
+        auto fn_wait  = (DWORD (WINAPI *)(HANDLE, DWORD))tt_builtin_lookup("kernel32", "WaitForSingleObject");
+        if (!fn_wait || !ev) return false;
+
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = fn_close(list); }
+        if (hr < 0) return false;
+        tt::IUnknown *lists[1] = { list };
+        { tt::AppCall app; fn_exec(queue, 1, lists); }
+        fence_val++;
+        { tt::AppCall app; hr = fn_sig(queue, fence, fence_val); }
+        if (hr < 0) return false;
+        UINT64 done = 0;
+        { tt::AppCall app; done = fn_val(fence); }
+        if (done < fence_val) {
+            { tt::AppCall app; hr = fn_ev(fence, fence_val, ev); }
+            if (hr < 0) return false;
+            DWORD wr = 0;
+            { tt::AppCall app; wr = fn_wait(ev, 30000); }
+            if (wr != 0) return false;
+            { tt::AppCall app; done = fn_val(fence); }
+            if (done < fence_val) return false;
+        }
+        return true;
+    }
+
+    bool begin_list()
+    {
+        auto fn_areset = (HRESULT (WINAPI *)(tt::IUnknown *))com_vslot(alloc, D12A_Reset);
+        auto fn_lreset = (HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *, tt::IUnknown *))com_vslot(list, D12L_Reset);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = fn_areset(alloc); }
+        if (hr < 0) return false;
+        { tt::AppCall app; hr = fn_lreset(list, alloc, nullptr); }
+        return hr >= 0;
+    }
+
+    void copy_region(tt::IUnknown *dst, UINT64 dst_off, tt::IUnknown *src, UINT64 src_off, UINT64 bytes)
+    {
+        auto fn_cp = (void (WINAPI *)(tt::IUnknown *, tt::IUnknown *, UINT64, tt::IUnknown *, UINT64, UINT64))com_vslot(list, D12L_CopyBufferRegion);
+        { tt::AppCall app; fn_cp(list, dst, dst_off, src, src_off, bytes); }
+    }
+};
 
 static void execute_operator_cpu(const OperatorSpec &spec,
                                  const std::vector<MappedBinding> &ins,
@@ -1971,66 +2228,19 @@ public:
     HRESULT WINAPI GetDevice(const GUID &riid, void **ppv) override;
 
     struct DispatchState {
+        DmlDevice                      *dev = nullptr;
+        DmlStaging                     *stg = nullptr;
+        bool                            stg_dirty = false;
         tt::ComPtr<DmlBindingTable>     bt;
         tt::ComPtr<DmlCompiledOperator> co;
         std::vector<BoundSlot>          ins, outs;
         std::vector<MappedBinding>      m_ins, m_outs;
         bool                            executed = false;
     };
-    static void dispatch_cleanup(void *p)
-    {
-        auto *st = static_cast<DispatchState *>(p);
-        if (!st) return;
-        tt::UnwindUndo re_guard(st, dispatch_cleanup);
-        for (size_t i = st->m_outs.size(); i--;)
-            unmap_binding(st->m_outs[i], st->executed);
-        for (size_t i = st->m_ins.size(); i--;)
-            unmap_binding(st->m_ins[i], false);
-        re_guard.end();
-        delete st;
-    }
+    static void dispatch_cleanup(void *p);
 
     void WINAPI RecordDispatch(tt::IUnknown *commandList, IDMLDispatchable *dispatchable,
-                               IDMLBindingTable *bindings) override
-    {
-        if (!commandList || !tt_probe_com_iface(commandList, 3, true)) return;
-        if (!dispatchable || !bindings) return;
-        auto bt = DmlBindingTable::acquire(bindings);
-        if (!bt) return;
-
-        /* OperatorInitializer requires no persistent state setup for our CPU kernels */
-        if (DmlOperatorInitializer::acquire(dispatchable)) return;
-
-        auto co = DmlCompiledOperator::acquire(dispatchable);
-        if (!co) return;
-
-        auto *st = new (std::nothrow) DispatchState();
-        if (!st) return;
-        st->bt = std::move(bt);
-        st->co = std::move(co);
-        tt::UnwindUndo guard(st, dispatch_cleanup);
-
-        st->bt->snapshot(st->ins, st->outs);
-        st->m_ins.resize(st->ins.size());
-        st->m_outs.resize(st->outs.size());
-        for (size_t i = 0; i < st->ins.size(); ++i) {
-            if (st->ins[i].res && st->ins[i].size > 0)
-                map_binding(st->ins[i].res, st->ins[i].offset, st->ins[i].size, false, &st->m_ins[i]);
-        }
-        for (size_t i = 0; i < st->outs.size(); ++i) {
-            if (st->outs[i].res && st->outs[i].size > 0)
-                map_binding(st->outs[i].res, st->outs[i].offset, st->outs[i].size, true, &st->m_outs[i]);
-        }
-
-        if (st->co->is_graph())
-            execute_graph_cpu(st->co->graph(), st->m_ins, st->m_outs);
-        else
-            execute_operator_cpu(st->co->spec(), st->m_ins, st->m_outs);
-        st->executed = true;
-
-        guard.end();
-        dispatch_cleanup(st);
-    }
+                               IDMLBindingTable *bindings) override;
 };
 
 class DmlDevice final : public tt::LiveCom<DmlDevice, IDMLDevice1> {
@@ -2039,12 +2249,43 @@ class DmlDevice final : public tt::LiveCom<DmlDevice, IDMLDevice1> {
     UINT32                   min_fl_ = DML_FEATURE_LEVEL_1_0;
     BOOL                     mute_debug_ = FALSE;
     PrivateDataStore         pdata_;
+    pthread_mutex_t          staging_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    DmlStaging              *staging_ = nullptr;
 
 public:
     DmlDevice(tt::ComBox<tt::IUnknown> d3d12_dev, UINT32 flags, UINT32 min_fl)
         : d3d12_dev_(std::move(d3d12_dev)), create_flags_(flags), min_fl_(min_fl) {}
 
-    ~DmlDevice() { d3d12_dev_.reset(); }
+    ~DmlDevice()
+    {
+        DmlStaging *s = nullptr;
+        { tt::ScopedLock l(staging_lock_); s = staging_; staging_ = nullptr; }
+        delete s;
+        pthread_mutex_destroy(&staging_lock_);
+        d3d12_dev_.reset();
+    }
+
+    const tt::ComBox<tt::IUnknown> &d3d12_device() const { return d3d12_dev_; }
+
+    DmlStaging *checkout_staging()
+    {
+        tt::ScopedLock l(staging_lock_);
+        DmlStaging *s = staging_;
+        staging_ = nullptr;
+        return s;
+    }
+
+    void checkin_staging(DmlStaging *s)
+    {
+        if (!s) return;
+        DmlStaging *drop = nullptr;
+        {
+            tt::ScopedLock l(staging_lock_);
+            if (!staging_) staging_ = s;
+            else drop = s;
+        }
+        delete drop;
+    }
 
     void set_mute_debug(BOOL m) { __atomic_store_n(&mute_debug_, m ? TRUE : FALSE, __ATOMIC_RELEASE); }
 
@@ -2564,6 +2805,232 @@ HRESULT WINAPI DmlBindingTable::GetDevice(const GUID &riid, void **ppv) { return
 DmlCommandRecorder::DmlCommandRecorder(DmlDevice *dev) : dev_(dev) { dev_->AddRef(); }
 DmlCommandRecorder::~DmlCommandRecorder() { if (dev_) dev_->Release(); }
 HRESULT WINAPI DmlCommandRecorder::GetDevice(const GUID &riid, void **ppv) { return dev_->QueryInterface(riid, ppv); }
+
+void DmlCommandRecorder::dispatch_cleanup(void *p)
+{
+    auto *st = static_cast<DispatchState *>(p);
+    if (!st) return;
+    tt::UnwindUndo re_guard(st, dispatch_cleanup);
+    for (size_t i = st->m_outs.size(); i--;)
+        unmap_binding(st->m_outs[i], st->executed);
+    for (size_t i = st->m_ins.size(); i--;)
+        unmap_binding(st->m_ins[i], false);
+    if (st->stg) {
+        DmlStaging *s = st->stg;
+        st->stg = nullptr;
+        if (st->dev && !st->stg_dirty) st->dev->checkin_staging(s);
+        else delete s;
+    }
+    if (st->dev) {
+        DmlDevice *d = st->dev;
+        st->dev = nullptr;
+        d->Release();
+    }
+    re_guard.end();
+    delete st;
+}
+
+static bool stage_readback_inputs(DmlStaging *stg, tt::IUnknown *d3d12_dev,
+                                  const std::vector<BoundSlot> &ins,
+                                  std::vector<MappedBinding> &m_ins,
+                                  const std::vector<size_t> &indices)
+{
+    if (indices.empty()) return true;
+    std::vector<uint64_t> offs(indices.size(), 0);
+    UINT64 total = 0;
+    for (size_t k = 0; k < indices.size(); ++k) {
+        const BoundSlot &slot = ins[indices[k]];
+        if (slot.size == 0 || slot.size > (UINT64)SIZE_MAX) return false;
+        UINT64 aligned = (total + 15ull) & ~15ull;
+        if (aligned < total) return false;
+        offs[k] = aligned;
+        if (__builtin_add_overflow(aligned, slot.size, &total) || total > (UINT64)SIZE_MAX) return false;
+    }
+    if (!stg->ensure_buf(d3d12_dev, false, total)) return false;
+    if (!stg->begin_list()) return false;
+    for (size_t k = 0; k < indices.size(); ++k) {
+        const BoundSlot &slot = ins[indices[k]];
+        stg->copy_region(stg->readback, offs[k], slot.res.get(), slot.offset, slot.size);
+    }
+    if (!stg->exec_and_wait()) return false;
+
+    auto fn_map   = (HRESULT (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *, void **))com_vslot(stg->readback, D12R_Map);
+    auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *))com_vslot(stg->readback, D12R_Unmap);
+    D3D12_RANGE r_read = { 0, (SIZE_T)total };
+    void *ptr = nullptr;
+    HRESULT hr = E_FAIL;
+    { tt::AppCall app; hr = fn_map(stg->readback, 0, &r_read, &ptr); }
+    if (hr < 0 || !ptr) return false;
+    bool ok = tt_mem_readable(ptr, (size_t)total);
+    if (ok) {
+        for (size_t k = 0; k < indices.size(); ++k) {
+            size_t idx = indices[k];
+            const BoundSlot &slot = ins[idx];
+            if (!tt::try_alloc_probe((size_t)slot.size)) { ok = false; break; }
+            m_ins[idx].staging_buf.resize((size_t)slot.size);
+            if (!tt_peek_copy(m_ins[idx].staging_buf.data(), (const uint8_t *)ptr + (size_t)offs[k], (size_t)slot.size)) {
+                ok = false;
+                break;
+            }
+            m_ins[idx].res = slot.res;
+            m_ins[idx].data = m_ins[idx].staging_buf.data();
+            m_ins[idx].offset = slot.offset;
+            m_ins[idx].size = slot.size;
+            m_ins[idx].mapped = true;
+            m_ins[idx].staged = true;
+        }
+    }
+    D3D12_RANGE r_empty = { 0, 0 };
+    { tt::AppCall app; fn_unmap(stg->readback, 0, &r_empty); }
+    return ok;
+}
+
+static bool stage_upload_outputs(DmlStaging *stg, tt::IUnknown *d3d12_dev,
+                                 const std::vector<BoundSlot> &outs,
+                                 const std::vector<MappedBinding> &m_outs,
+                                 const std::vector<size_t> &indices)
+{
+    if (indices.empty()) return true;
+    std::vector<uint64_t> offs(indices.size(), 0);
+    UINT64 total = 0;
+    for (size_t k = 0; k < indices.size(); ++k) {
+        size_t idx = indices[k];
+        if (!m_outs[idx].mapped || !m_outs[idx].staged || m_outs[idx].staging_buf.size() != (size_t)outs[idx].size)
+            return false;
+        UINT64 aligned = (total + 15ull) & ~15ull;
+        if (aligned < total) return false;
+        offs[k] = aligned;
+        if (__builtin_add_overflow(aligned, outs[idx].size, &total) || total > (UINT64)SIZE_MAX) return false;
+    }
+    if (!stg->ensure_buf(d3d12_dev, true, total)) return false;
+
+    auto fn_map   = (HRESULT (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *, void **))com_vslot(stg->upload, D12R_Map);
+    auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *))com_vslot(stg->upload, D12R_Unmap);
+    D3D12_RANGE r_empty = { 0, 0 };
+    void *ptr = nullptr;
+    HRESULT hr = E_FAIL;
+    { tt::AppCall app; hr = fn_map(stg->upload, 0, &r_empty, &ptr); }
+    if (hr < 0 || !ptr) return false;
+    bool ok = tt_mem_writable(ptr, (size_t)total);
+    if (ok) {
+        for (size_t k = 0; k < indices.size(); ++k) {
+            size_t idx = indices[k];
+            if (!tt_poke_copy((uint8_t *)ptr + (size_t)offs[k], m_outs[idx].staging_buf.data(), m_outs[idx].staging_buf.size())) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    D3D12_RANGE r_written = { 0, ok ? (SIZE_T)total : 0 };
+    { tt::AppCall app; fn_unmap(stg->upload, 0, &r_written); }
+    if (!ok) return false;
+
+    if (!stg->begin_list()) return false;
+    for (size_t k = 0; k < indices.size(); ++k) {
+        size_t idx = indices[k];
+        const BoundSlot &slot = outs[idx];
+        stg->copy_region(slot.res.get(), slot.offset, stg->upload, offs[k], slot.size);
+    }
+    return stg->exec_and_wait();
+}
+
+void WINAPI DmlCommandRecorder::RecordDispatch(tt::IUnknown *commandList, IDMLDispatchable *dispatchable,
+                                               IDMLBindingTable *bindings)
+{
+    if (!commandList || !tt_probe_com_iface(commandList, 3, true)) return;
+    if (!dispatchable || !bindings) return;
+    auto bt = DmlBindingTable::acquire(bindings);
+    if (!bt) return;
+
+    /* OperatorInitializer requires no persistent state setup for our CPU kernels */
+    if (DmlOperatorInitializer::acquire(dispatchable)) return;
+
+    auto co = DmlCompiledOperator::acquire(dispatchable);
+    if (!co) return;
+
+    auto *st = new (std::nothrow) DispatchState();
+    if (!st) return;
+    st->dev = dev_;
+    if (st->dev) st->dev->AddRef();
+    st->bt = std::move(bt);
+    st->co = std::move(co);
+    tt::UnwindUndo guard(st, dispatch_cleanup);
+
+    st->bt->snapshot(st->ins, st->outs);
+    st->m_ins.resize(st->ins.size());
+    st->m_outs.resize(st->outs.size());
+    std::vector<size_t> staged_ins, staged_outs;
+    for (size_t i = 0; i < st->ins.size(); ++i) {
+        if (st->ins[i].res && st->ins[i].size > 0) {
+            bool try_stage = false;
+            if (!map_binding(st->ins[i].res, st->ins[i].offset, st->ins[i].size, false, &st->m_ins[i], &try_stage) && try_stage)
+                staged_ins.push_back(i);
+        }
+    }
+    for (size_t i = 0; i < st->outs.size(); ++i) {
+        if (st->outs[i].res && st->outs[i].size > 0) {
+            bool try_stage = false;
+            if (!map_binding(st->outs[i].res, st->outs[i].offset, st->outs[i].size, true, &st->m_outs[i], &try_stage) && try_stage)
+                staged_outs.push_back(i);
+        }
+    }
+
+    bool staging_ok = true;
+    tt::IUnknown *d3d12_dev = st->dev ? st->dev->d3d12_device().get() : nullptr;
+    if ((!staged_ins.empty() || !staged_outs.empty()) && st->dev && d3d12_dev) {
+        st->stg = st->dev->checkout_staging();
+        if (!st->stg) {
+            auto *fresh = new (std::nothrow) DmlStaging();
+            if (fresh) {
+                st->stg = fresh;
+                st->stg_dirty = true;
+                if (fresh->init(d3d12_dev)) {
+                    st->stg_dirty = false;
+                } else {
+                    st->stg = nullptr;
+                    delete fresh;
+                }
+            }
+        }
+        if (st->stg) {
+            st->stg_dirty = true;
+            staging_ok = stage_readback_inputs(st->stg, d3d12_dev, st->ins, st->m_ins, staged_ins);
+            if (staging_ok) st->stg_dirty = false;
+            if (staging_ok) {
+                for (size_t idx : staged_outs) {
+                    const BoundSlot &slot = st->outs[idx];
+                    if (slot.size == 0 || slot.size > (UINT64)SIZE_MAX || !tt::try_alloc_probe((size_t)slot.size)) {
+                        staging_ok = false;
+                        break;
+                    }
+                    st->m_outs[idx].staging_buf.assign((size_t)slot.size, 0);
+                    st->m_outs[idx].res = slot.res;
+                    st->m_outs[idx].data = st->m_outs[idx].staging_buf.data();
+                    st->m_outs[idx].offset = slot.offset;
+                    st->m_outs[idx].size = slot.size;
+                    st->m_outs[idx].mapped = true;
+                    st->m_outs[idx].staged = true;
+                }
+            }
+        } else {
+            staging_ok = false;
+        }
+    }
+
+    if (st->co->is_graph())
+        execute_graph_cpu(st->co->graph(), st->m_ins, st->m_outs);
+    else
+        execute_operator_cpu(st->co->spec(), st->m_ins, st->m_outs);
+    st->executed = true;
+    if (staging_ok && st->stg && !staged_outs.empty()) {
+        st->stg_dirty = true;
+        if (stage_upload_outputs(st->stg, d3d12_dev, st->outs, st->m_outs, staged_outs))
+            st->stg_dirty = false;
+    }
+
+    guard.end();
+    dispatch_cleanup(st);
+}
 
 static HRESULT create_dml_device_impl(tt::IUnknown *d3d12Device, UINT32 flags, UINT32 minFeatureLevel,
                                       const GUID *riid, void **ppv)
