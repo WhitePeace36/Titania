@@ -100,7 +100,10 @@ static inline bool tt_probe_try_resize_str(S &out, size_t n)
     if (n > out.max_size() || !tt::checked_add<size_t>(n, 1, &units) ||
         !tt::checked_mul<size_t>(units, sizeof(typename S::value_type), &bytes))
         return false;
-    if (n > out.capacity() && !tt::try_alloc_probe(bytes)) return false;
+    if (n > out.capacity()) {
+        if (out.empty()) S().swap(out);
+        if (!tt::try_alloc_probe(bytes)) return false;
+    }
     out.resize(n);
     return true;
 }

@@ -973,13 +973,14 @@ bool out_bytes(ioinfo *i, const void *p, DWORD n, bool console)
     constexpr DWORD kUcrtConv = kUcrtBuf / 6;
     char sbo[2048];
     const bool need_u8 = (tm != TM_ANSI && tm != TM_UTF16 && !console);
-    const bool need_heap = need_u8 ? (count > (sizeof(sbo) / 6 - 2) * 2) : (count > sizeof(sbo) / 2 - 4);
+    const bool need_heap = need_u8 ? (count > sizeof(sbo) / 6 - 2) : (count > sizeof(sbo) / 2 - 4);
     char *heap_buf = nullptr;
     if (need_heap) {
         size_t alloc_sz = kUcrtBuf + (need_u8 ? kUcrtConv * sizeof(WCHAR) : 0);
         heap_buf = (char *)malloc(alloc_sz);
     }
     struct HeapFree { char *p; ~HeapFree() { free(p); } } hf{heap_buf};
+    tt_unwind_entry heap_unwind(heap_buf, free);   /* popped before ~HeapFree on normal return; frees on SEH/TerminateThread */
     char *lf = heap_buf ? heap_buf : sbo;
     DWORD lf_cap = heap_buf ? kUcrtBuf : (DWORD)sizeof(sbo);
     WCHAR conv_sbo[sizeof(sbo) / 6];

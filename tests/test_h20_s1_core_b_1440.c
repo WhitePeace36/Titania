@@ -15,6 +15,7 @@
 #include <string.h>
 #include <io.h>
 #include <fcntl.h>
+#include <setjmp.h>
 
 static int fails = 0;
 #define CHECK(cond, ...) do { \
@@ -466,7 +467,21 @@ static void test_registry_and_kb_nls(void)
     }
 }
 
-/* H20-S1-10: text-mode _write with 4096-byte multi-line buffer preserves exact CRTR-4 \r\n output */
+/* H20-S1-10: text-mode _write with 4096-byte multi-line buffer (heap-allocated so run_near_guard
+ * does not advance StackLimit via ___chkstk_ms), plus CRTR-4 _O_U8TEXT single-write check and SEH unwind check */
+static jmp_buf g_av_jmp;
+static volatile int g_av_armed = 0;
+static volatile DWORD g_av_code = 0;
+static LONG CALLBACK av_veh(EXCEPTION_POINTERS *ep)
+{
+    if (g_av_armed && ep->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION) {
+        g_av_armed = 0;
+        g_av_code = ep->ExceptionRecord->ExceptionCode;
+        longjmp(g_av_jmp, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static void test_msvcrt_write_text(void)
 {
     char path[MAX_PATH];
@@ -477,21 +492,79 @@ static void test_msvcrt_write_text(void)
     int fd = _open(path, _O_CREAT | _O_TRUNC | _O_RDWR | _O_TEXT, 0600);
     CHECK(fd >= 0, "_open text mode");
     if (fd >= 0) {
-        char buf[4096];
-        for (int i = 0; i < 4096; i++) buf[i] = (i % 16 == 15) ? '\n' : (char)('a' + (i % 26));
-        int w = _write(fd, buf, sizeof(buf));
-        CHECK(w == 4096, "_write 4096 text -> %d", w);
-        _close(fd);
+        char *buf = (char *)malloc(4096);
+        BYTE *raw = (BYTE *)malloc(5120);
+        CHECK(buf && raw, "write_text malloc");
+        if (buf && raw) {
+            for (int i = 0; i < 4096; i++) buf[i] = (i % 16 == 15) ? '\n' : (char)('a' + (i % 26));
+            int w = _write(fd, buf, 4096);
+            CHECK(w == 4096, "_write 4096 text -> %d", w);
 
-        HANDLE hf = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-        CHECK(hf != INVALID_HANDLE_VALUE, "reopen raw");
-        if (hf != INVALID_HANDLE_VALUE) {
-            BYTE raw[5120];
-            DWORD got = 0;
-            CHECK(ReadFile(hf, raw, sizeof(raw), &got, NULL) && got == 4096 + 256, "raw size with CRLF got=%lu", (unsigned long)got);
-            CloseHandle(hf);
+            /* SEH unwind on large text-mode _write with unreadable guest buffer: must catch AV, free heap_buf, unlock fd */
+            PVOID vh = AddVectoredExceptionHandler(1, av_veh);
+            g_av_code = 0;
+            if (setjmp(g_av_jmp) == 0) {
+                g_av_armed = 1;
+                (void)_write(fd, noacc_page, 2048);
+                g_av_armed = 0;
+            }
+            if (vh) RemoveVectoredExceptionHandler(vh);
+            CHECK(g_av_code == STATUS_ACCESS_VIOLATION, "_write(noacc, 2048) raised AV (code=0x%08lX)", (unsigned long)g_av_code);
+
+            /* fd must remain unlocked and usable after SEH unwind */
+            w = _write(fd, "ok", 2);
+            CHECK(w == 2, "_write after SEH unwind -> %d", w);
+            _close(fd);
+            fd = -1;
+
+            HANDLE hf = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+            CHECK(hf != INVALID_HANDLE_VALUE, "reopen raw");
+            if (hf != INVALID_HANDLE_VALUE) {
+                DWORD got = 0;
+                CHECK(ReadFile(hf, raw, 5120, &got, NULL) && got == 4096 + 256 + 2, "raw size with CRLF got=%lu", (unsigned long)got);
+                CloseHandle(hf);
+            }
         }
+        if (fd >= 0) _close(fd);
+        free(buf); free(raw);
         DeleteFileA(path);
+    }
+
+    /* CRTR-4 _O_U8TEXT single-write check: 200 L'\n' (400 bytes -> 400 expanded WCHARs -> 400 UTF-8 bytes)
+     * must be emitted in ONE WriteFile message on a message-mode named pipe. */
+    char pname[128];
+    snprintf(pname, sizeof(pname), "\\\\.\\pipe\\tt_h20_u8txt_%lu_%lu", (unsigned long)GetCurrentProcessId(), (unsigned long)GetCurrentThreadId());
+    HANDLE srv = CreateNamedPipeA(pname, PIPE_ACCESS_INBOUND,
+                                  PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                                  1, 8192, 8192, 0, NULL);
+    CHECK(srv != INVALID_HANDLE_VALUE, "CreateNamedPipeA u8text");
+    if (srv != INVALID_HANDLE_VALUE) {
+        HANDLE cli = CreateFileA(pname, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(cli != INVALID_HANDLE_VALUE, "CreateFileA pipe client");
+        if (cli != INVALID_HANDLE_VALUE) {
+            int pfd = _open_osfhandle((intptr_t)cli, _O_WRONLY | _O_TEXT);
+            CHECK(pfd >= 0, "_open_osfhandle pipe");
+            if (pfd >= 0) {
+                int prev_mode = _setmode(pfd, 0x40000 /* _O_U8TEXT */);
+                CHECK(prev_mode != -1, "_setmode(_O_U8TEXT)");
+                WCHAR *nls = (WCHAR *)malloc(200 * sizeof(WCHAR));
+                BYTE *msg = (BYTE *)malloc(1024);
+                CHECK(nls && msg, "u8text pipe malloc");
+                if (nls && msg) {
+                    for (int i = 0; i < 200; i++) nls[i] = L'\n';
+                    int w = _write(pfd, nls, 200 * sizeof(WCHAR));
+                    CHECK(w == 200 * (int)sizeof(WCHAR), "_write _O_U8TEXT 200 newlines -> %d", w);
+                    DWORD got = 0;
+                    BOOL rok = ReadFile(srv, msg, 1024, &got, NULL);
+                    CHECK(rok && got == 400, "_O_U8TEXT 200 newlines single ReadFile message got=%lu (err=%lu)", (unsigned long)got, GetLastError());
+                }
+                free(nls); free(msg);
+                _close(pfd);
+            } else {
+                CloseHandle(cli);
+            }
+        }
+        CloseHandle(srv);
     }
 }
 
