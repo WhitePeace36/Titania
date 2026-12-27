@@ -16575,3 +16575,8 @@ src/coremessaging.cpp        ^test_s119_wave1_1440\b
 src/gdiplus.cpp              ^test_s119_wave1_1440\b
 src/winmm_timer.cpp          ^test_s119_wave1_1440\b
 tests/test_s119_wave1_1440.c ^test_s119_wave1_1440\b
+
+# P4Story launcher MFC CWebBrowser2::Navigate VT_BYREF|VT_VARIANT NULL/RO/out-garbage parity
+src/util/disp_table.h              ^test_p4story_disp_byref_1440\b
+src/ieframe_webbrowser.cpp         ^test_p4story_disp_byref_1440\b
+tests/test_p4story_disp_byref_1440.c ^test_p4story_disp_byref_1440\b

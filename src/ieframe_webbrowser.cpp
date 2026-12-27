@@ -5620,11 +5620,19 @@ public:
     /* ---- IWebBrowser2 ---- */
     HRESULT WINAPI Navigate2(VAR_ie *URL, VAR_ie *, VAR_ie *, VAR_ie *, VAR_ie *) override
     {
-        if (!URL || !tt_mem_readable(URL, sizeof(VAR_ie))) return E_INVALIDARG;
         VAR_ie v{};
-        memcpy(&v, URL, sizeof(v));
-        if (v.vt == (VT_VARIANT | VT_BYREF) && v.pvar && tt_mem_readable(v.pvar, sizeof(VAR_ie)))
-            memcpy(&v, v.pvar, sizeof(v));
+        if (!URL || !tt_peek_copy(&v, URL, sizeof(v))) return E_INVALIDARG;
+        if (v.vt == (VT_VARIANT | VT_BYREF)) {
+            VAR_ie inner{};
+            if (!v.pvar || !tt_peek_copy(&inner, v.pvar, sizeof(inner))) return E_INVALIDARG;
+            v = inner;
+        }
+        if (v.vt == (VT_BSTR | VT_BYREF)) {
+            WCHAR *bs = nullptr;
+            if (!v.p || !tt_peek_copy(&bs, v.p, sizeof(bs))) return E_INVALIDARG;
+            v.vt = VT_BSTR;
+            v.bstr = bs;
+        }
         if (v.vt != VT_BSTR || !v.bstr) return E_INVALIDARG;
         std::u16string u;
         if (!read_guest_wstr(v.bstr, u)) return E_INVALIDARG;

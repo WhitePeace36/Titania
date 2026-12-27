@@ -91,6 +91,10 @@ struct DispVarBox {
     }
 };
 
+/* Non-COMDAT out-of-line peek/poke helpers (tt_peek_copy/tt_poke_copy emit tt_peek_table relocations invalid in COMDAT). */
+[[gnu::noinline, gnu::used]] static bool disp_peek_copy(void *dst, const void *src, size_t n) { return tt_peek_copy(dst, src, n); }
+[[gnu::noinline, gnu::used]] static bool disp_poke_copy(void *dst, const void *src, size_t n) { return tt_poke_copy(dst, src, n); }
+
 template <typename T> struct DispArg {
     VARIANT *v = nullptr;
     T val{};
@@ -100,37 +104,47 @@ template <typename T> struct DispArg {
     HRESULT load(VARIANT *src, VARIANT *slot)
     {
         v = slot;
-        HRESULT hr = tt_VariantCopyInd(v, src);
-        if (hr < 0) return hr;
-        const bool missing = v->vt == VT_ERROR && v->scode == DISP_E_PARAMNOTFOUND_;
-        if constexpr (disp_variant<T>) { memcpy(&val, v, sizeof *v); return S_OK; }
-        else if constexpr (disp_variant<std::remove_pointer_t<T>>) {   /* the caller's own variable when it passed one */
-            if (missing) return S_OK;
+        if constexpr (std::is_pointer_v<T> && disp_variant<std::remove_cv_t<std::remove_pointer_t<T>>>) {   /* the caller's own variable when it passed one */
+            if (src->vt == (VT_BYREF | VT_VARIANT)) {
+                if (!src->pvarVal) return S_OK;                   /* MFC VTS_PVARIANT NULL -> nullptr */
+                VARIANT inner;
+                if (!disp_peek_copy(&inner, src->pvarVal, sizeof inner)) return E_POINTER;
+                val = reinterpret_cast<T>(src->pvarVal);
+                return S_OK;
+            }
+            HRESULT hr = tt_VariantCopyInd(v, src);
+            if (hr < 0) return hr;
+            if (v->vt == VT_ERROR && v->scode == DISP_E_PARAMNOTFOUND_) return S_OK;
             val = reinterpret_cast<T>(v);
-            if (src->vt == (VT_BYREF | VT_VARIANT)) { if (!tt_probe_write_obj(src->pvarVal)) return E_POINTER; val = reinterpret_cast<T>(src->pvarVal); }
             return S_OK;
         } else {
-            if (missing) return DISP_E_PARAMNOTOPTIONAL_;
-            if constexpr (std::is_pointer_v<T> && !std::is_same_v<T, BSTR>) {
-                using I = std::remove_pointer_t<T>;
-                static_assert(disp_iid<I> != nullptr, "specialise tt::disp_iid for this interface");
-                if (v->vt != VT_DISPATCH && v->vt != VT_UNKNOWN) return DISP_E_TYPEMISMATCH;
-                if (!v->punkVal) return S_OK;   /* Nothing */
-                if (!tt_probe_com_iface(v->punkVal, 3, true)) return E_POINTER;
-                void *p = nullptr;
-                { AppCall app; hr = v->punkVal->QueryInterface(*disp_iid<I>, &p); }
-                if (hr < 0 || !p) return DISP_E_TYPEMISMATCH;
-                VARIANT old = *v;
-                val = static_cast<T>(p);
-                v->vt = VT_UNKNOWN;
-                v->punkVal = val;
-                tt_VariantClear(&old);
-                return S_OK;
-            } else {
-                if ((hr = tt_VariantChangeType(v, v, 0, disp_vt<T>())) < 0) return hr;
-                if constexpr (std::is_enum_v<T>) val = static_cast<T>(v->lVal);
-                else memcpy(&val, &v->llVal, sizeof val);
-                return S_OK;
+            HRESULT hr = tt_VariantCopyInd(v, src);
+            if (hr < 0) return hr;
+            const bool missing = v->vt == VT_ERROR && v->scode == DISP_E_PARAMNOTFOUND_;
+            if constexpr (disp_variant<T>) { memcpy(&val, v, sizeof *v); return S_OK; }
+            else {
+                if (missing) return DISP_E_PARAMNOTOPTIONAL_;
+                if constexpr (std::is_pointer_v<T> && !std::is_same_v<T, BSTR>) {
+                    using I = std::remove_pointer_t<T>;
+                    static_assert(disp_iid<I> != nullptr, "specialise tt::disp_iid for this interface");
+                    if (v->vt != VT_DISPATCH && v->vt != VT_UNKNOWN) return DISP_E_TYPEMISMATCH;
+                    if (!v->punkVal) return S_OK;   /* Nothing */
+                    if (!tt_probe_com_iface(v->punkVal, 3, true)) return E_POINTER;
+                    void *p = nullptr;
+                    { AppCall app; hr = v->punkVal->QueryInterface(*disp_iid<I>, &p); }
+                    if (hr < 0 || !p) return DISP_E_TYPEMISMATCH;
+                    VARIANT old = *v;
+                    val = static_cast<T>(p);
+                    v->vt = VT_UNKNOWN;
+                    v->punkVal = val;
+                    tt_VariantClear(&old);
+                    return S_OK;
+                } else {
+                    if ((hr = tt_VariantChangeType(v, v, 0, disp_vt<T>())) < 0) return hr;
+                    if constexpr (std::is_enum_v<T>) val = static_cast<T>(v->lVal);
+                    else memcpy(&val, &v->llVal, sizeof val);
+                    return S_OK;
+                }
             }
         }
     }
@@ -288,9 +302,6 @@ inline HRESULT disp_get_ids(const DispTable &t, WCHAR **names, UINT n, DISPID *i
     return hr;
 }
 
-/* Non-COMDAT out-of-line poke helper (tt_poke_copy emits tt_peek_table relocations invalid in COMDAT). */
-[[gnu::noinline, gnu::used]] static bool disp_poke_copy(void *dst, const void *src, size_t n) { return tt_poke_copy(dst, src, n); }
-
 inline HRESULT disp_invoke(const DispTable &t, void *self, DISPID id, LCID lcid, WORD flags, DISPPARAMS *params,
                            VARIANT *res, EXCEPINFO *ei, UINT *argerr)
 {
@@ -341,8 +352,8 @@ inline HRESULT disp_invoke(const DispTable &t, void *self, DISPID id, LCID lcid,
     for (size_t a = 0; a < f->nargs; a++) {
         const std::string_view part = put && a + 1u == f->nargs ? std::string_view() : disp_sig_part(f->sig, a + 1);
         const size_t opt = part.find_first_of("?=");
-        VARIANT *s = src[a];
-        if (s && s->vt == (VT_BYREF | VT_VARIANT) && tt_probe_read_obj(s->pvarVal)) s = s->pvarVal;
+        VARIANT *s = src[a], inner;
+        if (s && s->vt == (VT_BYREF | VT_VARIANT) && s->pvarVal && disp_peek_copy(&inner, s->pvarVal, sizeof inner)) s = &inner;
         if (s && (opt == part.npos || s->vt != VT_ERROR || s->scode != DISP_E_PARAMNOTFOUND_)) continue;
         if (opt == part.npos) return DISP_E_BADPARAMCOUNT_;
         tt_VariantInit(&def[a]);
