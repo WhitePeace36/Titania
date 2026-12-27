@@ -17272,3 +17272,7 @@ src/util/ssdp_upnp.h                 ^test_post159_p1_1440\b
 src/ntdll_sysinfo.cpp                ^test_post159_p1_1440\b
 src/dbghelp.cpp                      ^test_post159_p1_1440\b
 tests/test_post159_p1_1440.c         ^test_post159_p1_1440\b
+src/p4_com_classes.cpp               ^test_post159_com_1440\b
+src/p2_web_ext.cpp                   ^test_post159_com_1440\b
+src/mf_attr.h                        ^test_post159_com_1440\b
+tests/test_post159_com_1440.c        ^test_post159_com_1440\b

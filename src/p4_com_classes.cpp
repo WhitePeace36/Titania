@@ -697,6 +697,24 @@ static inline bool probe_qi_args(const GUID *p, void **out, HRESULT *fail_hr)
     return true;
 }
 
+template <typename T>
+static bool try_vec_grow(std::vector<T> &v, size_t need)
+{
+    if (need <= v.capacity()) return true;
+    if (need > v.max_size()) return false;
+    size_t cap = v.capacity();
+    size_t grow = (cap && cap <= v.max_size() / 2 && cap * 2 > need) ? cap * 2 : need;
+    size_t bytes = 0;
+    if (!tt::checked_mul(grow, sizeof(T), &bytes) || !tt::try_alloc_probe(bytes)) {
+        if (grow == need) return false;
+        grow = need;
+        if (!tt::checked_mul(grow, sizeof(T), &bytes) || !tt::try_alloc_probe(bytes))
+            return false;
+    }
+    v.reserve(grow);
+    return true;
+}
+
 static bool safe_read_wstr(const WCHAR *s, std::u16string *out, bool allow_null = true)
 {
     if (!out) return false;
@@ -704,15 +722,9 @@ static bool safe_read_wstr(const WCHAR *s, std::u16string *out, bool allow_null 
     if (!s) return allow_null;
     size_t len = 0;
     if (!tt_peek_len(s, &len)) return false;
-    size_t bytes = 0, probe = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (bytes) {
-        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe)) return false;
-        void *volatile p = malloc(probe);
-        if (!p) return false;
-        free(p);
-    }
-    out->resize(len);
+    size_t bytes = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || !tt_probe_try_resize_str(*out, len))
+        return false;
     if (bytes && !tt_peek_copy(out->data(), s, bytes)) { out->clear(); return false; }
     return true;
 }
@@ -724,14 +736,7 @@ static bool safe_read_astr(const char *s, std::string *out, bool allow_null = tr
     if (!s) return allow_null;
     size_t len = 0;
     if (!tt_peek_len(s, &len)) return false;
-    if (len) {
-        size_t probe = 0;
-        if (!tt::checked_add(len, 65u, &probe)) return false;
-        void *volatile p = malloc(probe);
-        if (!p) return false;
-        free(p);
-    }
-    out->resize(len);
+    if (!tt_probe_try_resize_str(*out, len)) return false;
     if (len && !tt_peek_copy(out->data(), s, len)) { out->clear(); return false; }
     return true;
 }
@@ -9499,11 +9504,9 @@ public:
             pthread_mutex_unlock(&mu_);
             return E_OUTOFMEMORY;
         }
-        if (end_pos > buf_.capacity()) {
-            void *volatile pr = malloc(end_pos);
-            if (!pr) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
-            free(pr);
-            buf_.reserve(end_pos);
+        if (!try_vec_grow(buf_, end_pos)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
         }
         if (end_pos > buf_.size()) buf_.resize(end_pos, 0);
         if (len > 0) memcpy(buf_.data() + pos_, tmp.get(), len);
@@ -9815,11 +9818,9 @@ public:
             pthread_mutex_unlock(&mu_);
             return E_OUTOFMEMORY;
         }
-        if (end_pos > buf_.capacity()) {
-            void *volatile pr = malloc(end_pos);
-            if (!pr) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
-            free(pr);
-            buf_.reserve(end_pos);
+        if (!try_vec_grow(buf_, end_pos)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
         }
         if (end_pos > buf_.size()) buf_.resize(end_pos, 0);
         if (!bytes.empty()) memcpy(buf_.data() + pos_, bytes.data(), bytes.size());
@@ -10769,7 +10770,8 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
         bool nts = (dwFlags & 2u /* DBDATACONVERT_LENGTHFROMNTS */) != 0;
         if (wSrcType == 8 /* BSTR */) {
             if (!pSrc || !tt_mem_readable(pSrc, sizeof(BSTR))) return E_INVALIDARG;
-            BSTR sb = nullptr; memcpy(&sb, pSrc, sizeof(BSTR));
+            BSTR sb = nullptr;
+            if (!tt_peek_copy(&sb, pSrc, sizeof(BSTR))) return E_INVALIDARG;
             if (!sb) return S_OK;
             if ((uintptr_t)sb < sizeof(UINT) || !tt_mem_readable((const BYTE *)sb - sizeof(UINT), sizeof(UINT)))
                 return E_INVALIDARG;
@@ -10777,7 +10779,8 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
             size_t bytes = 0;
             if (!tt::checked_mul((size_t)slen, sizeof(WCHAR), &bytes) || (bytes && !tt_mem_readable(sb, bytes)))
                 return E_INVALIDARG;
-            out->assign((const char16_t *)sb, slen);
+            if (!tt_probe_try_resize_str(*out, slen)) return E_OUTOFMEMORY;
+            if (bytes && !tt_peek_copy(out->data(), sb, bytes)) { out->clear(); return E_INVALIDARG; }
             return S_OK;
         }
         if (wSrcType == 130 /* WSTR */) {
@@ -10790,15 +10793,9 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
                 if (wlen > (size_t)(UINT_MAX / sizeof(WCHAR))) return E_INVALIDARG;
                 if (wlen && !tt_mem_readable(pSrc, wlen * sizeof(WCHAR))) return E_INVALIDARG;
             }
-            size_t wb = 0, probe = 0;
-            if (!tt::checked_mul(wlen, sizeof(WCHAR), &wb)) return E_OUTOFMEMORY;
-            if (wb) {
-                if (!tt::checked_add(wb, sizeof(WCHAR) + 64u, &probe)) return E_OUTOFMEMORY;
-                void *volatile pr = malloc(probe);
-                if (!pr) return E_OUTOFMEMORY;
-                free(pr);
-            }
-            out->resize(wlen);
+            size_t wb = 0;
+            if (!tt::checked_mul(wlen, sizeof(WCHAR), &wb) || !tt_probe_try_resize_str(*out, wlen))
+                return E_OUTOFMEMORY;
             if (wb && !tt_peek_copy(out->data(), pSrc, wb)) { out->clear(); return E_INVALIDARG; }
             return S_OK;
         }
@@ -10816,9 +10813,9 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
             int wlen = tt_acp_to_utf16((const char *)pSrc, (int)len, nullptr, 0);
             if (wlen < 0) return E_INVALIDARG;
             if (!wlen) return S_OK;
-            out->resize((size_t)wlen);
+            if (!tt_probe_try_resize_str(*out, (size_t)wlen)) return E_OUTOFMEMORY;
             int wr = tt_acp_to_utf16((const char *)pSrc, (int)len, (WCHAR *)out->data(), wlen);
-            if (wr < 0) return E_INVALIDARG;
+            if (wr < 0) { out->clear(); return E_INVALIDARG; }
             out->resize((size_t)wr);
             return S_OK;
         }
@@ -10872,11 +10869,18 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
             if (!cbSrcLength) return S_OK;
             if (cbSrcLength > (DBLENGTH_)(INT_MAX / 2) || !pSrc || !tt_mem_readable(pSrc, cbSrcLength)) return E_INVALIDARG;
             static const char kHex[] = "0123456789ABCDEF";
-            out->reserve((size_t)cbSrcLength * 2);
+            if (!tt_probe_try_resize_str(*out, (size_t)cbSrcLength * 2)) return E_OUTOFMEMORY;
             const BYTE *b = (const BYTE *)pSrc;
-            for (DBLENGTH_ i = 0; i < cbSrcLength; i++) {
-                out->push_back((char16_t)kHex[b[i] >> 4]);
-                out->push_back((char16_t)kHex[b[i] & 0xF]);
+            char16_t *dst = out->data();
+            BYTE chunk[512];
+            for (DBLENGTH_ off = 0; off < cbSrcLength; ) {
+                size_t take = (size_t)std::min<DBLENGTH_>(cbSrcLength - off, sizeof(chunk));
+                if (!tt_peek_copy(chunk, b + off, take)) { out->clear(); return E_INVALIDARG; }
+                for (size_t i = 0; i < take; i++) {
+                    dst[(off + i) * 2]     = (char16_t)kHex[chunk[i] >> 4];
+                    dst[(off + i) * 2 + 1] = (char16_t)kHex[chunk[i] & 0xF];
+                }
+                off += take;
             }
             return S_OK;
         }
@@ -11517,23 +11521,17 @@ public:
                     len = cbSrcLength;
                     if (!tt_mem_readable(pSrc, len)) return E_INVALIDARG;
                 }
-                if (len) {
-                    size_t probe = 0;
-                    if (!tt::checked_add(len, 65u, &probe)) return E_OUTOFMEMORY;
-                    void *volatile pr = malloc(probe);
-                    if (!pr) return E_OUTOFMEMORY;
-                    free(pr);
-                }
-                a.resize(len);
+                if (!tt_probe_try_resize_str(a, len)) return E_OUTOFMEMORY;
                 if (len && !tt_peek_copy(a.data(), pSrc, len)) return E_INVALIDARG;
             } else {
                 std::u16string w;
                 HRESULT hr = format_src_wstr(wSrcType, cbSrcLength, pSrc, dwFlags, &w);
                 if (hr < 0) { if (hr == (HRESULT)0x80040E57 && pdbsDstStatus) *pdbsDstStatus = 6; return hr; }
                 if (!w.empty()) {
+                    if (w.size() > (size_t)INT_MAX) return E_OUTOFMEMORY;
                     int alen = tt_utf16_to_acp((const WCHAR *)w.data(), (int)w.size(), nullptr, 0);
                     if (alen < 0) return E_INVALIDARG;
-                    a.resize((size_t)alen);
+                    if (!tt_probe_try_resize_str(a, (size_t)alen)) return E_OUTOFMEMORY;
                     if (alen > 0) {
                         int wr = tt_utf16_to_acp((const WCHAR *)w.data(), (int)w.size(), a.data(), alen);
                         if (wr < 0) return E_INVALIDARG;
@@ -16438,24 +16436,13 @@ public:
             ctx->add.push_back(std::move(box));
         }
         pthread_mutex_lock(&mu_);
-        size_t new_cnt = 0, new_bytes = 0;
+        size_t new_cnt = 0;
         if (!tt::checked_add(tokens_.size(), ctx->add.size(), &new_cnt) ||
-            !tt::checked_mul(new_cnt, sizeof(ComBox<ISpObjectToken_>), &new_bytes)) {
+            !try_vec_grow(tokens_, new_cnt)) {
             pthread_mutex_unlock(&mu_);
             ctx_undo.end();
             delete ctx;
             return E_OUTOFMEMORY;
-        }
-        if (new_cnt > tokens_.capacity()) {
-            void *volatile pr = malloc(new_bytes);
-            if (!pr) {
-                pthread_mutex_unlock(&mu_);
-                ctx_undo.end();
-                delete ctx;
-                return E_OUTOFMEMORY;
-            }
-            free(pr);
-            tokens_.reserve(new_cnt);
         }
         for (auto &b : ctx->add) tokens_.push_back(std::move(b));
         pthread_mutex_unlock(&mu_);
@@ -17927,11 +17914,9 @@ public:
             pthread_mutex_unlock(&mu_);
             return E_OUTOFMEMORY;
         }
-        if (end_pos > data_.capacity()) {
-            void *volatile pr = malloc(end_pos);
-            if (!pr) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
-            free(pr);
-            data_.reserve(end_pos);
+        if (!try_vec_grow(data_, end_pos)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
         }
         if (end_pos > data_.size()) data_.resize(end_pos, 0);
         if (cb > 0) memcpy(data_.data() + pos_, tmp.get(), cb);
@@ -17986,11 +17971,9 @@ public:
         if (sz > SIZE_MAX) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_);
         if (state_ != State::Open) { State s = state_; pthread_mutex_unlock(&mu_); return s == State::Closed ? SPERR_STREAM_CLOSED_ : SPERR_UNINITIALIZED_; }
-        if ((size_t)sz > data_.capacity()) {
-            void *volatile pr = malloc((size_t)sz);
-            if (!pr) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
-            free(pr);
-            data_.reserve((size_t)sz);
+        if (!try_vec_grow(data_, (size_t)sz)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
         }
         data_.resize((size_t)sz, 0);
         pthread_mutex_unlock(&mu_);

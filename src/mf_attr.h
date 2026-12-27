@@ -332,7 +332,11 @@ public:
         HRESULT hr = get(k, T_UNKNOWN, &v);
         if (hr < 0) return hr;
         tt::IUnknown *u = v.unk_ptr();
-        return u ? u->QueryInterface(iid, out) : E_NOINTERFACE;
+        if (!u) return E_NOINTERFACE;
+        GUID g;
+        if (!copy_key(iid, &g)) return E_POINTER;
+        asm volatile("" : "+m"(g));
+        return u->QueryInterface(g, out);
     }
     HRESULT WINAPI SetItem(const GUID &k, const PROPVARIANT &value) override { Value v; if (!from_prop(value, &v)) return MF_E_INVALIDTYPE; return set(k, v); }
     HRESULT WINAPI DeleteItem(const GUID &k) override

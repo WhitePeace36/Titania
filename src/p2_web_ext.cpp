@@ -18,9 +18,9 @@
 #include "util/com_slots.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/io_threads.h"
 #include "util/peek_len.h"
-#include "util/try_alloc.h"
 #include "util/call_refs.h"
 #include <cstdlib>
 #include <cstring>
@@ -139,15 +139,8 @@ bool read_guest_wstr_web(const WCHAR *p, std::u16string &out)
     if (!tt_peek_len(p, &len)) return false;
     if (!len) return true;
     size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (bytes >= 65536u) {
-        size_t probe_sz = 0;
-        if (!tt::checked_add(bytes, sizeof(WCHAR) + 32u, &probe_sz)) return false;
-        void *volatile probe = malloc(probe_sz);
-        if (!probe) return false;
-        free(probe);
-    }
-    out.resize(len);
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || !tt_probe_try_resize_str(out, len))
+        return false;
     if (!tt_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
     return true;
 }
@@ -159,14 +152,7 @@ bool read_guest_astr_web(const char *p, std::string &out)
     size_t len = 0;
     if (!tt_peek_len(p, &len)) return false;
     if (!len) return true;
-    if (len >= 65536u) {
-        size_t probe_sz = 0;
-        if (!tt::checked_add(len, 64u, &probe_sz)) return false;
-        void *volatile probe = malloc(probe_sz);
-        if (!probe) return false;
-        free(probe);
-    }
-    out.resize(len);
+    if (!tt_probe_try_resize_str(out, len)) return false;
     if (!tt_peek_copy(&out[0], p, len)) { out.clear(); return false; }
     return true;
 }
@@ -180,17 +166,11 @@ bool acp_to_u16_web(const std::string &a, std::u16string &out)
     if (!mb2wc) return false;
     int need = mb2wc(0, 0, a.c_str(), (int)a.size(), nullptr, 0);
     if (need <= 0) return false;
-    size_t wbytes = 0;
-    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &wbytes)) return false;
-    if (wbytes >= 65536u) {
-        size_t probe_sz = 0;
-        if (!tt::checked_add(wbytes, sizeof(WCHAR) + 32u, &probe_sz)) return false;
-        void *volatile probe = malloc(probe_sz);
-        if (!probe) return false;
-        free(probe);
-    }
-    out.resize((size_t)need);
-    return mb2wc(0, 0, a.c_str(), (int)a.size(), (WCHAR *)out.data(), need) > 0;
+    if (!tt_probe_try_resize_str(out, (size_t)need)) return false;
+    int got = mb2wc(0, 0, a.c_str(), (int)a.size(), (WCHAR *)out.data(), need);
+    if (got <= 0) { out.clear(); return false; }
+    if (got < need) out.resize((size_t)got);
+    return true;
 }
 
 /* ================================================================== NPAPI callbacks for mshtml / npmshtml */
@@ -1487,14 +1467,7 @@ bool bcp47_read_hstr(void *h, std::u16string &out)
     if (!p) return false;
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)len, sizeof(WCHAR), &bytes) || !tt_mem_readable(p, bytes)) return false;
-    if (bytes >= 65536u) {
-        size_t probe_sz = 0;
-        if (!tt::checked_add(bytes, sizeof(WCHAR) + 32u, &probe_sz)) return false;
-        void *volatile probe = malloc(probe_sz);
-        if (!probe) return false;
-        free(probe);
-    }
-    out.resize(len);
+    if (!tt_probe_try_resize_str(out, (size_t)len)) return false;
     if (!tt_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
     return true;
 }

@@ -7705,6 +7705,7 @@ run "test_sib_oom_a_1440 (Systemic Sibling Batch A: UIA SEH/OOM, ProxyFactoryMap
 run "test_sib_unwind_b_1440 (SIB-UNWIND-HEAP-LEAK + SIB-UNCAP-OOM Batch B: CUriObj, FileProtocol, XHR responseXML, WinRT DataWriter, D2D1 Effect, MF ASF/AMMediaType, Advapi32 TreeSet, VBSAX)" "TEST_SIB_UNWIND_B_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_unwind_b_1440.exe
 run "test_sib_oom_c_1440 (SIB-UNCAP-OOM Batch C: 12 clean P2 files OOM/max_size/swap/move guards)" "TEST_SIB_OOM_C_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_oom_c_1440.exe
 run "test_post159_p1_1440 (Post-159 unlocked P1 fixes: dshow ColorConv/MPEG, actctx S126-OPEN-3, shell32 S127-OPEN-1, ssdp_upnp, ntdll_sysinfo prune, dbghelp >64/>4096 CV)" "TEST_POST159_P1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 prlimit --core=1 ../titania test_post159_p1_1440.exe
+run "test_post159_com_1440 (Post-159 COM/Web/MF siblings: p4_com_classes O(N) appends & string probes, p2_web_ext string probes, mf_attr GetUnknown stack-staged IID)" "TEST_POST159_COM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_post159_com_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
