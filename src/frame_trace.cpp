@@ -50,6 +50,8 @@ long (*tt_wait_syscall)(long nr, ...) = (long (*)(long, ...))tt_kuser_wait, (*tt
 HWND tt_vk_swapchain_window(VkSwapchainKHR s);   /* vulkan.cpp */
 void tt_code_name(const void *pc, char *out, size_t n);   /* loader.cpp */
 bool tt_thread_tid_stopped(pid_t tid, bool suspended_too);   /* process_thread.cpp: terminated (it stays parked) or gone */
+tt_object *tt_thread_object_by_id(DWORD tid);   /* process.cpp: running threads, and ended ones whose object still exists */
+size_t tt_thread_copy_description(tt_thread *t, WCHAR *out, size_t cap);   /* process_thread.cpp: TEB-free description read */
 extern __thread sigjmp_buf *tt_unwind_guard;   /* process_suspend.cpp: a fault in a walk over the stack comes back here */
 extern "C" {
 extern char __executable_start[], etext[];
@@ -110,7 +112,8 @@ __thread bool presents;   /* this thread has presented a frame: its waits are lo
 __thread uint8_t nth_wait;   /* (in the padding: a thread has no more thread-local data for it) */
 /* each thread's last waits of LONG_WAIT or more, by thread ID (two IDs may share a slot). Four, because a thread that has handed
  * its work on may have waited again before the frame ends */
-struct alignas(64) waited { uint32_t tid, by; uint64_t from, to; const char *what; const void *at; bool limit; };   /* by: who ended it; at: the program's call; limit: its time limit did */
+struct wait_info { uint32_t tid, by; uint64_t from, to; const char *what; const void *at; bool limit; };   /* by: who ended it; at: the program's call; limit: its time limit did */
+struct alignas(64) waited : wait_info {};
 waited waits[SLOTS][4];
 uint64_t wakers[SLOTS];   /* by futex word: the word's low half, and the thread that woke it last */
 /* the CPU time of every thread when a frame became late. A thread of its own reads it, once for a late frame: 200 threads take
@@ -129,7 +132,8 @@ struct sampled { uint32_t tid, zero_sleeps; int fd; perf_event_mmap_page *ring; 
 struct alignas(64) raiser { uint32_t tid; const int *depth; } raisers[SLOTS];
 int no_samples;   /* why the kernel gave none of a thread, or 0 */
 int refused = -1;   /* why the kernel does not let us (errno); -1: not known yet */
-pthread_mutex_t late_mu = PTHREAD_MUTEX_INITIALIZER;   /* late, at_end, samples, no_samples */
+pthread_mutex_t late_mu = PTHREAD_MUTEX_INITIALIZER;   /* stuck, to_snap, snap_busy, to_write */
+pthread_cond_t watch_cv = PTHREAD_COND_INITIALIZER, snap_done_cv = PTHREAD_COND_INITIALIZER;
 
 uint64_t now(void) { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 uint32_t tid(void) { if (!my_tid) my_tid = (uint32_t)syscall(SYS_gettid); return my_tid; }
@@ -344,13 +348,14 @@ bool late_active;   /* true while watch() is sampling a late frame */
 void forget_samples(void)
 {
     for (sampled &s : samples) {
-        sampled old;
-        { tt::ScopedLock l(late_mu); old = s; s = {}; }
-        if (!old.ring) continue;
-        munmap(old.ring, PAGE + RING);
-        close(old.fd);
+        if (!s.ring) continue;
+        __atomic_store_n(&s.tid, 0u, __ATOMIC_RELAXED);
+        perf_event_mmap_page *ring = s.ring;
+        int fd = s.fd;
+        s = {};
+        munmap(ring, PAGE + RING);
+        close(fd);
     }
-    tt::ScopedLock l(late_mu);
     no_samples = 0;
     memset(naps, 0, sizeof naps);
 }
@@ -414,7 +419,6 @@ void look_at_naps(const used *ran, unsigned n, uint64_t span, int task_dir)
         }
         /* CPU-hot thread (>= 75% of interval on CPU) is running, not sleeping: skip /proc reads */
         if (cur && span && cur->ns * 4 >= span * 3) {
-            tt::ScopedLock l(late_mu);
             s.tid = id;
             s.looks++;
             continue;
@@ -462,7 +466,6 @@ void look_at_naps(const used *ran, unsigned n, uint64_t span, int task_dir)
                 }
             }
         }
-        tt::ScopedLock l(late_mu);
         s.tid = id;
         s.looks++;
         s.asleep += asleep;
@@ -519,7 +522,6 @@ void stop_sampling(sampled &s)
     if (!s.ring || s.to || ioctl(s.fd, PERF_EVENT_IOC_DISABLE, 0)) return;
     const uint64_t t = now();
     const bool lives = page_faults(s.tid, n);
-    tt::ScopedLock l(late_mu);
     for (int i = 0; i < 2; i++) s.faults[i] = lives ? n[i] - s.faults[i] : UINT64_MAX;
     s.to = t;
 }
@@ -550,7 +552,6 @@ void sample_busy(void)
         const int *at = __atomic_load_n(&x.depth, __ATOMIC_RELAXED);
         int depth = 0;
         if (__atomic_load_n(&x.tid, __ATOMIC_ACQUIRE) != s.tid || !tt_seh_safe_read((uintptr_t)at, &depth, sizeof depth)) depth = 0;   /* (it may have ended) */
-        tt::ScopedLock l(late_mu);
         s.looks++;
         s.handling += depth > 0;
         s.together += together;
@@ -575,13 +576,15 @@ void sample_busy(void)
         const int error = errno;
         if (ring != MAP_FAILED) page_faults(fresh.tid, fresh.faults, task_dir);
         else if (fresh.fd >= 0) close(fresh.fd);
-        tt::ScopedLock l(late_mu);
         if (ring == MAP_FAILED) {
             if (error != ESRCH) no_samples = error;   /* (else it has ended) */
             continue;
         }
         fresh.ring = (perf_event_mmap_page *)ring;
+        const uint32_t pub_tid = fresh.tid;
+        fresh.tid = 0;
         s = fresh;
+        __atomic_store_n(&s.tid, pub_tid, __ATOMIC_RELEASE);
     }
     if (task_d) closedir(task_d);
     memcpy(seen, all, n * sizeof *all);
@@ -622,10 +625,107 @@ bool end_for_dead(uint32_t id, uint64_t from)
 }
 /* the host library at this address; its name, without the path. (Read with care: a dlclose on another thread frees both) */
 bool library(uintptr_t a, dl_find_object *lib) { return !tt_code_is_titania((void *)a) && !_dl_find_object((void *)a, lib); }
+const char *is_fd_path(const char *p)
+{
+    const char *num = nullptr;
+    if (!strncmp(p, "/proc/self/fd/", 14)) num = p + 14;
+    else if (!strncmp(p, "/dev/fd/", 8)) num = p + 8;
+    else if (!strncmp(p, "/proc/", 6)) {
+        const char *q = p + 6;
+        while (*q >= '0' && *q <= '9') q++;
+        if (q > p + 6 && !strncmp(q, "/fd/", 4)) num = q + 4;
+    }
+    if (!num || !*num) return nullptr;
+    for (const char *q = num; *q; q++) if (*q < '0' || *q > '9') return nullptr;
+    return num;
+}
+__attribute__((noinline)) bool resolve_map_path(const void *map_start, char (&out)[1024])
+{
+    if (!map_start) return false;
+    tt::KeepErrno ke;
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    const uintptr_t addr = (uintptr_t)map_start;
+    char chunk[512], line[1024];
+    size_t llen = 0;
+    bool overflow = false, found = false;
+    auto check_line = [&]() -> bool {
+        line[llen] = 0;
+        char *end = nullptr;
+        unsigned long long lo = strtoull(line, &end, 16);
+        if (!end || *end != '-') return false;
+        unsigned long long hi = strtoull(end + 1, &end, 16);
+        if (addr < (uintptr_t)lo || addr >= (uintptr_t)hi) return false;
+        const char *p = end;
+        for (int field = 0; field < 4; field++) {
+            while (*p == ' ' || *p == '\t') p++;
+            while (*p && *p != ' ' && *p != '\t') p++;
+        }
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '/') {
+            snprintf(out, sizeof out, "%s", p);
+            found = true;
+        }
+        return true;   /* stop scanning: VMA matched */
+    };
+    for (;;) {
+        ssize_t r = read(fd, chunk, sizeof chunk);
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r == 0) {
+            if (llen && !overflow) check_line();
+            break;
+        }
+        for (ssize_t i = 0; i < r; i++) {
+            if (chunk[i] == '\n') {
+                bool done = !overflow && check_line();
+                llen = 0; overflow = false;
+                if (done) { close(fd); return found; }
+            } else if (llen + 1 < sizeof line) {
+                line[llen++] = chunk[i];
+            } else {
+                overflow = true;
+            }
+        }
+    }
+    close(fd);
+    return found;
+}
+__attribute__((noinline)) const char *resolve_fd_library(const void *map_start, const char *fd_num, char (&path)[1024])
+{
+    tt::KeepErrno ke;
+    char fd_copy[24];
+    snprintf(fd_copy, sizeof fd_copy, "%s", fd_num);
+    bool resolved = resolve_map_path(map_start, path);
+    if (!resolved) {
+        char link[1024];
+        ssize_t r = readlink(path, link, sizeof link - 1);
+        if (r > 0) {
+            link[r] = 0;
+            memcpy(path, link, (size_t)r + 1);
+            resolved = true;
+        }
+    }
+    if (!resolved) {
+        snprintf(path, sizeof path, "[fd %s]", fd_copy);
+        return path;
+    }
+    constexpr char del[] = " (deleted)";
+    size_t len = strlen(path);
+    if (len > sizeof del - 1 && !strcmp(path + len - (sizeof del - 1), del)) path[len - (sizeof del - 1)] = 0;
+    const char *slash = strrchr(path, '/');
+    const char *base = slash ? slash + 1 : path;
+    if (!base[0]) { snprintf(path, sizeof path, "[fd %s]", fd_copy); return path; }
+    if (!strcmp(base, "memfd:")) return "memfd";
+    return base;
+}
 const char *library_name(const dl_find_object &lib, char (&path)[1024])
 {
     uintptr_t at;
     if (!tt_seh_safe_read((uintptr_t)&lib.dlfo_link_map->l_name, &at, sizeof at) || !tt_seh_safe_cstr(at, path, sizeof path)) return "?";
+    if (const char *fd_num = is_fd_path(path)) return resolve_fd_library(lib.dlfo_map_start, fd_num, path);
+    constexpr char del[] = " (deleted)";
+    size_t len = strlen(path);
+    if (len > sizeof del - 1 && !strcmp(path + len - (sizeof del - 1), del)) path[len - (sizeof del - 1)] = 0;
     const char *slash = strrchr(path, '/');
     return slash ? slash + 1 : path;
 }
@@ -683,11 +783,14 @@ bool look(uint32_t id, uintptr_t frame, uintptr_t again, uint64_t from)   /* fal
     }
     return in_kernel && strcmp(k.in, "0");
 }
-/* a frame's log lines and what the late part [frame, end) was spent on, offloaded to tt-frame-lines so the present thread never blocks on tt_log */
+struct thr_row { uint32_t tid; bool has, measured; wait_info w; uint64_t cpu; napping naps; };
+/* a frame's log lines and what the late part [frame, end) was spent on, offloaded to tt-frame-watch + tt-frame-lines so the present thread never blocks on /proc, thread names, or tt_log */
 struct late_part {
     char line[1300], threads[1750], more[200], in[sizeof stuck.text], summary[1300];
-    uint64_t frame, end;
+    uint64_t frame, end, span, looked_from;
     uint32_t tid, zero_sleeps, looks, handling, together;   /* the busiest thread; 0: nobody computed */
+    unsigned chained, all;
+    thr_row rows[8];
     char name[160];
     int error;   /* why there are no samples, or 0 */
     bool usual, in_chain, sampled, gaps, has_late;   /* usual: the frame was not late; gaps: the kernel left samples out (its limit per second, a full ring) */
@@ -696,12 +799,18 @@ struct late_part {
     uint64_t read[2];
     late_part *next;
 };
-/* Lines to write, oldest first (late_mu). Bounded non-blocking drop-on-full queue so a blocked log pipe never stalls presents or grows unboundedly */
+/* Snapshot queue (present -> tt-frame-watch) and write queue (tt-frame-watch -> tt-frame-lines), oldest first (late_mu).
+ * Bounded non-blocking drop-on-full write queue so a blocked log pipe never stalls presents or grows unboundedly */
 constexpr size_t MAX_WRITE_QUEUE = 64;
+late_part *to_snap, *to_snap_tail;
+bool snap_busy;
 late_part *to_write, *to_write_tail;
 size_t to_write_n;
 sem_t written;   /* posted for each */
 void say_refused(void);
+int put_name(char *out, size_t size, uint32_t id);
+void format_threads(char *out, size_t size, late_part &b);
+bool wait_of(uint32_t id, uint64_t from, uint64_t to, wait_info *out);
 void copy_samples(const sampled &s, late_part &b)
 {
     if (s.from >= b.end) return;   /* (found when it was over) */
@@ -868,6 +977,8 @@ void write_late_parts(void)
             to_write_n--;
         }
         if (b->line[0]) {
+            format_threads(b->threads, sizeof b->threads, *b);
+            if (b->tid) put_name(b->name, sizeof b->name, b->tid);
             tt_log("%s", b->line);
             tt_log("  in that frame: %s%s\n", b->threads, b->more);
             if (b->in[0]) tt_log("%s\n", b->in);
@@ -896,12 +1007,90 @@ void *write_lines_later(void *)
     }
     return nullptr;
 }
+void snap_late_part(late_part &b)
+{
+    if (!b.line[0] || late.frame != b.frame) return;
+    unsigned n = read_clocks(at_end);
+    b.span = now() - late.at;
+    b.looked_from = late.at;
+    read_bytes(b.read);
+    for (int i = 0; i < 2; i++) b.read[i] -= std::min(b.read[i], late.read[i]);
+    since(at_end, n, late.t, late.n);
+    used top[3] = {};
+    for (unsigned i = 0; i < n; i++) {
+        used &u = at_end[i];
+        bool listed = false;
+        for (unsigned k = 0; k < b.chained; k++)
+            if (b.rows[k].tid == u.tid) { b.rows[k].cpu = u.ns; b.rows[k].measured = listed = true; }
+        if (listed || u.ns * 10 < b.span) continue;
+        for (used &x : top) if (u.ns > x.ns) std::swap(x, u);
+    }
+    for (const used &x : top)
+        if (x.tid && b.all < std::size(b.rows)) {
+            thr_row &r = b.rows[b.all++];
+            r.tid = x.tid; r.cpu = x.ns; r.measured = true;
+            r.has = wait_of(x.tid, b.frame, b.end, &r.w);
+        }
+    for (unsigned i = 0; i < b.all; i++)
+        for (const napping &x : naps) if (x.tid == b.rows[i].tid) b.rows[i].naps = x;
+    /* the one of the chain that computed, unless that was nothing to speak of: then the busiest of all */
+    unsigned most = 0;
+    for (unsigned i = 0; i < b.all; i++)
+        if (b.rows[i].cpu > b.rows[most].cpu && (i < b.chained || b.rows[most].cpu * 4 < b.span)) most = i;
+    if (b.all && b.rows[most].cpu >= LEAST) {
+        b.tid = b.rows[most].tid;
+        b.in_chain = most < b.chained;
+        b.error = no_samples;
+        for (const sampled &s : samples) if (s.ring && s.tid == b.tid) { b.error = 0; copy_samples(s, b); }
+    }
+    b.has_late = b.tid || b.read[0] + b.read[1] >= SOME;
+}
+void drain_snap(void)
+{
+    for (;;) {
+        late_part *b;
+        {
+            tt::ScopedLock l(late_mu);
+            if (!(b = to_snap)) {
+                if (snap_busy) {
+                    snap_busy = false;
+                    pthread_cond_broadcast(&snap_done_cv);
+                }
+                return;
+            }
+            to_snap = b->next;
+            if (!to_snap) to_snap_tail = nullptr;
+            b->next = nullptr;
+            snap_busy = true;
+        }
+        snap_late_part(*b);
+        bool queued = false;
+        {
+            tt::ScopedLock l(late_mu);
+            const size_t limit = MAX_WRITE_QUEUE + (b->summary[0] ? 8 : 0);
+            if (to_write_n < limit) {
+                if (to_write_tail) to_write_tail->next = b;
+                else to_write = b;
+                to_write_tail = b;
+                to_write_n++;
+                queued = true;
+            }
+            if (!to_snap) {
+                snap_busy = false;
+                pthread_cond_broadcast(&snap_done_cv);
+            }
+        }
+        if (!queued) delete b;
+        else sem_post(&written);
+    }
+}
 void *watch(void *)
 {
     constexpr uint64_t IDLE_POLL = 12 * MS, FAST_SAMPLE_WINDOW = 250 * MS, LONG_SAMPLE_STEP = 20 * MS;
     uint64_t looked = 0, look_again = 0;
     const uint64_t period = testing("usual") ? 100 * MS : PERIOD;
     for (;;) {
+        drain_snap();
         uint64_t t = now(), next = t + IDLE_POLL, frame = 0;
         if (uint64_t p = __atomic_load_n(&presenting.from, __ATOMIC_ACQUIRE)) {
             const uint32_t id = __atomic_load_n(&presenting.tid, __ATOMIC_RELAXED);
@@ -910,11 +1099,14 @@ void *watch(void *)
             else if (look(id, __atomic_load_n(&presenting.frame, __ATOMIC_RELAXED), __atomic_load_n(&presenting.again, __ATOMIC_RELAXED), p)) looked = p;
             else next = std::min(next, t + MS);
         }
-        bool over = true;   /* the late frame, and what is written about it */
+        bool over = true, pending_line = false;   /* the late frame, and what is written about it */
         {
             tt::ScopedLock l(mu);
+            for (const chain &c : chains) {
+                if (late.frame && c.line_from == late.frame) { over = false; pending_line = true; }
+                if (late.frame && c.last == late.frame) over = false;
+            }
             for (chain &c : chains) {
-                if (late.frame && (c.last == late.frame || c.line_from == late.frame)) over = false;
                 if (!c.key || c.frames < WARM_UP || c.watched == c.last) continue;
                 const uint64_t usual = median(c.usual, c.frames) * 1000;
                 uint64_t due = c.last + std::min(std::max(LATE_MIN, usual * 3 / 2), ALWAYS);
@@ -923,10 +1115,12 @@ void *watch(void *)
                     else next = std::min(next, std::max(t + MS, c.last + usual));
                 }
                 if (due > t) { next = std::min(next, due); continue; }
+                if (pending_line) { next = std::min(next, t + MS); continue; }
                 c.watched = c.last;
                 if (c.last != late.frame) frame = c.last;   /* (else another swapchain of the same presents) */
             }
         }
+        drain_snap();   /* flush any frame pushed right before c.line_from was cleared, before touching late/samples */
         if (frame) {
             forget_samples();
             const bool can_sample = __atomic_load_n(&refused, __ATOMIC_ACQUIRE) == 0;
@@ -936,7 +1130,6 @@ void *watch(void *)
             seen_at = now();
             read_bytes(read);
             look_again = can_sample ? seen_at + MS : 0;   /* (who is busy now, not who was in the frame so far) */
-            tt::ScopedLock l(late_mu);   /* (only now: the presenting thread may be waiting for it) */
             memcpy(late.t, seen, n_seen * sizeof *seen);
             memcpy(late.read, read, sizeof read);
             late.n = n_seen;
@@ -946,7 +1139,7 @@ void *watch(void *)
             if (over) {
                 __atomic_store_n(&late_active, false, __ATOMIC_RELAXED);
                 if (late.frame) forget_samples();
-                __atomic_store_n(&late.frame, 0, __ATOMIC_RELAXED);
+                late.frame = 0;
                 look_again = 0;
             } else if (look_again && t >= late.at + SAMPLE_FOR) {
                 __atomic_store_n(&late_active, false, __ATOMIC_RELAXED);
@@ -959,8 +1152,11 @@ void *watch(void *)
                 look_again = std::min(done + step, late.at + SAMPLE_FOR);
             }
             if (look_again) next = std::min(next, look_again);
-            timespec ts = { (time_t)(next / 1000000000), (long)(next % 1000000000) };
-            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+            tt::ScopedLock l(late_mu);
+            if (!to_snap) {
+                timespec ts = { (time_t)(next / 1000000000ull), (long)(next % 1000000000ull) };
+                pthread_cond_clockwait(&watch_cv, &late_mu, CLOCK_MONOTONIC, &ts);
+            }
         }
     }
     return nullptr;
@@ -997,12 +1193,12 @@ void start_watch(void)
     pthread_attr_destroy(&a);
 }
 /* the longest one that ended in [from, to]. Only its part in there counts, and is what *out has: before that it held nobody up */
-bool wait_of(uint32_t id, uint64_t from, uint64_t to, waited *out)
+bool wait_of(uint32_t id, uint64_t from, uint64_t to, wait_info *out)
 {
     bool has = false;
     for (const waited &w : waits[id % SLOTS]) {
         if (__atomic_load_n(&w.tid, __ATOMIC_ACQUIRE) != id) continue;
-        waited v = w;
+        wait_info v = w;
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__atomic_load_n(&w.tid, __ATOMIC_RELAXED) != id || w.to != v.to || v.to > to) continue;
         v.from = std::max(v.from, from);
@@ -1013,22 +1209,31 @@ bool wait_of(uint32_t id, uint64_t from, uint64_t to, waited *out)
     return has;
 }
 bool gone(uint32_t id) { tt::KeepErrno ke; return syscall(SYS_tgkill, getpid(), id, 0) == -1 && errno == ESRCH; }
-/* `5 "Render thread"`: the name the program gave it (asked for as a program would), or Linux's */
+/* `5 "Render thread"`: the name the program gave it (read internally without TEB/handles), or Linux's */
 int put_name(char *out, size_t size, uint32_t id)
 {
-    static HANDLE (WINAPI *const open_thread)(DWORD, BOOL, DWORD) = (HANDLE (WINAPI *)(DWORD, BOOL, DWORD))tt_builtin_lookup("kernel32.dll", "OpenThread");
-    static BOOL (WINAPI *const close)(HANDLE) = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32.dll", "CloseHandle");
-    static LONG (WINAPI *const name_of)(HANDLE, WCHAR **) = (LONG (WINAPI *)(HANDLE, WCHAR **))tt_builtin_lookup("kernel32.dll", "GetThreadDescription");
-    static void *(WINAPI *const release)(void *) = (void *(WINAPI *)(void *))tt_builtin_lookup("kernel32.dll", "LocalFree");
     char name[64] = "";
-    if (tt_thread_has_teb() && open_thread && close && name_of && release) {
-        DWORD e = tt_get_last_error();
-        if (HANDLE h = open_thread(0x0800 /* THREAD_QUERY_LIMITED_INFORMATION */, FALSE, tt_win_id(id))) {
-            WCHAR *w = nullptr;
-            if (name_of(h, &w) >= 0 && w) { snprintf(name, sizeof name, "%s", tt_u16_to_utf8(w, std::char_traits<char16_t>::length((const char16_t *)w)).c_str()); release(w); }
-            close(h);
+    if (tt::Ref o(tt_thread_object_by_id((DWORD)id)); o && o->u.thread.t) {
+        WCHAR sbuf[64];
+        size_t wlen = tt_thread_copy_description(o->u.thread.t, sbuf, std::size(sbuf));
+        const WCHAR *wsrc = sbuf;
+        WCHAR *dyn = nullptr;
+        if (wlen > std::size(sbuf)) {
+            for (size_t cap = wlen;;) {
+                free(dyn);
+                dyn = (WCHAR *)malloc(cap * sizeof(WCHAR));
+                if (!dyn) { wlen = 0; break; }
+                size_t got = tt_thread_copy_description(o->u.thread.t, dyn, cap);
+                if (got <= cap) { wlen = got; wsrc = dyn; break; }
+                cap = got;
+            }
         }
-        tt_set_last_error(e);
+        size_t zlen = 0;
+        while (zlen < wlen && zlen < sizeof name && wsrc[zlen]) zlen++;
+        if (zlen && zlen < wlen && wsrc[zlen - 1] >= 0xD800 && wsrc[zlen - 1] <= 0xDBFF &&
+            wsrc[zlen] >= 0xDC00 && wsrc[zlen] <= 0xDFFF) zlen++;
+        if (zlen) snprintf(name, sizeof name, "%s", tt_u16_to_utf8(wsrc, zlen).c_str());
+        free(dyn);
     }
     if (!name[0]) {
         char path[48];
@@ -1039,90 +1244,46 @@ int put_name(char *out, size_t size, uint32_t id)
     name[strlen(name) - tt_mb_tail(65001, name, strlen(name))] = 0;   /* (cut within a character; behind Linux's name was a line feed) */
     return snprintf(out, size, "%u \"%s\"", id, name);
 }
-int put_wait(char *out, size_t size, const waited &w)
+int put_wait(char *out, size_t size, const wait_info &w)
 {
     char at[96] = "";
     if (w.at) tt_code_name(w.at, at, sizeof at);
     return snprintf(out, size, "waited %.1f ms for %s%s%s%s", (double)(w.to - w.from) / MS, w.what, w.limit ? " until its time limit" : "", at[0] ? " at " : "", at);
 }
-/* What the threads did in the frame [from, to) that `who` presented: who woke the presenting thread from its longest wait,
- * who woke that one, and so on, back to the thread that held the frame up; and the CPU time since the frame became late, of
- * those and of the three busiest */
-void put_threads(char *out, size_t size, uint32_t who, uint64_t from, uint64_t to, late_part &busiest)
+/* Format the wait chain, CPU usage, and naps captured for a frame (runs off the presenting thread on tt-frame-lines) */
+void format_threads(char *out, size_t size, late_part &b)
 {
-    struct thr_row { uint32_t tid; bool has, measured; waited w; uint64_t cpu; napping naps; };
-    static_assert(sizeof(thr_row) % alignof(thr_row) == 0);
-    tt::Malloc<thr_row> t((thr_row *)aligned_alloc(alignof(thr_row), 8 * sizeof(thr_row)));
-    if (!t) return;
-    memset(t.get(), 0, 8 * sizeof(thr_row));
-    unsigned chained = 0, all;
-    uint64_t span = 0, before = to, looked_from = 0;
-    for (uint32_t id = who; id && chained < 5; chained++) {
-        auto &x = t[chained];
-        x.tid = id;
-        x.has = wait_of(id, from, before, &x.w);
-        id = x.has ? x.w.by : 0;
-        before = x.w.to;
-    }
-    all = chained;
-    {
-        tt::ScopedLock l(late_mu);
-        if (late.frame == from) {
-            unsigned n = read_clocks(at_end);
-            span = now() - late.at;
-            looked_from = late.at;
-            read_bytes(busiest.read);
-            for (int i = 0; i < 2; i++) busiest.read[i] -= std::min(busiest.read[i], late.read[i]);
-            since(at_end, n, late.t, late.n);
-            used top[3] = {};
-            for (unsigned i = 0; i < n; i++) {
-                used &u = at_end[i];
-                bool listed = false;
-                for (unsigned k = 0; k < chained; k++) if (t[k].tid == u.tid) { t[k].cpu = u.ns; t[k].measured = listed = true; }
-                if (listed || u.ns * 10 < span) continue;
-                for (used &b : top) if (u.ns > b.ns) std::swap(b, u);
-            }
-            for (const used &b : top) if (b.tid) { t[all].tid = b.tid; t[all].cpu = b.ns; t[all].measured = true; t[all].has = wait_of(b.tid, from, to, &t[all].w); all++; }
-            for (unsigned i = 0; i < all; i++) for (const napping &x : naps) if (x.tid == t[i].tid) t[i].naps = x;
-            /* the one of the chain that computed, unless that was nothing to speak of: then the busiest of all */
-            unsigned most = 0;
-            for (unsigned i = 0; i < all; i++) if (t[i].cpu > t[most].cpu && (i < chained || t[most].cpu * 4 < span)) most = i;
-            if (t[most].cpu >= LEAST) {
-                busiest.tid = t[most].tid;
-                busiest.in_chain = most < chained;
-                busiest.error = no_samples;
-                for (const sampled &s : samples) if (s.ring && s.tid == busiest.tid) { busiest.error = 0; copy_samples(s, busiest); }
-            }
-        }
-    }
     /* what is kept free for an entry. Bug: 200, and with thread IDs of 7 digits it wrote behind the end */
     constexpr size_t ENTRY = 256, NAME = 63;   /* the longest name of a thread and of a module */
     static_assert(sizeof ", woken by 4194304 \"\", which waited 1000000.0 ms for one of several objects until its time limit at +0x12345678" + 2 * NAME <= ENTRY &&
                   sizeof ", 4194304 \"\" 1000000.0 ms (waited 1000000.0 ms for one of several objects until its time limit at +0x12345678)" + 2 * NAME <= ENTRY);
     size_t n = 0;
+    out[0] = 0;
     auto room = [&] { return n + ENTRY < size; };
-    for (unsigned i = 0; i < chained && room(); i++) {
+    for (unsigned i = 0; i < b.chained && room(); i++) {
+        const thr_row &r = b.rows[i];
         n += (size_t)snprintf(out + n, size - n, i ? ", woken by " : "thread ");
-        n += (size_t)put_name(out + n, size - n, t[i].tid);
-        n += (size_t)snprintf(out + n, size - n, i && t[i].has ? ", which " : " ");
-        n += t[i].has ? (size_t)put_wait(out + n, size - n, t[i].w) : (size_t)snprintf(out + n, size - n, "without a long wait");
+        n += (size_t)put_name(out + n, size - n, r.tid);
+        n += (size_t)snprintf(out + n, size - n, i && r.has ? ", which " : " ");
+        n += r.has ? (size_t)put_wait(out + n, size - n, r.w) : (size_t)snprintf(out + n, size - n, "without a long wait");
     }
-    if (!span) return;
-    n += (size_t)snprintf(out + n, size - n, "; on the CPU in the last %.1f ms:", (double)span / MS);
-    for (unsigned i = 0; i < all && room(); i++) {
-        if (std::any_of(t.get(), t.get() + i, [&](const auto &x) { return x.tid == t[i].tid; })) continue;   /* (the chain came back to it) */
+    if (!b.span) return;
+    n += (size_t)snprintf(out + n, size - n, "; on the CPU in the last %.1f ms:", (double)b.span / MS);
+    for (unsigned i = 0; i < b.all && room(); i++) {
+        thr_row &r = b.rows[i];
+        if (std::any_of(b.rows, b.rows + i, [&](const thr_row &x) { return x.tid == r.tid; })) continue;   /* (the chain came back to it) */
         n += (size_t)snprintf(out + n, size - n, i ? ", " : " ");
-        n += (size_t)put_name(out + n, size - n, t[i].tid);
-        if (t[i].measured) n += (size_t)snprintf(out + n, size - n, " %.1f ms", (double)t[i].cpu / MS);
-        else n += (size_t)snprintf(out + n, size - n, gone(t[i].tid) ? " (ended)" : " not measured");   /* (behind the THREADS that are read) */
-        if (i >= chained && t[i].has) {
+        n += (size_t)put_name(out + n, size - n, r.tid);
+        if (r.measured) n += (size_t)snprintf(out + n, size - n, " %.1f ms", (double)r.cpu / MS);
+        else n += (size_t)snprintf(out + n, size - n, gone(r.tid) ? " (ended)" : " not measured");   /* (behind the THREADS that are read) */
+        if (i >= b.chained && r.has) {
             n += (size_t)snprintf(out + n, size - n, " (");
-            n += (size_t)put_wait(out + n, size - n, t[i].w);
+            n += (size_t)put_wait(out + n, size - n, r.w);
             n += (size_t)snprintf(out + n, size - n, ")");
         }
         /* neither the CPU nor the wait that is shown (for half of it) accounts for it: where it was asleep (the last of an entry: longer than ENTRY, and cut at the end) */
-        const uint64_t shown = t[i].cpu + (t[i].has ? t[i].w.to - std::min(t[i].w.to, std::max(t[i].w.from, looked_from)) : 0);
-        if (t[i].naps.asleep && shown + std::max(LONG_WAIT, t[i].has ? span / 2 : 0) <= span) n += (size_t)put_naps(out + n, size - n, t[i].naps);
+        const uint64_t shown = r.cpu + (r.has ? r.w.to - std::min(r.w.to, std::max(r.w.from, b.looked_from)) : 0);
+        if (r.naps.asleep && shown + std::max(LONG_WAIT, r.has ? b.span / 2 : 0) <= b.span) n += (size_t)put_naps(out + n, size - n, r.naps);
     }
 }
 
@@ -1225,11 +1386,13 @@ bool presented(uint64_t key, uint64_t from, uint64_t t, const void *vk)
     return c.line[0] || c.summary[0];
 }
 /* the lines of the frames that this thread's present ended at t, once all its swapchains are done: offloaded onto
- * tt-frame-lines so a slow/full log pipe never blocks the present thread */
+ * tt-frame-watch (for /proc & perf snapshots) and tt-frame-lines (for thread names, formatting, and tt_log) so the
+ * present thread never stalls on /proc scans, thread handles, or a slow/full log pipe */
 void write_lines(uint64_t t, uint64_t present)
 {
     uint32_t who = tid();
     late_part *spare = nullptr;
+    const bool use_watch = __atomic_load_n(&watch_started, __ATOMIC_ACQUIRE) && __atomic_load_n(&lines_started, __ATOMIC_ACQUIRE);
     for (chain &c : chains) {
         {
             tt::ScopedLock l(mu);
@@ -1254,30 +1417,43 @@ void write_lines(uint64_t t, uint64_t present)
         }
         if (b->line[0]) {
             b->frame = from; b->end = t; b->usual = usual;
-            put_threads(b->threads, sizeof b->threads, who, from, t, *b);   /* (first: needs present thread's TEB for names) */
-            { tt::ScopedLock l(mu); c.line_from = 0; }
-            if (b->tid) put_name(b->name, sizeof b->name, b->tid);
-            {
-                tt::ScopedLock l(late_mu);
-                if (stuck.from == present) memcpy(b->in, stuck.text, sizeof b->in);
+            uint64_t before = t;
+            for (uint32_t id = who; id && b->chained < 5; b->chained++) {
+                thr_row &x = b->rows[b->chained];
+                x.tid = id;
+                x.has = wait_of(id, from, before, &x.w);
+                id = x.has ? x.w.by : 0;
+                before = x.w.to;
             }
-            b->has_late = b->tid || b->read[0] + b->read[1] >= SOME;
+            b->all = b->chained;
         }
         bool queued = false;
         {
             tt::ScopedLock l(late_mu);
-            const size_t limit = MAX_WRITE_QUEUE + (b->summary[0] ? 8 : 0);
-            if (to_write_n < limit) {
-                if (to_write_tail) to_write_tail->next = b;
-                else to_write = b;
-                to_write_tail = b;
-                to_write_n++;
+            if (b->line[0] && stuck.from == present) memcpy(b->in, stuck.text, sizeof b->in);
+            if (use_watch) {
+                if (to_snap_tail) to_snap_tail->next = b;
+                else to_snap = b;
+                to_snap_tail = b;
+                pthread_cond_signal(&watch_cv);
                 queued = true;
+            } else {
+                const size_t limit = MAX_WRITE_QUEUE + (b->summary[0] ? 8 : 0);
+                if (to_write_n < limit) {
+                    if (to_write_tail) to_write_tail->next = b;
+                    else to_write = b;
+                    to_write_tail = b;
+                    to_write_n++;
+                    queued = true;
+                }
             }
         }
-        if (!queued) delete b;
-        else if (__atomic_load_n(&lines_started, __ATOMIC_ACQUIRE)) sem_post(&written);
-        else write_late_parts();
+        if (from) { tt::ScopedLock l(mu); if (c.line_from == from) c.line_from = 0; }
+        if (!use_watch) {
+            if (!queued) delete b;
+            else if (__atomic_load_n(&lines_started, __ATOMIC_ACQUIRE)) sem_post(&written);
+            else write_late_parts();
+        }
     }
     delete spare;
     spend(TT_FRAME_LOG, t);
@@ -1286,6 +1462,14 @@ void destroyed(uint64_t key)
 {
     char summary[1300];
     summary[0] = 0;
+    if (__atomic_load_n(&watch_started, __ATOMIC_ACQUIRE)) {
+        tt::ScopedLock l(late_mu);
+        uint64_t dl_ns = now() + 2000 * MS;
+        timespec dl = { (time_t)(dl_ns / 1000000000ull), (long)(dl_ns % 1000000000ull) };
+        while (to_snap || snap_busy) {
+            if (pthread_cond_clockwait(&snap_done_cv, &late_mu, CLOCK_MONOTONIC, &dl) == ETIMEDOUT) break;
+        }
+    }
     write_late_parts();   /* (the program may end now) */
     {
         tt::ScopedLock l(mu);

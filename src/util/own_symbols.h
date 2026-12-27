@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <dlfcn.h>
 #include <elf.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <link.h>
 #include <stdint.h>
@@ -44,37 +45,95 @@ static inline size_t own_functions(const uintptr_t *pc, size_t n, own_function *
     constexpr size_t CHUNK = 2048;
     dl_find_object self;
     ElfW(Ehdr) e;
-    ElfW(Shdr) table = {}, names;
     size_t have = 0;
-    const int fd = n && want && !_dl_find_object((void *)own_functions, &self) ? open(tt_runtime_binary_path(), O_RDONLY | O_CLOEXEC) : -1;
-    if (fd < 0) return 0;
-    auto get = [fd](void *to, size_t size, uint64_t from) { return pread64(fd, to, size, (off64_t)from) == (ssize_t)size; };
-    bool ok = get(&e, sizeof e, 0) && !memcmp(&e, self.dlfo_map_start, sizeof e);   /* (another file: started through ld.so) */
-    for (unsigned i = 0; ok && i < e.e_shnum && table.sh_type != SHT_SYMTAB; i++) ok = get(&table, sizeof table, e.e_shoff + i * sizeof table);
-    ok = ok && table.sh_type == SHT_SYMTAB && get(&names, sizeof names, e.e_shoff + table.sh_link * sizeof names);
-    auto *sym = ok ? (ElfW(Sym) *)malloc(CHUNK * sizeof(ElfW(Sym))) : nullptr;
-    for (uint64_t at = 0; sym && at < table.sh_size;) {
-        const size_t bytes = (size_t)std::min<uint64_t>(table.sh_size - at, CHUNK * sizeof *sym);
-        if (!get(sym, bytes, table.sh_offset + at)) break;
-        at += bytes;
-        for (const ElfW(Sym) *s = sym; s < sym + bytes / sizeof *sym; s++) {
-            const uintptr_t lo = self.dlfo_link_map->l_addr + s->st_value, hi = lo + s->st_size;
-            if (ELF64_ST_TYPE(s->st_info) != STT_FUNC || hi <= pc[0] || lo > pc[n - 1]) continue;
-            const size_t count = (size_t)(std::lower_bound(pc, pc + n, hi) - std::lower_bound(pc, pc + n, lo));
-            if (!count || std::any_of(out, out + have, [lo](const own_function &o) { return o.start == lo; })) continue;   /* (a second name) */
-            if (have < want) have++;
-            else if (out[have - 1].count >= count) continue;
-            size_t i = have - 1;
-            for (; i && out[i - 1].count < count; i--) out[i] = out[i - 1];
-            out[i] = { lo, count, s->st_name, "" };
+    if (!pc || !n || !out || !want || _dl_find_object((void *)own_functions, &self)) return 0;
+    auto read_at = [](int fd, void *to, size_t size, uint64_t from) {
+        if (from > (uint64_t)INT64_MAX || size > (uint64_t)INT64_MAX - from) return false;
+        size_t done = 0;
+        while (done < size) {
+            ssize_t r = pread64(fd, (char *)to + done, size - done, (off64_t)(from + done));
+            if (r < 0) { if (errno == EINTR) continue; return false; }
+            if (r == 0) return false;
+            done += (size_t)r;
         }
+        return true;
+    };
+    auto open_matching = [&](const char *path) -> int {
+        if (!path || !*path) return -1;
+        int f = open(path, O_RDONLY | O_CLOEXEC);
+        if (f < 0) return -1;
+        if (!read_at(f, &e, sizeof e, 0) || memcmp(&e, self.dlfo_map_start, sizeof e) != 0) {
+            close(f);
+            return -1;
+        }
+        return f;
+    };
+    /* Try /proc/self/exe first (stays valid on unlinked/replaced running inode); fall back to
+     * tt_runtime_binary_path() when running under a static wine*-preloader whose Ehdr differs. */
+    int fd = open_matching("/proc/self/exe");
+    if (fd < 0) {
+        const char *alt = tt_runtime_binary_path();
+        if (alt && strcmp(alt, "/proc/self/exe") != 0) fd = open_matching(alt);
     }
-    for (size_t i = 0; i < have; i++) {
-        char symbol[256] = "";
-        if (pread64(fd, symbol, sizeof symbol - 1, (off64_t)(names.sh_offset + out[i].symbol)) < 0) symbol[0] = 0;
-        short_function_name(symbol, out[i].name, sizeof out[i].name);
+    if (fd < 0) return 0;
+    uint64_t shnum = e.e_shnum;
+    bool ok = e.e_shoff != 0 && e.e_shentsize == sizeof(ElfW(Shdr));
+    if (ok && shnum == 0) {
+        ElfW(Shdr) sh0 = {};
+        ok = read_at(fd, &sh0, sizeof sh0, e.e_shoff);
+        shnum = ok ? sh0.sh_size : 0;
     }
-    free(sym);
+    ElfW(Shdr) symtab = {}, dynsym = {};
+    bool has_symtab = false, has_dynsym = false;
+    for (uint64_t i = 0; ok && i < shnum; i++) {
+        ElfW(Shdr) sh = {};
+        if (i > (UINT64_MAX - e.e_shoff) / sizeof sh || !read_at(fd, &sh, sizeof sh, e.e_shoff + i * sizeof sh)) { ok = false; break; }
+        if (sh.sh_type == SHT_SYMTAB && !has_symtab && sh.sh_size >= sizeof(ElfW(Sym)) && sh.sh_link < shnum) { symtab = sh; has_symtab = true; }
+        else if (sh.sh_type == SHT_DYNSYM && !has_dynsym && sh.sh_size >= sizeof(ElfW(Sym)) && sh.sh_link < shnum) { dynsym = sh; has_dynsym = true; }
+    }
+    auto scan = [&](const ElfW(Shdr) &table) {
+        ElfW(Shdr) names = {};
+        if ((uint64_t)table.sh_link > (UINT64_MAX - e.e_shoff) / sizeof names ||
+            !read_at(fd, &names, sizeof names, e.e_shoff + (uint64_t)table.sh_link * sizeof names) ||
+            names.sh_type != SHT_STRTAB || !names.sh_size) return;
+        auto *sym = (ElfW(Sym) *)malloc(CHUNK * sizeof(ElfW(Sym)));
+        if (!sym) return;
+        for (uint64_t at = 0; at < table.sh_size;) {
+            const size_t bytes = (size_t)std::min<uint64_t>(table.sh_size - at, CHUNK * sizeof *sym);
+            if (at > UINT64_MAX - table.sh_offset || !read_at(fd, sym, bytes, table.sh_offset + at)) break;
+            at += bytes;
+            for (const ElfW(Sym) *s = sym; s < sym + bytes / sizeof *sym; s++) {
+                if (ELF64_ST_TYPE(s->st_info) != STT_FUNC || !s->st_size || s->st_name >= names.sh_size) continue;
+                const uintptr_t lo = self.dlfo_link_map->l_addr + s->st_value, hi = lo + s->st_size;
+                if (hi <= lo || hi <= pc[0] || lo > pc[n - 1]) continue;
+                const size_t count = (size_t)(std::lower_bound(pc, pc + n, hi) - std::lower_bound(pc, pc + n, lo));
+                if (!count || std::any_of(out, out + have, [lo](const own_function &o) { return o.start == lo; })) continue;   /* (a second name) */
+                if (have < want) have++;
+                else if (out[have - 1].count >= count) continue;
+                size_t k = have - 1;
+                for (; k && out[k - 1].count < count; k--) out[k] = out[k - 1];
+                out[k] = { lo, count, s->st_name, "" };
+            }
+        }
+        for (size_t i = 0; i < have; i++) {
+            char symbol[256] = "";
+            const uint64_t avail = names.sh_size - out[i].symbol;
+            const size_t want_bytes = (size_t)std::min<uint64_t>(sizeof symbol - 1, avail);
+            if (want_bytes && out[i].symbol <= UINT64_MAX - names.sh_offset) {
+                const uint64_t off = names.sh_offset + out[i].symbol;
+                if (off <= (uint64_t)INT64_MAX) {
+                    ssize_t r;
+                    do { r = pread64(fd, symbol, want_bytes, (off64_t)off); } while (r < 0 && errno == EINTR);
+                    if (r > 0) symbol[r] = 0;
+                    else symbol[0] = 0;
+                }
+            }
+            short_function_name(symbol, out[i].name, sizeof out[i].name);
+        }
+        free(sym);
+    };
+    if (ok && has_symtab) scan(symtab);
+    if (ok && !have && has_dynsym) scan(dynsym);
     close(fd);
     return have;
 }

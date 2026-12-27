@@ -17570,3 +17570,9 @@ src/setupapi_inf.cpp                 ^test_h21_s5_p2_caps_1440\b
 src/msi_package.cpp                  ^test_h21_s5_p2_caps_1440\b
 src/p2_security_ext.cpp              ^test_h21_s5_p2_caps_1440\b
 tests/test_h21_s5_p2_caps_1440.c     ^test_h21_s5_p2_caps_1440\b
+src/frame_trace.cpp                  ^test_newworld_frametrace_1440\b
+src/frame_trace.h                    ^test_newworld_frametrace_1440\b
+src/util/own_symbols.h               ^test_newworld_frametrace_1440\b
+tests/test_newworld_frametrace_1440.c ^test_newworld_frametrace_1440\b
+tests/nw_ft_memfd.c                  ^test_newworld_frametrace_1440\b
+tests/nw_own_sym_test.cpp            ^test_newworld_frametrace_1440\b
