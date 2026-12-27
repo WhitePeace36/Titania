@@ -5924,19 +5924,19 @@ void tt_p2_web_sax_report_vb_error(tt::IUnknown *vb_err_handler, int32_t line, i
     IVBSAXLocator *vb_loc = nullptr;
     if (loc_raw->QueryInterface(IID_IVBSAXLocator, reinterpret_cast<void **>(&vb_loc)) < 0 || !vb_loc) return;
     refs.hold(vb_loc);
-    BSTR bm = nullptr;
+    BSTR *bm = static_cast<BSTR *>(tt_heap_alloc(sizeof(BSTR), true));
+    if (!bm) return;
     {
         std::u16string m;
         safe_read_wstr(msg, &m, true);
-        bm = alloc_bstr(m);
+        *bm = alloc_bstr(m);
     }
-    BSTR bm_orig = bm;
-    if (bm) refs.hold(bm, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
-    { tt::AppCall app; eh->fatalError(vb_loc, &bm, (LONG)code); }
-    if (bm != bm_orig) {
-        if (bm_orig) refs.give(bm_orig);
-        if (bm) tt_SysFreeString(bm);
-    }
+    refs.hold(bm, [](void *p) {
+        auto *s = static_cast<BSTR *>(p);
+        if (*s) tt_SysFreeString(*s);
+        tt_heap_free(s);
+    });
+    { tt::AppCall app; eh->fatalError(vb_loc, bm, (LONG)code); }
 }
 
 HRESULT tt_p2_web_mx_writer_qi(tt::IUnknown *owner, const GUID &iid, void **out)

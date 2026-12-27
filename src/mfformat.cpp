@@ -709,6 +709,8 @@ static WINAPI HRESULT tt_MFCreateMFVideoFormatFromMFMediaType(IMFMediaType_ *t, 
     return tt_mf_video_format(t, (void **)out, size);
 }
 
+static void delete_trybuf(void *p) { delete static_cast<tt::TryBuf *>(p); }
+
 static WINAPI HRESULT tt_MFInitMediaTypeFromMFVideoFormat(IMFMediaType_ *t, const MFVIDEOFORMAT_ *f, UINT size)
 {
     if (!t || !f || size < sizeof *f) return E_INVALIDARG;
@@ -720,16 +722,20 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromMFVideoFormat(IMFMediaType_ *t, cons
     const uint32_t pal_entries = hdr.surface.palette_entries;
     const uint64_t pal_end = PALETTE_OFFSET + ((uint64_t)pal_entries + 1) * 4;
     if (size < pal_end) return E_INVALIDARG;
-    tt::TryBuf pal_buf, user_buf;
+    std::unique_ptr<tt::TryBuf> pal_buf, user_buf;
     size_t user_off = sizeof hdr;
     if (pal_entries) {
         const size_t pal_bytes = (size_t)((uint64_t)pal_entries * 4);
-        if (!pal_buf.append((const BYTE *)f + PALETTE_OFFSET, pal_bytes)) return E_OUTOFMEMORY;
+        pal_buf.reset(new (std::nothrow) tt::TryBuf());
+        if (!pal_buf || !pal_buf->append((const BYTE *)f + PALETTE_OFFSET, pal_bytes)) return E_OUTOFMEMORY;
         user_off = (size_t)pal_end;
     }
     if (size > user_off) {
-        if (!user_buf.append((const BYTE *)f + user_off, size - user_off)) return E_OUTOFMEMORY;
+        user_buf.reset(new (std::nothrow) tt::TryBuf());
+        if (!user_buf || !user_buf->append((const BYTE *)f + user_off, size - user_off)) return E_OUTOFMEMORY;
     }
+    tt::UnwindUndo pal_u(pal_buf.get(), delete_trybuf);
+    tt::UnwindUndo user_u(user_buf.get(), delete_trybuf);
     Setter s{ t };
     const MFVideoInfo_ &i = hdr.info;
     s.guid(MF_MT_MAJOR_TYPE, MFMediaType_Video);
@@ -766,8 +772,8 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromMFVideoFormat(IMFMediaType_ *t, cons
     if (hdr.compressed.bitrate) s.u32(MF_MT_AVG_BITRATE, (UINT)hdr.compressed.bitrate);
     if (hdr.compressed.error_rate) s.u32(MF_MT_AVG_BIT_ERROR_RATE, (UINT)hdr.compressed.error_rate);
     if (hdr.compressed.max_keyframe_spacing) s.u32(MF_MT_MAX_KEYFRAME_SPACING, hdr.compressed.max_keyframe_spacing);
-    if (pal_buf.size()) s.blob(MF_MT_PALETTE, pal_buf.data(), (UINT)pal_buf.size());
-    if (user_buf.size()) s.blob(MF_MT_USER_DATA, user_buf.data(), (UINT)user_buf.size());
+    if (pal_buf && pal_buf->size()) s.blob(MF_MT_PALETTE, pal_buf->data(), (UINT)pal_buf->size());
+    if (user_buf && user_buf->size()) s.blob(MF_MT_USER_DATA, user_buf->data(), (UINT)user_buf->size());
     return s.hr;
 }
 
@@ -1045,9 +1051,10 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromVideoInfoHeader2(IMFMediaType_ *t, c
         if (!tt_mem_readable(sub, sizeof *sub)) return E_POINTER;
         memcpy(&sub_snap, sub, sizeof sub_snap);
     }
-    tt::TryBuf snap;
-    if (!snap.append(v, size)) return E_OUTOFMEMORY;
-    const VIDEOINFOHEADER2_ *sv = (const VIDEOINFOHEADER2_ *)snap.data();
+    std::unique_ptr<tt::TryBuf> snap(new (std::nothrow) tt::TryBuf());
+    if (!snap || !snap->append(v, size)) return E_OUTOFMEMORY;
+    tt::UnwindUndo snap_u(snap.get(), delete_trybuf);
+    const VIDEOINFOHEADER2_ *sv = (const VIDEOINFOHEADER2_ *)snap->data();
     DWORD px = 0, py = 0;
     DWORD height = sv->bmi.biHeight < 0 ? 0u - (DWORD)sv->bmi.biHeight : (DWORD)sv->bmi.biHeight;
     if (sv->aspect_x && sv->aspect_y && sv->bmi.biWidth && height)
@@ -1074,9 +1081,10 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromVideoInfoHeader(IMFMediaType_ *t, co
         if (!tt_mem_readable(sub, sizeof *sub)) return E_POINTER;
         memcpy(&sub_snap, sub, sizeof sub_snap);
     }
-    tt::TryBuf snap;
-    if (!snap.append(v, size)) return E_OUTOFMEMORY;
-    const VIDEOINFOHEADER_ *sv = (const VIDEOINFOHEADER_ *)snap.data();
+    std::unique_ptr<tt::TryBuf> snap(new (std::nothrow) tt::TryBuf());
+    if (!snap || !snap->append(v, size)) return E_OUTOFMEMORY;
+    tt::UnwindUndo snap_u(snap.get(), delete_trybuf);
+    const VIDEOINFOHEADER_ *sv = (const VIDEOINFOHEADER_ *)snap->data();
     VIDEOINFOHEADER2_ v2;
     vih_to_vih2(sv, &v2);
     HRESULT hr = init_from_vih2(t, &v2, sub ? &sub_snap : nullptr, 1, 1);
@@ -1283,14 +1291,18 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromMPEG1VideoInfo(IMFMediaType_ *t, con
     MPEG1VIDEOINFO_ hdr = {};
     memcpy(&hdr, v, MPEG1_HEADER);
     if (hdr.cb_sequence_header > size - MPEG1_HEADER) return E_INVALIDARG;
-    tt::TryBuf seq;
-    if (hdr.cb_sequence_header && !seq.append((const BYTE *)v + MPEG1_HEADER, hdr.cb_sequence_header)) return E_OUTOFMEMORY;
+    std::unique_ptr<tt::TryBuf> seq;
+    if (hdr.cb_sequence_header) {
+        seq.reset(new (std::nothrow) tt::TryBuf());
+        if (!seq || !seq->append((const BYTE *)v + MPEG1_HEADER, hdr.cb_sequence_header)) return E_OUTOFMEMORY;
+    }
+    tt::UnwindUndo seq_u(seq.get(), delete_trybuf);
     VIDEOINFOHEADER2_ v2;
     vih_to_vih2(&hdr.hdr, &v2);
     Setter s{ t };
     s.hr = init_from_vih2(t, &v2, sub, 1, 1);
     if (hdr.start_time_code) s.u32(MF_MT_MPEG_START_TIME_CODE_, hdr.start_time_code);
-    if (seq.size()) s.blob(MF_MT_MPEG_SEQUENCE_HEADER, seq.data(), (UINT)seq.size());
+    if (seq && seq->size()) s.blob(MF_MT_MPEG_SEQUENCE_HEADER, seq->data(), (UINT)seq->size());
     return s.hr;
 }
 static WINAPI HRESULT tt_MFInitMediaTypeFromMPEG2VideoInfo(IMFMediaType_ *t, const MPEG2VIDEOINFO_ *v, UINT size, const GUID *sub)
@@ -1306,12 +1318,16 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromMPEG2VideoInfo(IMFMediaType_ *t, con
     MPEG2VIDEOINFO_ hdr = {};
     memcpy(&hdr, v, MPEG2_HEADER);
     if (hdr.cb_sequence_header > size - MPEG2_HEADER) return E_INVALIDARG;
-    tt::TryBuf seq;
-    if (hdr.cb_sequence_header && !seq.append((const BYTE *)v + MPEG2_HEADER, hdr.cb_sequence_header)) return E_OUTOFMEMORY;
+    std::unique_ptr<tt::TryBuf> seq;
+    if (hdr.cb_sequence_header) {
+        seq.reset(new (std::nothrow) tt::TryBuf());
+        if (!seq || !seq->append((const BYTE *)v + MPEG2_HEADER, hdr.cb_sequence_header)) return E_OUTOFMEMORY;
+    }
+    tt::UnwindUndo seq_u(seq.get(), delete_trybuf);
     Setter s{ t };
     s.hr = init_from_vih2(t, &hdr.hdr, sub, 1, 1);
     if (hdr.start_time_code) s.u32(MF_MT_MPEG_START_TIME_CODE_, hdr.start_time_code);
-    if (seq.size()) s.blob(MF_MT_MPEG_SEQUENCE_HEADER, seq.data(), (UINT)seq.size());
+    if (seq && seq->size()) s.blob(MF_MT_MPEG_SEQUENCE_HEADER, seq->data(), (UINT)seq->size());
     if (hdr.profile) s.u32(MF_MT_MPEG2_PROFILE, hdr.profile);
     if (hdr.level) s.u32(MF_MT_MPEG2_LEVEL, hdr.level);
     if (hdr.flags) s.u32(MF_MT_MPEG2_FLAGS_, hdr.flags);
@@ -1722,7 +1738,7 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromAMMediaType(IMFMediaType_ *t, const 
             if (n > (16u << 20) || !tt_mem_readable(f, n)) return E_INVALIDARG;
             std::unique_ptr<tt::TryBuf> fsnap(new (std::nothrow) tt::TryBuf());
             if (!fsnap || !fsnap->append(f, n)) return E_OUTOFMEMORY;
-            tt::UnwindUndo fsnap_u(fsnap.get(), [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+            tt::UnwindUndo fsnap_u(fsnap.get(), delete_trybuf);
             hr = init_from_wfx(t, fsnap->data(), n);
         } else if (ft == GUID{}) {   /* no format block: the types alone */
             { tt::AppCall app; t->DeleteAllItems(); }

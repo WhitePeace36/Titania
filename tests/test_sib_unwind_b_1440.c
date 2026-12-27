@@ -920,24 +920,43 @@ static void test_mf_asf_parse_header_unwind(void)
         CHECK(caught == 16 && mb.throws == 16, "ASF ParseHeader unwind caught=%d throws=%d", caught, mb.throws);
         CHECK(d < 8u * 1024u * 1024u, "ASF ParseHeader unwind leaked ws_delta=%lu KB", (unsigned long)(d >> 10));
 
-        /* Also exercise GenerateHeader unwind on Lock */
+        /* Exercise GenerateHeader unwind on Lock with a real profile set on ci */
+        typedef HRESULT (WINAPI *pfn_MFCreateASFProfile)(void **);
+        typedef HRESULT (WINAPI *fn_SetProfile)(void *, void *);
         typedef HRESULT (WINAPI *fn_GenHeader)(void *, void *, DWORD *);
-        fn_GenHeader pGen = (fn_GenHeader)VCALL(ci, 5);
-        mb.throw_on_lock = 1;
-        mb.throw_on_unlock = 0;
-        mb.throws = 0;
-        int gen_caught = 0;
-        for (int it = 0; it < 8; it++) {
-            DWORD sz = 0;
-            if (setjmp(g_veh_jmp) == 0) {
-                g_veh_armed = 1;
-                pGen(ci, &mb, &sz);
-                g_veh_armed = 0;
-            } else {
-                gen_caught++;
+        pfn_MFCreateASFProfile pCreateProf = (pfn_MFCreateASFProfile)(void *)GetProcAddress(hmf, "MFCreateASFProfile");
+        IUnknown *prof = NULL;
+        hr = pCreateProf ? pCreateProf((void **)&prof) : E_FAIL;
+        CHECK(SUCCEEDED(hr) && prof != NULL, "MFCreateASFProfile hr=%#lx", (unsigned long)hr);
+        if (prof) {
+            hr = ((fn_SetProfile)VCALL(ci, 7))(ci, prof);
+            CHECK(SUCCEEDED(hr), "IMFASFContentInfo::SetProfile hr=%#lx", (unsigned long)hr);
+            IUnknown_Release(prof);
+
+            fn_GenHeader pGen = (fn_GenHeader)VCALL(ci, 5);
+            mb.throw_on_lock = 1;
+            mb.throw_on_unlock = 0;
+            mb.throws = 0;
+            int gen_caught = 0;
+            for (int it = 0; it < 8; it++) {
+                DWORD sz = 0;
+                if (setjmp(g_veh_jmp) == 0) {
+                    g_veh_armed = 1;
+                    pGen(ci, &mb, &sz);
+                    g_veh_armed = 0;
+                } else {
+                    gen_caught++;
+                }
             }
+            CHECK(gen_caught == 8 && mb.throws == 8, "ASF GenerateHeader unwind caught=%d throws=%d", gen_caught, mb.throws);
+
+            /* Normal non-throwing GenerateHeader succeeds with sz > 0 */
+            mb.throw_on_lock = 0;
+            mb.throw_on_unlock = 0;
+            DWORD ok_sz = 0;
+            hr = pGen(ci, &mb, &ok_sz);
+            CHECK(SUCCEEDED(hr) && ok_sz > 0, "ASF GenerateHeader normal hr=%#lx sz=%lu", (unsigned long)hr, (unsigned long)ok_sz);
         }
-        CHECK(gen_caught == 8 || gen_caught == 0, "ASF GenerateHeader unwind check");
         free(raw);
     }
     IUnknown_Release(ci);
@@ -1034,6 +1053,48 @@ static void test_mf_am_media_type_unwind(void)
     SIZE_T d = ws_delta_mb(ws0, ws1);
     CHECK(caught == 16 && mt.throws == 16, "MFInitMediaTypeFromAMMediaType unwind caught=%d throws=%d", caught, mt.throws);
     CHECK(d < 8u * 1024u * 1024u, "MFInitMediaTypeFromAMMediaType unwind leaked ws_delta=%lu KB", (unsigned long)(d >> 10));
+
+    /* Also verify Video (FORMAT_VideoInfo -> MFInitMediaTypeFromVideoInfoHeader) 2 MiB unwind cleanup */
+    {
+        static const GUID kMFMediaType_Video =
+            { 0x73646976, 0x0000, 0x0010, { 0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71 } };
+        static const GUID kFORMAT_VideoInfo =
+            { 0x05589f80, 0xc356, 0x11ce, { 0xbf,0x01,0x00,0xaa,0x00,0x55,0x59,0x5a } };
+        memset(wfx, 0, kLen);
+        /* VIDEOINFOHEADER (88 B): BITMAPINFOHEADER starts at offset 48 */
+        DWORD bi_sz = 40;
+        LONG bi_w = 64, bi_h = 48;
+        WORD bi_pl = 1, bi_bpp = 32;
+        memcpy(wfx + 48, &bi_sz, 4);
+        memcpy(wfx + 52, &bi_w, 4);
+        memcpy(wfx + 56, &bi_h, 4);
+        memcpy(wfx + 60, &bi_pl, 2);
+        memcpy(wfx + 62, &bi_bpp, 2);
+
+        AM_MEDIA_TYPE_TEST vam;
+        memset(&vam, 0, sizeof(vam));
+        vam.majortype = kMFMediaType_Video;
+        vam.formattype = kFORMAT_VideoInfo;
+        vam.cbFormat = kLen;
+        vam.pbFormat = wfx;
+
+        mt.throws = 0;
+        SIZE_T vws0 = current_ws_bytes();
+        int vcaught = 0;
+        for (int it = 0; it < 16; it++) {
+            if (setjmp(g_veh_jmp) == 0) {
+                g_veh_armed = 1;
+                pInit(&mt, &vam);
+                g_veh_armed = 0;
+            } else {
+                vcaught++;
+            }
+        }
+        SIZE_T vws1 = current_ws_bytes();
+        SIZE_T vd = ws_delta_mb(vws0, vws1);
+        CHECK(vcaught == 16 && mt.throws == 16, "MFInitMediaTypeFromVideoInfoHeader unwind caught=%d throws=%d", vcaught, mt.throws);
+        CHECK(vd < 8u * 1024u * 1024u, "MFInitMediaTypeFromVideoInfoHeader unwind leaked ws_delta=%lu KB", (unsigned long)(vd >> 10));
+    }
     free(wfx);
 }
 
@@ -1073,9 +1134,9 @@ static void test_advapi32_tree_sec_unwind(void)
         if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
     }
 
-    /* Build a long redundant root path using trailing/inner '.' segments (~64 KiB WCHAR -> 128 KiB root_buf!) */
+    /* Build a long root path (~512 extra WCHARs -> ~256 KiB path vector across 256 children per call) */
     size_t rlen = wcslen(root);
-    size_t extra_segs = 32768; /* 32768 * "\\." = 65536 WCHARs = 128 KiB -> mmap'd by glibc! */
+    size_t extra_segs = 256;
     WCHAR *long_root = (WCHAR *)malloc((rlen + extra_segs * 2 + 2) * sizeof(WCHAR));
     CHECK(long_root != NULL, "long_root alloc");
     if (long_root) {
@@ -1089,15 +1150,6 @@ static void test_advapi32_tree_sec_unwind(void)
 
         g_tree_throw = 1;
         g_tree_hits = 0;
-        /* 64 iterations x (~128 KiB root_buf + ~32 MiB? Wait: 256 children x 128 KiB prefix = 32 MiB!)
-         * Keep extra_segs small (512 -> 1 KiB prefix x 256 children = 256 KiB per call) so 32 iters = fast + 8+ MiB if leaked! */
-        free(long_root);
-        extra_segs = 256;
-        long_root = (WCHAR *)malloc((rlen + extra_segs * 2 + 2) * sizeof(WCHAR));
-        memcpy(long_root, root, rlen * sizeof(WCHAR));
-        dst = long_root + rlen;
-        for (size_t i = 0; i < extra_segs; i++) { *dst++ = L'\\'; *dst++ = L'.'; }
-        *dst = 0;
 
         SIZE_T ws0 = current_ws_bytes();
         int caught = 0;
@@ -1159,6 +1211,7 @@ typedef struct {
     IVBSAXErrorHandlerVtbl_ *v;
     LONG refs;
     int do_throw;
+    int replace_bstr;
     int hits;
     IUnknown *last_loc;
 } ThrowVbErrHandler;
@@ -1182,9 +1235,13 @@ static HRESULT WINAPI tvbe_Inv(IDispatch *T, DISPID d, REFIID r, LCID l, WORD w,
 static HRESULT WINAPI tvbe_Error(void *T, void *loc, BSTR *m, LONG c) { (void)T;(void)loc;(void)m;(void)c; return S_OK; }
 static HRESULT WINAPI tvbe_Fatal(void *This, void *loc, BSTR *m, LONG c)
 {
-    (void)m; (void)c;
+    (void)c;
     ThrowVbErrHandler *h = (ThrowVbErrHandler *)This;
     h->hits++;
+    if (h->replace_bstr && m) {
+        if (*m) SysFreeString(*m);
+        *m = SysAllocString(L"replaced_vb_sax_error_message");
+    }
     if (h->do_throw) {
         if (loc) {
             IUnknown_AddRef((IUnknown *)loc);
@@ -1244,12 +1301,13 @@ static void test_p2_web_ifaces_sax_unwind(void)
         SysFreeString(bshort);
     }
 
-    ThrowVbErrHandler eh = { &g_tvbe_vtbl, 1, 1, 0, NULL };
+    ThrowVbErrHandler eh = { &g_tvbe_vtbl, 1, 1, 0, 0, NULL };
     hr = pPutErr(rdr, &eh);
     CHECK(SUCCEEDED(hr), "IVBSAXXMLReader put_errorHandler hr=%#lx", (unsigned long)hr);
 
     /* Invalid XML triggers tt_p2_web_sax_report_vb_error: verify SAXLocatorObj refcount drops to 0
-     * after releasing our probe ref post-unwind (before fix: 2 leaked ScopedCom refs remain!). */
+     * after releasing our probe ref post-unwind, including when fatalError replaces [in,out] *BSTR
+     * before unwinding (no double-free of original BSTR, no leak of replacement BSTR). */
     VARIANT vbad;
     VariantInit(&vbad);
     vbad.vt = VT_BSTR;
@@ -1259,6 +1317,7 @@ static void test_p2_web_ifaces_sax_unwind(void)
     ULONG leaked_refs = 0;
     for (int it = 0; it < 32; it++) {
         eh.last_loc = NULL;
+        eh.replace_bstr = (it >= 16) ? 1 : 0;
         if (setjmp(g_veh_jmp) == 0) {
             g_veh_armed = 1;
             pParse(rdr, vbad);
@@ -1275,11 +1334,16 @@ static void test_p2_web_ifaces_sax_unwind(void)
     CHECK(caught == 32 && eh.hits == 32, "VBSAX fatalError unwind caught=%d hits=%d", caught, eh.hits);
     CHECK(leaked_refs == 0, "VBSAX fatalError unwind leaked SAXLocatorObj refs=%lu", (unsigned long)leaked_refs);
 
-    /* Normal non-unwinding fatalError */
+    /* Normal non-unwinding fatalError (both plain and replacing [in,out] *BSTR) */
     eh.do_throw = 0;
+    eh.replace_bstr = 0;
     eh.hits = 0;
     hr = pParse(rdr, vbad);
     CHECK(FAILED(hr) && eh.hits >= 1, "VBSAX normal fatalError hr=%#lx hits=%d", (unsigned long)hr, eh.hits);
+    eh.replace_bstr = 1;
+    eh.hits = 0;
+    hr = pParse(rdr, vbad);
+    CHECK(FAILED(hr) && eh.hits >= 1, "VBSAX replace-BSTR normal fatalError hr=%#lx hits=%d", (unsigned long)hr, eh.hits);
 
     SysFreeString(vbad.bstrVal);
     pPutErr(rdr, NULL);
