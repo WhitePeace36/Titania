@@ -17168,4 +17168,5 @@ src/amd_ags.cpp                      ^test_h20_s2_wl_disp_1440\b
 src/gdi_opm_icm_dpi.cpp              ^test_h20_s2_wl_disp_1440\b
 src/gdi_region.cpp                   ^test_h20_s2_wl_disp_1440\b
 src/gdi_font_emf_ext.cpp             ^test_h20_s2_wl_disp_1440\b
+src/gdi_text.cpp                     ^test_h20_s2_wl_disp_1440\b
 tests/test_h20_s2_wl_disp_1440.c     ^test_h20_s2_wl_disp_1440\b

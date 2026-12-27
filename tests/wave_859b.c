@@ -220,10 +220,11 @@ static void test_gdi_safety(void)
     CHECK(!GetCharWidthFloatW(dc, 0, 0x7FFFFFFFu, cwf) && GetLastError() == ERROR_INVALID_PARAMETER, "GetCharWidthFloatW 0x7FFFFFFF");
     SetLastError(0);
     CHECK(!GetCharWidthFloatW(dc, 0, 0xFFFFFFFFu, cwf) && GetLastError() == ERROR_INVALID_PARAMETER, "GetCharWidthFloatW 0xFFFFFFFF");
-    SetLastError(0);
-    CHECK(!GetCharABCWidthsW(dc, 0, 0x7FFFFFFFu, abc) && GetLastError() == ERROR_INVALID_PARAMETER, "GetCharABCWidthsW 0x7FFFFFFF");
-    SetLastError(0);
-    CHECK(!GetCharABCWidthsW(dc, 0, 0xFFFFFFFFu, abc) && GetLastError() == ERROR_INVALID_PARAMETER, "GetCharABCWidthsW 0xFFFFFFFF");
+    /* Win11 26100 (S125-OPEN-26): GetCharABCWidthsW with last > 0xFFFF returns FALSE and preserves LastError */
+    SetLastError(0x12345678u);
+    CHECK(!GetCharABCWidthsW(dc, 0, 0x7FFFFFFFu, abc) && GetLastError() == 0x12345678u, "GetCharABCWidthsW 0x7FFFFFFF");
+    SetLastError(0x12345678u);
+    CHECK(!GetCharABCWidthsW(dc, 0, 0xFFFFFFFFu, abc) && GetLastError() == 0x12345678u, "GetCharABCWidthsW 0xFFFFFFFF");
     SetLastError(0);
     CHECK(!GetCharABCWidthsFloatW(dc, 0, 0x7FFFFFFFu, abcf) && GetLastError() == ERROR_INVALID_PARAMETER, "GetCharABCWidthsFloatW 0x7FFFFFFF");
     SetLastError(0);

@@ -1591,10 +1591,12 @@ void gdi_text_init(void) { pthread_once(&ft_once, ft_init); }
  * folder is missing or older than the host font directories. */
 extern "C++" void tt_fonts_dir_sync(void)
 {
-    char dir[4096]; tt_prefix_path(dir, sizeof dir, NULL, "drive_c/windows/Fonts");   /* the prefix's case (audit 11.1) */
+    tt::Malloc<char> dir((char *)malloc(4096));
+    if (!dir) return;
+    tt_prefix_path(dir.get(), 4096, NULL, "drive_c/windows/Fonts");   /* the prefix's case (audit 11.1) */
     if (!*dir) return;
     struct stat st;
-    bool have = !stat(dir, &st);
+    bool have = !stat(dir.get(), &st);
     time_t newest = 0;
     const char *home = getenv("HOME");
     std::string hosts[] = { "/usr/share/fonts", "/usr/local/share/fonts", home ? std::string(home) + "/.local/share/fonts" : "", home ? std::string(home) + "/.fonts" : "" };
@@ -1604,13 +1606,13 @@ extern "C++" void tt_fonts_dir_sync(void)
     for (auto &h : hosts) { struct stat hs; if (!h.empty() && !stat(h.c_str(), &hs) && hs.st_mtime > newest) newest = hs.st_mtime; }
     for (auto &pf : own) { struct stat ps; if (!pf.empty() && !stat(pf.c_str(), &ps) && ps.st_mtime > newest) newest = ps.st_mtime; }
     if (have && st.st_mtime >= newest) return;
-    mkdir(dir, 0755);
+    mkdir(dir.get(), 0755);
     int linked = 0;
     for (auto &pf : own) if (!pf.empty()) if (DIR *d = opendir(pf.c_str())) {
         while (dirent *e = readdir(d)) {
             const char *ext = strrchr(e->d_name, '.');
             if (!ext || (strcasecmp(ext, ".ttf") && strcasecmp(ext, ".ttc") && strcasecmp(ext, ".otf"))) continue;
-            std::string link = std::string(dir) + "/" + e->d_name, target = pf + "/" + e->d_name;
+            std::string link = std::string(dir.get()) + "/" + e->d_name, target = pf + "/" + e->d_name;
             if (!symlink(target.c_str(), link.c_str())) linked++;
         }
         closedir(d);
@@ -1627,12 +1629,12 @@ extern "C++" void tt_fonts_dir_sync(void)
         base = base ? base + 1 : f;
         const char *ext = strrchr(base, '.');
         if (!ext || (strcasecmp(ext, ".ttf") && strcasecmp(ext, ".otf") && strcasecmp(ext, ".ttc") && strcasecmp(ext, ".otc"))) continue;
-        std::string link = std::string(dir) + "/" + base;
+        std::string link = std::string(dir.get()) + "/" + base;
         if (!symlink(f, link.c_str())) linked++;   /* existing names (duplicates, earlier syncs) stay */
     }
     if (set) FcFontSetDestroy(set);
     FcObjectSetDestroy(os); FcPatternDestroy(pat); FcConfigDestroy(cfg);
-    utimes(dir, nullptr);
+    utimes(dir.get(), nullptr);
     TT_TRACE("fonts: %d host fonts linked into C:\\windows\\Fonts\n", linked);
 }
 void gdi_font_destroy(gdi_font *f)
@@ -2496,7 +2498,7 @@ static bool build_aliased_name_table(FT_Face face, const std::string &fam, const
 /* n bytes of a font table (tag 0: of the file) into the program's memory, in parts: no copy of a whole 25 MB CJK file */
 static bool sfnt_to_guest(FT_Face face, FT_ULong tag, uint64_t offset, void *out, size_t n)
 {
-    FT_Byte part[4096];
+    FT_Byte part[2048];
     for (size_t at = 0; at < n; ) {
         FT_ULong c = (FT_ULong)std::min(sizeof part, n - at);
         if (FT_Load_Sfnt_Table(face, tag, (FT_Long)(offset + at), part, &c) || !tt_poke_copy((uint8_t *)out + at, part, c)) return false;
@@ -3314,7 +3316,7 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
         !tt::checked_mul((size_t)n, pdy ? 2u : 1u, &ndx) ||
         (dx && !tt::checked_mul(ndx, sizeof *dx, &dxbytes))) return FALSE;
     if (!text_args(h, rc, opts, s, (size_t)n, sbytes, dx, ndx)) return FALSE;
-    tt::guest_array<WCHAR> str((size_t)n); tt::guest_array<int, 2 * max_shared_text> ldx(dx ? ndx : 0);
+    tt::guest_array<WCHAR> str((size_t)n); tt::guest_array<int, 128> ldx(dx ? ndx : 0);
     if (!str.p || !ldx.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     RECT lrc = {};
     if (n) { memcpy(str.p, s, sbytes); s = str.p; }
@@ -3326,7 +3328,7 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
     if (!dc_font(h, &dc, &font, &f)) return FALSE;
     UINT rcp = gi && raster_font(font) ? font_cp_from_charset(realized_charset(f, font->lf)) : 0;
     if (dc->mf) {
-        tt::guest_array<int, 128> syn_dx((dc->kind == 4 /* EMF */ && n > 0 && !dx) ? (size_t)n : 0);
+        tt::guest_array<int, 64> syn_dx((dc->kind == 4 /* EMF */ && n > 0 && !dx) ? (size_t)n : 0);
         if (!syn_dx.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         const int *edx = dx;
         bool has_syn_dx = false;
@@ -3390,7 +3392,8 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
         if (!dc->path.open) return TRUE;
     }
     /* advances in device pixels: small-buffer optimization for n <= 128; pre-warm glyphs off gdi_lock */
-    tt::guest_array<int, 128> adv_buf((size_t)n), advy_buf(pdy ? (size_t)n : 0);
+    tt::guest_array<int, 128> adv_buf((size_t)n);
+    tt::guest_array<int, 64> advy_buf(pdy ? (size_t)n : 0);
     if (!adv_buf.p || !advy_buf.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     int *adv = adv_buf.p;
     int *advy = pdy ? advy_buf.p : nullptr;
@@ -4663,12 +4666,14 @@ static int add_faces(const char *unix_path, mem_font *mem, bool enumerable, bool
             } else {
                 uint8_t hdr[64] = {};
                 if (fread(hdr, 1, sizeof hdr, fp) == sizeof hdr && hdr[0] == 'M' && hdr[1] == 'Z' && hdr[4] == 'F' && hdr[5] == 'O' && hdr[6] == 'T' && hdr[7] == 0) {
-                    char target[4096] = {};
-                    size_t got = fread(target, 1, sizeof target - 1, fp);
-                    target[got] = 0;
                     if (hdr[2]) { enumerable = false; priv = true; }
-                    char *tu = target[0] ? tt_win_to_unix(target) : nullptr;
-                    if (tu) { load_path = tu; free(tu); }
+                    tt::Malloc<char> target((char *)malloc(4096));
+                    if (target) {
+                        size_t got = fread(target.get(), 1, 4095, fp);
+                        target[got] = 0;
+                        char *tu = target[0] ? tt_win_to_unix(target.get()) : nullptr;
+                        if (tu) { load_path = tu; free(tu); }
+                    }
                 }
                 fclose(fp);
             }

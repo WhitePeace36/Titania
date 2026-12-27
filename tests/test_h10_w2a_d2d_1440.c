@@ -520,18 +520,18 @@ static void test_h10g9(void *noacc)
     POINT tri[6] = { { 0, 0 }, { 20, 0 }, { 10, 20 }, { 30, 0 }, { 50, 0 }, { 40, 20 } };
     INT cnt2[2] = { 3, 3 };
 
-    /* 9a: Huge n (> 1<<22) must fail cleanly with ERROR_NOT_ENOUGH_MEMORY (no 256MiB vector / abort) */
+    /* 9a: Huge n (> 1<<22) with tiny stack counts probes past stack, returns NULL, preserves LastError (H20-S2-24 / wave_891 parity) */
     SetLastError(0x12345678u);
     HRGN r = CreatePolyPolygonRgn(tri, cnt2, (1 << 22) + 1, ALTERNATE);
-    CHECK(r == NULL && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
-          "H10G-9a huge n=(1<<22)+1 r=%p gle=%lu", (void *)r, (unsigned long)GetLastError());
+    CHECK(r == NULL && GetLastError() == 0x12345678u,
+          "H10G-9a huge n=(1<<22)+1 r=%p gle=%#lx", (void *)r, (unsigned long)GetLastError());
 
-    /* 9b: Huge total (> 1<<22) must fail cleanly with ERROR_NOT_ENOUGH_MEMORY (no 1GiB vector / abort) */
+    /* 9b: Huge total (> 1<<22) with tiny stack pts probes past stack, returns NULL, preserves LastError (H20-S2-24 / wave_891 parity) */
     INT huge_cnt = (1 << 22) + 1;
     SetLastError(0x12345678u);
     r = CreatePolyPolygonRgn(tri, &huge_cnt, 1, ALTERNATE);
-    CHECK(r == NULL && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
-          "H10G-9b huge total=(1<<22)+1 r=%p gle=%lu", (void *)r, (unsigned long)GetLastError());
+    CHECK(r == NULL && GetLastError() == 0x12345678u,
+          "H10G-9b huge total=(1<<22)+1 r=%p gle=%#lx", (void *)r, (unsigned long)GetLastError());
 
     /* 9c: Unmapped pts/counts with small count still returns NULL and preserves LastError (wave_891 parity) */
     INT c3 = 3;

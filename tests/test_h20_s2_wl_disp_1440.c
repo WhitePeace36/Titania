@@ -324,11 +324,94 @@ static void test_amd_adl_smoke(void)
     FreeLibrary(adl);
 }
 
+/* H20-S2-26: gdi_text.cpp small-stack thread safety (sfnt_to_guest 2 KiB chunking, text_out, add_faces .fot). */
+typedef struct {
+    BOOL ok_sfnt;
+    BOOL ok_text;
+    BOOL ok_fot;
+} gdi_text_stack_ctx;
+
+static DWORD WINAPI gdi_text_small_stack_worker(LPVOID arg)
+{
+    gdi_text_stack_ctx *ctx = (gdi_text_stack_ctx *)arg;
+    HDC hdc = CreateCompatibleDC(NULL);
+    if (!hdc) return 1;
+    HBITMAP bm = CreateCompatibleBitmap(hdc, 128, 32);
+    HGDIOBJ old_bm = bm ? SelectObject(hdc, bm) : NULL;
+    HFONT hf = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                           DEFAULT_CHARSET, OUT_TT_ONLY_PRECIS, CLIP_DEFAULT_PRECIS,
+                           DEFAULT_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Arial");
+    HGDIOBJ old_f = hf ? SelectObject(hdc, hf) : NULL;
+
+    /* Exercise sfnt_to_guest across multiple 2048-byte chunks (> 4096 B) and verify byte match vs partial read */
+    DWORD total = GetFontData(hdc, 0, 0, NULL, 0);
+    if (total != GDI_ERROR && total > 5000) {
+        DWORD sz = 5000;
+        BYTE *a = (BYTE *)HeapAlloc(GetProcessHeap(), 0, sz);
+        BYTE *b = (BYTE *)HeapAlloc(GetProcessHeap(), 0, sz);
+        if (a && b) {
+            DWORD r1 = GetFontData(hdc, 0, 0, a, sz);
+            DWORD r2 = GetFontData(hdc, 0, 0, b, 1500);
+            DWORD r3 = GetFontData(hdc, 0, 1500, b + 1500, sz - 1500);
+            ctx->ok_sfnt = (r1 == sz && r2 == 1500 && r3 == sz - 1500 && memcmp(a, b, sz) == 0);
+        }
+        if (a) HeapFree(GetProcessHeap(), 0, a);
+        if (b) HeapFree(GetProcessHeap(), 0, b);
+    }
+
+    /* Exercise text_out with explicit dx array on tight stack */
+    static const WCHAR msg[] = L"H20-S2-26 tight stack text";
+    INT dx[32];
+    for (int i = 0; i < 32; i++) dx[i] = 8;
+    ctx->ok_text = ExtTextOutW(hdc, 2, 2, 0, NULL, msg, (UINT)(sizeof(msg) / sizeof(msg[0]) - 1), dx);
+
+    /* Exercise add_faces .fot header path (heap-allocated target buffer) */
+    WCHAR tmp_dir[MAX_PATH], fot_path[MAX_PATH];
+    if (GetTempPathW(MAX_PATH, tmp_dir) && GetTempFileNameW(tmp_dir, L"fot", 0, fot_path)) {
+        HANDLE f = CreateFileW(fot_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            BYTE hdr[64];
+            memset(hdr, 0, sizeof hdr);
+            hdr[0] = 'M'; hdr[1] = 'Z'; hdr[4] = 'F'; hdr[5] = 'O'; hdr[6] = 'T'; hdr[7] = 0;
+            const char tgt[] = "C:\\__no_such_h20_s2_26_font__.ttf";
+            DWORD wr = 0;
+            WriteFile(f, hdr, sizeof hdr, &wr, NULL);
+            WriteFile(f, tgt, sizeof tgt, &wr, NULL);
+            CloseHandle(f);
+            ctx->ok_fot = (AddFontResourceExW(fot_path, FR_PRIVATE, NULL) == 0);
+        }
+        DeleteFileW(fot_path);
+    }
+
+    if (old_f) SelectObject(hdc, old_f);
+    if (hf) DeleteObject(hf);
+    if (old_bm) SelectObject(hdc, old_bm);
+    if (bm) DeleteObject(bm);
+    DeleteDC(hdc);
+    return 0;
+}
+
+static void test_gdi_text_small_stack(void)
+{
+    gdi_text_stack_ctx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    HANDLE th = CreateThread(NULL, 8192, gdi_text_small_stack_worker, &ctx, 0, NULL);
+    CHECK(th != NULL, "CreateThread small-stack gdi_text worker");
+    if (th) {
+        CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0, "gdi_text small-stack worker completed");
+        CloseHandle(th);
+        CHECK(ctx.ok_sfnt == TRUE, "GetFontData 5000B multi-chunk match on small stack");
+        CHECK(ctx.ok_text == TRUE, "ExtTextOutW on small stack succeeded");
+        CHECK(ctx.ok_fot == TRUE, "AddFontResourceExW .fot path on small stack completed");
+    }
+}
+
 int main(void)
 {
     test_gdi_dpi_large_dims();
     test_gdi_poly_rgn_uncapped();
     test_gdi_gls_record_small_stack();
+    test_gdi_text_small_stack();
     test_display_and_vblank_smoke();
     test_amd_adl_smoke();
     if (g_fail) {
