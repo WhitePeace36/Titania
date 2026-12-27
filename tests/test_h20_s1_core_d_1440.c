@@ -836,6 +836,52 @@ static void test_h20_s1_38_undname(void)
         free(dem);
         free(mangled);
     }
+
+    /* R1 OOM safety: exponential P6 backref expansion must fail cleanly without bad_alloc abort
+     * or committing gigabytes. Level 0: ~24B, 1 (50x '0'): ~1.2KB, 2 (50x '1'): ~62KB,
+     * 3 (50x '2'): ~3.1MB, 4 (300,000x '3'): ~930 GB -> immediate OOM/overflow fallback. */
+    {
+        const char *pfx =
+            "?f@@YAXP6AXHH@Z"
+            "P6AX00000000000000000000000000000000000000000000000000@Z"
+            "P6AX11111111111111111111111111111111111111111111111111@Z"
+            "P6AX22222222222222222222222222222222222222222222222222@Z"
+            "P6AX";
+        const size_t pfx_len = strlen(pfx);
+        const size_t huge_rep = 300000u;
+        char *bomb = (char *)malloc(pfx_len + huge_rep + 8u);
+        CHECK(bomb != NULL, "malloc bomb");
+        if (bomb) {
+            memcpy(bomb, pfx, pfx_len);
+            memset(bomb + pfx_len, '3', huge_rep);
+            memcpy(bomb + pfx_len + huge_rep, "@Z@Z", 5u);
+            char *res = pUnDName(NULL, bomb, 0, cdecl_alloc, cdecl_free, 0);
+            /* Must return fallback mangled string (or NULL on OOM), never abort */
+            CHECK(res == NULL || (strlen(res) == pfx_len + huge_rep + 4u && strncmp(res, pfx, pfx_len) == 0),
+                  "__unDName 930GB backref bomb clean fallback");
+            free(res);
+            free(bomb);
+        }
+    }
+#ifndef _WIN64
+    /* Short 32-bit nested P6 backref bomb (~1.5 GB at level 4) -> immediate VA OOM fallback, no bad_alloc abort */
+    {
+        char bomb32[800];
+        const char *hdr32 =
+            "?f@@YAXP6AXHH@Z"
+            "P6AX00000000000000000000000000000000000000000000000000@Z"
+            "P6AX11111111111111111111111111111111111111111111111111@Z"
+            "P6AX22222222222222222222222222222222222222222222222222@Z"
+            "P6AX";
+        size_t hl = strlen(hdr32);
+        memcpy(bomb32, hdr32, hl);
+        memset(bomb32 + hl, '3', 500u);
+        memcpy(bomb32 + hl + 500u, "@Z@Z", 5u);
+        char *res = pUnDName(NULL, bomb32, 0, cdecl_alloc, cdecl_free, 0);
+        CHECK(res != NULL && strcmp(res, bomb32) == 0, "__unDName i386 nested P6 clean fallback");
+        free(res);
+    }
+#endif
 }
 
 int main(void)

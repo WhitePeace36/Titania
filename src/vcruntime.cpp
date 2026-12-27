@@ -21,6 +21,7 @@
 #endif
 #include <mutex>
 #include <string>
+#include <sys/sysinfo.h>
 #include <vector>
 
 namespace {
@@ -57,6 +58,84 @@ void __attribute__((noreturn)) terminate_now()
     auto t = (void (CDECL *)(void))tt_builtin_lookup("msvcrt", "terminate");
     if (t) t();
     abort();
+}
+
+static bool dem_alloc_ok(size_t bytes)
+{
+    /* Guard against Linux overcommit_memory=1 succeeding on allocations larger than physical RAM+swap. */
+    if (bytes > (16u << 20)) {
+        struct sysinfo si{};
+        if (sysinfo(&si) == 0 && si.mem_unit > 0) {
+            uint64_t total_pages = (uint64_t)si.totalram + (uint64_t)si.totalswap;
+            uint64_t hw_limit = (total_pages <= UINT64_MAX / (uint64_t)si.mem_unit)
+                                ? total_pages * (uint64_t)si.mem_unit : UINT64_MAX;
+            if ((uint64_t)bytes > hw_limit) return false;
+        }
+    }
+    return tt::try_alloc_probe(bytes);
+}
+static bool dem_append(std::string &dst, const char *s, size_t n)
+{
+    if (!n) return true;
+    size_t need = 0;
+    if (__builtin_add_overflow(dst.size(), n, &need)) return false;
+    if (need > dst.capacity()) {
+        size_t grow = 0, cap = need, probe = 0;
+        if (!__builtin_add_overflow(dst.capacity(), dst.capacity() / 2u, &grow) && grow > need &&
+            !__builtin_add_overflow(grow, (size_t)1u, &probe) && dem_alloc_ok(probe)) {
+            cap = grow;
+        } else {
+            if (__builtin_add_overflow(need, (size_t)1u, &probe) || !dem_alloc_ok(probe))
+                return false;
+        }
+        dst.reserve(cap);
+    }
+    dst.append(s, n);
+    return true;
+}
+static bool dem_append(std::string &dst, const std::string &s)
+{
+    return dem_append(dst, s.data(), s.size());
+}
+static bool dem_append(std::string &dst, const char *s)
+{
+    return s ? dem_append(dst, s, strlen(s)) : true;
+}
+static bool dem_append_ch(std::string &dst, char c)
+{
+    return dem_append(dst, &c, 1u);
+}
+static bool dem_copy(std::string &dst, const std::string &src)
+{
+    dst.clear();
+    return dem_append(dst, src);
+}
+static bool dem_add_space(std::string &s, const char *tok, size_t n)
+{
+    if (!n) return true;
+    if (!s.empty() && s.back() != ' ' && s.back() != '(' && tok[0] != ' ')
+        if (!dem_append_ch(s, ' ')) return false;
+    return dem_append(s, tok, n);
+}
+static bool dem_add_space(std::string &s, const std::string &tok)
+{
+    return dem_add_space(s, tok.data(), tok.size());
+}
+static bool dem_add_space(std::string &s, const char *tok)
+{
+    return tok ? dem_add_space(s, tok, strlen(tok)) : true;
+}
+static bool dem_push_cache(std::vector<std::string> &v, const std::string &s)
+{
+    if (v.size() >= 10u) return true;
+    std::string copy;
+    if (!dem_copy(copy, s)) return false;
+    if (v.size() == v.capacity()) {
+        if (!dem_alloc_ok(10u * sizeof(std::string))) return false;
+        v.reserve(10u);
+    }
+    v.push_back(std::move(copy));
+    return true;
 }
 
 /* ---- undecorating type names (".?AVname@ns@@" and template arguments) ---- */
@@ -108,7 +187,8 @@ struct undecorator {
         const char *s = p;
         while (*p && *p != '@') p++;
         if (*p != '@' || p == s) return fail();
-        std::string r(s, (size_t)(p - s));
+        std::string r;
+        if (!dem_append(r, s, (size_t)(p - s))) return fail();
         p++;
         return r;
     }
@@ -516,15 +596,17 @@ constexpr unsigned UNDF_NO_ARGUMENTS           = 0x2000;
 
 struct DType {
     std::string left, right;
-    std::string format(const std::string &inner = std::string()) const
+    bool format_into(std::string &r, const std::string &inner = std::string()) const
     {
-        if (inner.empty()) return left + right;
-        std::string r = left;
-        if (!r.empty() && r.back() != ' ' && r.back() != '(' && inner.front() != ' ' && inner.front() != ')' && inner.front() != '[')
-            r += ' ';
-        r += inner;
-        r += right;
-        return r;
+        r.clear();
+        if (!dem_append(r, left)) return false;
+        if (!inner.empty()) {
+            if (!r.empty() && r.back() != ' ' && r.back() != '(' &&
+                inner.front() != ' ' && inner.front() != ')' && inner.front() != '[')
+                if (!dem_append_ch(r, ' ')) return false;
+            if (!dem_append(r, inner)) return false;
+        }
+        return dem_append(r, right);
     }
 };
 
@@ -541,37 +623,14 @@ struct MsvcDemangler {
     std::vector<std::string> names;
     std::vector<std::string> types;
 
-    static bool safe_append(std::string &dst, const char *s, size_t n)
-    {
-        if (!n) return true;
-        size_t need = 0;
-        if (__builtin_add_overflow(dst.size(), n, &need)) return false;
-        if (need > dst.capacity()) {
-            size_t grow = 0, cap = need, probe = 0;
-            if (!__builtin_add_overflow(dst.capacity(), dst.capacity() / 2u, &grow) && grow > need &&
-                !__builtin_add_overflow(grow, (size_t)1u, &probe) && tt::try_alloc_probe(probe)) {
-                cap = grow;
-            } else {
-                if (__builtin_add_overflow(need, (size_t)1u, &probe) || !tt::try_alloc_probe(probe))
-                    return false;
-            }
-            dst.reserve(cap);
-        }
-        dst.append(s, n);
-        return true;
-    }
-    static bool safe_append(std::string &dst, const std::string &s)
-    {
-        return safe_append(dst, s.data(), s.size());
-    }
     static bool safe_push_part(std::vector<std::string> &v, std::string &&s)
     {
         if (v.size() == v.capacity()) {
             size_t cap = v.capacity() ? v.capacity() * 2u : 8u;
             size_t bytes = 0;
-            if (cap <= v.size() || !tt::checked_mul(cap, sizeof(std::string), &bytes) || !tt::try_alloc_probe(bytes)) {
+            if (cap <= v.size() || !tt::checked_mul(cap, sizeof(std::string), &bytes) || !dem_alloc_ok(bytes)) {
                 cap = v.size() + 1u;
-                if (!tt::checked_mul(cap, sizeof(std::string), &bytes) || !tt::try_alloc_probe(bytes))
+                if (!tt::checked_mul(cap, sizeof(std::string), &bytes) || !dem_alloc_ok(bytes))
                     return false;
             }
             v.reserve(cap);
@@ -582,18 +641,18 @@ struct MsvcDemangler {
 
     std::string fail() { ok = false; return {}; }
     DType fail_t() { ok = false; return {}; }
+    std::string fmt_dt(const DType &dt, const std::string &inner = std::string())
+    {
+        std::string r;
+        if (!dt.format_into(r, inner)) return fail();
+        return r;
+    }
 
     std::string kw(const char *s) const
     {
         if (flags & UNDF_NO_MS_KEYWORDS) return {};
         if ((flags & UNDF_NO_LEADING_UNDERSCORES) && s[0] == '_' && s[1] == '_') return s + 2;
         return s;
-    }
-    static void add_space(std::string &s, const std::string &tok)
-    {
-        if (tok.empty()) return;
-        if (!s.empty() && s.back() != ' ' && s.back() != '(' && tok.front() != ' ') s += ' ';
-        s += tok;
     }
     std::string call_conv(char c) const
     {
@@ -643,7 +702,8 @@ struct MsvcDemangler {
             p++;
         }
         if (*p != '@' || p == s) return fail();
-        std::string r(s, (size_t)(p - s));
+        std::string r;
+        if (!dem_append(r, s, (size_t)(p - s))) return fail();
         p++;
         return r;
     }
@@ -746,7 +806,7 @@ struct MsvcDemangler {
     {
         std::string r;
         if (c) r += "const";
-        if (v) add_space(r, "volatile");
+        if (v) dem_add_space(r, "volatile");
         return r;
     }
     std::string fmt_this_quals(const Quals &q) const
@@ -802,8 +862,7 @@ struct MsvcDemangler {
             }
         } else {
             base = sub.identifier();
-            if (!sub.ok) return fail();
-            if (sub.names.size() < 10) sub.names.push_back(base);
+            if (!sub.ok || !dem_push_cache(sub.names, base)) return fail();
         }
         std::string args;
         while (*sub.p && *sub.p != '@') {
@@ -825,19 +884,19 @@ struct MsvcDemangler {
                 sub.p += 2;
                 if (*sub.p == '?') {
                     MsvcDemangler sym{ sub.p, flags, depth };
-                    a = "&" + sym.demangle_symbol_inner();
-                    if (!sym.ok) return fail();
+                    std::string s = sym.demangle_symbol_inner();
+                    if (!sym.ok || !dem_append_ch(a, '&') || !dem_append(a, s)) return fail();
                     sub.p = sym.p;
                 } else return fail();
             } else if (sub.p[0] == '$' && sub.p[1] == '$' && sub.p[2] == 'B') {
                 sub.p += 3;
-                a = sub.parse_datatype().format();
+                a = sub.fmt_dt(sub.parse_datatype());
             } else {
-                a = sub.parse_datatype().format();
+                a = sub.fmt_dt(sub.parse_datatype());
             }
             if (!sub.ok) return fail();
-            if (!args.empty() && !safe_append(args, ",", 1)) return fail();
-            if (!safe_append(args, a)) return fail();
+            if (!args.empty() && !dem_append_ch(args, ',')) return fail();
+            if (!dem_append(args, a)) return fail();
         }
         if (*sub.p == '@') { p = sub.p + 1; }
         else if (allow_eof && *sub.p == '\0') { p = sub.p; }
@@ -846,14 +905,14 @@ struct MsvcDemangler {
         if (is_dtor_out) *is_dtor_out = is_dtor;
         if (is_conv_out) *is_conv_out = is_conv;
         std::string tail;
-        if (!safe_append(tail, "<", 1) || !safe_append(tail, args) ||
-            !safe_append(tail, (!args.empty() && args.back() == '>') ? " >" : ">",
-                         (!args.empty() && args.back() == '>') ? 2u : 1u))
+        if (!dem_append_ch(tail, '<') || !dem_append(tail, args) ||
+            !dem_append(tail, (!args.empty() && args.back() == '>') ? " >" : ">",
+                        (!args.empty() && args.back() == '>') ? 2u : 1u))
             return fail();
-        if (is_conv && conv_targs) *conv_targs = tail;
+        if (is_conv && conv_targs && !dem_copy(*conv_targs, tail)) return fail();
         std::string r;
-        if (!safe_append(r, base) || !safe_append(r, tail)) return fail();
-        if (record_name && names.size() < 10) names.push_back(r);
+        if (!dem_append(r, base) || !dem_append(r, tail)) return fail();
+        if (record_name && !dem_push_cache(names, r)) return fail();
         return r;
     }
     std::string parse_fragment()
@@ -862,7 +921,10 @@ struct MsvcDemangler {
         if (depth > 32) return fail();
         if (*p >= '0' && *p <= '9') {
             size_t idx = (size_t)(*p++ - '0');
-            return idx < names.size() ? names[idx] : fail();
+            if (idx >= names.size()) return fail();
+            std::string r;
+            if (!dem_copy(r, names[idx])) return fail();
+            return r;
         }
         if (p[0] == '?' && p[1] == '$') {
             p += 2;
@@ -873,7 +935,7 @@ struct MsvcDemangler {
             (void)identifier();
             if (!ok) return fail();
             std::string r = "`anonymous namespace'";
-            if (names.size() < 10) names.push_back(r);
+            if (!dem_push_cache(names, r)) return fail();
             return r;
         }
         if (p[0] == '?' && p[1] == '?') {
@@ -884,7 +946,9 @@ struct MsvcDemangler {
             std::string fn = demangle_symbol_inner();
             flags = saved_flags;
             if (!ok) return fail();
-            return "`" + fn + "'";
+            std::string r;
+            if (!dem_append_ch(r, '`') || !dem_append(r, fn) || !dem_append_ch(r, '\'')) return fail();
+            return r;
         }
         if (p[0] == '?' && p[1] >= '0' && p[1] <= '9') {
             p++;
@@ -901,7 +965,7 @@ struct MsvcDemangler {
             return "`" + n + "'";
         }
         std::string id = identifier();
-        if (ok && names.size() < 10) names.push_back(id);
+        if (ok && !dem_push_cache(names, id)) return fail();
         return id;
     }
     std::string parse_scope(std::string *first_part = nullptr)
@@ -918,11 +982,11 @@ struct MsvcDemangler {
         }
         if (*p != '@') return fail();
         p++;
-        if (first_part && !parts.empty()) *first_part = parts[0];
+        if (first_part && !parts.empty() && !dem_copy(*first_part, parts[0])) return fail();
         std::string r;
         for (size_t i = parts.size(); i-- > 0; ) {
-            if (!r.empty() && !safe_append(r, "::", 2)) return fail();
-            if (!safe_append(r, parts[i])) return fail();
+            if (!r.empty() && !dem_append(r, "::", 2)) return fail();
+            if (!dem_append(r, parts[i])) return fail();
         }
         return r;
     }
@@ -932,28 +996,50 @@ struct MsvcDemangler {
         if (*p == 'Z') { p++; return "..."; }
         std::string args;
         while (*p && *p != '@' && *p != 'Z') {
-            std::string a;
             if (*p >= '0' && *p <= '9') {
-                size_t idx = (size_t)(*p++ - '0');
-                if (idx >= types.size()) return fail();
-                a = types[idx];
+                /* Pre-check consecutive backref runs in O(1) to avoid incremental OOM thrashing. */
+                size_t run_bytes = 0;
+                const char *q = p;
+                while (*q >= '0' && *q <= '9') {
+                    size_t idx = (size_t)(*q - '0');
+                    if (idx >= types.size()) return fail();
+                    size_t step = 0;
+                    if (__builtin_add_overflow(types[idx].size(), (size_t)1u, &step) ||
+                        __builtin_add_overflow(run_bytes, step, &run_bytes))
+                        return fail();
+                    q++;
+                }
+                size_t need = 0, probe = 0;
+                if (__builtin_add_overflow(args.size(), run_bytes, &need) ||
+                    __builtin_add_overflow(need, (size_t)1u, &probe))
+                    return fail();
+                if (need > args.capacity()) {
+                    if (!dem_alloc_ok(probe)) return fail();
+                    args.reserve(need);
+                }
+                while (p < q) {
+                    size_t idx = (size_t)(*p++ - '0');
+                    if (!args.empty()) args.push_back(',');
+                    args.append(types[idx]);
+                }
             } else {
                 const char *start = p;
-                a = parse_datatype().format();
+                std::string a = fmt_dt(parse_datatype());
                 if (!ok) return fail();
                 /* non-primitive types (> 1 char, excluding _W etc. primitives) are cached */
                 size_t consumed = (size_t)(p - start);
-                if (consumed > 1 && !(consumed == 2 && start[0] == '_') && types.size() < 10)
-                    types.push_back(a);
+                if (consumed > 1 && !(consumed == 2 && start[0] == '_')) {
+                    if (!dem_push_cache(types, a)) return fail();
+                }
+                if (!args.empty() && !dem_append_ch(args, ',')) return fail();
+                if (!dem_append(args, a)) return fail();
             }
-            if (!args.empty() && !safe_append(args, ",", 1)) return fail();
-            if (!safe_append(args, a)) return fail();
         }
         if (*p == '@') { p++; }
         else if (*p == 'Z') {
             p++;
-            if (!args.empty() && !safe_append(args, ",", 1)) return fail();
-            if (!safe_append(args, "...", 3)) return fail();
+            if (!args.empty() && !dem_append_ch(args, ',')) return fail();
+            if (!dem_append(args, "...", 3)) return fail();
         }
         else return fail();
         return args;
@@ -995,15 +1081,18 @@ struct MsvcDemangler {
             if (!ok) return fail_t();
             if (*p == 'Z') p++;
             std::string decl = cc + sym;
-            if (q.ptr64) add_space(decl, kw("__ptr64"));
-            if (outer_c) decl += "const";
-            if (outer_v && kind != 'R') add_space(decl, "volatile");
-            if (q.restrict_) add_space(decl, kw("__restrict"));
-            std::string l = ret.left;
-            if (!l.empty() && l.back() != ' ') l += ' ';
-            l += "(" + decl;
-            std::string r = ")(" + args + ")" + ret.right;
-            return { l, r };
+            if (q.ptr64 && !dem_add_space(decl, kw("__ptr64"))) return fail_t();
+            if (outer_c && !dem_append(decl, "const", 5)) return fail_t();
+            if (outer_v && kind != 'R' && !dem_add_space(decl, "volatile")) return fail_t();
+            if (q.restrict_ && !dem_add_space(decl, kw("__restrict"))) return fail_t();
+            std::string l = std::move(ret.left);
+            if (!l.empty() && l.back() != ' ' && !dem_append_ch(l, ' ')) return fail_t();
+            if (!dem_append_ch(l, '(') || !dem_append(l, decl)) return fail_t();
+            std::string r;
+            if (!dem_append(r, ")(", 2) || !dem_append(r, args) ||
+                !dem_append_ch(r, ')') || !dem_append(r, ret.right))
+                return fail_t();
+            return { std::move(l), std::move(r) };
         }
         /* Member function pointer: P8<scope>@<cv><cc><ret><args>Z */
         if (*p == '8') {
@@ -1019,16 +1108,19 @@ struct MsvcDemangler {
             std::string args = parse_arglist();
             if (!ok) return fail_t();
             if (*p == 'Z') p++;
-            std::string mdecl = cc;
-            add_space(mdecl, cls + "::" + sym);
-            if (q.ptr64) add_space(mdecl, kw("__ptr64"));
-            if (outer_c) add_space(mdecl, "const");
-            if (outer_v) add_space(mdecl, "volatile");
-            std::string l = ret.left;
-            if (!l.empty() && l.back() != ' ') l += ' ';
-            l += "(" + mdecl;
-            std::string r = ")(" + args + ")" + fmt_this_quals(mq) + ret.right;
-            return { l, r };
+            std::string mdecl = std::move(cc);
+            if (!dem_add_space(mdecl, cls) || !dem_append(mdecl, "::", 2) || !dem_append(mdecl, sym)) return fail_t();
+            if (q.ptr64 && !dem_add_space(mdecl, kw("__ptr64"))) return fail_t();
+            if (outer_c && !dem_add_space(mdecl, "const")) return fail_t();
+            if (outer_v && !dem_add_space(mdecl, "volatile")) return fail_t();
+            std::string l = std::move(ret.left);
+            if (!l.empty() && l.back() != ' ' && !dem_append_ch(l, ' ')) return fail_t();
+            if (!dem_append_ch(l, '(') || !dem_append(l, mdecl)) return fail_t();
+            std::string r;
+            if (!dem_append(r, ")(", 2) || !dem_append(r, args) || !dem_append_ch(r, ')') ||
+                !dem_append(r, fmt_this_quals(mq)) || !dem_append(r, ret.right))
+                return fail_t();
+            return { std::move(l), std::move(r) };
         }
         /* Pointer to data member: PQ/PR/PS/PT <scope>@<type> */
         if (*p == 'Q' || *p == 'R' || *p == 'S' || *p == 'T') {
@@ -1039,14 +1131,14 @@ struct MsvcDemangler {
             if (!ok) return fail_t();
             DType base = parse_datatype();
             if (!ok) return fail_t();
-            std::string left = base.left;
-            if (mc) add_space(left, "const");
-            if (mv) add_space(left, "volatile");
-            add_space(left, cls + "::" + sym);
-            if (q.ptr64) add_space(left, kw("__ptr64"));
-            if (outer_c && kind != 'R') add_space(left, "const");
-            if (outer_v && kind != 'R') add_space(left, "volatile");
-            return { left, base.right };
+            std::string left = std::move(base.left);
+            if (mc && !dem_add_space(left, "const")) return fail_t();
+            if (mv && !dem_add_space(left, "volatile")) return fail_t();
+            if (!dem_add_space(left, cls) || !dem_append(left, "::", 2) || !dem_append(left, sym)) return fail_t();
+            if (q.ptr64 && !dem_add_space(left, kw("__ptr64"))) return fail_t();
+            if (outer_c && kind != 'R' && !dem_add_space(left, "const")) return fail_t();
+            if (outer_v && kind != 'R' && !dem_add_space(left, "volatile")) return fail_t();
+            return { std::move(left), std::move(base.right) };
         }
         /* Pointee CV + optional array 'Y' (near A..D, legacy far E..H / huge I..L) */
         bool pc = false, pv = false;
@@ -1071,17 +1163,17 @@ struct MsvcDemangler {
                         __builtin_add_overflow(total, add, &total))
                         return fail_t();
                     std::string part;
-                    if (!safe_append(part, s, slen) || !safe_push_part(parts, std::move(part)))
+                    if (!dem_append(part, s, slen) || !safe_push_part(parts, std::move(part)))
                         return fail_t();
                     if (*p == '@') p++;
                 }
                 if (*p == '\0' && !parts.empty()) {
                     std::string r = " ?? ";
                     for (size_t i = parts.size(); i-- > 0; ) {
-                        if (!safe_append(r, "::", 2) || !safe_append(r, parts[i]))
+                        if (!dem_append(r, "::", 2) || !dem_append(r, parts[i]))
                             return fail_t();
                     }
-                    return { r, "" };
+                    return { std::move(r), "" };
                 }
             }
             return fail_t();
@@ -1103,50 +1195,59 @@ struct MsvcDemangler {
             }
             DType elem = parse_datatype();
             if (!ok) return fail_t();
-            std::string left = elem.left;
-            if (!left.empty() && left.back() != ' ') left += ' ';
             std::string decl;
-            if (pc) add_space(decl, "const");
-            if (pv) add_space(decl, "volatile");
-            add_space(decl, sym);
-            if (q.ptr64) add_space(decl, kw("__ptr64"));
-            if (outer_c) add_space(decl, "const");
-            if (outer_v) add_space(decl, "volatile");
-            if (q.restrict_) add_space(decl, kw("__restrict"));
+            if (pc && !dem_add_space(decl, "const")) return fail_t();
+            if (pv && !dem_add_space(decl, "volatile")) return fail_t();
+            if (!dem_add_space(decl, sym)) return fail_t();
+            if (q.ptr64 && !dem_add_space(decl, kw("__ptr64"))) return fail_t();
+            if (outer_c && !dem_add_space(decl, "const")) return fail_t();
+            if (outer_v && !dem_add_space(decl, "volatile")) return fail_t();
+            if (q.restrict_ && !dem_add_space(decl, kw("__restrict"))) return fail_t();
+            std::string left = std::move(elem.left);
             if (elem.right.empty()) {
-                return { left + "(" + decl, ")" + dims };
+                if (!left.empty() && left.back() != ' ' && !dem_append_ch(left, ' ')) return fail_t();
+                if (!dem_append_ch(left, '(') || !dem_append(left, decl)) return fail_t();
+                std::string right;
+                if (!dem_append_ch(right, ')') || !dem_append(right, dims)) return fail_t();
+                return { std::move(left), std::move(right) };
             }
-            return { elem.left + "(" + decl, ")" + dims + elem.right };
+            if (!dem_append_ch(left, '(') || !dem_append(left, decl)) return fail_t();
+            std::string right;
+            if (!dem_append_ch(right, ')') || !dem_append(right, dims) || !dem_append(right, elem.right)) return fail_t();
+            return { std::move(left), std::move(right) };
         }
         char next_ch = *p;
         bool next_is_ptr = (next_ch == 'P' || next_ch == 'Q' || next_ch == 'R' || next_ch == 'S');
         DType base = parse_datatype();
         if (!ok) return fail_t();
         std::string decl;
-        if (q.unaligned) add_space(decl, kw("__unaligned"));
+        if (q.unaligned && !dem_add_space(decl, kw("__unaligned"))) return fail_t();
         if (base.right.empty()) {
-            std::string left = base.left;
-            if (pc && !(next_is_ptr && (next_ch == 'Q' || next_ch == 'S'))) add_space(left, "const");
-            if (pv && !(next_is_ptr && (next_ch == 'R' || next_ch == 'S'))) add_space(left, "volatile");
-            add_space(left, decl);
-            add_space(left, sym);
-            if (q.ptr64) add_space(left, kw("__ptr64"));
-            if (outer_c) add_space(left, "const");
-            if (outer_v) add_space(left, "volatile");
-            if (q.restrict_) add_space(left, kw("__restrict"));
-            return { left, "" };
+            std::string left = std::move(base.left);
+            if (pc && !(next_is_ptr && (next_ch == 'Q' || next_ch == 'S')) && !dem_add_space(left, "const")) return fail_t();
+            if (pv && !(next_is_ptr && (next_ch == 'R' || next_ch == 'S')) && !dem_add_space(left, "volatile")) return fail_t();
+            if (!dem_add_space(left, decl) || !dem_add_space(left, sym)) return fail_t();
+            if (q.ptr64 && !dem_add_space(left, kw("__ptr64"))) return fail_t();
+            if (outer_c && !dem_add_space(left, "const")) return fail_t();
+            if (outer_v && !dem_add_space(left, "volatile")) return fail_t();
+            if (q.restrict_ && !dem_add_space(left, kw("__restrict"))) return fail_t();
+            return { std::move(left), "" };
         }
-        add_space(decl, sym);
-        if (q.ptr64) add_space(decl, kw("__ptr64"));
-        if (outer_c) add_space(decl, "const");
-        if (outer_v) add_space(decl, "volatile");
-        if (q.restrict_) add_space(decl, kw("__restrict"));
-        if (!base.left.empty() && base.left.back() == '*') {
-            if (base.left.size() >= 2 && base.left[base.left.size() - 2] == '*')
-                return { base.left + " " + decl, base.right };
-            return { base.left + decl, base.right };
+        if (!dem_add_space(decl, sym)) return fail_t();
+        if (q.ptr64 && !dem_add_space(decl, kw("__ptr64"))) return fail_t();
+        if (outer_c && !dem_add_space(decl, "const")) return fail_t();
+        if (outer_v && !dem_add_space(decl, "volatile")) return fail_t();
+        if (q.restrict_ && !dem_add_space(decl, kw("__restrict"))) return fail_t();
+        std::string left = std::move(base.left);
+        if (!left.empty() && left.back() == '*') {
+            if (left.size() >= 2 && left[left.size() - 2] == '*' && !dem_append_ch(left, ' ')) return fail_t();
+            if (!dem_append(left, decl)) return fail_t();
+            return { std::move(left), std::move(base.right) };
         }
-        return { base.left + "(" + decl, ")" + base.right };
+        if (!dem_append_ch(left, '(') || !dem_append(left, decl)) return fail_t();
+        std::string right;
+        if (!dem_append_ch(right, ')') || !dem_append(right, base.right)) return fail_t();
+        return { std::move(left), std::move(right) };
     }
     DType parse_datatype()
     {
@@ -1161,8 +1262,8 @@ struct MsvcDemangler {
                 if (!parse_ext_and_cv(q, false)) return fail_t();
                 DType b = parse_datatype();
                 if (!ok) return fail_t();
-                if (q.c) add_space(b.left, "const");
-                if (q.v) add_space(b.left, "volatile");
+                if (q.c && !dem_add_space(b.left, "const")) return fail_t();
+                if (q.v && !dem_add_space(b.left, "volatile")) return fail_t();
                 return b;
             }
             if (p[2] == 'A' && p[3] == '6') {
@@ -1174,9 +1275,13 @@ struct MsvcDemangler {
                 std::string args = parse_arglist();
                 if (!ok) return fail_t();
                 if (*p == 'Z') p++;
-                std::string l = ret.left;
-                add_space(l, cc);
-                return { l, "(" + args + ")" + ret.right };
+                std::string l = std::move(ret.left);
+                if (!dem_add_space(l, cc)) return fail_t();
+                std::string r;
+                if (!dem_append_ch(r, '(') || !dem_append(r, args) ||
+                    !dem_append_ch(r, ')') || !dem_append(r, ret.right))
+                    return fail_t();
+                return { std::move(l), std::move(r) };
             }
         }
         if (*p == '?') {
@@ -1185,8 +1290,8 @@ struct MsvcDemangler {
             if (!parse_ext_and_cv(q, false)) return fail_t();
             DType b = parse_datatype();
             if (!ok) return fail_t();
-            if (q.c) add_space(b.left, "const");
-            if (q.v) add_space(b.left, "volatile");
+            if (q.c && !dem_add_space(b.left, "const")) return fail_t();
+            if (q.v && !dem_add_space(b.left, "volatile")) return fail_t();
             return b;
         }
         if (*p == 'Y') {
@@ -1203,7 +1308,10 @@ struct MsvcDemangler {
             }
             DType elem = parse_datatype();
             if (!ok) return fail_t();
-            return { elem.left + " ", dims + elem.right };
+            if (!dem_append_ch(elem.left, ' ')) return fail_t();
+            std::string r;
+            if (!dem_append(r, dims) || !dem_append(r, elem.right)) return fail_t();
+            return { std::move(elem.left), std::move(r) };
         }
         if (!*p) return fail_t();
         char c = *p++;
@@ -1243,13 +1351,20 @@ struct MsvcDemangler {
         case 'T': case 'U': case 'V': {
             const char *tag = (flags & (UNDF_NAME_ONLY | 0x8000u)) ? "" : (c == 'T') ? "union " : (c == 'U') ? "struct " : "class ";
             std::string sc = parse_scope();
-            return ok ? DType{ std::string(tag) + sc, "" } : fail_t();
+            if (!ok) return fail_t();
+            std::string l;
+            if (!dem_append(l, tag) || !dem_append(l, sc)) return fail_t();
+            return { std::move(l), "" };
         }
         case 'W': {
             if (!*p) return fail_t();
             p++; /* enum underlying type code (4 = int, etc.) */
             std::string sc = parse_scope();
-            return ok ? DType{ ((flags & (UNDF_NAME_ONLY | 0x8000u)) ? "" : "enum ") + sc, "" } : fail_t();
+            if (!ok) return fail_t();
+            const char *tag = (flags & (UNDF_NAME_ONLY | 0x8000u)) ? "" : "enum ";
+            std::string l;
+            if (!dem_append(l, tag) || !dem_append(l, sc)) return fail_t();
+            return { std::move(l), "" };
         }
         case 'P': case 'Q': case 'R': case 'S': case 'A': case 'B':
             return parse_ptr_or_ref(c);
@@ -1292,7 +1407,9 @@ struct MsvcDemangler {
                         if (!ok) return fail();
                         if (*p == '@') p++;
                         if (*p == '8') p++;
-                        return dt.format() + " `RTTI Type Descriptor'";
+                        std::string out = fmt_dt(dt);
+                        if (!ok || !dem_append(out, " `RTTI Type Descriptor'")) return fail();
+                        return out;
                     }
                     if (r == '2') sym_name = "`RTTI Base Class Array'";
                     else if (r == '3') sym_name = "`RTTI Class Hierarchy Descriptor'";
@@ -1304,11 +1421,13 @@ struct MsvcDemangler {
                     if (c3 == 'K') {
                         std::string lit = identifier();
                         if (!ok) return fail();
-                        sym_name = "operator \"\" " + lit;
+                        if (!dem_append(sym_name, "operator \"\" ") || !dem_append(sym_name, lit)) return fail();
                     } else if (c3 == 'E' || c3 == 'F') {
                         std::string inner = parse_fragment();
                         if (!ok) return fail();
-                        sym_name = std::string(c3 == 'E' ? "`dynamic initializer for '" : "`dynamic atexit destructor for '") + inner + "'";
+                        if (!dem_append(sym_name, c3 == 'E' ? "`dynamic initializer for '" : "`dynamic atexit destructor for '") ||
+                            !dem_append(sym_name, inner) || !dem_append_ch(sym_name, '\''))
+                            return fail();
                     } else return fail();
                 } else {
                     const char *nm = op_name(true, c2);
@@ -1330,13 +1449,23 @@ struct MsvcDemangler {
         if (!ok) return fail();
 
         if (is_ctor) {
-            if (sym_name.rfind("`ctor'", 0) == 0) sym_name = cls_short + sym_name.substr(6);
-            else sym_name = cls_short;
+            std::string t;
+            if (!dem_append(t, cls_short)) return fail();
+            if (sym_name.rfind("`ctor'", 0) == 0 && !dem_append(t, sym_name.data() + 6, sym_name.size() - 6)) return fail();
+            sym_name = std::move(t);
         } else if (is_dtor) {
-            if (sym_name.rfind("`dtor'", 0) == 0) sym_name = "~" + cls_short + sym_name.substr(6);
-            else sym_name = "~" + cls_short;
+            std::string t;
+            if (!dem_append_ch(t, '~') || !dem_append(t, cls_short)) return fail();
+            if (sym_name.rfind("`dtor'", 0) == 0 && !dem_append(t, sym_name.data() + 6, sym_name.size() - 6)) return fail();
+            sym_name = std::move(t);
         }
-        std::string full_name = scope.empty() ? sym_name : (scope + "::" + sym_name);
+        std::string full_name;
+        if (scope.empty()) {
+            full_name = std::move(sym_name);
+        } else {
+            if (!dem_append(full_name, scope) || !dem_append(full_name, "::", 2) || !dem_append(full_name, sym_name))
+                return fail();
+        }
         if (flags & UNDF_NAME_ONLY) return full_name;
 
         /* Storage / access class */
@@ -1366,18 +1495,20 @@ struct MsvcDemangler {
                 dq.v = (mcv == 'S' || mcv == 'T');
                 (void)parse_scope();
                 if (!ok) return fail();
-                if (dq.c) add_space(dt.left, "const");
-                if (dq.v) add_space(dt.left, "volatile");
-                if (dq.ptr64) add_space(dt.left, kw("__ptr64"));
+                if (dq.c && !dem_add_space(dt.left, "const")) return fail();
+                if (dq.v && !dem_add_space(dt.left, "volatile")) return fail();
+                if (dq.ptr64 && !dem_add_space(dt.left, kw("__ptr64"))) return fail();
             } else if (*p >= 'A' && *p <= 'D') {
                 char cv = *p++;
                 dq.c = (cv == 'B' || cv == 'D');
                 dq.v = (cv == 'C' || cv == 'D');
-                if (dq.c) add_space(dt.left, "const");
-                if (dq.v) add_space(dt.left, "volatile");
-                if (dq.ptr64) add_space(dt.left, kw("__ptr64"));
+                if (dq.c && !dem_add_space(dt.left, "const")) return fail();
+                if (dq.v && !dem_add_space(dt.left, "volatile")) return fail();
+                if (dq.ptr64 && !dem_add_space(dt.left, kw("__ptr64"))) return fail();
             }
-            return prefix + dt.format(full_name);
+            std::string fmt = fmt_dt(dt, full_name);
+            if (!ok || !dem_append(prefix, fmt)) return fail();
+            return prefix;
         }
         if (sc == '6' || sc == '7') {
             /* vftable / vbtable */
@@ -1391,12 +1522,16 @@ struct MsvcDemangler {
             while (*p && *p != '@') {
                 std::string f = parse_scope();
                 if (!ok) return fail();
-                if (!fors.empty()) fors += "s ";
-                fors += "`" + f + "'";
+                if (!fors.empty() && !dem_append(fors, "s ", 2)) return fail();
+                if (!dem_append_ch(fors, '`') || !dem_append(fors, f) || !dem_append_ch(fors, '\'')) return fail();
             }
             if (*p == '@') p++;
-            if (!fors.empty()) return prefix + full_name + "{for " + fors + "}";
-            return prefix + full_name;
+            if (!dem_append(prefix, full_name)) return fail();
+            if (!fors.empty()) {
+                if (!dem_append(prefix, "{for ", 5) || !dem_append(prefix, fors) || !dem_append_ch(prefix, '}'))
+                    return fail();
+            }
+            return prefix;
         }
 
         /* Function / thunk */
@@ -1413,8 +1548,10 @@ struct MsvcDemangler {
                 if (!valid_cc(*p)) return fail();
                 std::string cc = call_conv(*p++);
                 std::string out = "[thunk]: ";
-                if (!cc.empty()) out += cc + " ";
-                out += full_name + "{" + off + ",{flat}}' }'";
+                if (!cc.empty() && (!dem_append(out, cc) || !dem_append_ch(out, ' '))) return fail();
+                if (!dem_append(out, full_name) || !dem_append_ch(out, '{') ||
+                    !dem_append(out, off) || !dem_append(out, ",{flat}}' }'"))
+                    return fail();
                 return out;
             }
             if (tc >= '0' && tc <= '5') {
@@ -1423,7 +1560,10 @@ struct MsvcDemangler {
                 has_this = true;
                 std::string n1 = parse_uint(), n2 = parse_uint();
                 if (!ok) return fail();
-                full_name += "`vtordisp{" + n1 + "," + n2 + "}' ";
+                if (!dem_append(full_name, "`vtordisp{") || !dem_append(full_name, n1) ||
+                    !dem_append_ch(full_name, ',') || !dem_append(full_name, n2) ||
+                    !dem_append(full_name, "}' "))
+                    return fail();
             } else if (tc == 'R' && *p >= '0' && *p <= '5') {
                 char tc2 = *p++;
                 access = (tc2 <= '1') ? "private: " : (tc2 <= '3') ? "protected: " : "public: ";
@@ -1431,7 +1571,12 @@ struct MsvcDemangler {
                 has_this = true;
                 std::string n1 = parse_uint(), n2 = parse_uint(), n3 = parse_uint(), n4 = parse_uint();
                 if (!ok) return fail();
-                full_name += "`vtordispex{" + n1 + "," + n2 + "," + n3 + "," + n4 + "}' ";
+                if (!dem_append(full_name, "`vtordispex{") || !dem_append(full_name, n1) ||
+                    !dem_append_ch(full_name, ',') || !dem_append(full_name, n2) ||
+                    !dem_append_ch(full_name, ',') || !dem_append(full_name, n3) ||
+                    !dem_append_ch(full_name, ',') || !dem_append(full_name, n4) ||
+                    !dem_append(full_name, "}' "))
+                    return fail();
             } else {
                 return fail();
             }
@@ -1480,10 +1625,10 @@ struct MsvcDemangler {
             if (bad_cc && has_ret && *p == '\0') {
                 ok = true;
                 std::string partial;
-                if (!(flags & UNDF_NO_ACCESS_SPECIFIERS)) partial += access;
-                if (!(flags & UNDF_NO_MEMBER_TYPE)) partial += mtype;
-                partial += ret.format();
-                partial += ' ';
+                if (!(flags & UNDF_NO_ACCESS_SPECIFIERS) && !dem_append(partial, access)) return fail();
+                if (!(flags & UNDF_NO_MEMBER_TYPE) && !dem_append(partial, mtype)) return fail();
+                std::string rf = fmt_dt(ret);
+                if (!ok || !dem_append(partial, rf) || !dem_append_ch(partial, ' ')) return fail();
                 return partial;
             }
             return fail();
@@ -1492,57 +1637,87 @@ struct MsvcDemangler {
         if (*p == 'Z') p++;
 
         if (is_conv) {
-            std::string op_conv = "operator" + conv_targs + " " + ret.format();
-            if (!ret.left.empty() && (ret.left.size() >= 5 && ret.left.compare(ret.left.size() - 5, 5, "const") == 0))
-                op_conv += " ";
-            full_name = scope.empty() ? op_conv : (scope + "::" + op_conv);
+            std::string op_conv, rf = fmt_dt(ret);
+            if (!ok || !dem_append(op_conv, "operator") || !dem_append(op_conv, conv_targs) ||
+                !dem_append_ch(op_conv, ' ') || !dem_append(op_conv, rf))
+                return fail();
+            if (!ret.left.empty() && ret.left.size() >= 5 && ret.left.compare(ret.left.size() - 5, 5, "const") == 0)
+                if (!dem_append_ch(op_conv, ' ')) return fail();
+            full_name.clear();
+            if (scope.empty()) {
+                full_name = std::move(op_conv);
+            } else {
+                if (!dem_append(full_name, scope) || !dem_append(full_name, "::", 2) || !dem_append(full_name, op_conv))
+                    return fail();
+            }
             has_ret = false;
         }
 
         std::string out = is_thunk ? "[thunk]:" : "";
-        if (!(flags & UNDF_NO_ACCESS_SPECIFIERS)) out += access;
-        if (!(flags & UNDF_NO_MEMBER_TYPE)) out += mtype;
+        if (!(flags & UNDF_NO_ACCESS_SPECIFIERS) && !dem_append(out, access)) return fail();
+        if (!(flags & UNDF_NO_MEMBER_TYPE) && !dem_append(out, mtype)) return fail();
         if (has_ret && !(flags & UNDF_NO_FUNCTION_RETURNS)) {
             if (ret.right.empty()) {
-                out += ret.left;
-                if (!out.empty() && out.back() != ' ') out += ' ';
-                if (!cc.empty()) out += cc + " ";
-                out += full_name + "(" + args + ")";
-                if (has_this) out += fmt_this_quals(tq);
+                if (!dem_append(out, ret.left)) return fail();
+                if (!out.empty() && out.back() != ' ' && !dem_append_ch(out, ' ')) return fail();
+                if (!cc.empty() && (!dem_append(out, cc) || !dem_append_ch(out, ' '))) return fail();
+                if (!dem_append(out, full_name) || !dem_append_ch(out, '(') ||
+                    !dem_append(out, args) || !dem_append_ch(out, ')'))
+                    return fail();
+                if (has_this && !dem_append(out, fmt_this_quals(tq))) return fail();
             } else {
-                std::string inner = cc;
-                add_space(inner, full_name + "(" + args + ")");
-                if (has_this) inner += fmt_this_quals(tq);
-                if (!ret.left.empty() && ret.left.back() == '*')
-                    out += ret.left + inner + ret.right;
-                else
-                    out += ret.format(inner);
+                std::string inner = std::move(cc);
+                if (!dem_add_space(inner, full_name) || !dem_append_ch(inner, '(') ||
+                    !dem_append(inner, args) || !dem_append_ch(inner, ')'))
+                    return fail();
+                if (has_this && !dem_append(inner, fmt_this_quals(tq))) return fail();
+                if (!ret.left.empty() && ret.left.back() == '*') {
+                    if (!dem_append(out, ret.left) || !dem_append(out, inner) || !dem_append(out, ret.right))
+                        return fail();
+                } else {
+                    std::string rf = fmt_dt(ret, inner);
+                    if (!ok || !dem_append(out, rf)) return fail();
+                }
             }
         } else {
-            if (!cc.empty()) out += cc + " ";
-            out += full_name + "(" + args + ")";
-            if (has_this) out += fmt_this_quals(tq);
+            if (!cc.empty() && (!dem_append(out, cc) || !dem_append_ch(out, ' '))) return fail();
+            if (!dem_append(out, full_name) || !dem_append_ch(out, '(') ||
+                !dem_append(out, args) || !dem_append_ch(out, ')'))
+                return fail();
+            if (has_this && !dem_append(out, fmt_this_quals(tq))) return fail();
         }
         return out;
     }
 };
 
-static std::string undecorate_symbol(const char *mangled, unsigned flags)
+static bool undecorate_symbol(const char *mangled, unsigned flags, std::string &out)
 {
-    if (!mangled || !*mangled) return {};
+    out.clear();
+    if (!mangled || !*mangled) return true;
+    auto fallback = [&]() -> bool {
+        out.clear();
+        return dem_append(out, mangled, strlen(mangled));
+    };
     if (flags & UNDF_NO_ARGUMENTS) {
         const char *s = (*mangled == '.') ? mangled + 1 : mangled;
         MsvcDemangler d{ s, flags };
-        std::string r = d.parse_datatype().format();
-        if (d.ok && *d.p == '\0') return r;
-        return mangled;
+        DType dt = d.parse_datatype();
+        if (d.ok && *d.p == '\0' && dt.format_into(out)) return true;
+        return fallback();
     }
-    if (mangled[0] == '.') return undecorate_type(mangled);
-    if (mangled[0] != '?') return mangled;
+    if (mangled[0] == '.') {
+        std::string r = undecorate_type(mangled);
+        out = std::move(r);
+        return true;
+    }
+    if (mangled[0] != '?') return fallback();
     MsvcDemangler d{ mangled, flags };
     std::string r = d.demangle_symbol_inner();
-    if (d.ok && (*d.p == '\0' || (flags & UNDF_NAME_ONLY))) return r;
-    return mangled;
+    if (d.ok && (*d.p == '\0' || (flags & UNDF_NAME_ONLY))) {
+        out = std::move(r);
+        return true;
+    }
+    return fallback();
 }
 } // namespace
 
@@ -1553,9 +1728,10 @@ static CDECL char *tt___unDNameEx(char *buf, const char *mangled, int len, void 
     if (mangled[0] == '?' && mangled[1] == '\0') return nullptr;
     if (!buf) {
         if (!alloc || !tt_code_callable((const void *)alloc)) return nullptr;
-        auto *box = new (std::nothrow) std::string(undecorate_symbol(mangled, flags));
-        if (!box || box->size() == SIZE_MAX) { delete box; return nullptr; }
+        auto *box = new (std::nothrow) std::string();
+        if (!box) return nullptr;
         struct BoxGuard { std::string *p; ~BoxGuard() { delete p; } } guard{ box };
+        if (!undecorate_symbol(mangled, flags, *box) || box->size() == SIZE_MAX) return nullptr;
         {
             tt::UnwindUndo undo(box, [](void *p) { delete (std::string *)p; });
             if (tt_code_is_titania((const void *)alloc)) {
@@ -1570,7 +1746,8 @@ static CDECL char *tt___unDNameEx(char *buf, const char *mangled, int len, void 
         return buf;
     }
     if (len <= 0) return nullptr;
-    std::string n = undecorate_symbol(mangled, flags);
+    std::string n;
+    if (!undecorate_symbol(mangled, flags, n)) return nullptr;
     snprintf(buf, (size_t)len, "%s", n.c_str());
     return buf;
 }
