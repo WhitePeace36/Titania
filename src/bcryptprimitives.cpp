@@ -76,16 +76,22 @@ static WINAPI NTSTATUS tt_MSCryptConvertRsaPrivateBlobToFullRsaBlob(
     rsa_hdr h{};
     memcpy(&h, snap.data(), sizeof h);
     size_t in_need = sizeof h, out_need = 0;
-    if (h.magic != 0x32415352u /* "RSA2" */ || h.bits < 512 || !h.cbe || !h.cbn || !h.cbp || !h.cbq ||
-        h.cbe > 0x7FFFFFFFu || h.cbn > 0x7FFFFFFFu || h.cbp > 0x7FFFFFFFu || h.cbq > 0x7FFFFFFFu ||
-        (h.bits + 7u) / 8u != h.cbn ||
+    /* Win11 26100: bad magic or truncated input (< header lengths) -> NTE_BAD_DATA;
+     * invalid RSA field values or math failure -> STATUS_INVALID_PARAMETER. */
+    if (h.magic != 0x32415352u /* "RSA2" */ ||
         !tt::checked_add(in_need, (size_t)h.cbe, &in_need) ||
         !tt::checked_add(in_need, (size_t)h.cbn, &in_need) ||
         !tt::checked_add(in_need, (size_t)h.cbp, &in_need) ||
         !tt::checked_add(in_need, (size_t)h.cbq, &in_need) ||
-        in_len != in_need) {
+        in_len < in_need) {
         OPENSSL_cleanse(snap.data(), snap.size());
         return NTE_BAD_DATA_;
+    }
+    if (h.bits < 512 || !h.cbe || !h.cbn || !h.cbp || !h.cbq ||
+        h.cbe > 0x7FFFFFFFu || h.cbn > 0x7FFFFFFFu || h.cbp > 0x7FFFFFFFu || h.cbq > 0x7FFFFFFFu ||
+        (h.bits + 7u) / 8u != h.cbn) {
+        OPENSSL_cleanse(snap.data(), snap.size());
+        return ST_INVALID_PARAMETER_;
     }
     out_need = in_need;
     if (!tt::checked_add(out_need, (size_t)h.cbp, &out_need) ||
@@ -94,7 +100,7 @@ static WINAPI NTSTATUS tt_MSCryptConvertRsaPrivateBlobToFullRsaBlob(
         !tt::checked_add(out_need, (size_t)h.cbn, &out_need) ||
         out_need > 0xFFFFFFFFu) {
         OPENSSL_cleanse(snap.data(), snap.size());
-        return NTE_BAD_DATA_;
+        return ST_INVALID_PARAMETER_;
     }
 
     const BYTE *pe = snap.data() + sizeof h;
@@ -127,7 +133,7 @@ static WINAPI NTSTATUS tt_MSCryptConvertRsaPrivateBlobToFullRsaBlob(
     ERR_clear_error();
     if (!ok) {
         OPENSSL_cleanse(snap.data(), snap.size());
-        return NTE_BAD_DATA_;
+        return ST_INVALID_PARAMETER_;
     }
 
     if (!res_len || !tt_mem_writable(res_len, sizeof(*res_len))) {
@@ -164,7 +170,7 @@ static WINAPI NTSTATUS tt_MSCryptConvertRsaPrivateBlobToFullRsaBlob(
     OPENSSL_cleanse(snap.data(), snap.size());
     if (!ser) {
         OPENSSL_cleanse(out.data(), out.size());
-        return NTE_BAD_DATA_;
+        return ST_INVALID_PARAMETER_;
     }
     memcpy(out_blob, out.data(), out_need);
     OPENSSL_cleanse(out.data(), out.size());

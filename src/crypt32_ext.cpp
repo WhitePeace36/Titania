@@ -3160,6 +3160,7 @@ static WINAPI BOOL tt_CryptExportPublicKeyInfoFromBCryptKeyHandle(HANDLE key, DW
             !tt::checked_add((size_t)8u, xy, &need) || need > blob.size())
             return fail(ERROR_INVALID_DATA);
         const char *curve_oid = nullptr;
+        bool is_x25519 = false;
         if (magic == 0x31534345u || magic == 0x314B4345u) {
             if (cb_key == 32) curve_oid = "1.2.840.10045.3.1.7";
         } else if (magic == 0x33534345u || magic == 0x334B4345u) {
@@ -3167,7 +3168,7 @@ static WINAPI BOOL tt_CryptExportPublicKeyInfoFromBCryptKeyHandle(HANDLE key, DW
         } else if (magic == 0x35534345u || magic == 0x354B4345u) {
             if (cb_key == 66) curve_oid = "1.3.132.0.35";
         } else {
-            /* Generic ECC magic (ECDP/ECKP): query ECCCurveName so Curve25519 is not mislabeled as NIST P-256. */
+            /* Generic ECC magic (ECDP/ECKP): query ECCCurveName to map named NIST curves and Curve25519. */
             typedef LONG (WINAPI *getp_fn_t)(HANDLE, const WCHAR *, BYTE *, ULONG, ULONG *, ULONG);
             auto pGetProp = api<getp_fn_t>("bcrypt", "BCryptGetProperty");
             WCHAR cname[64] = {};
@@ -3178,14 +3179,21 @@ static WINAPI BOOL tt_CryptExportPublicKeyInfoFromBCryptKeyHandle(HANDLE key, DW
                 if ((cn == "nistP256" || cn == "secP256r1") && cb_key == 32) curve_oid = "1.2.840.10045.3.1.7";
                 else if ((cn == "nistP384" || cn == "secP384r1") && cb_key == 48) curve_oid = "1.3.132.0.34";
                 else if ((cn == "nistP521" || cn == "secP521r1") && cb_key == 66) curve_oid = "1.3.132.0.35";
+                else if (cn == "curve25519" && cb_key == 32) is_x25519 = true;
             }
         }
-        if (!curve_oid) return fail(ERROR_NOT_SUPPORTED);
-        alg_oid = caller_oid.empty() ? "1.2.840.10045.2.1" : caller_oid;
-        alg_params = der_oid(curve_oid);
-        pub_bits.reserve(1u + xy);
-        pub_bits.push_back(0x04); /* uncompressed EC point */
-        pub_bits.insert(pub_bits.end(), blob.data() + 8, blob.data() + 8 + xy);
+        if (is_x25519) {
+            alg_oid = caller_oid.empty() ? "1.3.101.110" : caller_oid;
+            pub_bits.resize(32);
+            for (size_t i = 0; i < 32; ++i) pub_bits[i] = blob[8 + 31 - i];
+        } else {
+            if (!curve_oid) return fail(ERROR_NOT_SUPPORTED);
+            alg_oid = caller_oid.empty() ? "1.2.840.10045.2.1" : caller_oid;
+            alg_params = der_oid(curve_oid);
+            pub_bits.reserve(1u + xy);
+            pub_bits.push_back(0x04); /* uncompressed EC point */
+            pub_bits.insert(pub_bits.end(), blob.data() + 8, blob.data() + 8 + xy);
+        }
     } else if (magic == 0x42505344u /* DSPB v1 */ || magic == 0x32425044u /* DPB2 v2 */) {
         DWORD cb_key = tt_rd32_le(blob.data() + 4);
         size_t q_off = 0, q_len = 0, p_off = 0;
@@ -3219,7 +3227,7 @@ static WINAPI BOOL tt_CryptExportPublicKeyInfoFromBCryptKeyHandle(HANDLE key, DW
         return fail(ERROR_NOT_SUPPORTED);
     }
 
-    return fill_out(info, cb, [&](packer &pk) -> size_t {
+    BOOL ok = fill_out(info, cb, [&](packer &pk) -> size_t {
         SPKI *spki = pk.alloc<SPKI>();
         char *oid_p = pk.str(alg_oid);
         BYTE *prm_p = alg_params.empty() ? nullptr : pk.bytes(alg_params.data(), alg_params.size());
@@ -3234,6 +3242,8 @@ static WINAPI BOOL tt_CryptExportPublicKeyInfoFromBCryptKeyHandle(HANDLE key, DW
         }
         return pk.pos;
     });
+    if (ok) tt_set_last_error(0);
+    return ok;
 }
 static WINAPI BOOL tt_CryptInstallDefaultContext(ULONG_PTR prov, DWORD type, const void *param, DWORD flags, void *res, void **out)
 {

@@ -948,14 +948,24 @@ static void test_crypt32_ext(void)
             }
             BCryptCloseAlgorithmProvider(halg, 0);
         }
-        /* Generic BCRYPT_ECDH_ALGORITHM with curve25519 -> must fail (not mislabeled as P-256) */
+        /* Generic BCRYPT_ECDH_ALGORITHM with curve25519 -> supported as X25519 (OID 1.3.101.110, Win11 26100 p8s2 L45) */
         halg = NULL; hkey = NULL;
         if (BCryptOpenAlgorithmProvider(&halg, L"ECDH", NULL, 0) == 0) {
             if (BCryptSetProperty(halg, L"ECCCurveName", (PUCHAR)L"curve25519", sizeof(L"curve25519"), 0) == 0 &&
                 BCryptGenerateKeyPair(halg, &hkey, 255, 0) == 0 && BCryptFinalizeKeyPair(hkey, 0) == 0) {
                 DWORD cb = 0;
-                CHECK(!pExpBK(hkey, X509_ASN_ENCODING, NULL, 0, NULL, NULL, &cb) && GetLastError() == ERROR_NOT_SUPPORTED,
-                      "ExportBCrypt curve25519 rejected gle=%lu", GetLastError());
+                SetLastError(0x55AA1234u);
+                CHECK(pExpBK(hkey, X509_ASN_ENCODING, NULL, 0, NULL, NULL, &cb) && GetLastError() == 0 && cb > sizeof(CERT_PUBLIC_KEY_INFO),
+                      "ExportBCrypt curve25519 size cb=%lu gle=%lu", cb, GetLastError());
+                PCERT_PUBLIC_KEY_INFO info = (PCERT_PUBLIC_KEY_INFO)calloc(1, cb);
+                if (info) {
+                    CHECK(pExpBK(hkey, X509_ASN_ENCODING, NULL, 0, NULL, info, &cb) &&
+                          info->Algorithm.pszObjId && strcmp(info->Algorithm.pszObjId, "1.3.101.110") == 0 &&
+                          info->PublicKey.cbData == 32,
+                          "ExportBCrypt curve25519 fill OID=%s cb=%lu",
+                          info->Algorithm.pszObjId ? info->Algorithm.pszObjId : "(null)", info->PublicKey.cbData);
+                    free(info);
+                }
                 BCryptDestroyKey(hkey);
             }
             BCryptCloseAlgorithmProvider(halg, 0);

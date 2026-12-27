@@ -163,6 +163,7 @@ const nc_alg nc_algs[] = {
     { "ECDSA_P256", 5, 0x10 }, { "ECDSA_P384", 5, 0x10 }, { "ECDSA_P521", 5, 0x10 },
     { "ECDH", 4, 0x8 }, { "ECDSA", 5, 0x10 },
     { "ML-KEM", 8 /* NCRYPT_KEY_ENCAPSULATION_INTERFACE */, 0x80 /* NCRYPT_KEY_ENCAPSULATION_OPERATION */ },
+    { "Composite-ML-KEM", 8 /* NCRYPT_KEY_ENCAPSULATION_INTERFACE */, 0x80 /* NCRYPT_KEY_ENCAPSULATION_OPERATION */ },
     { "AES", 1 /* NCRYPT_CIPHER_INTERFACE */, 0x1 /* NCRYPT_CIPHER_OPERATION */ },
     { "3DES", 1 /* NCRYPT_CIPHER_INTERFACE */, 0x1 /* NCRYPT_CIPHER_OPERATION */ },
 };
@@ -566,6 +567,8 @@ static WINAPI LONG tt_NCryptCreatePersistedKey(ULONG_PTR prov, ULONG_PTR *out, c
     if (alen) memcpy(aw.data(), alg, alen * sizeof(WCHAR));
     const nc_alg *a = nc_alg_find(aw.data());
     if (!a) return NTE_NOT_SUPPORTED__;   /* symmetric keys (AES, 3DES) are not stored by this KSP */
+    const alg_desc *cd = nc_cng_alg(a->name);
+    if (!cd) return NTE_NOT_SUPPORTED__;
     if (p->is_pcp) {
         struct stat tst{};
         if (stat("/dev/tpmrm0", &tst) == 0) return NTE_DEVICE_NOT_READY__;
@@ -586,7 +589,7 @@ static WINAPI LONG tt_NCryptCreatePersistedKey(ULONG_PTR prov, ULONG_PTR *out, c
     nc_key *k = new (std::nothrow) nc_key();
     if (!k) return NTE_NO_MEMORY__;
     k->prov = nc_prov_ref(p.get());
-    k->alg = nc_cng_alg(a->name)->name; k->name = n; k->machine = machine; k->keyspec = keyspec;
+    k->alg = cd->name; k->name = n; k->machine = machine; k->keyspec = keyspec;
     k->k = akey_unfinalized(k->alg);
     if (!k->k) { nc_put(k); return NTE_NO_MEMORY__; }
     nc_register(k);
@@ -611,6 +614,7 @@ static WINAPI LONG tt_NCryptFinalizeKey(ULONG_PTR h, DWORD flags)
     /* imported with NCRYPT_DO_NOT_FINALIZE: the key exists, its properties are set now */
     if (!k->name.empty() && !nc_persist(k.get())) return NTE_PERM___;
     k->finalized = true;
+    tt_set_last_error(0);
     return 0;
 }
 static WINAPI LONG tt_NCryptOpenKey(ULONG_PTR prov, ULONG_PTR *out, const WCHAR *name, DWORD keyspec, DWORD flags)
@@ -1289,6 +1293,96 @@ LONG export_allowed(const nc_key *k, const WCHAR *type, bool encrypted)
     DWORD need = encrypted ? NC_ALLOW_EXPORT | NC_ALLOW_PLAINTEXT_EXPORT : NC_ALLOW_PLAINTEXT_EXPORT;
     return k->export_policy & need ? 0 : NTE_NOT_SUPPORTED__;
 }
+bool is_nc_wrap_blob(const WCHAR *type)
+{
+    return wieq(type, "OPAQUETRANSPORTBLOB") || wieq(type, "PROTECTEDKEYBLOB") || wieq(type, "Rfc3565KeyWrapBlob");
+}
+constexpr LONG CRYPT_E_BAD_ENCODE__ = (LONG)0x80092002, CRYPT_E_ASN1_EOD__ = (LONG)0x80093102,
+               CRYPT_E_ASN1_CORRUPT__ = (LONG)0x80093103, CRYPT_E_ASN1_BADTAG__ = (LONG)0x8009310B,
+               NTE_BAD_ALGID__ = (LONG)0x80090008;
+LONG der_read_tlv(const BYTE *p, const BYTE *end, int want_tag, const BYTE **val, size_t *vlen, const BYTE **next)
+{
+    if (p >= end) return CRYPT_E_ASN1_EOD__;
+    BYTE tag = *p++;
+    if (want_tag >= 0 && tag != (BYTE)want_tag) return CRYPT_E_ASN1_BADTAG__;
+    if (p >= end) return CRYPT_E_ASN1_EOD__;
+    BYTE lb = *p++;
+    size_t len = 0;
+    if (lb < 0x80) len = lb;
+    else {
+        unsigned nl = lb & 0x7Fu;
+        if (!nl || nl > 4) return CRYPT_E_ASN1_CORRUPT__;
+        if ((size_t)(end - p) < nl) return CRYPT_E_ASN1_EOD__;
+        for (unsigned i = 0; i < nl; ++i) len = (len << 8) | *p++;
+    }
+    if ((size_t)(end - p) < len) return CRYPT_E_ASN1_EOD__;
+    if (want_tag == 0x02 && len == 0) return CRYPT_E_ASN1_CORRUPT__;
+    *val = p; *vlen = len; *next = p + len;
+    return 0;
+}
+bool der_oid_valid(const BYTE *p, size_t n)
+{
+    if (!n) return false;
+    size_t i = 1;
+    while (i < n) {
+        uint64_t sub = 0;
+        unsigned bytes = 0;
+        for (;;) {
+            if (i >= n || ++bytes > 5) return false;
+            BYTE b = p[i++];
+            sub = (sub << 7) | (b & 0x7Fu);
+            if (sub > 0xFFFFFFFFull) return false;
+            if (!(b & 0x80u)) break;
+        }
+    }
+    return true;
+}
+/* Win11 26100 PKCS#8 DER validation: outer PrivateKeyInfo errors -> CRYPT_E_BAD_ENCODE,
+ * unrecognized OID -> NTE_BAD_ALGID, inner RSAPrivateKey DER errors -> CRYPT_E_ASN1_*. */
+LONG pkcs8_validate_plain_der(const BYTE *data, DWORD n, size_t *outer_len)
+{
+    const BYTE *end = data + n, *sv = nullptr, *sn = nullptr;
+    size_t sl = 0;
+    if (der_read_tlv(data, end, 0x30, &sv, &sl, &sn)) return CRYPT_E_BAD_ENCODE__;
+    *outer_len = (size_t)(sn - data);
+    const BYTE *p = sv, *send = sv + sl, *v = nullptr, *nx = nullptr;
+    size_t vl = 0;
+    if (der_read_tlv(p, send, 0x02, &v, &vl, &nx)) return CRYPT_E_BAD_ENCODE__;
+    p = nx;
+    const BYTE *av = nullptr, *an = nullptr; size_t al = 0;
+    if (der_read_tlv(p, send, 0x30, &av, &al, &an)) return CRYPT_E_BAD_ENCODE__;
+    const BYTE *oid_v = nullptr, *oid_n = nullptr; size_t oid_l = 0;
+    if (der_read_tlv(av, av + al, 0x06, &oid_v, &oid_l, &oid_n) || !der_oid_valid(oid_v, oid_l))
+        return CRYPT_E_BAD_ENCODE__;
+    if (oid_n < av + al) {
+        const BYTE *pv = nullptr, *pn = nullptr; size_t pl = 0;
+        if (der_read_tlv(oid_n, av + al, -1, &pv, &pl, &pn) || pn != av + al) return CRYPT_E_BAD_ENCODE__;
+    }
+    p = an;
+    const BYTE *kv = nullptr, *kn = nullptr; size_t kl = 0;
+    if (der_read_tlv(p, send, 0x04, &kv, &kl, &kn)) return CRYPT_E_BAD_ENCODE__;
+    static const BYTE rsa_oid[9] = { 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01 };
+    if (oid_l == sizeof rsa_oid && !memcmp(oid_v, rsa_oid, sizeof rsa_oid)) {
+        const BYTE *rv = nullptr, *rn = nullptr; size_t rl = 0;
+        LONG r = der_read_tlv(kv, kv + kl, 0x30, &rv, &rl, &rn);
+        if (r) return r;
+        const BYTE *rp = rv, *rend = rv + rl;
+        for (int i = 0; i < 9; ++i) {
+            r = der_read_tlv(rp, rend, 0x02, &v, &vl, &nx);
+            if (r) return r;
+            rp = nx;
+        }
+        return 0;
+    }
+    /* Non-RSA OID: reject unrecognized OIDs with NTE_BAD_ALGID (let known unsupported OIDs reach alg_for -> NTE_NOT_SUPPORTED) */
+    const unsigned char *oq = av;
+    ASN1_OBJECT *obj = d2i_ASN1_OBJECT(nullptr, &oq, (long)(oid_n - av));
+    int nid = obj ? OBJ_obj2nid(obj) : NID_undef;
+    ASN1_OBJECT_free(obj);
+    ERR_clear_error();
+    if (nid == NID_undef) return NTE_BAD_ALGID__;
+    return 0;
+}
 } // namespace
 static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WCHAR *type, nc_buffer_desc *params, ULONG_PTR *out, BYTE *data, DWORD n, DWORD flags)
 {
@@ -1308,6 +1402,10 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
     }
     std::vector<BYTE> unwrapped_buf;
     if (impkey) {
+        nc_ref<nc_key> ik(as_nckey(impkey));
+        ref<cng_key> isk(ik ? nullptr : key_get((void *)impkey));
+        if (!ik && !isk) return NTE_INVALID_HANDLE__;
+        if (!is_nc_wrap_blob(type)) return NTE_NOT_SUPPORTED__;
         LONG ur = nc_wrap_with_key(impkey, false, data, n, unwrapped_buf);
         if (ur) return ur;
         data = unwrapped_buf.data();
@@ -1333,7 +1431,11 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
             wipe(pw);
             X509_SIG_free(es);
             if (!p8) { ERR_clear_error(); return NTE_BAD_DATA___; }
-        } else p8 = d2i_PKCS8_PRIV_KEY_INFO(NULL, &q, (long)n);
+        } else {
+            size_t outer_len = n;
+            if (LONG dr = pkcs8_validate_plain_der(data, n, &outer_len)) return dr;
+            p8 = d2i_PKCS8_PRIV_KEY_INFO(NULL, &q, (long)outer_len);
+        }
         pk = p8 ? EVP_PKCS82PKEY(p8) : nullptr;
         PKCS8_PRIV_KEY_INFO_free(p8);
         ERR_clear_error();
@@ -1418,6 +1520,7 @@ static WINAPI LONG tt_NCryptExportKey(ULONG_PTR h, ULONG_PTR expkey, const WCHAR
         nc_ref<nc_key> ek(as_nckey(expkey));
         ref<cng_key> sk(ek ? nullptr : key_get((void *)expkey));
         if (!ek && !sk) return NTE_INVALID_HANDLE__;
+        if (!is_nc_wrap_blob(type)) return NTE_NOT_SUPPORTED__;
     }
     cng_akey *a = k->k;
     bool pkcs8 = wieq(type, "PKCS8_PRIVATEKEY");

@@ -475,10 +475,10 @@ static void test_bcryptprimitives_precedence(void)
         ULONG cb_priv = 0, cb_res = 0;
         CHECK(BCryptExportKey(k, NULL, BCRYPT_RSAPRIVATE_BLOB, priv, sizeof priv, &cb_priv, 0) == 0, "7: export");
 
-        /* Corrupted prime + res_len==NULL -> NTE_BAD_DATA */
+        /* Corrupted prime + res_len==NULL -> STATUS_INVALID_PARAMETER (Win11 26100 p8s2 L450 mut_rsa2 seed 5) */
         priv[cb_priv - 1] ^= 0xFF;
-        CHECK(pConv(priv, cb_priv, full, sizeof full, NULL) == (NTSTATUS)0x80090005u,
-              "7: corrupted prime + NULL res_len -> NTE_BAD_DATA");
+        CHECK(pConv(priv, cb_priv, full, sizeof full, NULL) == (NTSTATUS)0xC000000Du,
+              "7: corrupted prime + NULL res_len -> STATUS_INVALID_PARAMETER");
         priv[cb_priv - 1] ^= 0xFF;
 
         /* Valid blob + res_len==NULL -> STATUS_INVALID_PARAMETER */

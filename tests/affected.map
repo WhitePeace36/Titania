@@ -18443,3 +18443,10 @@ src/user32_display.cpp               ^test_s149_w2_f3_1440\b
 src/ole32_ext.cpp                    ^test_s149_w2_f3_1440\b
 src/oleaut32_ext.cpp                 ^test_s149_w2_f3_1440\b
 tests/test_s149_w2_f3_1440.c         ^test_s149_w2_f3_1440\b
+# test_fuzz_f6_1440: Pass-1 Win11 26100 Wave F6 (CNG / ML-KEM / ECC / Curve25519 / AES-KW / RSA2->RSA3 / PKCS#8)
+src/crypto_cng_asym.inc              ^test_fuzz_f6_1440\b
+src/crypto_ncrypt.inc                ^test_fuzz_f6_1440\b
+src/crypto.cpp                       ^test_fuzz_f6_1440\b
+src/bcryptprimitives.cpp             ^test_fuzz_f6_1440\b
+src/crypt32_ext.cpp                  ^test_fuzz_f6_1440\b
+tests/test_fuzz_f6_1440.c            ^test_fuzz_f6_1440\b

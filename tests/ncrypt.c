@@ -413,7 +413,7 @@ static void test_import_export(void)
     CHECKST(NCryptImportKey(prov, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL, &k2, blob, n, 0), 0);
     CHECK(get_wstr(k2, NCRYPT_ALGORITHM_PROPERTY, L"RSA"));
     NCryptFreeObject(k2);
-    CHECKST(NCryptImportKey(prov, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL, &k2, blob, n / 2, 0), NTE_BAD_DATA);
+    CHECKST(NCryptImportKey(prov, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL, &k2, blob, n / 2, 0), (SECURITY_STATUS)0x80092002); /* CRYPT_E_BAD_ENCODE (Win11 26100 p8s2 L468/L483) */
     /* PKCS#8 encrypted with a password, as .NET exports keys that only allow (non-plaintext) export
      * (bug: the parameters were ignored and the key went out in the clear) */
     static WCHAR pw[] = L"p4ssw\x00f6rd";
@@ -448,7 +448,7 @@ static void test_import_export(void)
     NCryptBuffer wb = { sizeof wrong, NCRYPTBUFFER_PKCS_SECRET, wrong };
     NCryptBufferDesc wdesc = { NCRYPTBUFFER_VERSION, 1, &wb };
     CHECKST(NCryptImportKey(prov, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &wdesc, &k2, blob2, n2, 0), NTE_BAD_DATA);
-    CHECKST(NCryptImportKey(prov, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL, &k2, blob2, n2, 0), NTE_BAD_DATA);   /* encrypted, no password */
+    CHECKST(NCryptImportKey(prov, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL, &k2, blob2, n2, 0), (SECURITY_STATUS)0x80092002);   /* encrypted, no password -> CRYPT_E_BAD_ENCODE (Win11 26100 p8s2 L503) */
     bufs[2].cbBuffer = 3;   /* broken PBE parameters */
     CHECKST(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc, blob2, sizeof blob2, &n2, 0), NTE_INVALID_PARAMETER);
     bufs[2].cbBuffer = sizeof pbe - 1;   /* the salt runs past the buffer */
@@ -538,7 +538,7 @@ static void test_import_export(void)
     CHECKST(NCryptVerifySignature(k2, NULL, hash, 32, sig, n2, 0), 0);
     NCryptFreeObject(k2);
     CHECKST(NCryptExportKey(key, 0, BCRYPT_ECCFULLPRIVATE_BLOB, NULL, blob, sizeof blob, &n, 0), NTE_NOT_SUPPORTED);   /* policy */
-    CHECKST(NCryptImportKey(prov, 0, BCRYPT_ECCFULLPUBLIC_BLOB, NULL, &k2, blob, 40, 0), NTE_INVALID_PARAMETER);
+    CHECKST(NCryptImportKey(prov, 0, BCRYPT_ECCFULLPUBLIC_BLOB, NULL, &k2, blob, 40, 0), NTE_BUFFER_TOO_SMALL); /* Win11 26100 p8s2 L441/L496 */
     NCryptFreeObject(key);
     /* PKCS#8 of an ECDH key: ECDSA_P256 unless known otherwise (as Windows names imported EC keys) */
     CHECKST(NCryptCreatePersistedKey(prov, &key, BCRYPT_ECDH_P384_ALGORITHM, NULL, 0, 0), 0);

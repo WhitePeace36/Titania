@@ -171,10 +171,10 @@ static void test_bcryptprimitives_rsa_full(void)
     ULONG keep_res = 99;
     CHECK(pConv(NULL, 0, NULL, 0, &keep_res) == (NTSTATUS)NTE_BAD_DATA && keep_res == 99,
           "1: NULL input -> NTE_BAD_DATA and leaves *res_len untouched");
-    /* Corrupted prime (p*q != n) -> NTE_BAD_DATA */
+    /* Corrupted prime (p*q != n) -> STATUS_INVALID_PARAMETER (Win11 26100 p8s2 L450 mut_rsa2 seed 5) */
     priv[cb_priv - 1] ^= 0xFF;
-    CHECK(pConv(priv, cb_priv, full_out, sizeof full_out, &cb_res) == (NTSTATUS)NTE_BAD_DATA,
-          "1: corrupted prime -> NTE_BAD_DATA");
+    CHECK(pConv(priv, cb_priv, full_out, sizeof full_out, &cb_res) == STATUS_INVALID_PARAMETER,
+          "1: corrupted prime -> STATUS_INVALID_PARAMETER");
     /* NULL res_len -> STATUS_INVALID_PARAMETER */
     priv[cb_priv - 1] ^= 0xFF;
     CHECK(pConv(priv, cb_priv, full_out, sizeof full_out, NULL) == STATUS_INVALID_PARAMETER,
@@ -615,11 +615,20 @@ static void test_cng_explicit_ecc_and_wrapped_blobs(void)
         BCRYPT_KEY_HANDLE k1 = NULL, k2 = NULL;
         CHECK(BCryptImportKeyPair(dh_alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k1, blob, cb_priv, 0) == STATUS_SUCCESS,
               "6b: import non-named ECDH key 1");
-        /* Second key with d=7, NO_KEY_VALIDATION so Q is computed as 7*(2G) */
+        /* Second key with d=7 and matching Q2 = 7*(2G) for genuine explicit-curve ECDH round-trip */
+        static const char q7x[] = "54e77a001c3862b97a76647f4336df3cf126acbe7a069c5e5709277324d2920b";
+        static const char q7y[] = "f599f1bb29f4317542121f8c05a2e7c37171ea77735090081ba7c82f60d0b375";
         BYTE blob2[512];
         memcpy(blob2, blob, cb_priv);
+        for (int i = 0; i < 32; i++) {
+            unsigned v = 0;
+            sscanf(q7x + i * 2, "%2x", &v);
+            blob2[sizeof(*hdr) + 193 + i] = (BYTE)v;
+            sscanf(q7y + i * 2, "%2x", &v);
+            blob2[sizeof(*hdr) + 225 + i] = (BYTE)v;
+        }
         blob2[cb_priv - 1] = 7;
-        CHECK(BCryptImportKeyPair(dh_alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob2, cb_priv, BCRYPT_NO_KEY_VALIDATION) == STATUS_SUCCESS,
+        CHECK(BCryptImportKeyPair(dh_alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob2, cb_priv, 0) == STATUS_SUCCESS,
               "6b: import non-named ECDH key 2");
         if (k1 && k2) {
             BCRYPT_SECRET_HANDLE s1 = NULL, s2 = NULL;
@@ -635,6 +644,28 @@ static void test_cng_explicit_ecc_and_wrapped_blobs(void)
                       "6b: ECDH derived secrets match on non-named curve");
                 BCryptDestroySecret(s1);
                 BCryptDestroySecret(s2);
+            }
+        }
+        /* Win11 26100 (p8s2 L40 ecc_explicit_ecdh): BCRYPT_NO_KEY_VALIDATION keeps a supplied non-zero Q */
+        {
+            BYTE blob_mis[512];
+            memcpy(blob_mis, blob, cb_priv);
+            blob_mis[cb_priv - 1] = 7; /* d=7, Q=5*(2G) */
+            BCRYPT_KEY_HANDLE kmis = NULL;
+            CHECK(BCryptImportKeyPair(dh_alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &kmis, blob_mis, cb_priv, BCRYPT_NO_KEY_VALIDATION) == STATUS_SUCCESS && kmis,
+                  "6b: import mismatched Q with NO_KEY_VALIDATION");
+            if (k1 && kmis) {
+                BCRYPT_SECRET_HANDLE sm1 = NULL, sm2 = NULL;
+                BYTE zm1[64], zm2[64]; ULONG lm1 = 0, lm2 = 0;
+                CHECK(BCryptSecretAgreement(k1, kmis, &sm1, 0) == STATUS_SUCCESS &&
+                      BCryptSecretAgreement(kmis, k1, &sm2, 0) == STATUS_SUCCESS &&
+                      BCryptDeriveKey(sm1, BCRYPT_KDF_RAW_SECRET, NULL, zm1, sizeof zm1, &lm1, 0) == STATUS_SUCCESS &&
+                      BCryptDeriveKey(sm2, BCRYPT_KDF_RAW_SECRET, NULL, zm2, sizeof zm2, &lm2, 0) == STATUS_SUCCESS &&
+                      lm1 == 32 && lm2 == 32 && memcmp(zm1, zm2, 32) != 0,
+                      "6b: NO_KEY_VALIDATION keeps non-zero Q so 5*Q2 != 7*Q1 (Win11 26100)");
+                if (sm1) BCryptDestroySecret(sm1);
+                if (sm2) BCryptDestroySecret(sm2);
+                BCryptDestroyKey(kmis);
             }
         }
         if (k1) BCryptDestroyKey(k1);
@@ -659,26 +690,15 @@ static void test_cng_explicit_ecc_and_wrapped_blobs(void)
         ULONG cb_plain = 0, cb_wrap = 0;
         CHECK(BCryptExportKey(rsa, NULL, BCRYPT_RSAPRIVATE_BLOB, plain, sizeof plain, &cb_plain, 0) == STATUS_SUCCESS,
               "6c: export plaintext RSA blob");
-        CHECK(BCryptExportKey(rsa, kek, BCRYPT_RSAPRIVATE_BLOB, NULL, 0, &cb_wrap, 0) == STATUS_SUCCESS && cb_wrap > 0,
-              "6c: size query wrapped RSA blob");
-        CHECK(BCryptExportKey(rsa, kek, BCRYPT_RSAPRIVATE_BLOB, wrapped, sizeof wrapped, &cb_wrap, 0) == STATUS_SUCCESS,
-              "6c: export wrapped RSA blob");
-        CHECK(cb_wrap != cb_plain || memcmp(wrapped, plain, cb_plain) != 0,
-              "6c: wrapped RSA blob is encrypted");
-        CHECK(BCryptImportKeyPair(BCRYPT_RSA_ALG_HANDLE, wrong_kek, BCRYPT_RSAPRIVATE_BLOB, &rsa2, wrapped, cb_wrap, 0) != STATUS_SUCCESS,
-              "6c: unwrap RSA with wrong KEK fails");
-        CHECK(BCryptImportKeyPair(BCRYPT_RSA_ALG_HANDLE, kek, BCRYPT_RSAPRIVATE_BLOB, &rsa2, wrapped, cb_wrap, 0) == STATUS_SUCCESS,
-              "6c: unwrap RSA with right KEK succeeds");
-        if (rsa2) {
-            BYTE h[32] = { 0x77 }, sig[256]; ULONG sl = 0;
-            BCRYPT_PKCS1_PADDING_INFO pi = { BCRYPT_SHA256_ALGORITHM };
-            CHECK(BCryptSignHash(rsa2, &pi, h, sizeof h, sig, sizeof sig, &sl, BCRYPT_PAD_PKCS1) == STATUS_SUCCESS &&
-                  BCryptVerifySignature(rsa, &pi, h, sizeof h, sig, sl, BCRYPT_PAD_PKCS1) == STATUS_SUCCESS,
-                  "6c: unwrapped RSA key signs & verifies");
-            BCryptDestroyKey(rsa2);
-        }
+        /* Win11 26100 (p8s2 bc_wrap_exp x16): asymmetric BCryptExportKey/ImportKeyPair reject symmetric KEK with STATUS_NOT_SUPPORTED */
+        CHECK(BCryptExportKey(rsa, kek, BCRYPT_RSAPRIVATE_BLOB, NULL, 0, &cb_wrap, 0) == STATUS_NOT_SUPPORTED,
+              "6c: wrapped RSA export size query -> STATUS_NOT_SUPPORTED");
+        CHECK(BCryptExportKey(rsa, kek, BCRYPT_RSAPRIVATE_BLOB, wrapped, sizeof wrapped, &cb_wrap, 0) == STATUS_NOT_SUPPORTED,
+              "6c: wrapped RSA export -> STATUS_NOT_SUPPORTED");
+        CHECK(BCryptImportKeyPair(BCRYPT_RSA_ALG_HANDLE, kek, BCRYPT_RSAPRIVATE_BLOB, &rsa2, plain, cb_plain, 0) == STATUS_NOT_SUPPORTED &&
+              rsa2 == NULL, "6c: wrapped RSA import -> STATUS_NOT_SUPPORTED");
     }
-    /* Wrapped KeyDataBlob + ECB-mode 3DES KEK wrap (review #7) */
+    /* Wrapped KeyDataBlob + symmetric KEK */
     if (kek && BCryptGenerateSymmetricKey(BCRYPT_AES_CBC_ALG_HANDLE, &sym, NULL, 0, sym_bytes, sizeof sym_bytes, 0) == STATUS_SUCCESS) {
         BYTE wkd[256]; ULONG cb_wkd = 0;
         CHECK(BCryptExportKey(sym, kek, BCRYPT_KEY_DATA_BLOB, wkd, sizeof wkd, &cb_wkd, 0) == STATUS_SUCCESS && cb_wkd > 0,
@@ -700,10 +720,9 @@ static void test_cng_explicit_ecc_and_wrapped_blobs(void)
                   "6c: create 3DES ECB KEK");
             if (ecb_kek) {
                 BYTE wbuf[2048]; ULONG cbw = 0;
-                CHECK(BCryptExportKey(rsa, ecb_kek, BCRYPT_RSAPRIVATE_BLOB, wbuf, sizeof wbuf, &cbw, 0) == STATUS_SUCCESS &&
-                      cbw > 0 &&
-                      BCryptImportKeyPair(BCRYPT_RSA_ALG_HANDLE, ecb_kek, BCRYPT_RSAPRIVATE_BLOB, &rsa_ecb, wbuf, cbw, 0) == STATUS_SUCCESS,
-                      "6c: 3DES ECB KEK wrap/unwrap succeeds");
+                CHECK(BCryptExportKey(rsa, ecb_kek, BCRYPT_RSAPRIVATE_BLOB, wbuf, sizeof wbuf, &cbw, 0) == STATUS_NOT_SUPPORTED &&
+                      BCryptImportKeyPair(BCRYPT_RSA_ALG_HANDLE, ecb_kek, BCRYPT_RSAPRIVATE_BLOB, &rsa_ecb, wbuf, 32, 0) == STATUS_NOT_SUPPORTED,
+                      "6c: 3DES ECB KEK wrap on RSAPRIVATEBLOB -> STATUS_NOT_SUPPORTED (Win11 26100)");
                 if (rsa_ecb) BCryptDestroyKey(rsa_ecb);
                 BCryptDestroyKey(ecb_kek);
             }
@@ -820,22 +839,13 @@ static void test_ncrypt_wrapped_notify_ifaces_pcp(void)
         DWORD cb_w = 0;
         CHECK(pExport(tgt, 0, BCRYPT_ECCPRIVATE_BLOB, NULL, wrapped, sizeof wrapped, &cb_w, 0) == NTE_NOT_SUPPORTED,
               "7a: plaintext export blocked without PLAINTEXT_EXPORT_FLAG");
-        CHECK(pExport(tgt, wrap_k, BCRYPT_ECCPRIVATE_BLOB, NULL, NULL, 0, &cb_w, 0) == ERROR_SUCCESS && cb_w > 0,
-              "7a: wrapped NCryptExportKey size query");
-        CHECK(pExport(tgt, wrap_k, BCRYPT_ECCPRIVATE_BLOB, NULL, wrapped, sizeof wrapped, &cb_w, 0) == ERROR_SUCCESS,
-              "7a: wrapped NCryptExportKey");
-        CHECK(pImport(ksp, wrong_wrap_k, BCRYPT_ECCPRIVATE_BLOB, NULL, &tgt2, wrapped, cb_w, 0) != ERROR_SUCCESS,
-              "7a: wrapped NCryptImportKey with wrong key fails");
-        CHECK(pImport(ksp, wrap_k, BCRYPT_ECCPRIVATE_BLOB, NULL, &tgt2, wrapped, cb_w, 0) == ERROR_SUCCESS,
-              "7a: wrapped NCryptImportKey succeeds");
-        if (tgt2) {
-            BYTE h[32] = { 0x33 }, sig[128];
-            DWORD sl = 0;
-            CHECK(pSign(tgt2, NULL, h, sizeof h, sig, sizeof sig, &sl, 0) == ERROR_SUCCESS &&
-                  pVerify(tgt, NULL, h, sizeof h, sig, sl, 0) == ERROR_SUCCESS,
-                  "7a: unwrapped NCrypt key signs & verifies");
-            pFreeObj(tgt2);
-        }
+        /* Win11 26100 (p8s2 nc_wrap_exp x17): NCryptExportKey/ImportKey reject hExportKey/hImportKey on ECCPRIVATEBLOB with NTE_NOT_SUPPORTED */
+        CHECK(pExport(tgt, wrap_k, BCRYPT_ECCPRIVATE_BLOB, NULL, NULL, 0, &cb_w, 0) == NTE_NOT_SUPPORTED,
+              "7a: wrapped NCryptExportKey on ECCPRIVATEBLOB -> NTE_NOT_SUPPORTED");
+        CHECK(pExport(tgt, wrap_k, BCRYPT_ECCPRIVATE_BLOB, NULL, wrapped, sizeof wrapped, &cb_w, 0) == NTE_NOT_SUPPORTED,
+              "7a: wrapped NCryptExportKey fill on ECCPRIVATEBLOB -> NTE_NOT_SUPPORTED");
+        CHECK(pImport(ksp, wrap_k, BCRYPT_ECCPRIVATE_BLOB, NULL, &tgt2, wrapped, 64, 0) == NTE_NOT_SUPPORTED &&
+              tgt2 == 0, "7a: wrapped NCryptImportKey on ECCPRIVATEBLOB -> NTE_NOT_SUPPORTED");
     }
     if (tgt) pFreeObj(tgt);
     if (wrap_k) pFreeObj(wrap_k);
@@ -869,9 +879,11 @@ static void test_ncrypt_wrapped_notify_ifaces_pcp(void)
         free_buf_t pFreeBuf = (free_buf_t)(void *)GetProcAddress(nc, "NCryptFreeBuffer");
         if (pEnumAlg && pFreeBuf) {
             DWORD cnt = 0; TT_NC_ALG *algs = NULL;
-            CHECK(pEnumAlg(ksp, 0x80, &cnt, &algs, 0) == ERROR_SUCCESS && cnt == 1 && algs &&
-                  wcscmp(algs[0].pszName, L"ML-KEM") == 0 && algs[0].dwAlgOperations == 0x80,
-                  "7e: NCryptEnumAlgorithms(0x80) returns ML-KEM with op 0x80");
+            /* Win11 26100 (p8s2 L31 mlkem_nc_enum): KSP enumerates 2 KEM algorithms (ML-KEM + Composite-ML-KEM) */
+            CHECK(pEnumAlg(ksp, 0x80, &cnt, &algs, 0) == ERROR_SUCCESS && cnt == 2 && algs &&
+                  wcscmp(algs[0].pszName, L"ML-KEM") == 0 && algs[0].dwAlgOperations == 0x80 &&
+                  wcscmp(algs[1].pszName, L"Composite-ML-KEM") == 0 && algs[1].dwAlgOperations == 0x80,
+                  "7e: NCryptEnumAlgorithms(0x80) returns 2 KEM algs with op 0x80");
             if (algs) pFreeBuf(algs);
         }
     }
@@ -959,8 +971,8 @@ static void test_mlkem_bcrypt_and_ncrypt(void)
         ULONG pslen = (ULONG)((wcslen(sets[i].ps) + 1) * sizeof(WCHAR));
         CHECK(BCryptGenerateKeyPair(alg, &k, 0, 0) == STATUS_SUCCESS && k != NULL, "8: ML-KEM GenerateKeyPair");
         if (!k) continue;
-        /* Finalize before setting ParameterSetName fails */
-        CHECK(BCryptFinalizeKeyPair(k, 0) == STATUS_INVALID_PARAMETER, "8: ML-KEM Finalize without ParameterSetName fails");
+        /* Finalize before setting ParameterSetName fails with STATUS_INVALID_HANDLE (Win11 26100 p8s2 L9/L16/L23) */
+        CHECK(BCryptFinalizeKeyPair(k, 0) == STATUS_INVALID_HANDLE, "8: ML-KEM Finalize without ParameterSetName -> STATUS_INVALID_HANDLE");
         /* Review #3: BCryptSetProperty flags!=0 rejected; SignatureLength & Sign/Verify on ML-KEM -> STATUS_NOT_SUPPORTED */
         CHECK(BCryptSetProperty(k, L"ParameterSetName", (PUCHAR)sets[i].ps, pslen, 1) == STATUS_INVALID_PARAMETER,
               "8: ML-KEM SetProperty non-zero flags -> STATUS_INVALID_PARAMETER");
@@ -1006,8 +1018,11 @@ static void test_mlkem_bcrypt_and_ncrypt(void)
         /* Buffer too small */
         CHECK(pBcEnc(kpub, ss1, 16, &cb_ss, ct, sets[i].ct, &cb_ct, 0) == STATUS_BUFFER_TOO_SMALL &&
               cb_ss == 32 && cb_ct == sets[i].ct, "8: BCryptEncapsulate buffer too small");
-        /* Encapsulate */
-        CHECK(pBcEnc(kpub, ss1, sizeof ss1, &cb_ss, ct, sizeof ct, &cb_ct, 0) == STATUS_SUCCESS &&
+        /* Oversized ciphertext buffer rejected with STATUS_INVALID_BUFFER_SIZE (Win11 26100 p8s2 L15/L22/L29) */
+        CHECK(pBcEnc(kpub, ss1, sizeof ss1, &cb_ss, ct, sizeof ct, &cb_ct, 0) == (NTSTATUS)0xC0000206u && cb_ct == 0,
+              "8: BCryptEncapsulate oversized ct -> STATUS_INVALID_BUFFER_SIZE");
+        /* Encapsulate with exact buffer sizes */
+        CHECK(pBcEnc(kpub, ss1, sizeof ss1, &cb_ss, ct, sets[i].ct, &cb_ct, 0) == STATUS_SUCCESS &&
               cb_ss == 32 && cb_ct == sets[i].ct, "8: BCryptEncapsulate");
         /* Decapsulate on public-only key fails */
         CHECK(pBcDec(kpub, ct, cb_ct, ss2, sizeof ss2, &cb_ss, 0) != STATUS_SUCCESS,

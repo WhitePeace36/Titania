@@ -658,7 +658,7 @@ static NTSTATUS_ finalize_pair(cng_akey *k)
         break;
     case AK_MLKEM: {
         const char *on = mlkem_ossl_name(k->mlkem_set);
-        if (!on) return ST_INVALID_PARAMETER;
+        if (!on) return ST_INVALID_HANDLE;
         k->pk = EVP_PKEY_Q_keygen(NULL, NULL, on);
         k->bits = k->mlkem_set;
         break;
@@ -790,17 +790,20 @@ NTSTATUS_ import_ecc_full(cng_alg *a, cng_akey *k, bool priv_type, const BYTE *i
     memcpy(&h, in, sizeof h);
     int kind = a->d->asym;
     ULONG pub_magic = kind == AK_ECDH ? ECDH_PUB_GENERIC : ECDSA_PUB_GENERIC, priv_magic = kind == AK_ECDH ? ECDH_PRIV_GENERIC : ECDSA_PRIV_GENERIC;
+    bool known_magic = h.magic == ECDH_PUB_GENERIC || h.magic == ECDH_PRIV_GENERIC ||
+                       h.magic == ECDSA_PUB_GENERIC || h.magic == ECDSA_PRIV_GENERIC;
+    if (!known_magic) return ST_NOT_SUPPORTED;
     /* a private blob imports as a public one too, as with ECCPUBLICBLOB */
     if (h.magic != priv_magic && (h.magic != pub_magic || priv_type)) return ST_INVALID_PARAMETER;
     bool priv = priv_type;
     if (h.version != ECC_FULLKEY_V1) return ST_INVALID_PARAMETER;
     if (h.curve_type != ECC_PRIME_SHORT_WEIERSTRASS) return ST_NOT_SUPPORTED;   /* twisted Edwards / Montgomery: not in OpenSSL's EC */
-    /* sizes are bounded before any arithmetic (bug class: a huge cbFieldLength wrapping the size sum on i386) */
+    /* Win11 26100 checks total 64-bit blob length before field caps (returning STATUS_BUFFER_TOO_SMALL) and accepts trailing bytes */
+    uint64_t need = sizeof h + 7ull * h.cbfield + h.cborder + h.cbcofactor + h.cbseed;
+    uint64_t need_total = h.magic == priv_magic ? need + h.cborder : need;
+    if (cbin < need_total) return ST_BUFFER_TOO_SMALL;
     if (!h.cbfield || h.cbfield > 128 || !h.cborder || h.cborder > h.cbfield + 1 || !h.cbcofactor || h.cbcofactor > h.cbfield || h.cbseed > 1024)
         return ST_INVALID_PARAMETER;
-    uint64_t need = sizeof h + 7ull * h.cbfield + h.cborder + h.cbcofactor + h.cbseed;
-    uint64_t need_priv = need + h.cborder;
-    if (h.magic == priv_magic ? cbin != need_priv : cbin != need) return ST_INVALID_PARAMETER;
     const BYTE *P = in + sizeof h, *A = P + h.cbfield, *B = A + h.cbfield, *G = B + h.cbfield, *N = G + 2 * h.cbfield, *H = N + h.cborder,
                *S = H + h.cbcofactor, *Q = S + h.cbseed, *D = Q + 2 * h.cbfield;
     bn_guard bp, ba, bb, bn, bh, bd;
@@ -814,20 +817,34 @@ NTSTATUS_ import_ecc_full(cng_alg *a, cng_akey *k, bool priv_type, const BYTE *i
     gen[0] = pub[0] = 4;
     memcpy(&gen[1], G, 2 * h.cbfield); memcpy(&pub[1], Q, 2 * h.cbfield);
     if (priv) {
-        /* a private key's public point is d*G, as ECCPRIVATEBLOB's (ec_from): with validation a blob
-         * whose Q differs is refused, without it Q is replaced (bug: BCRYPT_NO_KEY_VALIDATION kept the
-         * blob's Q, so the key's own signatures failed to verify and the public blob was wrong) */
-        EC_GROUP *g = EC_GROUP_new_curve_GFp(bp.b, ba.b, bb.b, NULL);
-        EC_POINT *pg = g ? EC_POINT_new(g) : nullptr, *pd = g ? EC_POINT_new(g) : nullptr;
-        std::vector<unsigned char> calc(pub.size());
-        bool ok = pg && pd && EC_POINT_oct2point(g, pg, gen.data(), gen.size(), NULL) && EC_GROUP_set_generator(g, pg, bn.b, bh.b) == 1 &&
-                  EC_POINT_mul(g, pd, bd.b, NULL, NULL, NULL) == 1 && !EC_POINT_is_at_infinity(g, pd) &&
-                  EC_POINT_point2oct(g, pd, POINT_CONVERSION_UNCOMPRESSED, calc.data(), calc.size(), NULL) == calc.size();
-        EC_POINT_free(pg); EC_POINT_free(pd); EC_GROUP_free(g);
-        ERR_clear_error();
-        if (!ok) return ST_INVALID_PARAMETER;   /* the generator is not on the curve */
-        if (validate && memcmp(calc.data(), pub.data(), pub.size())) return ST_INVALID_PARAMETER;
-        pub = calc;
+        /* Win11 26100: BCRYPT_NO_KEY_VALIDATION keeps a supplied non-zero Q without recomputing d*G (only computes d*G when Q is zero or validating). */
+        bool q_zero = true;
+        for (ULONG i = 0; i < 2 * h.cbfield; ++i) if (Q[i]) { q_zero = false; break; }
+        if (validate || q_zero) {
+            EC_GROUP *g = EC_GROUP_new_curve_GFp(bp.b, ba.b, bb.b, NULL);
+            EC_POINT *pg = g ? EC_POINT_new(g) : nullptr, *pd = g ? EC_POINT_new(g) : nullptr;
+            std::vector<unsigned char> calc(pub.size());
+            bool ok = pg && pd && EC_POINT_oct2point(g, pg, gen.data(), gen.size(), NULL) && EC_GROUP_set_generator(g, pg, bn.b, bh.b) == 1 &&
+                      EC_POINT_mul(g, pd, bd.b, NULL, NULL, NULL) == 1 && !EC_POINT_is_at_infinity(g, pd) &&
+                      EC_POINT_point2oct(g, pd, POINT_CONVERSION_UNCOMPRESSED, calc.data(), calc.size(), NULL) == calc.size();
+            if (ok && validate && memcmp(calc.data(), pub.data(), pub.size())) {
+                /* OpenSSL's ladder blinds d by adding group->order; Win11 does not require N*G==O on import, so verify d*G directly. */
+                EC_POINT *acc = EC_POINT_new(g);
+                bool ok2 = acc && EC_POINT_set_to_infinity(g, acc) == 1;
+                for (int bit = BN_num_bits(bd.b) - 1; ok2 && bit >= 0; --bit)
+                    ok2 = EC_POINT_dbl(g, acc, acc, NULL) == 1 &&
+                          (!BN_is_bit_set(bd.b, bit) || EC_POINT_add(g, acc, acc, pg, NULL) == 1);
+                if (ok2 && !EC_POINT_is_at_infinity(g, acc) &&
+                    EC_POINT_point2oct(g, acc, POINT_CONVERSION_UNCOMPRESSED, calc.data(), calc.size(), NULL) == calc.size())
+                    ok = true;
+                EC_POINT_free(acc);
+            }
+            EC_POINT_free(pg); EC_POINT_free(pd); EC_GROUP_free(g);
+            ERR_clear_error();
+            if (!ok) return ST_INVALID_PARAMETER;   /* the generator is not on the curve */
+            if (validate && memcmp(calc.data(), pub.data(), pub.size())) return ST_INVALID_PARAMETER;
+            pub = calc;
+        }
     }
     OSSL_PARAM_BLD *b = OSSL_PARAM_BLD_new();
     if (!b) return ST_NO_MEMORY;
@@ -973,7 +990,7 @@ NTSTATUS_ import_mlkem(cng_akey *k, const WCHAR *type, const BYTE *in, ULONG cbi
         return ST_INVALID_PARAMETER;
     if (h.cb_ps < 4 || (h.cb_ps & 1) || h.cb_ps > 64 || !h.cb_key) return ST_INVALID_PARAMETER;
     uint64_t need = (uint64_t)sizeof h + h.cb_ps + h.cb_key;
-    if (cbin != need) return ST_INVALID_PARAMETER;
+    if (cbin < need) return ST_INVALID_PARAMETER;
     std::string ps_str = prop_str(in + sizeof h, h.cb_ps);
     int ps = mlkem_parse_ps(ps_str);
     if (!ps) return ST_INVALID_PARAMETER;
@@ -1121,21 +1138,13 @@ static WINAPI NTSTATUS_ tt_BCryptImportKeyPair(void *alg, void *import_key, cons
     else if (import_key && !wk) st = ST_INVALID_HANDLE;
     else if (!out || !in || !type || !tt_mem_writable(out, sizeof *out) ||
              !tt_safe_cwcsnlen(type, 128, nullptr) || (cbin && !tt_mem_readable(in, cbin))) st = ST_INVALID_PARAMETER;
+    else if (wk) st = ST_NOT_SUPPORTED;
     else {
-        std::vector<unsigned char> unwrapped;
-        const BYTE *src = in;
-        ULONG cbsrc = cbin;
-        st = ST_OK;
-        if (wk) {
-            st = sym_wrap_blob(wk.get(), false, in, cbin, unwrapped);
-            if (!st) { src = unwrapped.data(); cbsrc = (ULONG)unwrapped.size(); }
-        }
-        if (!st && !(st = import_pair(a, type, &k, src, cbsrc, flags))) {
+        if (!(st = import_pair(a, type, &k, in, cbin, flags))) {
             obj_ref(a); k->prov = a;
             publish(k, MAGIC_AKEY);
             *out = k;
         }
-        if (!unwrapped.empty()) OPENSSL_cleanse(unwrapped.data(), unwrapped.size());
     }
     if (__builtin_expect(tt_debug, 0)) {
         extern bool tt_trace_budget(unsigned *n, const char *what);
@@ -1391,15 +1400,8 @@ static WINAPI NTSTATUS_ tt_BCryptExportKey(void *key, void *export_key, const WC
     else if (export_key && !wk) st = ST_INVALID_HANDLE;
     else if (ak) {
         if (!ak->finalized) st = ST_INVALID_HANDLE;
-        else {
-            st = export_akey(ak.get(), type, v);
-            if (!st && wk) {
-                std::vector<unsigned char> wrapped;
-                st = sym_wrap_blob(wk.get(), true, v.data(), v.size(), wrapped);
-                OPENSSL_cleanse(v.data(), v.size());
-                v = std::move(wrapped);
-            }
-        }
+        else if (wk) st = ST_NOT_SUPPORTED;
+        else st = export_akey(ak.get(), type, v);
     }
     else if (sk->d->cls != CLS_CIPHER) st = ST_NOT_SUPPORTED;
     else if (blob_is(type, "KeyDataBlob")) {   /* BCRYPT_KEY_DATA_BLOB_HEADER: 'KDBM', version 1, key length */

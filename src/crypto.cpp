@@ -3238,11 +3238,18 @@ static WINAPI NTSTATUS_ tt_BCryptEncapsulate(void *hKey, BYTE *pbSecretKey, ULON
     int ps = ak->mlkem_set ? ak->mlkem_set : mlkem_ps_from_pkey(ak->pk);
     ULONG ct_need = mlkem_ct_bytes(ps), ss_need = 32u;
     if (!ct_need) return ST_INTERNAL_ERROR;
-    *pcbSecretKey = ss_need;
-    *pcbCipherText = ct_need;
-    if (!pbSecretKey && !pbCipherText) return ST_OK;
+    if (!pbSecretKey && !pbCipherText) {
+        *pcbSecretKey = ss_need;
+        *pcbCipherText = ct_need;
+        return ST_OK;
+    }
     if (!pbSecretKey || !pbCipherText) return ST_INVALID_PARAMETER;
-    if (cbSecretKey < ss_need || cbCipherText < ct_need) return ST_BUFFER_TOO_SMALL;
+    if (cbSecretKey < ss_need || cbCipherText < ct_need) {
+        *pcbSecretKey = ss_need;
+        *pcbCipherText = ct_need;
+        return ST_BUFFER_TOO_SMALL;
+    }
+    if (cbSecretKey > ss_need || cbCipherText > ct_need) return ST_INVALID_BUFFER_SIZE;
     if (!tt_mem_writable(pbSecretKey, ss_need) || !tt_mem_writable(pbCipherText, ct_need)) return ST_INVALID_PARAMETER;
 
     EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_pkey(NULL, ak->pk, NULL);
@@ -3280,10 +3287,16 @@ static WINAPI NTSTATUS_ tt_BCryptDecapsulate(void *hKey, BYTE *pbCipherText, ULO
     int ps = ak->mlkem_set ? ak->mlkem_set : mlkem_ps_from_pkey(ak->pk);
     ULONG ct_need = mlkem_ct_bytes(ps), ss_need = 32u;
     if (!ct_need) return ST_INTERNAL_ERROR;
-    *pcbSecretKey = ss_need;
-    if (!pbSecretKey) return ST_OK;
+    if (!pbSecretKey) {
+        *pcbSecretKey = ss_need;
+        return ST_OK;
+    }
     if (!pbCipherText || cbCipherText != ct_need) return ST_INVALID_PARAMETER;
-    if (cbSecretKey < ss_need) return ST_BUFFER_TOO_SMALL;
+    if (cbSecretKey < ss_need) {
+        *pcbSecretKey = ss_need;
+        return ST_BUFFER_TOO_SMALL;
+    }
+    if (cbSecretKey > ss_need) return ST_INVALID_BUFFER_SIZE;
     if (!tt_mem_writable(pbSecretKey, ss_need)) return ST_INVALID_PARAMETER;
 
     std::vector<BYTE> ct_snap(pbCipherText, pbCipherText + ct_need);

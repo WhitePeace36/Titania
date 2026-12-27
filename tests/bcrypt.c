@@ -755,16 +755,16 @@ static void test_ecc_full(void)
     CHECK(!BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPUBLIC_BLOB, &k2, blob2, n2, 0));
     CHECK(BCryptExportKey(k2, NULL, BCRYPT_ECCPRIVATE_BLOB, blob, sizeof blob, &n, 0) == STATUS_INVALID_PARAMETER);
     BCryptDestroyKey(k2);
-    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob2, n2 - 32, 0) == STATUS_INVALID_PARAMETER);
-    /* sizes: short, long, truncated header, huge lengths that wrap a 32-bit sum */
-    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob2, n2 - 1, 0) == STATUS_INVALID_PARAMETER);
-    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob2, n2 + 1, 0) == STATUS_INVALID_PARAMETER);
+    /* sizes: short -> STATUS_BUFFER_TOO_SMALL, trailing -> STATUS_SUCCESS, truncated header -> STATUS_INVALID_PARAMETER, huge header lengths -> STATUS_BUFFER_TOO_SMALL (Win11 26100 p8s2 L441/L451/L471/L496) */
+    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob2, n2 - 32, 0) == STATUS_BUFFER_TOO_SMALL);
+    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob2, n2 - 1, 0) == STATUS_BUFFER_TOO_SMALL);
+    CHECK(!BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob2, n2 + 1, 0)); BCryptDestroyKey(k2);
     CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob2, 16, 0) == STATUS_INVALID_PARAMETER);
     memcpy(blob, blob2, n2);
-    h->cbFieldLength = 0x24924925;   /* 7 * this wraps to 3 in 32 bits */
-    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, 0) == STATUS_INVALID_PARAMETER);
+    h->cbFieldLength = 0x24924925;   /* 7 * this wraps in 32 bits, 64-bit need > n2 -> BUFFER_TOO_SMALL */
+    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, 0) == STATUS_BUFFER_TOO_SMALL);
     memcpy(blob, blob2, n2); h->cbSeed = 0xFFFFFFF0;
-    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, 0) == STATUS_BUFFER_TOO_SMALL);
     memcpy(blob, blob2, n2); h->cbSubgroupOrder = 0;
     CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, 0) == STATUS_INVALID_PARAMETER);
     memcpy(blob, blob2, n2); h->dwVersion = 2;
@@ -775,14 +775,21 @@ static void test_ecc_full(void)
     CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, 0) == STATUS_INVALID_PARAMETER);
     memcpy(blob, blob2, n2); blob[n2 - 1] ^= 1;   /* d does not match Q */
     CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, 0) == STATUS_INVALID_PARAMETER);
+    /* Win11 26100 (p8s2 L40): BCRYPT_NO_KEY_VALIDATION accepts a mismatched non-zero Q as-is; zeroed Q recomputes d*G */
     CHECK(!BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, BCRYPT_NO_KEY_VALIDATION));
-    /* without validation the public point is d*G, as for ECCPRIVATEBLOB (bug: the blob's Q was kept, so
-     * the key's own signatures did not verify and its public blob was the wrong point) */
+    {
+        BYTE pb1[128], pb2[128]; ULONG l1 = 0, l2 = 0;
+        CHECK(!BCryptExportKey(k2, NULL, BCRYPT_ECCPUBLIC_BLOB, pb1, sizeof pb1, &l1, 0) && !BCryptExportKey(k, NULL, BCRYPT_ECCPUBLIC_BLOB, pb2, sizeof pb2, &l2, 0));
+        CHECK(l1 == 72 && l2 == 72 && !memcmp(pb1 + 8, pb2 + 8, 64));   /* non-zero Q preserved under NO_KEY_VALIDATION */
+    }
+    BCryptDestroyKey(k2);
+    memset(blob + n2 - 96, 0, 64);   /* zeroed Q with NO_KEY_VALIDATION recomputes d*G */
+    CHECK(!BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, BCRYPT_NO_KEY_VALIDATION));
     CHECK(!BCryptSignHash(k2, NULL, hash, 32, sig, sizeof sig, &sl, 0) && !BCryptVerifySignature(k2, NULL, hash, 32, sig, sl, 0));
     {
         BYTE pb1[128], pb2[128]; ULONG l1 = 0, l2 = 0;
         CHECK(!BCryptExportKey(k2, NULL, BCRYPT_ECCPUBLIC_BLOB, pb1, sizeof pb1, &l1, 0) && !BCryptExportKey(k, NULL, BCRYPT_ECCPUBLIC_BLOB, pb2, sizeof pb2, &l2, 0));
-        CHECK(l1 == 72 && l2 == 72 && memcmp(pb1 + 8, pb2 + 8, 64));   /* d changed: not the blob's Q */
+        CHECK(l1 == 72 && l2 == 72 && memcmp(pb1 + 8, pb2 + 8, 64));   /* zeroed Q recomputed from mutated d */
         BCRYPT_KEY_HANDLE k4 = NULL;   /* the exported private blob is consistent and validates */
         CHECK(!BCryptExportKey(k2, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, blob, sizeof blob, &n, 0) && n == n2);
         CHECK(!BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k4, blob, n, 0));
