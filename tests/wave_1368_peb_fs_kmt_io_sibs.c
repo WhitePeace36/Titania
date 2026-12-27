@@ -346,14 +346,14 @@ static void test_w3d_filesystem_and_sd(void)
         fnw[fnl / 2] = 0;
         CHECK(wcsstr(fnw, L"renamed.txt") != NULL, "FileNormalizedNameInfo refreshed=%ls", fnw);
 
-        /* W3-D #13: GetFinalPathNameByHandleA small buffer -> ERROR_NOT_ENOUGH_MEMORY and returns strlen (without NUL) */
+        /* S121-OPEN-44 (sweep121_win26100_{x64,x86}.tsv S121-OSS-24 sma=0/0/1): GetFinalPathNameByHandleA small buffer returns strlen (without NUL) and clears LastError to 0 */
         char full_a[MAX_PATH] = { 0 };
         DWORD full_len = GetFinalPathNameByHandleA(h, full_a, MAX_PATH, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
         CHECK(full_len > 0 && full_len == strlen(full_a), "GetFinalPathNameByHandleA full len=%lu", (unsigned long)full_len);
         char small_a[4] = { 0 };
-        SetLastError(0);
+        SetLastError(0xBEEF);
         DWORD sm_len = GetFinalPathNameByHandleA(h, small_a, 4, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-        CHECK(sm_len == full_len && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
+        CHECK(sm_len == full_len && GetLastError() == 0,
               "GetFinalPathNameByHandleA small ret=%lu gle=%lu", (unsigned long)sm_len, (unsigned long)GetLastError());
 
         /* BO4 FSCTL_CREATE_OR_GET_OBJECT_ID (0x000900C0) */

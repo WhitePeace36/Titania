@@ -1635,8 +1635,10 @@ int (*tt_builtin_program_entry(const void *base, const char *unix_exe))(void)
     size_t l = strlen(base_name);
     if (l >= 5 && !strcasecmp(base_name + l - 4, ".exe")) {
         for (const Program &pr : programs)
-            if (strlen(pr.name) == l - 4 && !strncasecmp(base_name, pr.name, l - 4))
-                return file_is_stub(unix_exe, stub_file(pr.name, false).c_str(), false) ? pr.entry : nullptr;
+            if (strlen(pr.name) == l - 4 && !strncasecmp(base_name, pr.name, l - 4)) {
+                if (file_is_stub(unix_exe, stub_file(pr.name, false).c_str(), false)) return pr.entry;
+                break;
+            }
     }
     /* Copied/renamed builtin stub (e.g. copy of cmd.exe): identify by RT_VERSION OriginalFilename and verify stub_of. */
     if (nsec != 1 && nsec != 2) return nullptr;

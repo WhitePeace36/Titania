@@ -465,6 +465,24 @@ static void test_copied_builtin_cmd(const WCHAR *base)
     }
     CHECK(ok && ec == 9, "OPEN-45 copied cmd.exe as .bin ok=%d ec=%lu (want 9)", ok, ec);
 
+    /* Copied console builtin (cmd.exe) under a GUI builtin's name (notepad.exe) falls through to OriginalFilename */
+    WCHAR dst_np[MAX_PATH];
+    swprintf(dst_np, MAX_PATH, L"%ls\\notepad.exe", spdir);
+    CHECK(CopyFileW(src, dst_np, FALSE), "CopyFileW cmd.exe -> notepad.exe (%lu)", GetLastError());
+    wcscpy(cmd, L"notepad.exe /c exit 11");
+    memset(&si, 0, sizeof si); si.cb = sizeof si;
+    memset(&pi, 0, sizeof pi);
+    ok = CreateProcessW(dst_np, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    ec = 0xFFFFFFFFu;
+    if (ok) {
+        WaitForSingleObject(pi.hProcess, 10000);
+        GetExitCodeProcess(pi.hProcess, &ec);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+    CHECK(ok && ec == 11, "OPEN-45 cmd.exe copied as notepad.exe ok=%d ec=%lu (want 11)", ok, ec);
+    DeleteFileW(dst_np);
+
     /* Leading space & conflicting creation flags stay ERROR_INVALID_PARAMETER (87) */
     wcscpy(cmd, L" cmd.exe /c exit 0");
     SetLastError(0);
