@@ -2443,7 +2443,7 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     auto interactive = []() -> bool { return !tt_thread_has_teb() || is_interactive_winsta(); };
     auto primary_rect = [&]() -> RECT { return interactive() ? monitor_rect(0) : RECT{ 0, 0, 1024, 768 }; };
     switch (i) {
-    case 0: { RECT p = primary_rect(); if (tt_thread_has_teb()) tt_set_last_error(0); return p.right - p.left; }   /* SM_CXSCREEN (Win11 clears LastError; internal callers may have no TEB) */
+    case 0: { RECT p = primary_rect(); return p.right - p.left; }   /* SM_CXSCREEN (Win11 26100 preserves LastError: sweep136, S141-WO-26) */
     case 1: { RECT p = primary_rect(); return p.bottom - p.top; }   /* SM_CYSCREEN */
     case 2: case 3: return ncm_snapshot().iScrollWidth; /* SM_CXVSCROLL, SM_CYHSCROLL */
     case 4: return ncm_snapshot().iCaptionHeight + 1;  /* SM_CYCAPTION */

@@ -817,8 +817,8 @@ static void test_d5(void)
             typedef BOOL (WINAPI *get_url_t)(LPCSTR, LPVOID, DWORD, void *, DWORD *, void *, DWORD *, LPVOID);
             typedef BOOL (WINAPI *ver_rev_t)(DWORD, DWORD, DWORD, void **, DWORD, void *, PCERT_REVOCATION_STATUS);
             typedef BOOL (WINAPI *enum_cache_t)(DWORD, LPCWSTR, void *, void *);
-            typedef BOOL (WINAPI *iri_t)(BOOL, LPCWSTR, LPWSTR *);
-            typedef BOOL (WINAPI *iri_fl_t)(DWORD, BOOL, LPCWSTR, LPWSTR *);
+            typedef BOOL (WINAPI *iri_t)(BOOL, LPCWSTR, DWORD *, LPWSTR);
+            typedef BOOL (WINAPI *iri_fl_t)(DWORD, LPCWSTR, DWORD *, LPWSTR);
             get_url_t    pGetUrl = (get_url_t)(void *)GetProcAddress(hCnet, "CryptGetObjectUrl");
             ver_rev_t    pVerRev = (ver_rev_t)(void *)GetProcAddress(hCnet, "CertDllVerifyRevocation");
             enum_cache_t pEnum   = (enum_cache_t)(void *)GetProcAddress(hCnet, "I_CryptNetEnumUrlCacheEntry");
@@ -854,17 +854,22 @@ static void test_d5(void)
                       "d5: I_CryptNetEnumUrlCacheEntry(valid cb) == TRUE");
             }
             if (pIri && pIriFl) {
-                D5_EXPECT_AV(pIri(TRUE, L"http://example.com/", (LPWSTR *)(ULONG_PTR)19u),
-                             "d5: I_CryptConvertIriToAsciiOrUnicode(bad out ptr) raises AV");
-                D5_EXPECT_AV(pIriFl(0, FALSE, L"http://example.com/", NULL),
-                             "d5: I_CryptConvertIriToAsciiOrUnicodeWithFlags(NULL out ptr) raises AV");
-                LPWSTR out1 = NULL, out2 = NULL;
-                CHECK(pIri(TRUE, L"http://example.com/a", &out1) && out1 && wcscmp(out1, L"http://example.com/a") == 0,
+                /* Win11 26100 4-arg ABI: (BOOL/DWORD, LPCWSTR, DWORD *pcchOut, LPWSTR pwszOut) */
+                D5_EXPECT_AV(pIri(TRUE, L"http://example.com/", (DWORD *)(ULONG_PTR)19u, NULL),
+                             "d5: I_CryptConvertIriToAsciiOrUnicode(bad pcchOut) raises AV");
+                D5_EXPECT_AV(pIriFl(0, L"http://example.com/", NULL, NULL),
+                             "d5: I_CryptConvertIriToAsciiOrUnicodeWithFlags(NULL pcchOut) raises AV");
+                DWORD qlen = 0;
+                SetLastError(0);
+                CHECK(!pIriFl(0, L"http://example.com/b", &qlen, NULL) &&
+                      GetLastError() == 0x80090028u && qlen == 21,
+                      "d5: I_CryptConvertIriToAsciiOrUnicodeWithFlags size query -> NTE_BUFFER_TOO_SMALL");
+                WCHAR out1[64], out2[64];
+                DWORD c1 = 64, c2 = 64;
+                CHECK(pIri(TRUE, L"http://example.com/a", &c1, out1) && wcscmp(out1, L"http://example.com/a") == 0,
                       "d5: I_CryptConvertIriToAsciiOrUnicode(valid) round-trip");
-                CHECK(pIriFl(0, FALSE, L"http://example.com/b", &out2) && out2 && wcscmp(out2, L"http://example.com/b") == 0,
+                CHECK(pIriFl(0, L"http://example.com/b", &c2, out2) && wcscmp(out2, L"http://example.com/b") == 0,
                       "d5: I_CryptConvertIriToAsciiOrUnicodeWithFlags(valid) round-trip");
-                if (out1) LocalFree(out1);
-                if (out2) LocalFree(out2);
             }
             FreeLibrary(hCnet);
         }

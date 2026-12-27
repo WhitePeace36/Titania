@@ -225,7 +225,7 @@ static void test_default_handlers(void)
     n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_COMMAND, L"tt-none-registered", NULL, v, &n) == NOASSOC_HR);
     /* an unregistered extension: Unknown's OpenWith.exe (Windows 8+) */
     n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_COMMAND, L".tt-none-registered", NULL, v, &n) == S_OK && !wcscmp(v, L"C:\\windows\\system32\\OpenWith.exe \"%1\""));
-    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_COMMAND, L".txt", L"tt-noverb", v, &n) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_COMMAND, L".txt", L"tt-noverb", v, &n) == NOASSOC_HR);
 }
 
 /* the handlers are seeded once: a handler removed later stays removed in new processes (and a

@@ -196,7 +196,10 @@ static void test_strings_ext(void)
         pRtlFreeUnicodeString(&d);
         CHECK(pRtlDuplicateUnicodeString(2, &s, &d) == ST_INVALID);       /* ALLOCATE_NULL_STRING without NULL_TERMINATE */
         CHECK(pRtlDuplicateUnicodeString(4, &s, &d) == ST_INVALID);
-        CHECK(pRtlDuplicateUnicodeString(0, NULL, &d) == ST_INVALID && pRtlDuplicateUnicodeString(0, &s, NULL) == ST_INVALID);
+        /* Win11 26100 (S141-OPEN-8): NULL src succeeds with empty dst; NULL dst -> STATUS_INVALID_PARAMETER */
+        d.Buffer = (WCHAR *)1; d.Length = 4; d.MaximumLength = 4;
+        CHECK(pRtlDuplicateUnicodeString(0, NULL, &d) == ST_OK && !d.Buffer && !d.Length && !d.MaximumLength &&
+              pRtlDuplicateUnicodeString(0, &s, NULL) == ST_INVALID);
         USTR bad = { 8, 4, L"x" };                                          /* Length > MaximumLength */
         CHECK(pRtlDuplicateUnicodeString(0, &bad, &d) == ST_INVALID);
         USTR e = { 0, 0, NULL };

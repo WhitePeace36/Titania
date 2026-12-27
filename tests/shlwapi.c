@@ -1458,7 +1458,7 @@ static void test_assoc(void)
     n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".exe", NULL, w, &n) == S_OK && WEQ(w, L"%1"));
     n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L".exe", NULL, w, &n) == S_OK && WEQ(w, L"Application"));
     n = 0; CHECK(AssocQueryStringW(0, ASSOCSTR_PROGID, L".exe", NULL, NULL, &n) == S_FALSE && n == 8);
-    n = 0xdeadbeef; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".ttassoc", L"invalid", NULL, &n) == NOT_FOUND && n == 0xdeadbeef);
+    n = 0xdeadbeef; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".ttassoc", L"invalid", NULL, &n) == NO_ASSOC && n == 0xdeadbeef);
     n = 0xdeadbeef; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, NULL, L"open", NULL, &n) == E_INVALIDARG && n == 0xdeadbeef);
     n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L"", NULL, w, &n) == E_INVALIDARG);   /* empty assoc rejected (Win11 26100) */
     /* Win11 26100: AssocQueryString{W,A} with NULL pcchOut returns E_INVALIDARG (sweep120_win26100_{x64,x86}.tsv) */
@@ -1535,7 +1535,7 @@ static void test_assoc(void)
     set_sz(HKEY_CURRENT_USER, "Software\\Classes\\TitaniaUAssoc.File\\shell\\open\\command", NULL, "user.exe %1");
     n = MAX_PATH; CHECK(AssocQueryStringA(0, ASSOCSTR_COMMAND, ".ttuassoc", "open", a, &n) == S_OK && !strcmp(a, "user.exe %1"));
     n = MAX_PATH; CHECK(AssocQueryStringA(0, ASSOCSTR_PROGID, ".ttuassoc", NULL, a, &n) == S_OK && !strcmp(a, "TitaniaUAssoc.File"));
-    n = MAX_PATH; CHECK(AssocQueryStringA(0, ASSOCSTR_COMMAND, ".ttuassoc", "print", a, &n) == NOT_FOUND);   /* a verb neither half has */
+    n = MAX_PATH; CHECK(AssocQueryStringA(0, ASSOCSTR_COMMAND, ".ttuassoc", "print", a, &n) == NO_ASSOC);   /* a verb neither half has (Win11 26100 S141-RP-09) */
     set_sz(HKEY_CURRENT_USER, "Software\\Classes\\TitaniaAssoc.File\\shell\\edit\\command", NULL, "useredit.exe %1");
     n = MAX_PATH; CHECK(AssocQueryStringA(0, ASSOCSTR_COMMAND, ".ttassoc", "edit", a, &n) == S_OK && !strcmp(a, "useredit.exe %1"));
     n = MAX_PATH; CHECK(AssocQueryStringA(0, ASSOCSTR_COMMAND, ".ttassoc", "open", a, &n) == S_OK && !strcmp(a, cmd));   /* the machine's */

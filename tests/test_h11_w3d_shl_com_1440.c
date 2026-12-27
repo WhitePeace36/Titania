@@ -615,7 +615,7 @@ static void test_h11w15_buffers(HMODULE shl)
                 ib->v->Release(ib);
             }
 
-            /* 64 MiB cumulative cap via demand-paged 16 MiB VA block */
+            /* >64 MiB dynamic growth without artificial cap (68750f9e5) via demand-paged 16 MiB VA block */
             const uint32_t CHUNK = 16u * 1024u * 1024u;
             uint8_t *ro16 = (uint8_t *)VirtualAlloc(NULL, CHUNK, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
             CHECK(ro16 != NULL, "VirtualAlloc 16 MiB");
@@ -627,10 +627,11 @@ static void test_h11w15_buffers(HMODULE shl)
                     else CHECK(whr == E_OUTOFMEMORY, "16 MiB WriteBytes[%d] unexpected hr=0x%lx", k, (unsigned long)whr);
                 }
                 if (ok_writes == 4) {
-                    CHECK(dw->v->WriteByte(dw, 0x42) == E_OUTOFMEMORY, "DataWriter >64 MiB WriteByte E_OUTOFMEMORY");
+                    HRESULT bhr = dw->v->WriteByte(dw, 0x42);
+                    CHECK(bhr == S_OK, "DataWriter >64 MiB WriteByte S_OK (got 0x%lx)", (unsigned long)bhr);
                     uint32_t ulen = 0;
-                    CHECK(dw->v->get_UnstoredBufferLength(dw, &ulen) == S_OK && ulen == 4u * CHUNK,
-                          "DataWriter intact after OOM len=%u", ulen);
+                    CHECK(dw->v->get_UnstoredBufferLength(dw, &ulen) == S_OK && ulen == 4u * CHUNK + 1u,
+                          "DataWriter >64 MiB len=%u", ulen);
                 }
                 VirtualFree(ro16, 0, MEM_RELEASE);
             }
@@ -681,13 +682,13 @@ static void test_h11w15_buffers(HMODULE shl)
             }
             IUnknown_Release(pv_u);
         }
-        /* Over 64 MiB cap -> E_OUTOFMEMORY without crashing */
+        /* Unreadable large span past stack buffer -> E_POINTER without crashing (68750f9e5) */
         pv_u = (IUnknown *)(uintptr_t)0x1;
-        CHECK(pvs->v->CreateUInt8Array(pvs, 64u * 1024u * 1024u + 1u, arr8, &pv_u) == E_OUTOFMEMORY && pv_u == NULL,
-              "CreateUInt8Array >64 MiB cap");
+        CHECK(pvs->v->CreateUInt8Array(pvs, 64u * 1024u * 1024u + 1u, arr8, &pv_u) == E_POINTER && pv_u == NULL,
+              "CreateUInt8Array unreadable span -> E_POINTER");
         pv_u = (IUnknown *)(uintptr_t)0x1;
-        CHECK(pvs->v->CreateUInt32Array(pvs, 16u * 1024u * 1024u + 1u, arr32, &pv_u) == E_OUTOFMEMORY && pv_u == NULL,
-              "CreateUInt32Array >64 MiB cap");
+        CHECK(pvs->v->CreateUInt32Array(pvs, 16u * 1024u * 1024u + 1u, arr32, &pv_u) == E_POINTER && pv_u == NULL,
+              "CreateUInt32Array unreadable span -> E_POINTER");
         pvs->v->Release(pvs);
     }
 }

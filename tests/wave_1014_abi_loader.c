@@ -292,7 +292,7 @@ static void test_getsystemmetrics_gle(void)
 {
     SetLastError(0xdead);
     GetSystemMetrics(SM_CXSCREEN);
-    CHECK(GetLastError() == 0, "GetSystemMetrics(SM_CXSCREEN) left GLE %lu, want 0", GetLastError());
+    CHECK(GetLastError() == 0xdead, "GetSystemMetrics(SM_CXSCREEN) left GLE %lu, want 0xdead", GetLastError());
 }
 
 /* ---- process exit paths, each in a child that loads w1014_fdep.dll (its PROCESS_DETACH shows on stdout) ---- */

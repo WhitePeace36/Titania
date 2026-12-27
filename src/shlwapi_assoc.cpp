@@ -256,7 +256,7 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
             }
         }
         close_key(shell);
-        if (!v) return E_NOT_FOUND_FILE;
+        if (!v) return E_NO_ASSOC;
         *out = v;
         return S_OK;
     }

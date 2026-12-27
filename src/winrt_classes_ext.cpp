@@ -2067,7 +2067,7 @@ class DataWriterImpl final : public IDataWriter_ {
     bool can_append_locked(size_t add) const
     {
         size_t nsz = 0;
-        return tt::checked_add(buf_.size(), add, &nsz);
+        return tt::checked_add(buf_.size(), add, &nsz) && nsz <= UINT32_MAX;
     }
     bool append_bytes_locked(const void *p, size_t n)
     {
@@ -6742,7 +6742,51 @@ class CoreTextEditContextImpl final : public ICoreTextEditContext_ {
     int32_t input_scope_ = 0;
     uint8_t is_read_only_ = 0;
     int32_t display_policy_ = 0;
-    ~CoreTextEditContextImpl() { pthread_mutex_destroy(&mu_); }
+    bool focused_ = false;
+    CoreTextRange_ selection_ = { 0, 0 };
+    int32_t text_len_ = 0;
+    std::vector<std::pair<int64_t, tt::IUnknown *>> handlers_;
+    HRESULT add_handler(tt::IUnknown *h, EventRegistrationToken *t)
+    {
+        if (!tt_probe_write_obj(t)) return E_POINTER;
+        int64_t tok = next_event_token();
+        if (h) {
+            if (!tt_probe_com_iface(h, 3, true)) return E_INVALIDARG;
+            { tt::AppCall app; h->AddRef(); }
+            tt::ScopedLock l(mu_);
+            if (!tt::try_vec_grow(handlers_, handlers_.size() + 1)) {
+                l.unlock();
+                tt::com_release_safe(h);
+                return E_OUTOFMEMORY;
+            }
+            handlers_.push_back({ tok, h });
+        }
+        t->value = tok;
+        return S_OK;
+    }
+    HRESULT remove_handler(EventRegistrationToken t)
+    {
+        tt::IUnknown *drop = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            for (size_t i = 0; i < handlers_.size(); i++) {
+                if (handlers_[i].first == t.value) {
+                    drop = handlers_[i].second;
+                    handlers_.erase(handlers_.begin() + (ptrdiff_t)i);
+                    break;
+                }
+            }
+        }
+        if (drop) tt::com_release_safe(drop);
+        return S_OK;
+    }
+    ~CoreTextEditContextImpl()
+    {
+        std::vector<std::pair<int64_t, tt::IUnknown *>> drop;
+        { tt::ScopedLock l(mu_); drop.swap(handlers_); }
+        for (auto &kv : drop) tt::com_release_safe(kv.second);
+        pthread_mutex_destroy(&mu_);
+    }
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -6766,28 +6810,43 @@ public:
     HRESULT WINAPI put_IsReadOnly(uint8_t v) override { __atomic_store_n(&is_read_only_, v ? 1 : 0, __ATOMIC_RELEASE); return S_OK; }
     HRESULT WINAPI get_InputPaneDisplayPolicy(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = __atomic_load_n(&display_policy_, __ATOMIC_ACQUIRE); return S_OK; }
     HRESULT WINAPI put_InputPaneDisplayPolicy(int32_t v) override { if (v < 0 || v > 1) return E_INVALIDARG; __atomic_store_n(&display_policy_, v, __ATOMIC_RELEASE); return S_OK; }
-    HRESULT WINAPI add_TextRequested(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
-    HRESULT WINAPI remove_TextRequested(EventRegistrationToken) override { return S_OK; }
-    HRESULT WINAPI add_SelectionRequested(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
-    HRESULT WINAPI remove_SelectionRequested(EventRegistrationToken) override { return S_OK; }
-    HRESULT WINAPI add_LayoutRequested(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
-    HRESULT WINAPI remove_LayoutRequested(EventRegistrationToken) override { return S_OK; }
-    HRESULT WINAPI add_TextUpdating(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
-    HRESULT WINAPI remove_TextUpdating(EventRegistrationToken) override { return S_OK; }
-    HRESULT WINAPI add_SelectionUpdating(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
-    HRESULT WINAPI remove_SelectionUpdating(EventRegistrationToken) override { return S_OK; }
-    HRESULT WINAPI add_FormatUpdating(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
-    HRESULT WINAPI remove_FormatUpdating(EventRegistrationToken) override { return S_OK; }
-    HRESULT WINAPI add_CompositionStarted(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
-    HRESULT WINAPI remove_CompositionStarted(EventRegistrationToken) override { return S_OK; }
-    HRESULT WINAPI add_CompositionCompleted(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
-    HRESULT WINAPI remove_CompositionCompleted(EventRegistrationToken) override { return S_OK; }
-    HRESULT WINAPI add_FocusRemoved(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
-    HRESULT WINAPI remove_FocusRemoved(EventRegistrationToken) override { return S_OK; }
-    HRESULT WINAPI NotifyFocusEnter() override { return S_OK; }
-    HRESULT WINAPI NotifyFocusLeave() override { return S_OK; }
-    HRESULT WINAPI NotifyTextChanged(CoreTextRange_, int32_t, CoreTextRange_) override { return S_OK; }
-    HRESULT WINAPI NotifySelectionChanged(CoreTextRange_) override { return S_OK; }
+    HRESULT WINAPI add_TextRequested(tt::IUnknown *h, EventRegistrationToken *t) override { return add_handler(h, t); }
+    HRESULT WINAPI remove_TextRequested(EventRegistrationToken t) override { return remove_handler(t); }
+    HRESULT WINAPI add_SelectionRequested(tt::IUnknown *h, EventRegistrationToken *t) override { return add_handler(h, t); }
+    HRESULT WINAPI remove_SelectionRequested(EventRegistrationToken t) override { return remove_handler(t); }
+    HRESULT WINAPI add_LayoutRequested(tt::IUnknown *h, EventRegistrationToken *t) override { return add_handler(h, t); }
+    HRESULT WINAPI remove_LayoutRequested(EventRegistrationToken t) override { return remove_handler(t); }
+    HRESULT WINAPI add_TextUpdating(tt::IUnknown *h, EventRegistrationToken *t) override { return add_handler(h, t); }
+    HRESULT WINAPI remove_TextUpdating(EventRegistrationToken t) override { return remove_handler(t); }
+    HRESULT WINAPI add_SelectionUpdating(tt::IUnknown *h, EventRegistrationToken *t) override { return add_handler(h, t); }
+    HRESULT WINAPI remove_SelectionUpdating(EventRegistrationToken t) override { return remove_handler(t); }
+    HRESULT WINAPI add_FormatUpdating(tt::IUnknown *h, EventRegistrationToken *t) override { return add_handler(h, t); }
+    HRESULT WINAPI remove_FormatUpdating(EventRegistrationToken t) override { return remove_handler(t); }
+    HRESULT WINAPI add_CompositionStarted(tt::IUnknown *h, EventRegistrationToken *t) override { return add_handler(h, t); }
+    HRESULT WINAPI remove_CompositionStarted(EventRegistrationToken t) override { return remove_handler(t); }
+    HRESULT WINAPI add_CompositionCompleted(tt::IUnknown *h, EventRegistrationToken *t) override { return add_handler(h, t); }
+    HRESULT WINAPI remove_CompositionCompleted(EventRegistrationToken t) override { return remove_handler(t); }
+    HRESULT WINAPI add_FocusRemoved(tt::IUnknown *h, EventRegistrationToken *t) override { return add_handler(h, t); }
+    HRESULT WINAPI remove_FocusRemoved(EventRegistrationToken t) override { return remove_handler(t); }
+    HRESULT WINAPI NotifyFocusEnter() override { tt::ScopedLock l(mu_); focused_ = true; return S_OK; }
+    HRESULT WINAPI NotifyFocusLeave() override { tt::ScopedLock l(mu_); focused_ = false; return S_OK; }
+    HRESULT WINAPI NotifyTextChanged(CoreTextRange_ modifiedRange, int32_t newLength, CoreTextRange_ newSelection) override
+    {
+        if (newLength < 0 || modifiedRange.StartCaretPosition < 0 || modifiedRange.EndCaretPosition < modifiedRange.StartCaretPosition)
+            return E_INVALIDARG;
+        tt::ScopedLock l(mu_);
+        text_len_ = newLength;
+        selection_ = newSelection;
+        return S_OK;
+    }
+    HRESULT WINAPI NotifySelectionChanged(CoreTextRange_ selection) override
+    {
+        if (selection.StartCaretPosition < 0 || selection.EndCaretPosition < selection.StartCaretPosition)
+            return E_INVALIDARG;
+        tt::ScopedLock l(mu_);
+        selection_ = selection;
+        return S_OK;
+    }
     HRESULT WINAPI NotifyLayoutChanged() override { return S_OK; }
 };
 
@@ -8754,10 +8813,20 @@ public:
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI get_DeviceId(HSTRING *v) override { return make_hstring_ascii_out(dev_.path.c_str(), v); }
     HRESULT WINAPI get_Name(HSTRING *v) override { std::u16string u = tt_utf8_to_u16(dev_.name); return make_hstring_out(u.c_str(), v); }
-    HRESULT WINAPI get_GattServices(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = nullptr; return S_OK; }
+    HRESULT WINAPI get_GattServices(tt::IInspectable **v) override
+    {
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        static const GUID IID_IVecView_Gatt = { 0x62809b28, 0x2467, 0x5639, { 0x89,0xa5,0x2e,0x82,0x8a,0x19,0x73,0x34 } };
+        static const GUID IID_IIter_Gatt    = { 0x3b66f934, 0x7c7b, 0x5724, { 0x87,0x89,0x38,0x0b,0x2b,0x1c,0x91,0x70 } };
+        static const GUID IID_IItor_Gatt    = { 0x412182d7, 0x7f1e, 0x51a0, { 0x87,0x92,0x58,0x7a,0x9d,0x1a,0x43,0x21 } };
+        auto *ev = new (std::nothrow) EmptyVectorView<tt::IInspectable *>(IID_IVecView_Gatt, IID_IIter_Gatt, IID_IItor_Gatt);
+        if (!ev) return E_OUTOFMEMORY;
+        *v = ev;
+        return S_OK;
+    }
     HRESULT WINAPI get_ConnectionStatus(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = dev_.connected ? 1 : 0; return S_OK; }
     HRESULT WINAPI get_BluetoothAddress(uint64_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = dev_.address; return S_OK; }
-    HRESULT WINAPI GetGattService(GUID, tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetGattService(GUID, tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = nullptr; return (HRESULT)0x80070490u /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */; }
     HRESULT WINAPI add_NameChanged(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
     HRESULT WINAPI remove_NameChanged(EventRegistrationToken) override { return S_OK; }
     HRESULT WINAPI add_GattServicesChanged(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
@@ -9615,7 +9684,115 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return o->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return o->GetTrustLevel(l); }
-        HRESULT WINAPI get_DirtyRegions(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return E_NOTIMPL; }
+        HRESULT WINAPI get_DirtyRegions(tt::IInspectable **v) override
+        {
+            if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+            WgcSizeInt32_ sz{ 0, 0 };
+            {
+                tt::ScopedLock l(o->mu_);
+                if (o->closed_) return RO_E_CLOSED_;
+                sz = o->size_;
+            }
+            struct RectInt32_ { int32_t X, Y, Width, Height; };
+            static const GUID IID_IVecView_Rect = { 0xd0e2d032, 0x2689, 0x5c36, { 0xba,0x89,0x64,0x88,0xa5,0x2a,0xaa,0x26 } };
+            static const GUID IID_IIter_Rect    = { 0xa47272d0, 0x35c9, 0x51e7, { 0xa9,0x84,0x73,0x91,0x49,0x33,0x55,0xa4 } };
+            static const GUID IID_IItor_Rect    = { 0x5823b5e1, 0x0514, 0x5b6a, { 0x99,0x01,0x0c,0x3e,0x5a,0x1d,0x17,0x88 } };
+            if (sz.Width <= 0 || sz.Height <= 0) {
+                auto *ev = new (std::nothrow) EmptyVectorView<RectInt32_>(IID_IVecView_Rect, IID_IIter_Rect, IID_IItor_Rect);
+                if (!ev) return E_OUTOFMEMORY;
+                *v = ev;
+                return S_OK;
+            }
+            struct SingleRectIterator final : IIterator_<RectInt32_> {
+                LONG refs_ = 1;
+                RectInt32_ rect_;
+                bool valid_ = true;
+                explicit SingleRectIterator(RectInt32_ r) : rect_(r) {}
+                HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+                {
+                    if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+                    GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+                    if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IItor_Rect) {
+                        AddRef(); *ppv = static_cast<IIterator_<RectInt32_> *>(this); return S_OK;
+                    }
+                    return E_NOINTERFACE;
+                }
+                ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+                ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+                HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IItor_Rect }); }
+                HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IIterator", n); }
+                HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+                HRESULT WINAPI get_Current(RectInt32_ *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; if (!valid_) return E_BOUNDS; *val = rect_; return S_OK; }
+                HRESULT WINAPI get_HasCurrent(uint8_t *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; *val = valid_ ? 1 : 0; return S_OK; }
+                HRESULT WINAPI MoveNext(uint8_t *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; valid_ = false; *val = 0; return S_OK; }
+                HRESULT WINAPI GetMany(uint32_t cap, RectInt32_ *items, uint32_t *actual) override
+                {
+                    if (!tt_probe_write_obj(actual)) return E_POINTER;
+                    *actual = 0;
+                    if (!valid_ || cap == 0) return S_OK;
+                    if (!items || !tt_probe_write_obj(items)) return E_POINTER;
+                    items[0] = rect_; valid_ = false; *actual = 1; return S_OK;
+                }
+            };
+            struct SingleRectView final : IVectorView_<RectInt32_> {
+                LONG refs_ = 1;
+                RectInt32_ rect_;
+                struct IterableTearOff final : IIterable_<RectInt32_> {
+                    SingleRectView *o;
+                    explicit IterableTearOff(SingleRectView *p) : o(p) {}
+                    HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+                    ULONG WINAPI AddRef() override { return o->AddRef(); }
+                    ULONG WINAPI Release() override { return o->Release(); }
+                    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
+                    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return o->GetRuntimeClassName(n); }
+                    HRESULT WINAPI GetTrustLevel(int *l) override { return o->GetTrustLevel(l); }
+                    HRESULT WINAPI First(IIterator_<RectInt32_> **val) override
+                    {
+                        if (!tt_probe_out_ptr((void **)val)) return E_POINTER;
+                        auto *it = new (std::nothrow) SingleRectIterator(o->rect_);
+                        if (!it) return E_OUTOFMEMORY;
+                        *val = it;
+                        return S_OK;
+                    }
+                } iter_{ this };
+                explicit SingleRectView(RectInt32_ r) : rect_(r) {}
+                HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+                {
+                    if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+                    GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+                    if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IVecView_Rect) {
+                        AddRef(); *ppv = static_cast<IVectorView_<RectInt32_> *>(this); return S_OK;
+                    }
+                    if (id == IID_IIter_Rect) { AddRef(); *ppv = static_cast<IIterable_<RectInt32_> *>(&iter_); return S_OK; }
+                    return E_NOINTERFACE;
+                }
+                ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+                ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+                HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IVecView_Rect, &IID_IIter_Rect }); }
+                HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IVectorView", n); }
+                HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+                HRESULT WINAPI GetAt(uint32_t idx, RectInt32_ *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; if (idx != 0) return E_BOUNDS; *val = rect_; return S_OK; }
+                HRESULT WINAPI get_Size(uint32_t *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; *val = 1; return S_OK; }
+                HRESULT WINAPI IndexOf(RectInt32_ item, uint32_t *idx, uint8_t *found) override
+                {
+                    if (!tt_probe_write_obj(idx) || !tt_probe_write_obj(found)) return E_POINTER;
+                    bool eq = item.X == rect_.X && item.Y == rect_.Y && item.Width == rect_.Width && item.Height == rect_.Height;
+                    *idx = 0; *found = eq ? 1 : 0; return S_OK;
+                }
+                HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, RectInt32_ *items, uint32_t *actual) override
+                {
+                    if (!tt_probe_write_obj(actual)) return E_POINTER;
+                    *actual = 0;
+                    if (start >= 1 || cap == 0) return S_OK;
+                    if (!items || !tt_probe_write_obj(items)) return E_POINTER;
+                    items[0] = rect_; *actual = 1; return S_OK;
+                }
+            };
+            auto *sv = new (std::nothrow) SingleRectView(RectInt32_{ 0, 0, sz.Width, sz.Height });
+            if (!sv) return E_OUTOFMEMORY;
+            *v = sv;
+            return S_OK;
+        }
         HRESULT WINAPI get_DirtyRegionMode(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0; return S_OK; }
     } f2_{ this };
     struct CloseIface final : IClosable_ {
@@ -13078,9 +13255,33 @@ public:
 
 class MediaTranscoderImpl final : public IMediaTranscoder_ {
     LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     WinRtTimeSpan start_ = { 0 }, stop_ = { 0 };
     uint8_t reencode_ = 0, hwaccel_ = 1;
-    ~MediaTranscoderImpl() = default;
+    struct EffectDef { std::u16string id; uint8_t req = 0; tt::IInspectable *cfg = nullptr; };
+    std::vector<EffectDef> audio_effects_, video_effects_;
+    HRESULT add_effect(std::vector<EffectDef> &vec, HSTRING id, uint8_t req, tt::IInspectable *cfg)
+    {
+        std::u16string s;
+        if (!read_hstring_u16(id, s) || s.empty()) return E_INVALIDARG;
+        if (cfg) {
+            if (!tt_probe_com_iface(cfg, 3, true)) return E_INVALIDARG;
+            { tt::AppCall app; cfg->AddRef(); }
+        }
+        tt::ScopedLock l(mu_);
+        if (!tt::try_vec_grow(vec, vec.size() + 1)) {
+            l.unlock();
+            if (cfg) tt::com_release_safe(cfg);
+            return E_OUTOFMEMORY;
+        }
+        vec.push_back({ std::move(s), (uint8_t)(req ? 1 : 0), cfg });
+        return S_OK;
+    }
+    ~MediaTranscoderImpl()
+    {
+        ClearEffects();
+        pthread_mutex_destroy(&mu_);
+    }
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -13104,11 +13305,18 @@ public:
     HRESULT WINAPI get_AlwaysReencode(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = reencode_; return S_OK; }
     HRESULT WINAPI put_HardwareAccelerationEnabled(uint8_t v) override { hwaccel_ = v ? 1 : 0; return S_OK; }
     HRESULT WINAPI get_HardwareAccelerationEnabled(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = hwaccel_; return S_OK; }
-    HRESULT WINAPI AddAudioEffect(HSTRING) override { return S_OK; }
-    HRESULT WINAPI AddAudioEffectWithSettings(HSTRING, uint8_t, tt::IInspectable *) override { return S_OK; }
-    HRESULT WINAPI AddVideoEffect(HSTRING) override { return S_OK; }
-    HRESULT WINAPI AddVideoEffectWithSettings(HSTRING, uint8_t, tt::IInspectable *) override { return S_OK; }
-    HRESULT WINAPI ClearEffects() override { return S_OK; }
+    HRESULT WINAPI AddAudioEffect(HSTRING id) override { return add_effect(audio_effects_, id, 1, nullptr); }
+    HRESULT WINAPI AddAudioEffectWithSettings(HSTRING id, uint8_t req, tt::IInspectable *cfg) override { return add_effect(audio_effects_, id, req, cfg); }
+    HRESULT WINAPI AddVideoEffect(HSTRING id) override { return add_effect(video_effects_, id, 1, nullptr); }
+    HRESULT WINAPI AddVideoEffectWithSettings(HSTRING id, uint8_t req, tt::IInspectable *cfg) override { return add_effect(video_effects_, id, req, cfg); }
+    HRESULT WINAPI ClearEffects() override
+    {
+        std::vector<EffectDef> da, dv;
+        { tt::ScopedLock l(mu_); da.swap(audio_effects_); dv.swap(video_effects_); }
+        for (auto &e : da) if (e.cfg) tt::com_release_safe(e.cfg);
+        for (auto &e : dv) if (e.cfg) tt::com_release_safe(e.cfg);
+        return S_OK;
+    }
     HRESULT WINAPI PrepareFileTranscodeAsync(tt::IInspectable *src, tt::IInspectable *dst, tt::IInspectable *prof, tt::IInspectable **op) override
     {
         return PrepareStreamTranscodeAsync(src, dst, prof, op);
@@ -13600,14 +13808,99 @@ struct IMediaPlayer2_ : tt::IInspectable {
 };
 
 class MediaPlayerImpl final : public IMediaPlayer_ {
+    struct HandlerBox {
+        LONG refs = 1;
+        tt::IUnknown *ptr = nullptr;
+        explicit HandlerBox(tt::IUnknown *p) : ptr(p) {}
+        void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+        void drop()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                tt::IUnknown *p = ptr;
+                delete this;
+                tt::com_release_safe(p);
+            }
+        }
+    };
     LONG refs_ = 1;
     uint8_t auto_play_ = 1, looping_ = 0, muted_ = 0;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::u16string uri_source_;
+    std::vector<std::pair<int64_t, HandlerBox *>> opened_handlers_, state_handlers_;
     WinRtTimeSpan pos_ = { 0 };
     int32_t state_ = 0 /* Closed */;
     int32_t audio_cat_ = 0, audio_dev_ = 0;
     double rate_ = 1.0, volume_ = 1.0;
     SystemMediaTransportControlsImpl *smtc_ = nullptr;
     WeakRefSourceTearOff weak_;
+    HRESULT add_mp_handler(std::vector<std::pair<int64_t, HandlerBox *>> &vec, tt::IUnknown *h, EventRegistrationToken *t)
+    {
+        if (!tt_probe_write_obj(t)) return E_POINTER;
+        int64_t tok = next_event_token();
+        if (h) {
+            if (!tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
+            { tt::AppCall app; h->AddRef(); }
+            auto *box = new (std::nothrow) HandlerBox(h);
+            if (!box) { tt::com_release_safe(h); return E_OUTOFMEMORY; }
+            tt::ScopedLock l(mu_);
+            if (!tt::try_vec_grow(vec, vec.size() + 1)) {
+                l.unlock();
+                box->drop();
+                return E_OUTOFMEMORY;
+            }
+            vec.push_back({ tok, box });
+        }
+        t->value = tok;
+        return S_OK;
+    }
+    HRESULT remove_mp_handler(std::vector<std::pair<int64_t, HandlerBox *>> &vec, EventRegistrationToken t)
+    {
+        HandlerBox *drop = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            for (size_t i = 0; i < vec.size(); i++) {
+                if (vec[i].first == t.value) {
+                    drop = vec[i].second;
+                    vec.erase(vec.begin() + (ptrdiff_t)i);
+                    break;
+                }
+            }
+        }
+        if (drop) drop->drop();
+        return S_OK;
+    }
+    void fire_mp_handlers(std::vector<std::pair<int64_t, HandlerBox *>> &vec)
+    {
+        auto *snap = new (std::nothrow) std::vector<HandlerBox *>();
+        if (!snap) return;
+        tt::UnwindUndo snap_u(snap, [](void *p) { delete static_cast<std::vector<HandlerBox *> *>(p); });
+        bool ok = false;
+        {
+            tt::ScopedLock l(mu_);
+            ok = tt::try_vec_grow(*snap, vec.size());
+            if (ok) {
+                for (auto &kv : vec) {
+                    if (kv.second) { kv.second->retain(); snap->push_back(kv.second); }
+                }
+            }
+        }
+        if (!ok) { snap_u.end(); delete snap; return; }
+        {
+            tt::CallRefs refs;
+            for (auto *b : *snap) refs.hold(b, [](void *p) { static_cast<HandlerBox *>(p)->drop(); });
+            for (size_t i = 0; i < snap->size(); i++) {
+                HandlerBox *b = (*snap)[i];
+                if (b->ptr && tt_probe_com_iface(b->ptr, 4, true)) {
+                    typedef HRESULT (WINAPI *inv_t)(void *, void *, void *);
+                    void **vt = *(void ***)b->ptr;
+                    { tt::AppCall app; ((inv_t)vt[3])(b->ptr, static_cast<IMediaPlayer_ *>(this), nullptr); }
+                }
+                refs.undo(b);
+            }
+        }
+        snap_u.end();
+        delete snap;
+    }
     struct MP2TearOff final : IMediaPlayer2_ {
         MediaPlayerImpl *outer;
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
@@ -13637,13 +13930,18 @@ class MediaPlayerImpl final : public IMediaPlayer_ {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
-        HRESULT WINAPI Close() override { outer->state_ = 0; return S_OK; }
+        HRESULT WINAPI Close() override { tt::ScopedLock l(outer->mu_); outer->state_ = 0; return S_OK; }
     };
     MP2TearOff mp2_;
     ClosableTearOff closable_;
     ~MediaPlayerImpl()
     {
         weak_.destroy();
+        std::vector<std::pair<int64_t, HandlerBox *>> d1, d2;
+        { tt::ScopedLock l(mu_); d1.swap(opened_handlers_); d2.swap(state_handlers_); }
+        for (auto &kv : d1) if (kv.second) kv.second->drop();
+        for (auto &kv : d2) if (kv.second) kv.second->drop();
+        pthread_mutex_destroy(&mu_);
         if (smtc_) {
             smtc_->Release();
             smtc_->Release();
@@ -13679,7 +13977,7 @@ public:
     HRESULT WINAPI get_Position(WinRtTimeSpan *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = pos_; return S_OK; }
     HRESULT WINAPI put_Position(WinRtTimeSpan v) override { pos_ = v; return S_OK; }
     HRESULT WINAPI get_BufferingProgress(double *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0.0; return S_OK; }
-    HRESULT WINAPI get_CurrentState(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = state_; return S_OK; }
+    HRESULT WINAPI get_CurrentState(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; tt::ScopedLock l(mu_); *v = state_; return S_OK; }
     HRESULT WINAPI get_CanSeek(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0; return S_OK; }
     HRESULT WINAPI get_CanPause(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 1; return S_OK; }
     HRESULT WINAPI get_IsLoopingEnabled(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = looping_; return S_OK; }
@@ -13692,14 +13990,14 @@ public:
     HRESULT WINAPI get_Volume(double *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = volume_; return S_OK; }
     HRESULT WINAPI put_Volume(double v) override { if (std::isnan(v)) return E_INVALIDARG; if (v < 0.0) v = 0.0; if (v > 1.0) v = 1.0; volume_ = v; return S_OK; }
     HRESULT WINAPI get_PlaybackMediaMarkers(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
-    HRESULT WINAPI add_MediaOpened(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
-    HRESULT WINAPI remove_MediaOpened(EventRegistrationToken) override { return S_OK; }
+    HRESULT WINAPI add_MediaOpened(tt::IUnknown *h, EventRegistrationToken *t) override { return add_mp_handler(opened_handlers_, h, t); }
+    HRESULT WINAPI remove_MediaOpened(EventRegistrationToken t) override { return remove_mp_handler(opened_handlers_, t); }
     HRESULT WINAPI add_MediaEnded(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
     HRESULT WINAPI remove_MediaEnded(EventRegistrationToken) override { return S_OK; }
     HRESULT WINAPI add_MediaFailed(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
     HRESULT WINAPI remove_MediaFailed(EventRegistrationToken) override { return S_OK; }
-    HRESULT WINAPI add_CurrentStateChanged(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
-    HRESULT WINAPI remove_CurrentStateChanged(EventRegistrationToken) override { return S_OK; }
+    HRESULT WINAPI add_CurrentStateChanged(tt::IUnknown *h, EventRegistrationToken *t) override { return add_mp_handler(state_handlers_, h, t); }
+    HRESULT WINAPI remove_CurrentStateChanged(EventRegistrationToken t) override { return remove_mp_handler(state_handlers_, t); }
     HRESULT WINAPI add_PlaybackMediaMarkerReached(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
     HRESULT WINAPI remove_PlaybackMediaMarkerReached(EventRegistrationToken) override { return S_OK; }
     HRESULT WINAPI add_MediaPlayerRateChanged(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
@@ -13712,9 +14010,65 @@ public:
     HRESULT WINAPI remove_BufferingStarted(EventRegistrationToken) override { return S_OK; }
     HRESULT WINAPI add_BufferingEnded(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
     HRESULT WINAPI remove_BufferingEnded(EventRegistrationToken) override { return S_OK; }
-    HRESULT WINAPI Play() override { state_ = 3 /* Playing */; return S_OK; }
-    HRESULT WINAPI Pause() override { state_ = 4 /* Paused */; return S_OK; }
-    HRESULT WINAPI SetUriSource(tt::IInspectable *) override { return S_OK; }
+    HRESULT WINAPI Play() override
+    {
+        tt::CallRefs self_ref;
+        AddRef();
+        self_ref.hold(this);
+        bool chg = false;
+        { tt::ScopedLock l(mu_); if (state_ != 3) { state_ = 3 /* Playing */; chg = true; } }
+        if (chg) fire_mp_handlers(state_handlers_);
+        return S_OK;
+    }
+    HRESULT WINAPI Pause() override
+    {
+        tt::CallRefs self_ref;
+        AddRef();
+        self_ref.hold(this);
+        bool chg = false;
+        { tt::ScopedLock l(mu_); if (state_ != 4) { state_ = 4 /* Paused */; chg = true; } }
+        if (chg) fire_mp_handlers(state_handlers_);
+        return S_OK;
+    }
+    HRESULT WINAPI SetUriSource(tt::IInspectable *uri) override
+    {
+        tt::CallRefs self_ref;
+        AddRef();
+        self_ref.hold(this);
+        if (!uri) {
+            bool chg = false;
+            { tt::ScopedLock l(mu_); uri_source_.clear(); if (state_ != 0) { state_ = 0; chg = true; } }
+            if (chg) fire_mp_handlers(state_handlers_);
+            return S_OK;
+        }
+        if (!tt_probe_com_iface(uri, 3, true)) return E_INVALIDARG;
+        IUriRuntimeClass_ *u = nullptr;
+        GUID giid = IID_IUriRuntimeClass_;
+        HRESULT hr = E_NOINTERFACE;
+        { tt::AppCall app; hr = uri->QueryInterface(giid, (void **)&u); }
+        if (hr < 0 || !u) return hr < 0 ? hr : E_INVALIDARG;
+        tt::UnwindUndo u_undo(u, [](void *p) { tt::com_release_safe(static_cast<IUriRuntimeClass_ *>(p)); });
+        std::u16string abs;
+        HSTRING hs = nullptr;
+        if (tt_probe_com_iface(u, 7, true)) {
+            { tt::AppCall app; hr = u->get_AbsoluteUri(&hs); }
+            if (hr >= 0 && hs) {
+                read_hstring_u16(hs, abs);
+                tt_hstring_delete(hs);
+            }
+        }
+        u_undo.end();
+        tt::com_release_safe(u);
+        {
+            tt::ScopedLock l(mu_);
+            uri_source_ = std::move(abs);
+            pos_.Duration = 0;
+            state_ = auto_play_ ? 3 /* Playing */ : 4 /* Paused */;
+        }
+        fire_mp_handlers(opened_handlers_);
+        fire_mp_handlers(state_handlers_);
+        return S_OK;
+    }
 };
 
 class MediaPlayerFactory final : public tt::IActivationFactory {
@@ -18566,7 +18920,7 @@ class CalendarImpl final : public ICalendar_ {
     LONG refs_ = 1;
     std::vector<std::u16string> langs_;
     std::u16string cal_sys_, clock_, numeral_ = u"Latn";
-    WinRtDateTime dt_ = { 0 };
+    alignas(8) WinRtDateTime dt_ = { 0 };
     ~CalendarImpl() = default;
 public:
     CalendarImpl(std::vector<std::u16string> langs, std::u16string cal, std::u16string clk)
@@ -18575,6 +18929,7 @@ public:
         if (langs_.empty()) langs_.push_back(u"en-US");
         if (cal_sys_.empty()) cal_sys_ = u"GregorianCalendar";
         if (clock_.empty()) clock_ = u"12HourClock";
+        dt_.UniversalTime = (int64_t)tt_now_ft100();
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -18597,12 +18952,12 @@ public:
         auto *c = new (std::nothrow) CalendarImpl(langs_, cal_sys_, clock_);
         if (!c) return E_OUTOFMEMORY;
         c->numeral_ = numeral_;
-        c->dt_ = dt_;
+        c->dt_.UniversalTime = __atomic_load_n(&dt_.UniversalTime, __ATOMIC_ACQUIRE);
         *value = c;
         return S_OK;
     }
-    HRESULT WINAPI SetToMin() override { dt_.UniversalTime = 0; return S_OK; }
-    HRESULT WINAPI SetToMax() override { dt_.UniversalTime = INT64_MAX; return S_OK; }
+    HRESULT WINAPI SetToMin() override { __atomic_store_n(&dt_.UniversalTime, (int64_t)0, __ATOMIC_RELEASE); return S_OK; }
+    HRESULT WINAPI SetToMax() override { __atomic_store_n(&dt_.UniversalTime, INT64_MAX, __ATOMIC_RELEASE); return S_OK; }
     HRESULT WINAPI get_Languages(IVectorView_<HSTRING> **value) override
     {
         if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
@@ -18635,9 +18990,22 @@ public:
         clock_ = std::move(s);
         return S_OK;
     }
-    HRESULT WINAPI GetDateTime(WinRtDateTime *r) override { if (!tt_probe_write_obj(r)) return E_POINTER; *r = dt_; return S_OK; }
-    HRESULT WINAPI SetDateTime(WinRtDateTime v) override { dt_ = v; return S_OK; }
-    HRESULT WINAPI SetToNow() override { return S_OK; }
+    HRESULT WINAPI GetDateTime(WinRtDateTime *r) override
+    {
+        if (!tt_probe_write_obj(r)) return E_POINTER;
+        r->UniversalTime = __atomic_load_n(&dt_.UniversalTime, __ATOMIC_ACQUIRE);
+        return S_OK;
+    }
+    HRESULT WINAPI SetDateTime(WinRtDateTime v) override
+    {
+        __atomic_store_n(&dt_.UniversalTime, v.UniversalTime, __ATOMIC_RELEASE);
+        return S_OK;
+    }
+    HRESULT WINAPI SetToNow() override
+    {
+        __atomic_store_n(&dt_.UniversalTime, (int64_t)tt_now_ft100(), __ATOMIC_RELEASE);
+        return S_OK;
+    }
 };
 
 class CalendarFactoryImpl final : public tt::IActivationFactory {

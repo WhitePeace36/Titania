@@ -17892,3 +17892,13 @@ src/mfsinks.cpp                      ^test_stubs_p1_w5_1440\b
 src/mf_ext.cpp                       ^test_stubs_p1_w5_1440\b
 src/dbghelp.cpp                      ^test_stubs_p1_w5_1440\b
 tests/test_stubs_p1_w5_1440.c        ^test_stubs_p1_w5_1440\b
+# Final P0 #37/37 msi_patch PA30/PA19 + S141-OPEN-1/3/4/5/6/8/11 + S34 P1 #11/#38/#40
+src/msi_patch.cpp                    ^test_p0_final_s141_1440\b
+src/cryptnet.cpp                     ^test_p0_final_s141_1440\b
+src/comdlg_print.cpp                 ^test_p0_final_s141_1440\b
+src/winrt_classes_ext.cpp            ^test_p0_final_s141_1440\b
+src/shlwapi_assoc.cpp                ^test_p0_final_s141_1440\b
+src/oledlg.cpp                       ^test_p0_final_s141_1440\b
+src/rtl_ext.cpp                      ^test_p0_final_s141_1440\b
+src/user32_display.cpp               ^test_p0_final_s141_1440\b
+tests/test_p0_final_s141_1440.c      ^test_p0_final_s141_1440\b

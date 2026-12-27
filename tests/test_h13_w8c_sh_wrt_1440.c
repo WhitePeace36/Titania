@@ -532,6 +532,7 @@ static HRESULT WINAPI it_has(IIterator_T *s, BYTE *v)
 {
     MockEpIter *m = (MockEpIter *)s;
     if (m->mode == 3 && m->steps >= 1) { *v = 0; return S_OK; }
+    if ((m->mode == 0 || m->mode == 1) && m->steps >= 70000) { *v = 0; return S_OK; }
     *v = 1;
     return S_OK;
 }
@@ -542,10 +543,10 @@ static HRESULT WINAPI it_next(IIterator_T *s, BYTE *v)
     if (m->mode == 2) RaiseException(TEST_EXC_CODE, 0, 0, NULL);
     if (m->mode == 4) { *v = 0; return E_FAIL; }
     if (m->mode == 3) { *v = 0; return S_OK; }
-    if (m->steps > 70000) {
+    if (m->steps >= 70000) {
         m->exceeded = 1;
         *v = 0;
-        return E_FAIL; /* stop golden before OOM SIGABRT */
+        return S_OK;
     }
     *v = 1;
     return S_OK;
@@ -599,22 +600,29 @@ static void test_h13o6_winrt_net(HMODULE combase)
     CHECK(SUCCEEDED(hr) && ni, "RoGetActivationFactory NetInfo hr=0x%lx", hr);
     if (!ni) return;
 
-    /* 1. Infinite iterator with non-null items: must cap at <= 65536 and return E_OUTOFMEMORY */
+    /* 1. Large iterator (>65536 items): dynamic growth without artificial cap (3a07aefdb) */
     MockEpItem ep_item = { { &g_ep_vtbl }, 0, 0 };
     MockEpIter iter = { { &g_it_vtbl }, 0, 0, 0, 0, &ep_item };
     MockEpIterable iterable = { { &g_ib_vtbl }, &iter };
     IVectorView_T *view = NULL;
     hr = ni->lpVtbl->GetSortedEndpointPairs(ni, &iterable.iface, 0, &view);
-    CHECK(hr == E_OUTOFMEMORY && !iter.exceeded && iter.steps <= 65536 && view == NULL,
-          "H13O-6 infinite item iter: hr=0x%lx exceeded=%d steps=%d view=%p", hr, iter.exceeded, iter.steps, view);
-    CHECK(iter.refs == 0 && ep_item.refs == 0, "H13O-6 infinite item refs: iter=%ld item=%ld", iter.refs, ep_item.refs);
+    UINT32 vsz = 0;
+    CHECK(hr == S_OK && iter.exceeded && iter.steps == 70000 && view != NULL,
+          "H13O-6 large item iter: hr=0x%lx exceeded=%d steps=%d view=%p", hr, iter.exceeded, iter.steps, view);
+    CHECK(view && view->lpVtbl->get_Size(view, &vsz) == S_OK && vsz == 70000,
+          "H13O-6 large item view size: sz=%u", vsz);
+    if (view) { view->lpVtbl->Release(view); view = NULL; }
+    CHECK(iter.refs == 0 && ep_item.refs == 0, "H13O-6 large item refs: iter=%ld item=%ld", iter.refs, ep_item.refs);
 
-    /* 2. Infinite iterator with NULL items: must also cap at <= 65536 */
+    /* 2. Large iterator with NULL items (>65536 steps): skips NULLs without artificial cap */
     iter.refs = 0; iter.mode = 1; iter.steps = 0; iter.exceeded = 0;
     hr = ni->lpVtbl->GetSortedEndpointPairs(ni, &iterable.iface, 0, &view);
-    CHECK(hr == E_OUTOFMEMORY && !iter.exceeded && iter.steps <= 65536 && view == NULL,
-          "H13O-6 infinite NULL iter: hr=0x%lx exceeded=%d steps=%d", hr, iter.exceeded, iter.steps);
-    CHECK(iter.refs == 0, "H13O-6 infinite NULL iter refs=%ld", iter.refs);
+    vsz = 99;
+    CHECK(hr == S_OK && iter.exceeded && iter.steps == 70000 && view != NULL &&
+          view->lpVtbl->get_Size(view, &vsz) == S_OK && vsz == 0,
+          "H13O-6 large NULL iter: hr=0x%lx exceeded=%d steps=%d sz=%u", hr, iter.exceeded, iter.steps, vsz);
+    if (view) { view->lpVtbl->Release(view); view = NULL; }
+    CHECK(iter.refs == 0, "H13O-6 large NULL iter refs=%ld", iter.refs);
 
     /* 3. SEH unwind inside MoveNext: must release both iter and already-collected ep_item */
     ep_item.refs = 0; iter.refs = 0; iter.mode = 2; iter.steps = 0; iter.exceeded = 0;

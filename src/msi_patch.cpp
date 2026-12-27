@@ -16,16 +16,28 @@
  * package stays as installed) and adds its media: a new Media row whose cabinet is a stream of the
  * patch. The file sequence numbers of the patch's files are renumbered after those already in the
  * database, so several patches built from the same base can be applied together.
- * Binary-delta patches (Patch table rows: PA19/PA30 deltas against the installed files) are not
- * supported.
+ * Binary-delta patches (Patch table rows: PA19/PA30 deltas against the installed or base files)
+ * extract each patch stream from the embedded .msp cabinet, apply it via msdelta!ApplyDeltaB /
+ * mspatcha!ApplyPatchToFileByBuffers, verify target size/MD5, honor msidbPatchAttributesNonVital,
+ * and stage the patched output in an in-memory stored cabinet so InstallFiles delivers it with
+ * full rollback journaling and in-use pending-rename support.
  */
 #include "msi.h"
+#include "cab.h"
 #include "util/endian.h"
+#include "util/try_alloc.h"
 #include <algorithm>
+#include <errno.h>
+#include <fcntl.h>
 #include <new>
+#include <openssl/evp.h>
 #include <set>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_map>
 
 namespace msi {
 
@@ -132,6 +144,7 @@ ustr db_property(Database *db, const char *name)
 struct XformTrack {
     std::map<ustr, int> file_seq;     /* File keys whose Sequence was set: the transform's value */
     bool patch_rows = false;          /* rows for the Patch table (binary deltas) */
+    std::vector<std::pair<ustr, int>> patch_entries; /* (File_, Sequence) rows added/updated in Patch table */
     std::map<int, int> disk_map;      /* media of this patch whose DiskId was taken: the patch's -> the new one */
     std::set<ustr> added_features;    /* Feature rows inserted by this patch */
 };
@@ -207,6 +220,8 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
         }
         int seq_col = -1, key_col = -1, disk_col = -1;
         if (name == u"File") for (size_t c = 0; c < cols.size(); c++) { if (cols[c].name == u"Sequence") seq_col = (int)c; if (cols[c].name == u"File") key_col = (int)c; }
+        int patch_file_col = -1, patch_seq_col = -1;
+        if (name == u"Patch") for (size_t c = 0; c < cols.size(); c++) { if (cols[c].name == u"File_") patch_file_col = (int)c; if (cols[c].name == u"Sequence") patch_seq_col = (int)c; }
         if (name == u"Media") for (size_t c = 0; c < cols.size(); c++) if (cols[c].name == u"DiskId") disk_col = (int)c;
         int media_col = -1;
         if (name == u"PatchPackage") for (size_t c = 0; c < cols.size(); c++) if (cols[c].name == u"Media_") media_col = (int)c;
@@ -372,6 +387,8 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
                 if (tr && name == u"Feature" && (mask & 1) && !keys.empty()) tr->added_features.insert(keys[0].str());
             }
             if (tr && seq_col >= 0 && key_col >= 0 && present[seq_col] && !rec[seq_col].null()) tr->file_seq[rec[key_col].str()] = rec[seq_col].integer();
+            if (tr && patch_file_col >= 0 && patch_seq_col >= 0 && !rec[patch_file_col].null() && !rec[patch_seq_col].null())
+                tr->patch_entries.push_back({ rec[patch_file_col].str(), rec[patch_seq_col].integer() });
         }
         if (n != d.size()) return malformed(why, "a truncated record in " + u8(name));
     }
@@ -722,6 +739,483 @@ static bool targets(const PatchFile &pf, const ustr &pc)
     return false;
 }
 
+namespace {
+
+struct MsiDeltaInput {
+    const void *lpcStart;
+    SIZE_T uSize;
+    BOOL Editable;
+};
+struct MsiDeltaOutput {
+    void *lpStart;
+    SIZE_T uSize;
+};
+
+static ustr msi_long_filename(const ustr &fn)
+{
+    size_t bar = fn.find(u'|');
+    return bar != ustr::npos ? fn.substr(bar + 1) : fn;
+}
+
+static bool read_regular_64k(const std::string &path, tt::TryBuf &out)
+{
+    out = tt::TryBuf();
+    int fd;
+    do { fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
+    std::unique_ptr<uint8_t[]> chunk(new (std::nothrow) uint8_t[65536]);
+    if (!chunk) { close(fd); return false; }
+    bool ok = true;
+    for (;;) {
+        ssize_t r = read(fd, chunk.get(), 65536);
+        if (r == 0) break;
+        if (r < 0) { if (errno == EINTR) continue; ok = false; break; }
+        if (!out.append(chunk.get(), (size_t)r)) { ok = false; break; }
+    }
+    close(fd);
+    return ok;
+}
+
+static bool verify_md5_words(const uint8_t *data, size_t len, const DWORD want[4])
+{
+    uint8_t digest[16] = {};
+    unsigned int dlen = 0;
+    if (!EVP_Digest(data, len, digest, &dlen, EVP_md5(), nullptr) || dlen != 16) return false;
+    for (int i = 0; i < 4; i++) {
+        if (tt_rd32_le(digest + i * 4) != want[i]) return false;
+    }
+    return true;
+}
+
+static bool extract_cab_entry_buf(tt_cab &cab, const ustr &wanted_upper, tt::TryBuf &out)
+{
+    out = tt::TryBuf();
+    std::vector<bool> want(cab.files.size(), false);
+    size_t found_idx = cab.files.size();
+    for (size_t i = 0; i < cab.files.size(); i++) {
+        if (upper(u16(cab.files[i].name.c_str())) == wanted_upper) {
+            want[i] = true;
+            found_idx = i;
+            break;
+        }
+    }
+    if (found_idx == cab.files.size()) return false;
+    bool ok = cab.extract([&](size_t idx, const uint8_t *d, size_t n, bool) -> bool {
+        if (idx != found_idx) return true;
+        return n == 0 || out.append(d, n);
+    }, want);
+    return ok;
+}
+
+struct PatchedFileData {
+    ustr file_key;
+    tt::TryBuf bytes;
+};
+
+static bool build_stored_cab_blob(const std::vector<PatchedFileData> &items, std::shared_ptr<Blob> &out_blob)
+{
+    if (items.empty() || items.size() > 0xFFFFu) return false;
+    size_t files_hdr_sz = 0;
+    size_t total_data = 0;
+    for (const auto &it : items) {
+        std::string nm = u8(it.file_key);
+        if (nm.empty() || it.bytes.size() > UINT32_MAX) return false;
+        size_t ent_sz = 0;
+        if (!tt::checked_add((size_t)16, nm.size() + 1, &ent_sz) ||
+            !tt::checked_add(files_hdr_sz, ent_sz, &files_hdr_sz) ||
+            !tt::checked_add(total_data, it.bytes.size(), &total_data))
+            return false;
+    }
+    if (total_data > UINT32_MAX) return false;
+    size_t nblocks = total_data ? ((total_data - 1) / 32768u + 1u) : 1u;
+    if (nblocks > 0xFFFFu) return false;
+    size_t files_off = 36u + 8u;
+    size_t data_off = 0, blocks_hdr = 0, cab_sz = 0;
+    if (!tt::checked_add(files_off, files_hdr_sz, &data_off) ||
+        !tt::checked_mul(nblocks, (size_t)8, &blocks_hdr) ||
+        !tt::checked_add(data_off, blocks_hdr, &cab_sz) ||
+        !tt::checked_add(cab_sz, total_data, &cab_sz) ||
+        cab_sz > UINT32_MAX || !tt::try_alloc_probe(cab_sz))
+        return false;
+
+    auto blob = patch_make_shared<Blob>();
+    if (!blob) return false;
+    blob->data.assign(cab_sz, 0);
+    uint8_t *b = blob->data.data();
+
+    /* CFHEADER (36B) */
+    memcpy(b, "MSCF", 4);
+    tt_wr32_le(b + 8, (uint32_t)cab_sz);
+    tt_wr32_le(b + 16, (uint32_t)files_off);
+    b[24] = 3; b[25] = 1;
+    tt_wr16_le(b + 26, 1);
+    tt_wr16_le(b + 28, (uint16_t)items.size());
+
+    /* CFFOLDER (8B) */
+    tt_wr32_le(b + 36, (uint32_t)data_off);
+    tt_wr16_le(b + 40, (uint16_t)nblocks);
+    tt_wr16_le(b + 42, 0 /* tcompTYPE_NONE */);
+
+    /* CFFILE entries */
+    size_t pos = files_off;
+    uint32_t uoff = 0;
+    for (const auto &it : items) {
+        std::string nm = u8(it.file_key);
+        tt_wr32_le(b + pos + 0, (uint32_t)it.bytes.size());
+        tt_wr32_le(b + pos + 4, uoff);
+        tt_wr16_le(b + pos + 8, 0);
+        tt_wr16_le(b + pos + 10, 0x5421);
+        tt_wr16_le(b + pos + 12, 0);
+        tt_wr16_le(b + pos + 14, 0xA0 /* _A_ARCH | _A_NAME_IS_UTF */);
+        memcpy(b + pos + 16, nm.c_str(), nm.size() + 1);
+        pos += 16 + nm.size() + 1;
+        uoff += (uint32_t)it.bytes.size();
+    }
+
+    /* Stream concatenated item bytes into <= 32768 B CFDATA blocks */
+    pos = data_off;
+    size_t cur_item = 0, cur_off = 0;
+    for (size_t bi = 0; bi < nblocks; bi++) {
+        size_t rem_block = 32768u;
+        size_t block_pos = pos + 8;
+        size_t block_written = 0;
+        while (cur_item < items.size() && rem_block > 0) {
+            const auto &it = items[cur_item];
+            size_t avail = it.bytes.size() - cur_off;
+            if (avail == 0) { cur_item++; cur_off = 0; continue; }
+            size_t take = std::min(avail, rem_block);
+            memcpy(b + block_pos + block_written, it.bytes.data() + cur_off, take);
+            block_written += take;
+            cur_off += take;
+            rem_block -= take;
+            if (cur_off == it.bytes.size()) { cur_item++; cur_off = 0; }
+        }
+        tt_wr32_le(b + pos + 0, 0);
+        tt_wr16_le(b + pos + 4, (uint16_t)block_written);
+        tt_wr16_le(b + pos + 6, (uint16_t)block_written);
+        pos += 8 + block_written;
+    }
+    out_blob = std::move(blob);
+    return true;
+}
+
+static UINT apply_binary_deltas(Package *p, Database *db, const PatchFile &pf, bool registered,
+                                const std::set<int> &old_media, XformTrack &tr,
+                                std::vector<PatchedFileData> &patched_out)
+{
+    Table *pt = db->table(u"Patch");
+    if (!pt) return ERROR_SUCCESS;
+    int pf_col = pt->col(u"File_"), ps_col = pt->col(u"Sequence"), pa_col = pt->col(u"Attributes"), psr_col = pt->col(u"StreamRef_");
+    if (pf_col < 0 || ps_col < 0) return E_PATCH_PACKAGE_INVALID;
+
+    /* Collect this patch's Patch rows (from tr.patch_entries, else all rows if Patch was newly added) */
+    struct PatchRowInfo {
+        ustr file_key;
+        int seq = 0;
+        int attrs = 0;
+        ustr stream_ref;
+    };
+    std::set<std::pair<ustr, int>> want_keys;
+    for (const auto &kv : tr.patch_entries) want_keys.insert({ upper(kv.first), kv.second });
+
+    std::vector<PatchRowInfo> rows;
+    for (const auto &r : pt->rows) {
+        ustr fk = r->v[pf_col].str();
+        int sq = r->v[ps_col].integer();
+        if (fk.empty() || sq == NULLINT) continue;
+        if (!want_keys.empty() && !want_keys.count({ upper(fk), sq })) continue;
+        int at = (pa_col >= 0 && !r->v[pa_col].null()) ? r->v[pa_col].integer() : 0;
+        ustr sr = (psr_col >= 0 && !r->v[psr_col].null()) ? r->v[psr_col].str() : ustr();
+        rows.push_back({ fk, sq, at, sr });
+    }
+    if (rows.empty()) return ERROR_SUCCESS;
+    std::stable_sort(rows.begin(), rows.end(), [](const PatchRowInfo &a, const PatchRowInfo &b) { return a.seq < b.seq; });
+
+    /* Snapshot added Media rows & PatchPackage mapping BEFORE apply_patch renumbers Media */
+    struct PatchMedia { int disk = 0, last = 0; ustr cab; };
+    std::vector<PatchMedia> added_media, base_media;
+    if (Table *m = db->table(u"Media")) {
+        int cd = m->col(u"DiskId"), cl = m->col(u"LastSequence"), cc = m->col(u"Cabinet");
+        if (cd >= 0 && cl >= 0 && cc >= 0) {
+            for (const auto &row : m->rows) {
+                PatchMedia pm{ row->v[cd].integer(), row->v[cl].integer(), row->v[cc].str() };
+                if (old_media.count(pm.disk)) base_media.push_back(pm);
+                else added_media.push_back(pm);
+            }
+        }
+    }
+    std::stable_sort(added_media.begin(), added_media.end(), [](const PatchMedia &a, const PatchMedia &b) { return a.last < b.last; });
+    std::stable_sort(base_media.begin(), base_media.end(), [](const PatchMedia &a, const PatchMedia &b) { return a.last < b.last; });
+
+    int pp_media_disk = -1;
+    if (Table *pp = db->table(u"PatchPackage")) {
+        int pid_col = pp->col(u"PatchId"), pm_col = pp->col(u"Media_");
+        if (pid_col >= 0 && pm_col >= 0) {
+            for (const auto &row : pp->rows) {
+                if (ieq(row->v[pid_col].str(), pf.code)) {
+                    pp_media_disk = row->v[pm_col].integer();
+                    break;
+                }
+            }
+        }
+    }
+
+    auto resolve_patch_cab_name = [&](int seq) -> ustr {
+        for (const auto &pm : added_media)
+            if (seq <= pm.last && pm.cab.size() > 1 && pm.cab[0] == u'#') return pm.cab.substr(1);
+        if (pp_media_disk >= 0) {
+            for (const auto &pm : added_media)
+                if (pm.disk == pp_media_disk && pm.cab.size() > 1 && pm.cab[0] == u'#') return pm.cab.substr(1);
+        }
+        for (const auto &pm : added_media)
+            if (pm.cab.size() > 1 && pm.cab[0] == u'#') return pm.cab.substr(1);
+        return ustr();
+    };
+
+    /* Cache opened cabinets from pf.db */
+    std::map<ustr, std::unique_ptr<tt_cab>> patch_cabs;
+    auto open_patch_cab = [&](const ustr &cab_name) -> tt_cab * {
+        if (cab_name.empty()) return nullptr;
+        auto it = patch_cabs.find(cab_name);
+        if (it != patch_cabs.end()) return it->second.get();
+        std::function<bool(uint64_t, void *, size_t)> rd;
+        uint64_t sz = 0;
+        if (!pf.db->stream_reader(cab_name, rd, sz)) return nullptr;
+        auto c = std::unique_ptr<tt_cab>(new (std::nothrow) tt_cab());
+        if (!c) return nullptr;
+        c->read = rd;
+        if (!c->open()) return nullptr;
+        tt_cab *raw = c.get();
+        patch_cabs.emplace(cab_name, std::move(c));
+        return raw;
+    };
+
+    /* Cache base cabinets from db for fresh installs / replayed registered patches */
+    std::map<ustr, std::unique_ptr<tt_cab>> base_cabs;
+    auto extract_base_file = [&](const ustr &file_key, int orig_seq, tt::TryBuf &src_out) -> bool {
+        ustr cab_name;
+        for (const auto &bm : base_media) {
+            if (orig_seq <= bm.last && bm.cab.size() > 1 && bm.cab[0] == u'#') { cab_name = bm.cab.substr(1); break; }
+        }
+        if (cab_name.empty()) {
+            for (const auto &bm : base_media)
+                if (bm.cab.size() > 1 && bm.cab[0] == u'#') { cab_name = bm.cab.substr(1); break; }
+        }
+        if (cab_name.empty()) return false;
+        tt_cab *bc = nullptr;
+        auto it = base_cabs.find(cab_name);
+        if (it != base_cabs.end()) bc = it->second.get();
+        else {
+            std::function<bool(uint64_t, void *, size_t)> rd;
+            uint64_t sz = 0;
+            if (!db->stream_reader(cab_name, rd, sz)) return false;
+            auto c = std::unique_ptr<tt_cab>(new (std::nothrow) tt_cab());
+            if (!c) return false;
+            c->read = rd;
+            if (!c->open()) return false;
+            bc = c.get();
+            base_cabs.emplace(cab_name, std::move(c));
+        }
+        return extract_cab_entry_buf(*bc, upper(file_key), src_out);
+    };
+
+    using apply_delta_b_t = BOOL (WINAPI *)(int64_t, MsiDeltaInput, MsiDeltaInput, MsiDeltaOutput *);
+    using delta_free_t = BOOL (WINAPI *)(void *);
+    auto pApplyDeltaB = (apply_delta_b_t)tt_builtin_lookup("msdelta", "ApplyDeltaB");
+    auto pDeltaFree = (delta_free_t)tt_builtin_lookup("msdelta", "DeltaFree");
+    if (!pApplyDeltaB || !pDeltaFree) return E_PATCH_PACKAGE_UNSUPPORTED;
+
+    ustr pc = db_property(db, "ProductCode");
+    bool machine = false;
+    bool prod_installed = !pc.empty() && product_registered(pc, &machine);
+
+    Table *ft = db->table(u"File");
+    Table *ct = db->table(u"Component");
+    Table *ht = db->table(u"MsiFileHash");
+    if (!ft) return E_PATCH_PACKAGE_INVALID;
+    int f_key = ft->col(u"File"), f_comp = ft->col(u"Component_"), f_name = ft->col(u"FileName"),
+        f_size = ft->col(u"FileSize"), f_seq = ft->col(u"Sequence");
+    int c_key = ct ? ct->col(u"Component") : -1, c_id = ct ? ct->col(u"ComponentId") : -1,
+        c_kp = ct ? ct->col(u"KeyPath") : -1;
+    int h_key = ht ? ht->col(u"File_") : -1, h_p1 = ht ? ht->col(u"HashPart1") : -1,
+        h_p2 = ht ? ht->col(u"HashPart2") : -1, h_p3 = ht ? ht->col(u"HashPart3") : -1,
+        h_p4 = ht ? ht->col(u"HashPart4") : -1;
+
+    /* Group Patch rows by upper(File_) preserving first-seen order */
+    std::vector<ustr> file_order;
+    std::map<ustr, std::vector<PatchRowInfo>> by_file;
+    for (const auto &pr : rows) {
+        ustr uk = upper(pr.file_key);
+        if (!by_file.count(uk)) file_order.push_back(uk);
+        by_file[uk].push_back(pr);
+    }
+
+    for (const ustr &uk : file_order) {
+        const auto &candidates = by_file[uk];
+        bool all_non_vital = true;
+        for (const auto &pr : candidates) if (!(pr.attrs & 1 /* msidbPatchAttributesNonVital */)) all_non_vital = false;
+
+        /* Find File row */
+        std::shared_ptr<Row> frow;
+        for (const auto &r : ft->rows) {
+            if (f_key >= 0 && upper(r->v[f_key].str()) == uk) { frow = r; break; }
+        }
+        if (!frow) {
+            if (all_non_vital) continue;
+            p->log("Patch %s: binary-delta target file %s not found in File table", u8(pf.code).c_str(), u8(candidates[0].file_key).c_str());
+            return E_PATCH_PACKAGE_INVALID;
+        }
+        ustr exact_key = frow->v[f_key].str();
+        ustr comp_name = f_comp >= 0 ? frow->v[f_comp].str() : ustr();
+        ustr fname = f_name >= 0 ? msi_long_filename(frow->v[f_name].str()) : ustr();
+        int expect_size = (f_size >= 0 && !frow->v[f_size].null()) ? frow->v[f_size].integer() : 0;
+        int orig_seq = (f_seq >= 0 && !frow->v[f_seq].null()) ? frow->v[f_seq].integer() : 0;
+
+        /* Optional MsiFileHash target check */
+        bool have_hash = false;
+        DWORD want_hash[4] = {};
+        if (ht && h_key >= 0 && h_p1 >= 0 && h_p2 >= 0 && h_p3 >= 0 && h_p4 >= 0) {
+            for (const auto &hr : ht->rows) {
+                if (upper(hr->v[h_key].str()) == uk) {
+                    want_hash[0] = (DWORD)hr->v[h_p1].integer();
+                    want_hash[1] = (DWORD)hr->v[h_p2].integer();
+                    want_hash[2] = (DWORD)hr->v[h_p3].integer();
+                    want_hash[3] = (DWORD)hr->v[h_p4].integer();
+                    have_hash = true;
+                    break;
+                }
+            }
+        }
+
+        /* Locate installed target file on disk (when product is registered) */
+        std::string installed_unix;
+        bool installed_exists = false;
+        if (prod_installed && ct && c_key >= 0 && c_id >= 0 && !comp_name.empty()) {
+            for (const auto &cr : ct->rows) {
+                if (cr->v[c_key].str() == comp_name) {
+                    ustr cid = cr->v[c_id].str();
+                    ustr ckp = c_kp >= 0 ? cr->v[c_kp].str() : ustr();
+                    ustr reg_kp;
+                    if (!cid.empty() && component_registered_state(cid, pc, &reg_kp) == IS_LOCAL && !reg_kp.empty()) {
+                        ustr win_target;
+                        if (ieq(ckp, exact_key)) win_target = reg_kp;
+                        else if (reg_kp.back() == u'\\') win_target = reg_kp + fname;
+                        else {
+                            size_t sl = reg_kp.find_last_of(u'\\');
+                            if (sl != ustr::npos) win_target = reg_kp.substr(0, sl + 1) + fname;
+                        }
+                        if (!win_target.empty()) {
+                            std::string u = unix_path(win_target);
+                            struct stat st{};
+                            if (!u.empty() && lstat(u.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                                installed_unix = u;
+                                installed_exists = true;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        /* Read source bytes (installed target file if present; fall back to base/prior-patch CAB) */
+        tt::TryBuf disk_src, base_src;
+        bool have_disk_src = false, have_base_src = false, tried_base_src = false;
+        if (installed_exists) have_disk_src = read_regular_64k(installed_unix, disk_src);
+
+        typedef BOOL (WINAPI *pa19_apply_t)(BYTE *, ULONG, BYTE *, ULONG, BYTE **, ULONG, ULONG *, void *, ULONG, void *, void *);
+        typedef BOOL (WINAPI *vfree_t)(void *, SIZE_T, DWORD);
+        auto pPa19Apply = (pa19_apply_t)tt_builtin_lookup("mspatcha", "ApplyPatchToFileByBuffers");
+        auto pVFree = (vfree_t)tt_builtin_lookup("kernel32", "VirtualFree");
+
+        auto try_apply_one = [&](const tt::TryBuf &src, const tt::TryBuf &delta, tt::TryBuf &res) -> bool {
+            const uint8_t *out_ptr = nullptr;
+            size_t out_sz = 0;
+            struct FreeGuard {
+                delta_free_t dfn; void *dp;
+                vfree_t vfn; void *vp;
+                ~FreeGuard() { if (dp && dfn) dfn(dp); if (vp && vfn) vfn(vp, 0, 0x8000u /* MEM_RELEASE */); }
+            } fg{ pDeltaFree, nullptr, pVFree, nullptr };
+
+            if (delta.size() >= 4 && memcmp(delta.data(), "PA19", 4) == 0) {
+                if (!pPa19Apply || !pVFree || delta.size() > UINT32_MAX || src.size() > UINT32_MAX) return false;
+                BYTE *pa19_out = nullptr;
+                ULONG pa19_sz = 0;
+                if (!pPa19Apply((BYTE *)delta.data(), (ULONG)delta.size(),
+                                src.size() ? (BYTE *)src.data() : nullptr, (ULONG)src.size(),
+                                &pa19_out, 0, &pa19_sz, nullptr, 0, nullptr, nullptr))
+                    return false;
+                fg.vp = pa19_out;
+                out_ptr = pa19_out;
+                out_sz = pa19_sz;
+            } else {
+                MsiDeltaInput sin{ src.size() ? src.data() : nullptr, src.size(), FALSE };
+                MsiDeltaInput din{ delta.size() ? delta.data() : nullptr, delta.size(), FALSE };
+                MsiDeltaOutput dout{ nullptr, 0 };
+                if (!pApplyDeltaB(1LL /* DELTA_APPLY_ALLOW_PA19 */, sin, din, &dout)) return false;
+                fg.dp = dout.lpStart;
+                out_ptr = (const uint8_t *)dout.lpStart;
+                out_sz = dout.uSize;
+            }
+            if (expect_size > 0 && out_sz != (size_t)expect_size) return false;
+            if (have_hash && !verify_md5_words(out_ptr, out_sz, want_hash)) return false;
+            res = tt::TryBuf();
+            if (out_sz && !res.append(out_ptr, out_sz)) return false;
+            return true;
+        };
+
+        bool file_patched = false;
+        tt::TryBuf patched_bytes;
+        for (const auto &pr : candidates) {
+            ustr cab_name = resolve_patch_cab_name(pr.seq);
+            tt_cab *cab = open_patch_cab(cab_name);
+            if (!cab) continue;
+            ustr entry_name = pr.stream_ref.empty() ? pr.file_key : pr.stream_ref;
+            tt::TryBuf delta_buf;
+            if (!extract_cab_entry_buf(*cab, upper(entry_name), delta_buf)) continue;
+            if (have_disk_src && try_apply_one(disk_src, delta_buf, patched_bytes)) {
+                file_patched = true;
+                break;
+            }
+            if (!tried_base_src) {
+                tried_base_src = true;
+                have_base_src = extract_base_file(exact_key, orig_seq, base_src);
+            }
+            if (have_base_src && try_apply_one(base_src, delta_buf, patched_bytes)) {
+                file_patched = true;
+                break;
+            }
+        }
+
+        /* Remove this File_ from tr.file_seq so the Media renumbering loop won't point it to the raw delta CAB */
+        for (auto it = tr.file_seq.begin(); it != tr.file_seq.end(); ) {
+            if (upper(it->first) == uk) it = tr.file_seq.erase(it);
+            else ++it;
+        }
+
+        if (!file_patched) {
+            if (all_non_vital) {
+                p->log("Patch %s: non-vital binary delta for %s did not apply (skipped)", u8(pf.code).c_str(), u8(exact_key).c_str());
+                continue;
+            }
+            p->log("Patch %s: binary delta for %s failed", u8(pf.code).c_str(), u8(exact_key).c_str());
+            return E_INSTALL_FAILURE;
+        }
+
+        /* Deliver patched bytes via the in-memory stored CAB + Media row so InstallFiles handles
+         * disk writes, rollback journaling, and in-use pending renames without premature disk mutation. */
+        patched_out.push_back({ exact_key, std::move(patched_bytes) });
+        p->log("Patch %s: binary delta staged for %s", u8(pf.code).c_str(), u8(exact_key).c_str());
+    }
+
+    (void)registered;
+    return ERROR_SUCCESS;
+}
+
+} // namespace
+
 /* apply one patch to the package's database; registered: already applied to the installed product */
 static UINT apply_patch(Package *p, const PatchFile &pf, const ustr &path, bool registered)
 {
@@ -752,10 +1246,10 @@ static UINT apply_patch(Package *p, const PatchFile &pf, const ustr &path, bool 
         any = true;
     }
     if (!any) { p->log("Patch %s: no transform applies to this product", u8(pf.code).c_str()); return E_PATCH_TARGET_NOT_FOUND; }
+    std::vector<PatchedFileData> delta_patched;
     if (tr.patch_rows) {
-        TT_FIXME("msi: binary-delta patches (Patch table, PA19/PA30) are not supported\n");
-        p->log("Patch %s: binary-delta file patches are not supported", u8(pf.code).c_str());
-        return E_PATCH_PACKAGE_UNSUPPORTED;
+        r = apply_binary_deltas(p, db, pf, registered, old_media, tr, delta_patched);
+        if (r) return r;
     }
     /* the patch's media: cabinets in the patch, files numbered after everything already there */
     if (Table *m = db->table(u"Media")) {
@@ -824,6 +1318,36 @@ static UINT apply_patch(Package *p, const PatchFile &pf, const ustr &path, bool 
                     if (it != renum_disk.end()) pr->v[pm] = Field::of(it->second);
                 }
             }
+        }
+        /* Stage binary-delta patched outputs into a stored-mode in-memory CAB + Media row so InstallFiles
+         * installs patched files on fresh installs and never clobbers already-patched installed files. */
+        if (!delta_patched.empty() && cd >= 0 && cl >= 0 && cc >= 0) {
+            std::shared_ptr<Blob> cab_blob;
+            if (!build_stored_cab_blob(delta_patched, cab_blob)) return 14 /* ERROR_OUTOFMEMORY */;
+            ustr cab_name = u"TTdelta" + itos((long long)p->patches.size()) + u".cab";
+            while (db->new_streams.count(cab_name) || db->ext_streams.count(cab_name) || db->stored_streams.count(cab_name))
+                cab_name = u"TTdelta_" + cab_name;
+            db->set_stream(cab_name, cab_blob);
+            int max_seq = next - 1;
+            for (const auto &row : m->rows)
+                if (row->v[cl].integer() != NULLINT) max_seq = std::max(max_seq, row->v[cl].integer());
+            int dseq = max_seq + 1;
+            for (const auto &dp : delta_patched) {
+                Ptr<Record> prm(new (std::nothrow) Record(2));
+                if (!prm) return 14 /* ERROR_OUTOFMEMORY */;
+                prm->f[1] = Field::of(dseq); prm->f[2] = Field::of(dp.file_key);
+                db->run_locked(u"UPDATE `File` SET `Sequence` = ? WHERE `File` = ?", prm.get(), nullptr);
+                dseq++;
+            }
+            auto mrow = patch_make_shared<Row>();
+            if (!mrow) return 14 /* ERROR_OUTOFMEMORY */;
+            mrow->v.resize(m->cols.size());
+            mrow->v[cd] = Field::of(next_disk++);
+            mrow->v[cl] = Field::of(dseq - 1);
+            mrow->v[cc] = Field::of(u"#" + cab_name);
+            if (cs >= 0 && patch_src.size() > 6) mrow->v[cs] = Field::of(patch_src);
+            m->add_row(mrow);
+            m->invalidate_index();
         }
     }
     if (!registered) p->patch_added_features.insert(tr.added_features.begin(), tr.added_features.end());

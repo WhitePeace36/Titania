@@ -12,7 +12,9 @@
 #include "ui.h"
 #include "com.h"
 #include "controls_ref.h"
+#include "util/call_refs.h"
 #include "util/code_ptr.h"
+#include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
@@ -307,14 +309,54 @@ struct tpl {
         t[4]++;
     }
 };
-INT_PTR run_dialog(HWND owner, const tpl &t, INT_PTR (WINAPI *proc)(HWND, UINT, WPARAM, LPARAM), void *state, bool wide = true)
+INT_PTR run_dialog_raw(HWND owner, const void *tmpl, INT_PTR (WINAPI *proc)(HWND, UINT, WPARAM, LPARAM), void *state, bool wide = true)
 {
     if (wide) {
         UI("user32", DialogBoxIndirectParamW, INT_PTR (WINAPI *)(HINSTANCE, const void *, HWND, void *, LPARAM));
-        return DialogBoxIndirectParamW_(nullptr, t.t.data(), owner, (void *)proc, (LPARAM)state);
+        return DialogBoxIndirectParamW_(nullptr, tmpl, owner, (void *)proc, (LPARAM)state);
     }
     UI("user32", DialogBoxIndirectParamA, INT_PTR (WINAPI *)(HINSTANCE, const void *, HWND, void *, LPARAM));
-    return DialogBoxIndirectParamA_(nullptr, t.t.data(), owner, (void *)proc, (LPARAM)state);
+    return DialogBoxIndirectParamA_(nullptr, tmpl, owner, (void *)proc, (LPARAM)state);
+}
+INT_PTR run_dialog(HWND owner, const tpl &t, INT_PTR (WINAPI *proc)(HWND, UINT, WPARAM, LPARAM), void *state, bool wide = true)
+{
+    return run_dialog_raw(owner, t.t.data(), proc, state, wide);
+}
+struct GlbUnlock {
+    HANDLE h;
+    tt::UnwindUndo *u;
+    ~GlbUnlock() { if (u) u->end(); if (h) gunlock(h); }
+};
+const void *load_custom_template(HINSTANCE hinst, const void *name, HANDLE htmpl, bool by_name, bool by_handle, bool wide, HANDLE *unlock_out)
+{
+    *unlock_out = nullptr;
+    if (by_handle && htmpl) {
+        if (gsize(htmpl) >= 18 /* sizeof(DLGTEMPLATE) */) {
+            void *p = glock(htmpl);
+            if (p) { *unlock_out = htmpl; return p; }
+        }
+    }
+    if (by_name && hinst && name) {
+        typedef HANDLE (WINAPI *find_w_t)(HINSTANCE, const WCHAR *, const WCHAR *);
+        typedef HANDLE (WINAPI *find_a_t)(HINSTANCE, const char *, const char *);
+        typedef HANDLE (WINAPI *load_t)(HINSTANCE, HANDLE);
+        typedef void *(WINAPI *lock_t)(HANDLE);
+        HANDLE hrsrc = nullptr;
+        if (wide) {
+            UI("kernel32", FindResourceW, find_w_t);
+            if (FindResourceW_) hrsrc = FindResourceW_(hinst, (const WCHAR *)name, (const WCHAR *)(ULONG_PTR)5 /* RT_DIALOG */);
+        } else {
+            UI("kernel32", FindResourceA, find_a_t);
+            if (FindResourceA_) hrsrc = FindResourceA_(hinst, (const char *)name, (const char *)(ULONG_PTR)5 /* RT_DIALOG */);
+        }
+        if (hrsrc) {
+            UI("kernel32", LoadResource, load_t);
+            UI("kernel32", LockResource, lock_t);
+            HANDLE hglob = LoadResource_ ? LoadResource_(hinst, hrsrc) : nullptr;
+            if (hglob && LockResource_) return LockResource_(hglob);
+        }
+    }
+    return nullptr;
 }
 
 /* ---- the paper / orientation part (properties, print setup, page setup) */
@@ -447,7 +489,35 @@ struct print_state : tt::ctl_base {
     long copies = 1; bool collate = false;
     comdlg_hook_t hook = nullptr;
     void *hook_lparam = nullptr;
+    void *callback = nullptr;                     /* IPrintDialogCallback* (AddRef'd by print_dlg_ex) */
 };
+void call_print_cb_initdone(void *cb)
+{
+    if (!cb || !tt_probe_com_slots(cb, { 3 }, true)) return;
+    typedef HRESULT (WINAPI *fn_t)(void *);
+    void **vt = *(void ***)cb;
+    tt::AppCall app;
+    ((fn_t)vt[3])(cb);
+}
+void call_print_cb_selchange(void *cb)
+{
+    if (!cb || !tt_probe_com_slots(cb, { 4 }, true)) return;
+    typedef HRESULT (WINAPI *fn_t)(void *);
+    void **vt = *(void ***)cb;
+    tt::AppCall app;
+    ((fn_t)vt[4])(cb);
+}
+bool call_print_cb_handlemsg(void *cb, HWND d, UINT msg, WPARAM wp, LPARAM lp, LRESULT *res)
+{
+    if (!cb || !tt_probe_com_slots(cb, { 5 }, true)) return false;
+    typedef HRESULT (WINAPI *fn_t)(void *, HWND, UINT, WPARAM, LPARAM, LRESULT *);
+    void **vt = *(void ***)cb;
+    LRESULT r = 0;
+    HRESULT hr = S_FALSE;
+    { tt::AppCall app; hr = ((fn_t)vt[5])(cb, d, msg, wp, lp, &r); }
+    if (res) *res = r;
+    return hr == S_OK;
+}
 
 void show_printer_info(HWND d, const tt_wstr &name)
 {
@@ -525,6 +595,12 @@ INT_PTR WINAPI print_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
             UINT_PTR hr = call_print_hook(s->hook, d, 0x110, wp, (LPARAM)s->hook_lparam);
             if (hr) return (INT_PTR)hr;
         }
+        if (!s->dead && s->callback) {
+            call_print_cb_initdone(s->callback);
+            LRESULT cb_res = 0;
+            if (!s->dead && call_print_cb_handlemsg(s->callback, d, 0x110, wp, (LPARAM)s->hook_lparam, &cb_res))
+                return (INT_PTR)cb_res;
+        }
         return TRUE;
     }
     if (msg == 0x0082 /* WM_NCDESTROY */) {
@@ -545,6 +621,11 @@ INT_PTR WINAPI print_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         UINT_PTR hr = call_print_hook(s->hook, d, msg, wp, lp);
         if (hr) return (INT_PTR)hr;
     }
+    if (!s->dead && s->callback) {
+        LRESULT cb_res = 0;
+        if (call_print_cb_handlemsg(s->callback, d, msg, wp, lp, &cb_res))
+            return (INT_PTR)cb_res;
+    }
     if (msg != 0x111) return FALSE;
     if (s->dead) return FALSE;
     WORD id = (WORD)wp, code = (WORD)(wp >> 16);
@@ -552,6 +633,7 @@ INT_PTR WINAPI print_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         tt_wstr p = selected_printer(d, cmb4);
         tt_devmodew dm;
         if (!p.empty() && tt_printer_devmode(p.c_str(), nullptr, true, &dm)) { s->c.printer = p; s->c.dm = dm; show_printer_info(d, p); }
+        if (!s->dead && s->callback) call_print_cb_selchange(s->callback);
         return TRUE;
     }
     if (id == psh2) { tt_printer_properties_dialog(d, &s->c.dm); return TRUE; }
@@ -623,6 +705,7 @@ struct setup_state : tt::ctl_base {
     RECT margin = {};   /* page setup, in the units of 'metric' (1/100 mm, 1/1000 in) */
     comdlg_hook_t hook = nullptr;
     void *hook_lparam = nullptr;
+    comdlg_hook_t paint_hook = nullptr;
 };
 tt_wstr margin_text(long v, bool metric)
 {
@@ -667,6 +750,14 @@ INT_PTR WINAPI setup_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
             enable(d, rad1, !(s->flags & PSD_DISABLEORIENTATION)); enable(d, rad2, !(s->flags & PSD_DISABLEORIENTATION));
             enable(d, cmb2, !(s->flags & PSD_DISABLEPAPER));
             enable(d, cmb1, !(s->flags & PSD_DISABLEPRINTER));
+        }
+        if (!s->dead && s->paint_hook) {
+            WPARAM pwp = (WPARAM)(((DWORD)(WORD)(s->c.dm.dmOrientation == 2 ? 2 : 1) << 16) | 1u);
+            UINT_PTR pr_ret = call_print_hook(s->paint_hook, d, 0x0400 /* WM_PSD_PAGESETUPDLG */, pwp, (LPARAM)s->hook_lparam);
+            if (!s->dead && !pr_ret) {
+                RECT pr = { 0, 0, 100, 140 };
+                call_print_hook(s->paint_hook, d, 0x0401 /* WM_PSD_FULLPAGERECT */, 0, (LPARAM)&pr);
+            }
         }
         if (!s->dead && s->hook) {
             UINT_PTR hr = call_print_hook(s->hook, d, 0x110, wp, (LPARAM)s->hook_lparam);
@@ -770,8 +861,17 @@ BOOL print_dlg(PRINTDLG_ *pd, bool wide)
         }
         return TRUE;
     }
-    if (f & (PD_ENABLEPRINTTEMPLATE | PD_ENABLESETUPTEMPLATE | PD_ENABLEPRINTTEMPLATEHANDLE | PD_ENABLESETUPTEMPLATEHANDLE))
-        TT_FIXME("PrintDlg custom templates are not supported: the builtin dialog shows without them\n");
+    HANDLE unlock_tmpl = nullptr;
+    const void *custom_tmpl = nullptr;
+    if (f & PD_PRINTSETUP) {
+        custom_tmpl = load_custom_template(pd->hInstance, pd->lpSetupTemplateName, pd->hSetupTemplate,
+                                           (f & PD_ENABLESETUPTEMPLATE) != 0, (f & PD_ENABLESETUPTEMPLATEHANDLE) != 0, wide, &unlock_tmpl);
+    } else {
+        custom_tmpl = load_custom_template(pd->hInstance, pd->lpPrintTemplateName, pd->hPrintTemplate,
+                                           (f & PD_ENABLEPRINTTEMPLATE) != 0, (f & PD_ENABLEPRINTTEMPLATEHANDLE) != 0, wide, &unlock_tmpl);
+    }
+    tt::UnwindUndo tmpl_undo(unlock_tmpl, [](void *p) { if (p) gunlock((HANDLE)p); });
+    GlbUnlock tmpl_guard{ unlock_tmpl, &tmpl_undo };
     choice c;
     if (!choice_from_handles(&c, pd->hDevMode, pd->hDevNames, wide)) { tt_comdlg_set_error(PDERR_PRINTERNOTFOUND); return FALSE; }
     bool had_devmode = pd->hDevMode != nullptr;
@@ -784,7 +884,8 @@ BOOL print_dlg(PRINTDLG_ *pd, bool wide)
         UserPin<setup_state> own{ s, &s_undo };
         s->c = c;
         if (f & PD_ENABLESETUPHOOK) { s->hook = (comdlg_hook_t)pd->lpfnSetupHook; s->hook_lparam = pd; used_hook = true; }
-        r = run_dialog(pd->hwndOwner, setup_template(false, true), setup_proc, s, wide);
+        r = custom_tmpl ? run_dialog_raw(pd->hwndOwner, custom_tmpl, setup_proc, s, wide)
+                        : run_dialog(pd->hwndOwner, setup_template(false, true), setup_proc, s, wide);
         if (r == IDOK_) {
             if (!tt_mem_writable(pd, sizeof(PRINTDLG_))) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
             c = s->c;
@@ -800,7 +901,8 @@ BOOL print_dlg(PRINTDLG_ *pd, bool wide)
         s->copies = pd->hDevMode && c.dm.dmCopies > 0 ? c.dm.dmCopies : pd->nCopies ? pd->nCopies : 1;
         s->collate = (f & PD_COLLATE) || (pd->hDevMode && (f & PD_USEDEVMODECOPIESANDCOLLATE) && c.dm.dmCollate == 1);
         if (f & PD_ENABLEPRINTHOOK) { s->hook = (comdlg_hook_t)pd->lpfnPrintHook; s->hook_lparam = pd; used_hook = true; }
-        r = run_dialog(pd->hwndOwner, print_template(false), print_proc, s, wide);
+        r = custom_tmpl ? run_dialog_raw(pd->hwndOwner, custom_tmpl, print_proc, s, wide)
+                        : run_dialog(pd->hwndOwner, print_template(false), print_proc, s, wide);
         if (r == IDOK_) {
             if (!tt_mem_writable(pd, sizeof(PRINTDLG_))) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
             c = s->c;
@@ -881,13 +983,7 @@ HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
     auto owner_valid = [&](HWND h) { return IsWindow_(h) || (GetDesktopWindow_ && h == GetDesktopWindow_()); };
     if (f & PD_RETURNDEFAULT) {
         if (pd->hDevMode || pd->hDevNames) { tt_comdlg_set_error(PDERR_RETDEFFAILURE); return E_INVALIDARG_; }
-        if (pd->hwndOwner) {
-            if (!owner_valid(pd->hwndOwner)) return E_HANDLE_;
-            if (pd->nStartPage != 0xFFFFFFFFu /* START_PAGE_GENERAL */ && pd->nStartPage >= pd->nPropertyPages)
-                return E_INVALIDARG_;
-            if (!(f & PD_NOPAGENUMS) && (pd->nPageRanges > pd->nMaxPageRanges || !pd->nMaxPageRanges || !pd->lpPageRanges))
-                return E_INVALIDARG_;
-        }
+        if (!pd->hwndOwner || !owner_valid(pd->hwndOwner)) return E_HANDLE_;
         choice c;
         if (!choice_from_handles(&c, nullptr, nullptr, wide)) return E_INVALIDARG_;
         if (!choice_to_handles(c, &pd->hDevMode, &pd->hDevNames)) return E_OUTOFMEMORY_;
@@ -905,15 +1001,39 @@ HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
         if (n_ranges && !tt_probe_read_array(ranges_ptr, n_ranges, sizeof(PRINTPAGERANGE_)))
             return E_INVALIDARG_;
     }
-    if (pd->lpCallback || pd->nPropertyPages || f & (PD_ENABLEPRINTTEMPLATE | PD_ENABLEPRINTTEMPLATEHANDLE))
-        TT_FIXME("PrintDlgEx callbacks/property pages/templates are not supported: the builtin dialog shows without them\n");
+    tt::CallRefs cb_refs;
+    void *cb_iface = nullptr;
+    if (pd->lpCallback && tt_probe_com_slots(pd->lpCallback, { 0 }, true)) {
+        static const GUID IID_IPrintDialogCallback_ = { 0x5852A2C3, 0x6530, 0x11D1, { 0xB6,0xA3,0x00,0x00,0xF8,0x75,0x7B,0xF9 } };
+        typedef HRESULT (WINAPI *qi_t)(void *, const GUID *, void **);
+        void **vt = *(void ***)pd->lpCallback;
+        HRESULT qhr = E_NOINTERFACE;
+        { tt::AppCall app; qhr = ((qi_t)vt[0])(pd->lpCallback, &IID_IPrintDialogCallback_, &cb_iface); }
+        if (qhr == S_OK && cb_iface) {
+            cb_refs.hold(cb_iface, [](void *p) {
+                if (tt_probe_com_slots(p, { 2 }, false)) {
+                    typedef ULONG (WINAPI *rel_t)(void *);
+                    tt::AppCall app;
+                    ((rel_t)(*(void ***)p)[2])(p);
+                }
+            });
+        } else {
+            cb_iface = nullptr;
+        }
+    }
+    HANDLE unlock_tmpl = nullptr;
+    const void *custom_tmpl = load_custom_template(pd->hInstance, pd->lpPrintTemplateName, (HANDLE)pd->hInstance,
+                                                   (f & PD_ENABLEPRINTTEMPLATE) != 0,
+                                                   (f & PD_ENABLEPRINTTEMPLATEHANDLE) != 0, wide, &unlock_tmpl);
+    tt::UnwindUndo tmpl_undo(unlock_tmpl, [](void *p) { if (p) gunlock((HANDLE)p); });
+    GlbUnlock tmpl_guard{ unlock_tmpl, &tmpl_undo };
     choice c;
     if (!choice_from_handles(&c, pd->hDevMode, pd->hDevNames, wide)) return E_INVALIDARG_;
     print_state *s = new (std::nothrow) print_state();
     if (!s) return E_OUTOFMEMORY_;
     tt::UnwindUndo s_undo(s, ctl_drop_user<print_state>);
     UserPin<print_state> own{ s, &s_undo };
-    s->c = c; s->flags = f; s->ex = true;
+    s->c = c; s->flags = f; s->ex = true; s->callback = cb_iface; s->hook_lparam = pd;
     s->min_page = pd->nMinPage; s->max_page = pd->nMaxPage < pd->nMinPage ? pd->nMinPage : pd->nMaxPage;
     s->max_ranges = max_ranges;
     if (!(f & PD_NOPAGENUMS) && n_ranges) {
@@ -926,7 +1046,9 @@ HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
     }
     s->copies = pd->hDevMode && c.dm.dmCopies > 0 ? c.dm.dmCopies : pd->nCopies ? pd->nCopies : 1;
     s->collate = (f & PD_COLLATE) || (pd->hDevMode && (f & PD_USEDEVMODECOPIESANDCOLLATE) && c.dm.dmCollate == 1);
-    INT_PTR r = run_dialog(pd->hwndOwner, print_template(true), print_proc, s, wide);
+    INT_PTR r = custom_tmpl ? run_dialog_raw(pd->hwndOwner, custom_tmpl, print_proc, s, wide)
+                            : run_dialog(pd->hwndOwner, print_template(true), print_proc, s, wide);
+    s->callback = nullptr;
     if (!tt_mem_writable(pd, sizeof(PRINTDLGEX_))) return E_INVALIDARG_;
     if (r != IDOK_) { pd->dwResultAction = 0 /* PD_RESULT_CANCEL */; return S_OK; }
     c = s->c;
@@ -1000,16 +1122,24 @@ BOOL page_setup_dlg(PAGESETUPDLG_ *ps, bool wide)
         if (!(f & PSD_MARGINS)) ps->rtMargin = margin;
         return TRUE;
     }
-    if (f & (PSD_ENABLEPAGESETUPTEMPLATE | PSD_ENABLEPAGESETUPTEMPLATEHANDLE | PSD_ENABLEPAGEPAINTHOOK))
-        TT_FIXME("PageSetupDlg templates/paint hooks are not supported: the builtin dialog shows without them\n");
+    HANDLE unlock_tmpl = nullptr;
+    const void *custom_tmpl = load_custom_template(ps->hInstance, ps->lpPageSetupTemplateName, ps->hPageSetupTemplate,
+                                                   (f & PSD_ENABLEPAGESETUPTEMPLATE) != 0,
+                                                   (f & PSD_ENABLEPAGESETUPTEMPLATEHANDLE) != 0, wide, &unlock_tmpl);
+    tt::UnwindUndo tmpl_undo(unlock_tmpl, [](void *p) { if (p) gunlock((HANDLE)p); });
+    GlbUnlock tmpl_guard{ unlock_tmpl, &tmpl_undo };
     setup_state *s = new (std::nothrow) setup_state();
     if (!s) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
     tt::UnwindUndo s_undo(s, ctl_drop_user<setup_state>);
     UserPin<setup_state> own{ s, &s_undo };
     if (!choice_from_handles(&s->c, ps->hDevMode, ps->hDevNames, wide)) { tt_comdlg_set_error(PDERR_PRINTERNOTFOUND); return FALSE; }
     s->page = true; s->metric = metric; s->flags = f; s->margin = margin;
-    if (f & PSD_ENABLEPAGESETUPHOOK) { s->hook = (comdlg_hook_t)ps->lpfnPageSetupHook; s->hook_lparam = ps; }
-    if (run_dialog(ps->hwndOwner, setup_template(true, metric), setup_proc, s, wide) != IDOK_) return FALSE;
+    s->hook_lparam = ps;
+    if (f & PSD_ENABLEPAGESETUPHOOK) s->hook = (comdlg_hook_t)ps->lpfnPageSetupHook;
+    if (f & PSD_ENABLEPAGEPAINTHOOK) s->paint_hook = (comdlg_hook_t)ps->lpfnPagePaintHook;
+    INT_PTR dr = custom_tmpl ? run_dialog_raw(ps->hwndOwner, custom_tmpl, setup_proc, s, wide)
+                             : run_dialog(ps->hwndOwner, setup_template(true, metric), setup_proc, s, wide);
+    if (dr != IDOK_) return FALSE;
     if (!tt_mem_writable(ps, sizeof(PAGESETUPDLG_))) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
     if (!choice_to_handles(s->c, &ps->hDevMode, &ps->hDevNames)) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
     ps->ptPaperSize = paper_size(s->c.dm, metric);

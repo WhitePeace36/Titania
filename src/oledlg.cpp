@@ -8,6 +8,10 @@
 #include "util/com_alloc.h"
 #include "util/com_slots.h"
 #include "util/call_refs.h"
+#include "util/guid.h"
+#include "util/ascii.h"
+#include "util/sized_read.h"
+#include "util/try_alloc.h"
 #include <stdarg.h>
 #include <string.h>
 #include <string>
@@ -53,7 +57,7 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
         }
         *lphMenu = NULL;
     }
-    if (!hMenu || !lphMenu) return FALSE;
+    if (!hMenu) return FALSE;
 
     typedef BOOL (WINAPI *del_menu_t)(HANDLE, UINT, UINT);
     typedef BOOL (WINAPI *ins_menu_t)(HANDLE, UINT, UINT, UINT_PTR, LPCWSTR);
@@ -180,7 +184,7 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
         free_ut();
         return FALSE;
     }
-    *lphMenu = sub;
+    if (lphMenu) *lphMenu = sub;
     free_ut();
     return TRUE;
 }
@@ -205,10 +209,98 @@ static WINAPI BOOL tt_OleUIAddVerbMenuA(void *lpOleObj, LPCSTR lpszShortType, HA
     return tt_OleUIAddVerbMenuW(lpOleObj, wptr, hMenu, uPos, uIDVerbMin, uIDVerbMax, bAddConvert, idConvert, lphMenu);
 }
 
+static bool oledlg_fmt_list_matches(const std::u16string &list, WORD wFormat)
+{
+    if (list.empty()) return false;
+    if (wFormat == 0) return true;
+    std::u16string reg_name;
+    if (wFormat >= 0xC000u) {
+        typedef int (WINAPI *gcfn_t)(UINT, WCHAR *, int);
+        static void *s_gcfn;
+        auto pGcfn = (gcfn_t)tt_cached_builtin(&s_gcfn, "user32", "GetClipboardFormatNameW");
+        WCHAR nb[256] = {};
+        if (pGcfn) {
+            int n = pGcfn(wFormat, nb, 255);
+            if (n > 0) reg_name.assign((const char16_t *)nb, (size_t)n);
+        }
+    }
+    size_t i = 0;
+    while (i < list.size()) {
+        size_t j = list.find(u',', i);
+        if (j == std::u16string::npos) j = list.size();
+        size_t a = i, b = j;
+        while (a < b && (list[a] == u' ' || list[a] == u'\t')) a++;
+        while (b > a && (list[b - 1] == u' ' || list[b - 1] == u'\t')) b--;
+        if (b > a) {
+            bool all_dig = true;
+            uint32_t v = 0;
+            for (size_t k = a; k < b; k++) {
+                if (list[k] < u'0' || list[k] > u'9') { all_dig = false; break; }
+                v = v * 10u + (uint32_t)(list[k] - u'0');
+                if (v > 0xFFFFu) { all_dig = false; break; }
+            }
+            if (all_dig && v == wFormat) return true;
+            if (!reg_name.empty() && tt_u16_icmp(std::u16string_view(list.data() + a, b - a), reg_name) == 0)
+                return true;
+        }
+        i = j + 1;
+    }
+    return false;
+}
+
+static bool oledlg_reg_query_u16(HANDLE hKey, const WCHAR *sub, std::u16string &out)
+{
+    typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *qval_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *close_t)(HANDLE);
+    static void *s_open, *s_qval, *s_close;
+    auto pOpen = (open_t)tt_cached_builtin(&s_open, "advapi32", "RegOpenKeyExW");
+    auto pQval = (qval_t)tt_cached_builtin(&s_qval, "advapi32", "RegQueryValueExW");
+    auto pClose = (close_t)tt_cached_builtin(&s_close, "advapi32", "RegCloseKey");
+    if (!pOpen || !pQval || !pClose) return false;
+    HANDLE k = nullptr;
+    if (pOpen(hKey, sub, 0, 0x20019u /* KEY_READ */, &k) != 0 || !k) return false;
+    DWORD type = 0, cb = 0;
+    bool ok = false;
+    if (pQval(k, nullptr, nullptr, &type, nullptr, &cb) == 0 && (type == 1 || type == 2) && cb >= 2) {
+        std::vector<BYTE> buf;
+        if (tt::try_alloc_probe(cb)) {
+            buf.resize(cb);
+            if (tt_sized_read(cb, ERROR_MORE_DATA, [&](DWORD &len) {
+                    if (!tt::try_alloc_probe(len)) return (LONG)ERROR_NOT_ENOUGH_MEMORY;
+                    buf.resize(len);
+                    return pQval(k, nullptr, nullptr, &type, buf.data(), &len);
+                }) == 0 && cb >= 2) {
+                size_t wc = cb / 2;
+                out.assign((const char16_t *)buf.data(), wc);
+                size_t nul = out.find(u'\0');
+                if (nul != std::u16string::npos) out.resize(nul);
+                ok = !out.empty();
+            }
+        }
+    }
+    pClose(k);
+    return ok;
+}
+
 static WINAPI BOOL tt_OleUICanConvertOrActivateAs(const void *rClsid, BOOL fIsLinkedObject, WORD wFormat)
 {
-    (void)fIsLinkedObject; (void)wFormat;
     if (!rClsid || !tt_mem_readable(rClsid, 16 /* sizeof(GUID) */)) return FALSE;
+    uint8_t guid_raw[16];
+    memcpy(guid_raw, rClsid, 16);
+    WCHAR gbuf[40] = {};
+    tt_guid_format_w(guid_raw, gbuf, 40, true, true);
+    const HANDLE hkcr = (HANDLE)(ULONG_PTR)0x80000000u;
+    std::u16string base = u"CLSID\\";
+    base.append((const char16_t *)gbuf);
+    std::u16string val;
+    if (oledlg_reg_query_u16(hkcr, (const WCHAR *)(base + u"\\Conversion\\Readwritable\\Main").c_str(), val) &&
+        oledlg_fmt_list_matches(val, wFormat))
+        return TRUE;
+    if (fIsLinkedObject &&
+        oledlg_reg_query_u16(hkcr, (const WCHAR *)(base + u"\\Conversion\\Readable\\Main").c_str(), val) &&
+        oledlg_fmt_list_matches(val, wFormat))
+        return TRUE;
     return FALSE;
 }
 
@@ -232,8 +324,25 @@ static WINAPI UINT tt_OleUIChangeSourceW(void *lpCS)     { return run_oleui_dial
 static WINAPI BOOL tt_OleUIUpdateLinksW(void *lpOleUILinkCntr, HWND hwndParent, LPWSTR lpszTitle, int cLinks)
 {
     (void)hwndParent; (void)lpszTitle;
-    if (!lpOleUILinkCntr || !tt_mem_readable(lpOleUILinkCntr, sizeof(void *))) return FALSE;
-    return cLinks <= 0 ? TRUE : FALSE;
+    if (!lpOleUILinkCntr || !tt_probe_com_slots(lpOleUILinkCntr, { 3, 9 }, true)) return FALSE;
+    if (cLinks <= 0) return TRUE;
+    void **vt = *(void ***)lpOleUILinkCntr;
+    typedef DWORD (WINAPI *get_next_t)(void *, DWORD);
+    typedef HRESULT (WINAPI *upd_link_t)(void *, DWORD, BOOL, BOOL);
+    auto pGetNext = (get_next_t)vt[3];
+    auto pUpdate = (upd_link_t)vt[9];
+    DWORD dwLink = 0;
+    BOOL all_ok = TRUE;
+    for (int i = 0; i < cLinks; i++) {
+        DWORD next = 0;
+        { tt::AppCall app; next = pGetNext(lpOleUILinkCntr, dwLink); }
+        if (next == 0) break;
+        dwLink = next;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = pUpdate(lpOleUILinkCntr, dwLink, TRUE, FALSE); }
+        if (hr < 0) all_ok = FALSE;
+    }
+    return all_ok;
 }
 
 static WINAPI BOOL tt_OleUIUpdateLinksA(void *lpOleUILinkCntr, HWND hwndParent, LPSTR lpszTitle, int cLinks)

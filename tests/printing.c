@@ -918,9 +918,11 @@ static void test_dlg_defaults(void)
     check_devnames(pa.hDevNames, 0);
     CHECK(GetDeviceCaps(pa.hDC, LOGPIXELSX) == 600);
     DeleteDC(pa.hDC); GlobalFree(pa.hDevMode); GlobalFree(pa.hDevNames);
-    /* PrintDlgEx */
+    /* PrintDlgEx (Win11 26100 S141-RP-06: hwndOwner=NULL -> E_HANDLE even with PD_RETURNDEFAULT) */
     PRINTDLGEXW px = { sizeof px };
     px.Flags = PD_RETURNDEFAULT;
+    CHECK(PrintDlgExW(&px) == E_HANDLE);
+    px.hwndOwner = GetDesktopWindow();
     CHECK(PrintDlgExW(&px) == S_OK && px.hDevMode && px.hDevNames);
     GlobalFree(px.hDevMode); GlobalFree(px.hDevNames);
     px.hDevMode = px.hDevNames = NULL;

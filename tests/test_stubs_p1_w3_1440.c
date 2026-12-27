@@ -396,7 +396,7 @@ static void test_cryptnet_ctl_and_iri(void)
 
     typedef BOOL (WINAPI *verify_ctl_t)(DWORD, DWORD, void *, const CTL_USAGE *, DWORD,
                                         CTL_VERIFY_USAGE_PARA *, CTL_VERIFY_USAGE_STATUS *);
-    typedef BOOL (WINAPI *iri_fl_t)(DWORD, BOOL, LPCWSTR, LPWSTR *);
+    typedef BOOL (WINAPI *iri_fl_t)(DWORD, LPCWSTR, DWORD *, LPWSTR);
     verify_ctl_t pVerifyCTL = (verify_ctl_t)(void *)GetProcAddress(cnet, "CertDllVerifyCTLUsage");
     iri_fl_t pIri = (iri_fl_t)(void *)GetProcAddress(cnet, "I_CryptConvertIriToAsciiOrUnicodeWithFlags");
     CHECK(pVerifyCTL != NULL && pIri != NULL, "5: cryptnet exports");
@@ -505,34 +505,35 @@ static void test_cryptnet_ctl_and_iri(void)
         }
     }
 
-    /* 5b. I_CryptConvertIriToAsciiOrUnicodeWithFlags */
+    /* 5b. I_CryptConvertIriToAsciiOrUnicodeWithFlags (Win11 26100 4-arg ABI, S141-RP-01) */
     if (pIri) {
-        LPWSTR ascii_out = NULL, uni_out = NULL, esc_out = NULL;
-        /* https://münchen.de/café?q=über#t */
-        const WCHAR iri[] = L"https://m\u00fcnchen.de/caf\u00e9?q=\u00fcber#t";
-        const WCHAR exp_ascii[] = L"https://xn--mnchen-3ya.de/caf%C3%A9?q=%C3%BCber#t";
+        WCHAR buf[128];
+        DWORD cch = 0;
+        const WCHAR host_uni[] = L"m\u00fcnchen.de";
+        const WCHAR host_asc[] = L"xn--mnchen-3ya.de";
+        const WCHAR url_in[]   = L"https://example.com/a";
 
-        CHECK(pIri(0, FALSE, iri, &ascii_out) && ascii_out != NULL && wcscmp(ascii_out, exp_ascii) == 0,
-              "5b: IRI -> ASCII (Punycode host + UTF-8 percent-encoded path/query)");
-        CHECK(pIri(0, TRUE, exp_ascii, &uni_out) && uni_out != NULL && wcscmp(uni_out, iri) == 0,
-              "5b: ASCII -> Unicode IRI round-trip");
+        /* dwFlags=0: verbatim copy + NTE_BUFFER_TOO_SMALL size query */
+        SetLastError(0);
+        CHECK(!pIri(0, url_in, &cch, NULL) && GetLastError() == 0x80090028u && cch == 22,
+              "5b: WithFlags(0) size query -> NTE_BUFFER_TOO_SMALL");
+        cch = 128;
+        CHECK(pIri(0, url_in, &cch, buf) && wcscmp(buf, url_in) == 0,
+              "5b: WithFlags(0) verbatim copy");
 
-        /* ASCII escapes (%20, %2F) stay encoded when converting to Unicode */
-        const WCHAR ascii_esc[] = L"https://example.com/a%20b%2Fc";
-        CHECK(pIri(0, TRUE, ascii_esc, &esc_out) && esc_out != NULL && wcscmp(esc_out, ascii_esc) == 0,
-              "5b: ASCII %20/%2F preserved in to-Unicode");
+        /* dwFlags=0x02000000: IDN -> ASCII (bare host succeeds; URL with :// -> ERROR_INVALID_NAME) */
+        cch = 128;
+        CHECK(pIri(0x02000000u, host_uni, &cch, buf) && wcscmp(buf, host_asc) == 0,
+              "5b: WithFlags(0x02000000) IDN -> ASCII");
+        cch = 128;
+        SetLastError(0);
+        CHECK(!pIri(0x02000000u, L"https://m\u00fcnchen.de/a", &cch, buf) && GetLastError() == ERROR_INVALID_NAME,
+              "5b: WithFlags(0x02000000) URL -> ERROR_INVALID_NAME");
 
-        /* Valid UTF-8 %C3%A9 followed by invalid %FF decodes %C3%A9 while keeping %FF (review #8) */
-        LPWSTR mix_out = NULL;
-        const WCHAR mix_in[] = L"https://example.com/%C3%A9%FF";
-        const WCHAR mix_exp[] = L"https://example.com/\u00e9%FF";
-        CHECK(pIri(0, TRUE, mix_in, &mix_out) && mix_out != NULL && wcscmp(mix_out, mix_exp) == 0,
-              "5b: valid UTF-8 prefix before invalid %FF decoded cleanly");
-
-        if (ascii_out) LocalFree(ascii_out);
-        if (uni_out) LocalFree(uni_out);
-        if (esc_out) LocalFree(esc_out);
-        if (mix_out) LocalFree(mix_out);
+        /* dwFlags=0x00020000: Punycode -> Unicode */
+        cch = 128;
+        CHECK(pIri(0x00020000u, host_asc, &cch, buf) && wcscmp(buf, host_uni) == 0,
+              "5b: WithFlags(0x00020000) ASCII -> Unicode round-trip");
     }
 }
 

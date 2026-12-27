@@ -335,10 +335,10 @@ static WINAPI NTSTATUS tt_RtlInitUnicodeStringEx(UNICODE_STRING *s, const WCHAR 
 /* flags: 1 RTL_DUPLICATE_UNICODE_STRING_NULL_TERMINATE, 2 ..._ALLOCATE_NULL_STRING (only with 1) */
 static WINAPI NTSTATUS tt_RtlDuplicateUnicodeString(ULONG flags, const UNICODE_STRING *src, UNICODE_STRING *dst)
 {
-    if (!src || !dst) return ST_INVALID_PARAMETER;
+    if (!dst) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
     UNICODE_STRING s = {};
-    if (!tt_probe_read_val(src, &s, &pst)) return pst;
+    if (src && !tt_probe_read_val(src, &s, &pst)) return pst;
     if ((s.Length & 1u) || (s.MaximumLength & 1u) || s.Length > s.MaximumLength ||
         (s.MaximumLength && !s.Buffer) || flags == 2 || flags > 3) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(dst, sizeof *dst, &pst)) return pst;
