@@ -1248,7 +1248,7 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
 
     USHORT comp_kind = (USHORT)(typeCompress & 0x000Fu);
     if (comp_kind != 0 && comp_kind != 1) {
-        fci_set_erf(st, FCIERR_BAD_COMPR_TYPE, 0);
+        fci_set_erf(st, comp_kind == 0x000Fu ? FCIERR_READ_SRC /* Win11 26100 tcompBAD -> 2 */ : FCIERR_BAD_COMPR_TYPE, 0);
         return FALSE;
     }
 

@@ -1903,7 +1903,8 @@ static void test_pdh_413(void)
     /* H1: PdhOpenQuery is Unicode (PdhOpenQueryW) */
     {
         PDH_HQUERY qtmp = NULL;
-        CHECK(pOpenQuery && pOpenQuery(L"", 0, &qtmp) == ERROR_SUCCESS && qtmp != NULL);
+        CHECK(pOpenQuery && pOpenQuery(L"", 0, &qtmp) == PDH_INVALID_ARGUMENT && qtmp == NULL); /* Win11 26100 S124-CSR-38 + own-tests/table.tsv:2310 */
+        CHECK(pOpenQuery && pOpenQuery(NULL, 0, &qtmp) == ERROR_SUCCESS && qtmp != NULL);
         if (qtmp) CHECK(PdhCloseQuery(qtmp) == ERROR_SUCCESS);
         qtmp = NULL;
         CHECK(pOpenQuery && pOpenQuery(L"nonexistent_413.blg", 0, &qtmp) == PDH_CSTATUS_NO_MACHINE && qtmp == NULL);

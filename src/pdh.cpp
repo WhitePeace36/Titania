@@ -42,6 +42,7 @@
 #include <strings.h>
 #include <string>
 #include <time.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -50,6 +51,7 @@
 
 extern void tt_commit_kb(unsigned long long *charge, unsigned long long *limit); /* ntdll_sysinfo.cpp */
 extern uint64_t tt_proclist_create_time_ft(DWORD pid); /* proclist.cpp */
+extern DWORD tt_path_error(const char *unix_path, int e); /* file.cpp */
 
 namespace {
 
@@ -2036,7 +2038,7 @@ PDH_STATUS validate_path_str(const std::string &path_str, const object_desc **ou
     if (!obj) return PDH_CSTATUS_NO_OBJECT_;
     const counter_desc *desc = find_counter(obj, pp.counter);
     if (!desc) return PDH_CSTATUS_NO_COUNTER_;
-    if (pp.has_instance && !obj->has_instances) return PDH_CSTATUS_NO_COUNTER_;
+    if (pp.has_instance && !obj->has_instances) return PDH_CSTATUS_NO_INSTANCE_;
     if (out_obj) *out_obj = obj;
     if (out_desc) *out_desc = desc;
     if (out_pp) *out_pp = std::move(pp);
@@ -2055,19 +2057,24 @@ static WINAPI PDH_STATUS tt_PdhGetDllVersion(DWORD *ver)
     return PDH_CSTATUS_VALID_DATA_;
 }
 
-static WINAPI PDH_STATUS tt_PdhOpenQueryW(const WCHAR *src, DWORD_PTR user, void **out)
+static PDH_STATUS open_query_impl(bool has_src, const std::string &s, DWORD_PTR user, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return PDH_INVALID_ARGUMENT_;
-    if (src) {
-        std::string s;
-        if (!read_guest_str_w(src, s)) return PDH_INVALID_ARGUMENT_;
-        if (!s.empty()) {
-            if (s.find('\\') != std::string::npos || s.find('/') != std::string::npos || s.find(':') != std::string::npos) {
-                tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
-                return (PDH_STATUS)0xC0000BCAu /* PDH_LOG_FILE_OPEN_ERROR */;
+    if (has_src) {
+        if (s.empty()) return PDH_INVALID_ARGUMENT_;
+        if (s.find('\\') != std::string::npos || s.find('/') != std::string::npos || s.find(':') != std::string::npos) {
+            char *u = tt_win_to_unix(s.c_str());
+            struct stat st;
+            if (!u || stat(u, &st) != 0) {
+                DWORD err = u ? tt_path_error(u, errno) : 3 /* ERROR_PATH_NOT_FOUND */;
+                free(u);
+                tt_set_last_error(err);
+                return err == 2 /* ERROR_FILE_NOT_FOUND */ ? PDH_FILE_NOT_FOUND_
+                                                           : (PDH_STATUS)0xC0000BCAu /* PDH_LOG_FILE_OPEN_ERROR */;
             }
-            return PDH_CSTATUS_NO_MACHINE_;
+            free(u);
+            return (PDH_STATUS)0xC0000BCAu /* PDH_LOG_FILE_OPEN_ERROR */;
         }
+        return PDH_CSTATUS_NO_MACHINE_;
     }
     query *q = new (std::nothrow) query();
     if (!q) return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
@@ -2081,30 +2088,20 @@ static WINAPI PDH_STATUS tt_PdhOpenQueryW(const WCHAR *src, DWORD_PTR user, void
     return PDH_CSTATUS_VALID_DATA_;
 }
 
+static WINAPI PDH_STATUS tt_PdhOpenQueryW(const WCHAR *src, DWORD_PTR user, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return PDH_INVALID_ARGUMENT_;
+    std::string s;
+    if (src && !read_guest_str_w(src, s)) return PDH_INVALID_ARGUMENT_;
+    return open_query_impl(src != nullptr, s, user, out);
+}
+
 static WINAPI PDH_STATUS tt_PdhOpenQueryA(const char *src, DWORD_PTR user, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return PDH_INVALID_ARGUMENT_;
-    if (src) {
-        std::string s;
-        if (!read_guest_str_a(src, s)) return PDH_INVALID_ARGUMENT_;
-        if (!s.empty()) {
-            if (s.find('\\') != std::string::npos || s.find('/') != std::string::npos || s.find(':') != std::string::npos) {
-                tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
-                return (PDH_STATUS)0xC0000BCAu /* PDH_LOG_FILE_OPEN_ERROR */;
-            }
-            return PDH_CSTATUS_NO_MACHINE_;
-        }
-    }
-    query *q = new (std::nothrow) query();
-    if (!q) return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
-    q->magic = QMAGIC;
-    q->user_data = user;
-    {
-        tt::ScopedLock l(pdh_lock);
-        live_queries.insert(q);
-    }
-    *out = q;
-    return PDH_CSTATUS_VALID_DATA_;
+    std::string s;
+    if (src && !read_guest_str_a(src, s)) return PDH_INVALID_ARGUMENT_;
+    return open_query_impl(src != nullptr, s, user, out);
 }
 
 static PDH_STATUS add_counter_impl(void *hq, const std::string &path_str, DWORD_PTR user, void **out, bool check_syntax_first = false)
@@ -2285,8 +2282,8 @@ static WINAPI PDH_STATUS tt_PdhSetDefaultRealTimeDataSource(DWORD src_id)
 
 static WINAPI PDH_STATUS tt_PdhMakeCounterPathA(PDH_COUNTER_PATH_ELEMENTS_T<char> *el, char *buf, DWORD *pcch, DWORD flags)
 {
+    (void)flags;   /* Win11 26100 ignores unknown dwFlags */
     if (!el || !pcch || !tt_mem_readable(el, sizeof(*el))) return PDH_INVALID_ARGUMENT_;
-    if (flags & ~3u) return PDH_INVALID_ARGUMENT_;
     bool hm = false, hi = false, hp = false;
     std::string mach, obj, inst, parent, ctr;
     if (!read_opt_guest_str_a(el->szMachineName, hm, mach) ||
@@ -2301,8 +2298,8 @@ static WINAPI PDH_STATUS tt_PdhMakeCounterPathA(PDH_COUNTER_PATH_ELEMENTS_T<char
 
 static WINAPI PDH_STATUS tt_PdhMakeCounterPathW(PDH_COUNTER_PATH_ELEMENTS_T<WCHAR> *el, WCHAR *buf, DWORD *pcch, DWORD flags)
 {
+    (void)flags;   /* Win11 26100 ignores unknown dwFlags */
     if (!el || !pcch || !tt_mem_readable(el, sizeof(*el))) return PDH_INVALID_ARGUMENT_;
-    if (flags & ~3u) return PDH_INVALID_ARGUMENT_;
     bool hm = false, hi = false, hp = false;
     std::string mach, obj, inst, parent, ctr;
     if (!read_opt_guest_str_w(el->szMachineName, hm, mach) ||
@@ -2319,7 +2316,8 @@ template <class C>
 static PDH_STATUS parse_counter_path_impl(const std::string &path_str, PDH_COUNTER_PATH_ELEMENTS_T<C> *el,
                                           DWORD *pdwBufferSize, DWORD flags)
 {
-    if (!pdwBufferSize || !tt_mem_writable(pdwBufferSize, sizeof(DWORD)) || flags != 0)
+    (void)flags;   /* Win11 26100 ignores dwFlags */
+    if (!pdwBufferSize || !tt_mem_writable(pdwBufferSize, sizeof(DWORD)))
         return PDH_INVALID_ARGUMENT_;
     parsed_path pp;
     if (path_str.empty()) return PDH_INVALID_ARGUMENT_;   /* Win11: "" is an argument error, not a bad path */

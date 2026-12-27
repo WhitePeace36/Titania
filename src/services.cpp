@@ -1614,7 +1614,7 @@ static WINAPI BOOL tt_QueryServiceStatus(HANDLE h, DWORD *st)
     svc_handle s; view v;
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!st || !tt_mem_writable(st, 28)) { tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return FALSE; }
-    if (!service_has(s, 4 /* SERVICE_QUERY_STATUS */)) return FALSE;
+    if (!service_has(s, 4 /* SERVICE_QUERY_STATUS */)) { memset(st, 0, 28); return FALSE; }   /* Win11 RPC [out] zeroes SERVICE_STATUS */
     fill_status(v.st, st);
     return TRUE;
 }

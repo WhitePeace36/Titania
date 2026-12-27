@@ -995,11 +995,13 @@ DWORD validate(const char16_t *name, int format)
     static const char16_t invalid[] = u"{|}~[\\]^':;<=>?@!\"#$%&`()+/,";
     if (!name) return ERROR_INVALID_NAME_;
     unsigned st = 0, i = 0, j = 0;
-    for (const char16_t *p = name; *p; p++, i++, j++) {
+    for (const char16_t *p = name; *p; p++, i++) {
         if (*p == '.') { j = 0; st |= DOT; if (p[1] == '.') st |= DOTDOT; }
-        else if (*p < '0' || *p > '9') st |= NONNUM;
-        else st |= NUM;
-        if (j > 62) st |= LONG;
+        else {
+            if (++j > 63) st |= LONG;
+            if (*p < '0' || *p > '9') st |= NONNUM;
+            else st |= NUM;
+        }
         bool bad = false; for (const char16_t *q = invalid; *q; q++) if (*q == *p) bad = true;
         if (bad) st |= INV;
         else if (*p > 127) st |= EXT;
@@ -1007,7 +1009,8 @@ DWORD validate(const char16_t *name, int format)
         else if (*p == '_') st |= UND;
         else if (*p == '*') st |= AST;
     }
-    if (!i || i > 255 || (st & (LONG | DOTDOT)) || (name[0] == '.' && name[1])) return ERROR_INVALID_NAME_;
+    unsigned max_len = (i > 1 && name[i - 1] == '.') ? 254u : 253u;   /* RFC 1035 / Win11 255-octet wire cap */
+    if (!i || (i > 1 && i > max_len) || (st & (LONG | DOTDOT)) || (name[0] == '.' && name[1])) return ERROR_INVALID_NAME_;
     switch (format) {
     case DnsNameDomainLabel_: case DnsNameHostnameLabel_:
         if (st & DOT) return ERROR_INVALID_NAME_;
@@ -1028,6 +1031,7 @@ DWORD validate(const char16_t *name, int format)
         if (name[0] != '_') return ERROR_INVALID_NAME_;
         if ((st & UND) && !name[1]) return DNS_ERROR_NON_RFC_NAME_;
         if (st & (EXT | SPACE | INV)) return ERROR_INVALID_NAME_;
+        if (st & AST) return DNS_ERROR_INVALID_NAME_CHAR_;
         return 0;
     }
     return ERROR_INVALID_PARAMETER;

@@ -587,11 +587,10 @@ static WINAPI int tt_GetExpandedNameW(const WCHAR *in, WCHAR *out)
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return LZERROR_BADVALUE;
     }
-    if (expanded_name(name) > 0) {
-        if (!tt_poke_copy(out, name.c_str(), (name.size() + 1) * sizeof(WCHAR))) {
-            tt_set_last_error(998 /* ERROR_NOACCESS */);
-            return LZERROR_BADVALUE;
-        }
+    (void)expanded_name(name);
+    if (!tt_poke_copy(out, name.c_str(), (name.size() + 1) * sizeof(WCHAR))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return LZERROR_BADVALUE;
     }
     return 0; /* Win NT/10/11 GetExpandedNameW returns 0 */
 }
