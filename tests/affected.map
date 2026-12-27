@@ -18307,3 +18307,26 @@ src/p3_kernel_sat.cpp                ^test_p8s7_fuzz_media_inst_diag_1440\b
 src/media_mv2_dlls.cpp               ^test_p8s7_fuzz_media_inst_diag_1440\b
 tests/seq_fuzz/seq_fuzz_common.h     ^test_p8s7_fuzz_media_inst_diag_1440\b
 tests/test_p8s7_fuzz_media_inst_diag_1440.c ^test_p8s7_fuzz_media_inst_diag_1440\b
+
+# Push-188 non-graphical handoffs D1 + D5 FS/Kernel/Process (NH-01..06, NH-44, NH-53..55)
+src/file.cpp                         ^test_nh_d1_kern_1440\b
+src/file_reparse.cpp                 ^test_nh_d1_kern_1440\b
+src/spawn.cpp                        ^test_nh_d1_kern_1440\b
+src/ws2_32.cpp                       ^test_nh_d1_kern_1440\b
+src/ws2_32_ext.cpp                   ^test_nh_d1_kern_1440\b
+src/ws2_32_sock.cpp                  ^test_nh_d1_kern_1440\b
+src/kernel32_ext.cpp                 ^test_nh_d1_kern_1440\b
+src/kernel32_more.cpp                ^test_nh_d1_kern_1440\b
+src/ntdll.cpp                        ^test_nh_d1_kern_1440\b
+src/ntdll_vm.cpp                     ^test_nh_d1_kern_1440\b
+src/process_thread.cpp               ^test_nh_d1_kern_1440\b
+src/process_env.cpp                  ^test_nh_d1_kern_1440\b
+src/console_output.cpp               ^test_nh_d1_kern_1440\b
+src/msvcrt_io.cpp                    ^test_nh_d1_kern_1440\b
+src/share.cpp                        ^test_nh_d1_kern_1440\b
+src/security.cpp                     ^test_nh_d1_kern_1440\b
+src/security_access.cpp              ^test_nh_d1_kern_1440\b
+src/security_objects.cpp             ^test_nh_d1_kern_1440\b
+src/security_internal.h              ^test_nh_d1_kern_1440\b
+src/util/wow64_redir.h               ^test_nh_d1_kern_1440\b
+tests/test_nh_d1_kern_1440.c         ^test_nh_d1_kern_1440\b

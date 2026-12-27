@@ -3670,6 +3670,32 @@ tt_sock *tt_ws2::adopt(tt_object *o)
     if (__atomic_load_n(&o->handles, __ATOMIC_SEQ_CST) <= 0) tt_sock_last_close(o);
     return s;
 }
+/* Cross-process handle inheritance / DuplicateHandle socket state export/import (NH-01). */
+uint32_t tt_sock_export_state(tt_object *o)
+{
+    tt_sock *s = __atomic_load_n(&o->u.file.sock, __ATOMIC_ACQUIRE);
+    if (!s) return 0;
+    extern void tt_sock_mark_shared(tt_object *o);
+    tt_sock_mark_shared(o);
+    return 1u |
+           (s->nonblock ? 2u : 0u) |
+           (__atomic_load_n(&s->rd_shut, __ATOMIC_ACQUIRE) ? 4u : 0u) |
+           (__atomic_load_n(&s->wr_shut, __ATOMIC_ACQUIRE) ? 8u : 0u) |
+           (s->sync_io ? 16u : 0u);
+}
+void tt_sock_import_state(tt_object *o, uint32_t state)
+{
+    /* o is brand-new in tt_object_import (handles == 0 before tt_handle_install); keep handles > 0 across adopt()
+     * so adopt()'s Dekker last-close check does not prematurely close o->u.file.fd. */
+    __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
+    tt_sock *s = tt_ws2::adopt(o);
+    __atomic_sub_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
+    if (!s) return;
+    if (state & 2u) s->nonblock = true;
+    if (state & 4u) __atomic_store_n(&s->rd_shut, true, __ATOMIC_RELEASE);
+    if (state & 8u) __atomic_store_n(&s->wr_shut, true, __ATOMIC_RELEASE);
+    if (state & 16u) { s->sync_io = true; o->u.file.overlapped = false; }
+}
 tt_thread *tt_ws2::tt_current_or_null() { return tt_thread_has_teb() ? tt_current() : nullptr; }
 /* the calling thread's tt_thread, remembered per host thread (tt_thread_has_teb makes two system
  * calls: every sref paid them). Only a found one is kept: a native thread may be given a TEB later. */

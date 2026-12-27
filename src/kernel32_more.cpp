@@ -716,6 +716,7 @@ static WINAPI DWORD tt_GetFinalPathNameByHandleA(HANDLE h, char *buf, DWORD n, D
 /* ReOpenFile: a new open of the file a handle refers to (a rename since does not matter), with its own access,
  * share mode and flags, checked against the other opens like CreateFile. FILE_ATTRIBUTE_* bits are
  * ERROR_INVALID_PARAMETER, a directory ERROR_ACCESS_DENIED (it opens non-directories only, as Windows). */
+#include "util/wow64_redir.h"
 extern DWORD tt_share_open(tt_object *o, DWORD access, DWORD share, bool delete_on_close);
 extern "C" void tt_file_set_mode_extra(tt_object *o, DWORD extra);   /* file.cpp */
 static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags)
@@ -744,6 +745,7 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
         static cfw_t pCFW = (cfw_t)tt_builtin_lookup("kernel32", "CreateFileW");
         tt::U16 w(wp);
         free(wp);
+        tt::Wow64NoRedir nr;   /* NH-53: up is already the resolved link path; do not re-apply WOW64 redirection */
         return pCFW ? pCFW(w.c_str(), acc, share, NULL, 3 /* OPEN_EXISTING */, flags | 0x02000000u /* FILE_FLAG_BACKUP_SEMANTICS */, NULL) : INVALID_HANDLE_VALUE;
     }
     if (o->u.file.is_dir) { tt_set_last_error(ERROR_ACCESS_DENIED_); return INVALID_HANDLE_VALUE; }
@@ -756,6 +758,23 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
     DWORD rights = (tt_file_access(acc) & ~0x100000u) | (acc & 0x01000000u);
     if (acc & 0x02000000 /* MAXIMUM_ALLOWED */) rights |= 0x1F01FF;
     if (del) rights |= 0x10000 /* DELETE */;
+    DWORD h_granted = rights | 0x00800000u;
+    {
+        DWORD check_acc = acc | (del ? 0x00010000u : 0u);
+        if (check_acc) {
+            extern DWORD tt_file_fd_xattr_access_check(int fd, const char *upath, bool is_dir, DWORD desired, DWORD *granted_out);
+            tt::Malloc<char> up(tt_file_path_dup(o.get()));
+            DWORD sd_g = 0;
+            if (DWORD se = tt_file_fd_xattr_access_check(o->u.file.fd, up.get(), false, check_acc, &sd_g)) {
+                tt_set_last_error(se);
+                return INVALID_HANDLE_VALUE;
+            }
+            if ((acc & 0x02000000u /* MAXIMUM_ALLOWED */) && sd_g) {
+                rights = (sd_g & ~0x100000u) | (acc & 0x01000000u);
+                h_granted = sd_g | (acc & 0x01000000u) | 0x00800000u;
+            }
+        }
+    }
     bool rd = rights & 0x21 /* FILE_READ_DATA | FILE_EXECUTE */, wr = rights & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */;
     char p[48]; snprintf(p, sizeof p, "/proc/self/fd/%d", o->u.file.fd);
     bool append = (rights & 6) == 4;   /* FILE_APPEND_DATA only: O_APPEND, as CreateFile (a new open: not inherited from the source fd) */
@@ -787,7 +806,7 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
     extern void tt_file_note_open_flags(tt_object *o, DWORD flags);   /* file.cpp */
     tt_file_note_open_flags(n, flags);
     if (dsync_fallback) tt_file_set_mode_extra(n, 0x02u /* FILE_WRITE_THROUGH */);
-    HANDLE nh = tt_handle_alloc_access(n, rights | 0x00800000u);
+    HANDLE nh = tt_handle_alloc_access(n, h_granted);
     if (!nh) { n->u.file.delete_on_close = false; tt_object_release(n); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return INVALID_HANDLE_VALUE; }   /* handle table full (the file stays) */
     extern bool tt_tx_stage_gone(tt_object *o, const char *path, uint8_t how, bool gone);
     if (del) tt_tx_stage_gone(o.get(), nullptr, 1, true);

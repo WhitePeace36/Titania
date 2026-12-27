@@ -10,6 +10,7 @@
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "netlist.h"
+extern bool tt_hbroker_close(pid_t pid, uint32_t handle, DWORD *err);   /* hbroker.cpp */
 #include <new>
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
@@ -1076,6 +1077,7 @@ WINAPI int tt_ws2::tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW
             return SOCKET_ERROR;
         }
     }
+    uint32_t raw_v = v;
     WSAPROTOCOL_INFOW_ tmp = {};
     protocol_info(&tmp, r.s->family, r.s->type, r.s->proto);
     if (v < 0x01000000u) {
@@ -1089,6 +1091,10 @@ WINAPI int tt_ws2::tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW
     tmp.dwProviderReserved = v;
     if (!tt_poke_copy(info, &tmp, sizeof tmp)) {
         if (same_proc_h) tt_handle_close(same_proc_h);
+        else {
+            DWORD cerr = 0;
+            ::tt_hbroker_close(tt_linux_id(pid), raw_v, &cerr);
+        }
         set_wsa(WSAEFAULT);
         return SOCKET_ERROR;
     }

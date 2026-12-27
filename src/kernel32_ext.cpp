@@ -33,6 +33,7 @@
 #include "util/muldiv64.h"
 #include "util/run_dir.h"
 #include "util/fd_io.h"
+#include "util/wow64_redir.h"
 #include "proclist.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
@@ -412,7 +413,7 @@ static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, vo
     if (t_dir) { free(l); free(t); return set_error_ret(ERROR_ACCESS_DENIED, FALSE); }
     if (w_has_trailing_sep(target)) { free(l); free(t); return set_error_ret(267 /* ERROR_DIRECTORY */, FALSE); }
     DWORD e = !::link(t, l) ? 0 : errno == EEXIST ? ERROR_ALREADY_EXISTS : errno == EPERM && tt_fat_name(t) ? ERROR_INVALID_FUNCTION : tt_path_error(l, errno);
-    if (!e) { tt_ci_cache_invalidate_dir(l); tt_share_two_names(tst, t); }
+    if (!e) { if (S_ISLNK(tst.st_mode)) { extern void tt_link_mark_copy(const char *from, const struct stat *ls, const char *to, bool move); tt_link_mark_copy(t, &tst, l, false); } tt_ci_cache_invalidate_dir(l); tt_share_two_names(tst, t); }
     free(l); free(t);
     return e ? set_error_ret(e, FALSE) : TRUE;
 }
@@ -483,7 +484,7 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
                 free(tu); tu = nullptr;
             } else if (!rest[44]) {
                 std::string vp = std::string(tu) + "\\";
-                t = tt_win_to_unix(vp.c_str());
+                { tt::Wow64NoRedir nr; t = tt_win_to_unix(vp.c_str()); }
                 free(tu); tu = nullptr;
             }
         }
@@ -504,7 +505,8 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
                 rt_sub = "\\??\\" + collapsed;
                 rt_print = orig_t;
             }
-            t = tt_win_to_unix(tu); free(tu);
+            { tt::Wow64NoRedir nr; t = tt_win_to_unix(tu); }
+            free(tu);
         } else {
             save_rt = true; rt_flags = 1;
             rt_sub = orig_t;
@@ -1094,11 +1096,144 @@ static void pss_snapshot_destroy(void *p)
 
 struct pss_wire_hdr {
     char magic[8];
-    uint64_t snap_id;
+    alignas(8) uint64_t snap_id;
     uint32_t ptr_bits, flags, pid, has_thread_ctx;
-    uint32_t n_threads, n_handles, n_va, reserved;
+    uint32_t n_threads, n_handles, n_va;
+    uint32_t va_clone_h;     /* remote/local process handle for PSS_CAPTURE_VA_CLONE */
+    uint32_t va_clone_owner; /* 1: handle owned by wire-snapshot holder (close on free), 0: owned by source snapshot */
+    uint32_t reserved;
 };
-constexpr char PSS_WIRE_MAGIC[8] = { 'T','T','P','S','S','0','1','\0' };
+constexpr char PSS_WIRE_MAGIC[8] = { 'T','T','P','S','S','0','2','\0' };
+static_assert(sizeof(pss_wire_hdr) == 56, "pss_wire_hdr 32/64 ABI");
+
+struct pss_wire_proc {
+    uint32_t ExitStatus, BasePriority, ProcessId, ParentProcessId;
+    uint32_t Flags, PriorityClass, PageFaultCount, ExecuteFlags;
+    alignas(8) uint64_t PebBaseAddress, AffinityMask;
+    uint32_t CreateTimeLo, CreateTimeHi, ExitTimeLo, ExitTimeHi;
+    uint32_t KernelTimeLo, KernelTimeHi, UserTimeLo, UserTimeHi;
+    alignas(8) uint64_t PeakVirtualSize, VirtualSize;
+    alignas(8) uint64_t PeakWorkingSetSize, WorkingSetSize;
+    alignas(8) uint64_t QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage;
+    alignas(8) uint64_t QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage;
+    alignas(8) uint64_t PagefileUsage, PeakPagefileUsage, PrivateUsage;
+    uint16_t ImageFileName[260];
+};
+static_assert(sizeof(pss_wire_proc) == 688, "pss_wire_proc 32/64 ABI");
+
+struct pss_wire_thread {
+    uint32_t ExitStatus, ProcessId, ThreadId, Flags;
+    int32_t Priority, BasePriority;
+    uint16_t LastSyscallNumber, SuspendCount, SizeOfContextRecord, pad0;
+    alignas(8) uint64_t TebBaseAddress, AffinityMask, LastSyscallFirstArgument, Win32StartAddress;
+    uint32_t CreateTimeLo, CreateTimeHi, ExitTimeLo, ExitTimeHi;
+    uint32_t KernelTimeLo, KernelTimeHi, UserTimeLo, UserTimeHi;
+    uint32_t CaptureTimeLo, CaptureTimeHi;
+    uint32_t ctx_machine, ctx_len;
+};
+static_assert(sizeof(pss_wire_thread) == 112, "pss_wire_thread 32/64 ABI");
+
+struct pss_wire_handle {
+    alignas(8) uint64_t Handle;
+    uint32_t Flags, ObjectType;
+    uint32_t CaptureTimeLo, CaptureTimeHi;
+    uint32_t Attributes, GrantedAccess, HandleCount, PointerCount, PagedPoolCharge, NonPagedPoolCharge;
+    uint32_t CreationTimeLo, CreationTimeHi;
+    uint16_t TypeNameLength, ObjectNameLength;
+    uint32_t pad0;
+    alignas(8) uint64_t u_p0, u_p1, u_p2;
+    alignas(8) int64_t u_i64;
+    uint32_t u_d[8];
+};
+static_assert(sizeof(pss_wire_handle) == 128, "pss_wire_handle 32/64 ABI");
+
+struct pss_wire_va {
+    alignas(8) uint64_t BaseAddress, AllocationBase, RegionSize, ImageBase;
+    uint32_t AllocationProtect, State, Protect, Type, TimeDateStamp, SizeOfImage, CheckSum;
+    uint16_t MappedFileNameLength, pad0;
+};
+static_assert(sizeof(pss_wire_va) == 64, "pss_wire_va 32/64 ABI");
+
+struct pss_ctx32_wire {
+    uint32_t ContextFlags;
+    uint32_t Dr0, Dr1, Dr2, Dr3, Dr6, Dr7;
+    uint32_t ControlWord, StatusWord, TagWord, ErrorOffset, ErrorSelector, DataOffset, DataSelector;
+    uint8_t RegisterArea[80];
+    uint32_t Cr0NpxState;
+    uint32_t SegGs, SegFs, SegEs, SegDs;
+    uint32_t Edi, Esi, Ebx, Edx, Ecx, Eax;
+    uint32_t Ebp, Eip, SegCs, EFlags, Esp, SegSs;
+    uint8_t ExtendedRegisters[512];
+};
+static_assert(sizeof(pss_ctx32_wire) == 0x2CC, "pss_ctx32_wire ABI");
+
+struct pss_ctx64_wire {
+    alignas(8) uint64_t P1Home, P2Home, P3Home, P4Home, P5Home, P6Home;
+    uint32_t ContextFlags, MxCsr;
+    uint16_t SegCs, SegDs, SegEs, SegFs, SegGs, SegSs;
+    uint32_t EFlags;
+    alignas(8) uint64_t Dr0, Dr1, Dr2, Dr3, Dr6, Dr7;
+    alignas(8) uint64_t Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi;
+    alignas(8) uint64_t R8, R9, R10, R11, R12, R13, R14, R15;
+    alignas(8) uint64_t Rip;
+    uint8_t FltSave[512];
+    uint8_t VectorRegister[26 * 16];
+    alignas(8) uint64_t VectorControl, DebugControl, LastBranchToRip, LastBranchFromRip, LastExceptionToRip, LastExceptionFromRip;
+};
+static_assert(sizeof(pss_ctx64_wire) == 0x4D0, "pss_ctx64_wire ABI");
+
+static void pss_convert_ctx(uint32_t src_machine, const uint8_t *src, size_t src_len, CONTEXT *dst)
+{
+    memset(dst, 0, sizeof *dst);
+    const uint32_t native_machine = TT_64 ? 0x8664u : 0x14Cu;
+    if (src_machine == native_machine && src_len == sizeof(CONTEXT)) {
+        memcpy(dst, src, sizeof(CONTEXT));
+        return;
+    }
+#if TT_64
+    if (src_machine == 0x14Cu && src_len == sizeof(pss_ctx32_wire)) {
+        pss_ctx32_wire w = {};
+        memcpy(&w, src, sizeof w);
+        DWORD cf = 0x00100000u;
+        if (w.ContextFlags & 0x01u) cf |= 0x01u;
+        if (w.ContextFlags & 0x02u) cf |= 0x02u;
+        if (w.ContextFlags & 0x04u) cf |= 0x04u;
+        if (w.ContextFlags & 0x28u) cf |= 0x08u;
+        if (w.ContextFlags & 0x10u) cf |= 0x10u;
+        dst->ContextFlags = cf;
+        dst->SegCs = (WORD)w.SegCs; dst->SegDs = (WORD)w.SegDs; dst->SegEs = (WORD)w.SegEs;
+        dst->SegFs = (WORD)w.SegFs; dst->SegGs = (WORD)w.SegGs; dst->SegSs = (WORD)w.SegSs;
+        dst->EFlags = w.EFlags;
+        dst->Dr0 = w.Dr0; dst->Dr1 = w.Dr1; dst->Dr2 = w.Dr2; dst->Dr3 = w.Dr3; dst->Dr6 = w.Dr6; dst->Dr7 = w.Dr7;
+        dst->Rax = w.Eax; dst->Rbx = w.Ebx; dst->Rcx = w.Ecx; dst->Rdx = w.Edx;
+        dst->Rsi = w.Esi; dst->Rdi = w.Edi; dst->Rbp = w.Ebp; dst->Rsp = w.Esp; dst->Rip = w.Eip;
+        memcpy(&dst->FltSave, w.ExtendedRegisters, 512);
+        dst->MxCsr = dst->FltSave.MxCsr;
+    }
+#else
+    if (src_machine == 0x8664u && src_len == sizeof(pss_ctx64_wire)) {
+        pss_ctx64_wire w = {};
+        memcpy(&w, src, sizeof w);
+        DWORD cf = 0x00010000u;
+        if (w.ContextFlags & 0x01u) cf |= 0x01u;
+        if (w.ContextFlags & 0x02u) cf |= 0x02u;
+        if (w.ContextFlags & 0x04u) cf |= 0x04u;
+        if (w.ContextFlags & 0x08u) cf |= 0x28u;
+        if (w.ContextFlags & 0x10u) cf |= 0x10u;
+        dst->ContextFlags = cf;
+        dst->SegCs = w.SegCs; dst->SegDs = w.SegDs; dst->SegEs = w.SegEs;
+        dst->SegFs = w.SegFs; dst->SegGs = w.SegGs; dst->SegSs = w.SegSs;
+        dst->EFlags = w.EFlags;
+        dst->Dr0 = (DWORD)w.Dr0; dst->Dr1 = (DWORD)w.Dr1; dst->Dr2 = (DWORD)w.Dr2;
+        dst->Dr3 = (DWORD)w.Dr3; dst->Dr6 = (DWORD)w.Dr6; dst->Dr7 = (DWORD)w.Dr7;
+        dst->Eax = (DWORD)w.Rax; dst->Ebx = (DWORD)w.Rbx; dst->Ecx = (DWORD)w.Rcx; dst->Edx = (DWORD)w.Rdx;
+        dst->Esi = (DWORD)w.Rsi; dst->Edi = (DWORD)w.Rdi; dst->Ebp = (DWORD)w.Rbp;
+        dst->Esp = (DWORD)w.Rsp; dst->Eip = (DWORD)w.Rip;
+        memcpy(dst->ExtendedRegisters, w.FltSave, 512);
+    }
+#endif
+}
+
 uint64_t pss_wire_seq;
 struct pss_imp_key {
     uintptr_t obj;
@@ -1111,7 +1246,7 @@ struct pss_imp_hash {
 pthread_mutex_t pss_imp_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<pss_imp_key, std::shared_ptr<pss_snapshot>, pss_imp_hash> *pss_imp_map;
 
-int pss_serialize_to_memfd(const pss_snapshot *s)
+int pss_serialize_to_memfd(const pss_snapshot *s, uint32_t va_clone_h = 0, uint32_t va_clone_owner = 0)
 {
     int fd = memfd_create("titania-pss", MFD_CLOEXEC);
     if (fd < 0) return -1;
@@ -1120,39 +1255,129 @@ int pss_serialize_to_memfd(const pss_snapshot *s)
     uint64_t seq = __atomic_add_fetch(&pss_wire_seq, 1, __ATOMIC_RELAXED);
     h.snap_id = (((uint64_t)tt_self_pid() << 32) ^ (tt_monotonic_100ns() << 16) ^ seq) | 1ULL;
     h.ptr_bits = TT_64 ? 64u : 32u;
-    h.flags = s->flags & ~PSS_CAPTURE_VA_CLONE_;
+    h.flags = va_clone_h ? s->flags : (s->flags & ~PSS_CAPTURE_VA_CLONE_);
     h.pid = s->pid;
     h.has_thread_ctx = s->has_thread_ctx ? 1u : 0u;
     h.n_threads = (uint32_t)s->threads.size();
     h.n_handles = (uint32_t)s->handles.size();
     h.n_va = (uint32_t)s->va_regions.size();
+    h.va_clone_h = va_clone_h;
+    h.va_clone_owner = va_clone_h ? va_clone_owner : 0u;
+
+    pss_wire_proc wp = {};
+    wp.ExitStatus = s->proc.ExitStatus; wp.BasePriority = (uint32_t)s->proc.BasePriority;
+    wp.ProcessId = s->proc.ProcessId; wp.ParentProcessId = s->proc.ParentProcessId;
+    wp.Flags = s->proc.Flags; wp.PriorityClass = s->proc.PriorityClass;
+    wp.PageFaultCount = s->proc.PageFaultCount; wp.ExecuteFlags = s->proc.ExecuteFlags;
+    wp.PebBaseAddress = (uint64_t)(uintptr_t)s->proc.PebBaseAddress;
+    wp.AffinityMask = (uint64_t)s->proc.AffinityMask;
+    wp.CreateTimeLo = s->proc.CreateTime.lo; wp.CreateTimeHi = s->proc.CreateTime.hi;
+    wp.ExitTimeLo = s->proc.ExitTime.lo; wp.ExitTimeHi = s->proc.ExitTime.hi;
+    wp.KernelTimeLo = s->proc.KernelTime.lo; wp.KernelTimeHi = s->proc.KernelTime.hi;
+    wp.UserTimeLo = s->proc.UserTime.lo; wp.UserTimeHi = s->proc.UserTime.hi;
+    wp.PeakVirtualSize = (uint64_t)s->proc.PeakVirtualSize; wp.VirtualSize = (uint64_t)s->proc.VirtualSize;
+    wp.PeakWorkingSetSize = (uint64_t)s->proc.PeakWorkingSetSize; wp.WorkingSetSize = (uint64_t)s->proc.WorkingSetSize;
+    wp.QuotaPeakPagedPoolUsage = (uint64_t)s->proc.QuotaPeakPagedPoolUsage; wp.QuotaPagedPoolUsage = (uint64_t)s->proc.QuotaPagedPoolUsage;
+    wp.QuotaPeakNonPagedPoolUsage = (uint64_t)s->proc.QuotaPeakNonPagedPoolUsage; wp.QuotaNonPagedPoolUsage = (uint64_t)s->proc.QuotaNonPagedPoolUsage;
+    wp.PagefileUsage = (uint64_t)s->proc.PagefileUsage; wp.PeakPagefileUsage = (uint64_t)s->proc.PeakPagefileUsage;
+    wp.PrivateUsage = (uint64_t)s->proc.PrivateUsage;
+    memcpy(wp.ImageFileName, s->proc.ImageFileName, sizeof wp.ImageFileName);
+
     auto wr = [&](const void *buf, size_t n) -> bool { return !n || tt_write_all_fd(fd, buf, n); };
-    if (!wr(&h, sizeof h) || !wr(&s->proc, sizeof s->proc) || !wr(&s->perf, sizeof s->perf)) { close(fd); return -1; }
+    if (!wr(&h, sizeof h) || !wr(&wp, sizeof wp) || !wr(&s->perf, sizeof s->perf)) { close(fd); return -1; }
     for (const auto &t : s->threads) {
-        PSS_THREAD_ENTRY_ te = t;
-        uint8_t has_c = te.ContextRecord ? 1u : 0u;
-        te.ContextRecord = nullptr;
-        if (!wr(&te, sizeof te) || !wr(&has_c, 1) || (has_c && !wr(t.ContextRecord, sizeof(CONTEXT)))) { close(fd); return -1; }
+        pss_wire_thread wt = {};
+        wt.ExitStatus = t.ExitStatus; wt.ProcessId = t.ProcessId; wt.ThreadId = t.ThreadId; wt.Flags = t.Flags;
+        wt.Priority = t.Priority; wt.BasePriority = t.BasePriority;
+        wt.LastSyscallNumber = t.LastSyscallNumber; wt.SuspendCount = t.SuspendCount;
+        wt.SizeOfContextRecord = t.SizeOfContextRecord;
+        wt.TebBaseAddress = (uint64_t)(uintptr_t)t.TebBaseAddress;
+        wt.AffinityMask = (uint64_t)t.AffinityMask;
+        wt.LastSyscallFirstArgument = (uint64_t)(uintptr_t)t.LastSyscallFirstArgument;
+        wt.Win32StartAddress = (uint64_t)(uintptr_t)t.Win32StartAddress;
+        wt.CreateTimeLo = t.CreateTime.lo; wt.CreateTimeHi = t.CreateTime.hi;
+        wt.ExitTimeLo = t.ExitTime.lo; wt.ExitTimeHi = t.ExitTime.hi;
+        wt.KernelTimeLo = t.KernelTime.lo; wt.KernelTimeHi = t.KernelTime.hi;
+        wt.UserTimeLo = t.UserTime.lo; wt.UserTimeHi = t.UserTime.hi;
+        wt.CaptureTimeLo = t.CaptureTime.lo; wt.CaptureTimeHi = t.CaptureTime.hi;
+        if (t.ContextRecord) {
+            wt.ctx_machine = TT_64 ? 0x8664u : 0x14Cu;
+            wt.ctx_len = (uint32_t)sizeof(CONTEXT);
+        }
+        if (!wr(&wt, sizeof wt) || (wt.ctx_len && !wr(t.ContextRecord, wt.ctx_len))) { close(fd); return -1; }
     }
     for (const auto &he : s->handles) {
-        PSS_HANDLE_ENTRY_ hc = he;
-        uint16_t tl = hc.TypeName ? hc.TypeNameLength : 0;
-        uint16_t ol = hc.ObjectName ? hc.ObjectNameLength : 0;
-        hc.TypeName = nullptr; hc.ObjectName = nullptr;
-        hc.TypeNameLength = tl; hc.ObjectNameLength = ol;
-        if (!wr(&hc, sizeof hc) || (tl && !wr(he.TypeName, tl)) || (ol && !wr(he.ObjectName, ol))) { close(fd); return -1; }
+        pss_wire_handle wh = {};
+        wh.Handle = (uint64_t)(uintptr_t)he.Handle;
+        wh.Flags = he.Flags; wh.ObjectType = he.ObjectType;
+        wh.CaptureTimeLo = he.CaptureTime.lo; wh.CaptureTimeHi = he.CaptureTime.hi;
+        wh.Attributes = he.Attributes; wh.GrantedAccess = he.GrantedAccess;
+        wh.HandleCount = he.HandleCount; wh.PointerCount = he.PointerCount;
+        wh.PagedPoolCharge = he.PagedPoolCharge; wh.NonPagedPoolCharge = he.NonPagedPoolCharge;
+        wh.CreationTimeLo = he.CreationTime.lo; wh.CreationTimeHi = he.CreationTime.hi;
+        wh.TypeNameLength = he.TypeName ? he.TypeNameLength : 0;
+        wh.ObjectNameLength = he.ObjectName ? he.ObjectNameLength : 0;
+        switch (he.ObjectType) {
+        case 1: /* Process */
+            wh.u_d[0] = he.TypeSpecificInformation.Process.ExitStatus;
+            wh.u_p0 = (uint64_t)(uintptr_t)he.TypeSpecificInformation.Process.PebBaseAddress;
+            wh.u_p1 = (uint64_t)he.TypeSpecificInformation.Process.AffinityMask;
+            wh.u_d[1] = (uint32_t)he.TypeSpecificInformation.Process.BasePriority;
+            wh.u_d[2] = he.TypeSpecificInformation.Process.ProcessId;
+            wh.u_d[3] = he.TypeSpecificInformation.Process.ParentProcessId;
+            wh.u_d[4] = he.TypeSpecificInformation.Process.Flags;
+            break;
+        case 2: /* Thread */
+            wh.u_d[0] = he.TypeSpecificInformation.Thread.ExitStatus;
+            wh.u_p0 = (uint64_t)(uintptr_t)he.TypeSpecificInformation.Thread.TebBaseAddress;
+            wh.u_d[1] = he.TypeSpecificInformation.Thread.ProcessId;
+            wh.u_d[2] = he.TypeSpecificInformation.Thread.ThreadId;
+            wh.u_p1 = (uint64_t)he.TypeSpecificInformation.Thread.AffinityMask;
+            wh.u_d[3] = (uint32_t)he.TypeSpecificInformation.Thread.Priority;
+            wh.u_d[4] = (uint32_t)he.TypeSpecificInformation.Thread.BasePriority;
+            wh.u_p2 = (uint64_t)(uintptr_t)he.TypeSpecificInformation.Thread.Win32StartAddress;
+            break;
+        case 3: /* Mutant */
+            wh.u_d[0] = (uint32_t)he.TypeSpecificInformation.Mutant.CurrentCount;
+            wh.u_d[1] = (uint32_t)he.TypeSpecificInformation.Mutant.Abandoned;
+            wh.u_d[2] = he.TypeSpecificInformation.Mutant.OwnerProcessId;
+            wh.u_d[3] = he.TypeSpecificInformation.Mutant.OwnerThreadId;
+            break;
+        case 4: /* Event */
+            wh.u_d[0] = (uint32_t)he.TypeSpecificInformation.Event.ManualReset;
+            wh.u_d[1] = (uint32_t)he.TypeSpecificInformation.Event.Signaled;
+            break;
+        case 5: /* Section */
+            wh.u_p0 = (uint64_t)(uintptr_t)he.TypeSpecificInformation.Section.BaseAddress;
+            wh.u_d[0] = he.TypeSpecificInformation.Section.AllocationAttributes;
+            wh.u_i64 = he.TypeSpecificInformation.Section.MaximumSize;
+            break;
+        case 6: /* Semaphore */
+            wh.u_d[0] = (uint32_t)he.TypeSpecificInformation.Semaphore.CurrentCount;
+            wh.u_d[1] = (uint32_t)he.TypeSpecificInformation.Semaphore.MaximumCount;
+            break;
+        default: break;
+        }
+        if (!wr(&wh, sizeof wh) || (wh.TypeNameLength && !wr(he.TypeName, wh.TypeNameLength)) ||
+            (wh.ObjectNameLength && !wr(he.ObjectName, wh.ObjectNameLength))) { close(fd); return -1; }
     }
     for (const auto &ve : s->va_regions) {
-        PSS_VA_SPACE_ENTRY_ vc = ve;
-        uint16_t ml = vc.MappedFileName ? vc.MappedFileNameLength : 0;
-        vc.MappedFileName = nullptr;
-        vc.MappedFileNameLength = ml;
-        if (!wr(&vc, sizeof vc) || (ml && !wr(ve.MappedFileName, ml))) { close(fd); return -1; }
+        pss_wire_va wv = {};
+        wv.BaseAddress = (uint64_t)(uintptr_t)ve.BaseAddress;
+        wv.AllocationBase = (uint64_t)(uintptr_t)ve.AllocationBase;
+        wv.RegionSize = (uint64_t)ve.RegionSize;
+        wv.ImageBase = (uint64_t)(uintptr_t)ve.ImageBase;
+        wv.AllocationProtect = ve.AllocationProtect; wv.State = ve.State;
+        wv.Protect = ve.Protect; wv.Type = ve.Type;
+        wv.TimeDateStamp = ve.TimeDateStamp; wv.SizeOfImage = ve.SizeOfImage;
+        wv.CheckSum = ve.CheckSum;
+        wv.MappedFileNameLength = ve.MappedFileName ? ve.MappedFileNameLength : 0;
+        if (!wr(&wv, sizeof wv) || (wv.MappedFileNameLength && !wr(ve.MappedFileName, wv.MappedFileNameLength))) { close(fd); return -1; }
     }
     return fd;
 }
 
-bool pss_is_wire_obj(const tt_object *o, uint64_t *out_snap_id = nullptr)
+bool pss_is_wire_obj(const tt_object *o, uint64_t *out_snap_id = nullptr, pss_wire_hdr *out_hdr = nullptr)
 {
     if (!o || o->type != TT_OBJ_FILE || o->u.file.fd < 0 ||
         o->u.file.pipe || o->u.file.sock || o->u.file.is_dir || o->u.file.path)
@@ -1162,6 +1387,7 @@ bool pss_is_wire_obj(const tt_object *o, uint64_t *out_snap_id = nullptr)
         memcmp(h.magic, PSS_WIRE_MAGIC, 8) != 0 || h.snap_id == 0)
         return false;
     if (out_snap_id) *out_snap_id = h.snap_id;
+    if (out_hdr) *out_hdr = h;
     return true;
 }
 
@@ -1173,8 +1399,9 @@ void pss_imp_evict_if_last(tt_object *o, uint64_t snap_id)
     if (pss_imp_map) pss_imp_map->erase({ (uintptr_t)o, snap_id });
 }
 
-pss_snapshot *pss_deserialize_from_fd(int fd)
+pss_snapshot *pss_deserialize_from_fd(int fd, HANDLE override_vc = NULL, bool *vc_used = nullptr)
 {
+    if (vc_used) *vc_used = false;
     off_t off = 0;
     auto rd = [&](void *buf, size_t n) -> bool {
         if (!n) return true;
@@ -1184,13 +1411,36 @@ pss_snapshot *pss_deserialize_from_fd(int fd)
     };
     pss_wire_hdr h = {};
     if (!rd(&h, sizeof h) || memcmp(h.magic, PSS_WIRE_MAGIC, 8) != 0 || h.snap_id == 0 ||
-        h.ptr_bits != (TT_64 ? 64u : 32u)) return nullptr;
+        (h.ptr_bits != 32u && h.ptr_bits != 64u)) return nullptr;
     pss_snapshot *s = new (std::nothrow) pss_snapshot();
     if (!s) return nullptr;
     s->flags = h.flags;
     s->pid = h.pid;
     s->has_thread_ctx = h.has_thread_ctx != 0;
-    if (!rd(&s->proc, sizeof s->proc) || !rd(&s->perf, sizeof s->perf)) { pss_snapshot_destroy(s); return nullptr; }
+    /* Defer attaching va_clone until deserialization succeeds so error-path destroy never double-closes override_vc. */
+    HANDLE pending_vc = override_vc ? override_vc : ((h.va_clone_h && h.va_clone_owner) ? (HANDLE)(uintptr_t)h.va_clone_h : NULL);
+    if (!pending_vc) s->flags &= ~PSS_CAPTURE_VA_CLONE_;
+
+    pss_wire_proc wp = {};
+    if (!rd(&wp, sizeof wp) || !rd(&s->perf, sizeof s->perf)) { pss_snapshot_destroy(s); return nullptr; }
+    s->proc.ExitStatus = wp.ExitStatus; s->proc.BasePriority = (LONG)wp.BasePriority;
+    s->proc.ProcessId = wp.ProcessId; s->proc.ParentProcessId = wp.ParentProcessId;
+    s->proc.Flags = wp.Flags; s->proc.PriorityClass = wp.PriorityClass;
+    s->proc.PageFaultCount = wp.PageFaultCount; s->proc.ExecuteFlags = wp.ExecuteFlags;
+    s->proc.PebBaseAddress = (void *)(uintptr_t)wp.PebBaseAddress;
+    s->proc.AffinityMask = (ULONG_PTR)wp.AffinityMask;
+    s->proc.CreateTime = { wp.CreateTimeLo, wp.CreateTimeHi };
+    s->proc.ExitTime = { wp.ExitTimeLo, wp.ExitTimeHi };
+    s->proc.KernelTime = { wp.KernelTimeLo, wp.KernelTimeHi };
+    s->proc.UserTime = { wp.UserTimeLo, wp.UserTimeHi };
+    s->proc.PeakVirtualSize = (ULONG_PTR)wp.PeakVirtualSize; s->proc.VirtualSize = (ULONG_PTR)wp.VirtualSize;
+    s->proc.PeakWorkingSetSize = (ULONG_PTR)wp.PeakWorkingSetSize; s->proc.WorkingSetSize = (ULONG_PTR)wp.WorkingSetSize;
+    s->proc.QuotaPeakPagedPoolUsage = (ULONG_PTR)wp.QuotaPeakPagedPoolUsage; s->proc.QuotaPagedPoolUsage = (ULONG_PTR)wp.QuotaPagedPoolUsage;
+    s->proc.QuotaPeakNonPagedPoolUsage = (ULONG_PTR)wp.QuotaPeakNonPagedPoolUsage; s->proc.QuotaNonPagedPoolUsage = (ULONG_PTR)wp.QuotaNonPagedPoolUsage;
+    s->proc.PagefileUsage = (ULONG_PTR)wp.PagefileUsage; s->proc.PeakPagefileUsage = (ULONG_PTR)wp.PeakPagefileUsage;
+    s->proc.PrivateUsage = (ULONG_PTR)wp.PrivateUsage;
+    memcpy(s->proc.ImageFileName, wp.ImageFileName, sizeof s->proc.ImageFileName);
+
     auto read_wstr = [&](uint16_t blen, WORD *out_len) -> const WCHAR * {
         *out_len = 0;
         if (!blen || (blen & 1u)) return nullptr;
@@ -1203,13 +1453,30 @@ pss_snapshot *pss_deserialize_from_fd(int fd)
     if (h.n_threads) {
         if (!tt::try_vec_grow(s->threads, h.n_threads)) { pss_snapshot_destroy(s); return nullptr; }
         for (uint32_t i = 0; i < h.n_threads; i++) {
-            PSS_THREAD_ENTRY_ te = {}; uint8_t has_c = 0;
-            if (!rd(&te, sizeof te) || !rd(&has_c, 1)) { pss_snapshot_destroy(s); return nullptr; }
-            te.ContextRecord = nullptr;
-            if (has_c) {
+            pss_wire_thread wt = {};
+            if (!rd(&wt, sizeof wt)) { pss_snapshot_destroy(s); return nullptr; }
+            PSS_THREAD_ENTRY_ te = {};
+            te.ExitStatus = wt.ExitStatus; te.ProcessId = wt.ProcessId; te.ThreadId = wt.ThreadId; te.Flags = wt.Flags;
+            te.Priority = wt.Priority; te.BasePriority = wt.BasePriority;
+            te.LastSyscallNumber = wt.LastSyscallNumber; te.SuspendCount = wt.SuspendCount;
+            te.TebBaseAddress = (void *)(uintptr_t)wt.TebBaseAddress;
+            te.AffinityMask = (ULONG_PTR)wt.AffinityMask;
+            te.LastSyscallFirstArgument = (void *)(uintptr_t)wt.LastSyscallFirstArgument;
+            te.Win32StartAddress = (void *)(uintptr_t)wt.Win32StartAddress;
+            te.CreateTime = { wt.CreateTimeLo, wt.CreateTimeHi };
+            te.ExitTime = { wt.ExitTimeLo, wt.ExitTimeHi };
+            te.KernelTime = { wt.KernelTimeLo, wt.KernelTimeHi };
+            te.UserTime = { wt.UserTimeLo, wt.UserTimeHi };
+            te.CaptureTime = { wt.CaptureTimeLo, wt.CaptureTimeHi };
+            if (wt.ctx_len) {
+                if (wt.ctx_len > 4096u) { pss_snapshot_destroy(s); return nullptr; }
+                uint8_t raw_ctx[4096];
+                if (!rd(raw_ctx, wt.ctx_len)) { pss_snapshot_destroy(s); return nullptr; }
                 CONTEXT *cp = (CONTEXT *)s->arena.alloc(sizeof(CONTEXT), alignof(CONTEXT));
-                if (!cp || !rd(cp, sizeof(CONTEXT))) { pss_snapshot_destroy(s); return nullptr; }
+                if (!cp) { pss_snapshot_destroy(s); return nullptr; }
+                pss_convert_ctx(wt.ctx_machine, raw_ctx, wt.ctx_len, cp);
                 te.ContextRecord = cp;
+                te.SizeOfContextRecord = (WORD)sizeof(CONTEXT);
             }
             s->threads.push_back(te);
         }
@@ -1217,28 +1484,109 @@ pss_snapshot *pss_deserialize_from_fd(int fd)
     if (h.n_handles) {
         if (!tt::try_vec_grow(s->handles, h.n_handles)) { pss_snapshot_destroy(s); return nullptr; }
         for (uint32_t i = 0; i < h.n_handles; i++) {
+            pss_wire_handle wh = {};
+            if (!rd(&wh, sizeof wh)) { pss_snapshot_destroy(s); return nullptr; }
             PSS_HANDLE_ENTRY_ he = {};
-            if (!rd(&he, sizeof he)) { pss_snapshot_destroy(s); return nullptr; }
-            uint16_t tl = he.TypeNameLength, ol = he.ObjectNameLength;
-            he.TypeName = nullptr; he.ObjectName = nullptr;
-            he.TypeNameLength = 0; he.ObjectNameLength = 0;
-            if (tl) { he.TypeName = read_wstr(tl, &he.TypeNameLength); if (!he.TypeName) { pss_snapshot_destroy(s); return nullptr; } }
-            if (ol) { he.ObjectName = read_wstr(ol, &he.ObjectNameLength); if (!he.ObjectName) { pss_snapshot_destroy(s); return nullptr; } }
+            he.Handle = (HANDLE)(uintptr_t)wh.Handle;
+            he.Flags = wh.Flags; he.ObjectType = wh.ObjectType;
+            he.CaptureTime = { wh.CaptureTimeLo, wh.CaptureTimeHi };
+            he.Attributes = wh.Attributes; he.GrantedAccess = wh.GrantedAccess;
+            he.HandleCount = wh.HandleCount; he.PointerCount = wh.PointerCount;
+            he.PagedPoolCharge = wh.PagedPoolCharge; he.NonPagedPoolCharge = wh.NonPagedPoolCharge;
+            he.CreationTime = { wh.CreationTimeLo, wh.CreationTimeHi };
+            switch (he.ObjectType) {
+            case 1:
+                he.TypeSpecificInformation.Process.ExitStatus = wh.u_d[0];
+                he.TypeSpecificInformation.Process.PebBaseAddress = (void *)(uintptr_t)wh.u_p0;
+                he.TypeSpecificInformation.Process.AffinityMask = (ULONG_PTR)wh.u_p1;
+                he.TypeSpecificInformation.Process.BasePriority = (LONG)wh.u_d[1];
+                he.TypeSpecificInformation.Process.ProcessId = wh.u_d[2];
+                he.TypeSpecificInformation.Process.ParentProcessId = wh.u_d[3];
+                he.TypeSpecificInformation.Process.Flags = wh.u_d[4];
+                break;
+            case 2:
+                he.TypeSpecificInformation.Thread.ExitStatus = wh.u_d[0];
+                he.TypeSpecificInformation.Thread.TebBaseAddress = (void *)(uintptr_t)wh.u_p0;
+                he.TypeSpecificInformation.Thread.ProcessId = wh.u_d[1];
+                he.TypeSpecificInformation.Thread.ThreadId = wh.u_d[2];
+                he.TypeSpecificInformation.Thread.AffinityMask = (ULONG_PTR)wh.u_p1;
+                he.TypeSpecificInformation.Thread.Priority = (int)wh.u_d[3];
+                he.TypeSpecificInformation.Thread.BasePriority = (int)wh.u_d[4];
+                he.TypeSpecificInformation.Thread.Win32StartAddress = (void *)(uintptr_t)wh.u_p2;
+                break;
+            case 3:
+                he.TypeSpecificInformation.Mutant.CurrentCount = (LONG)wh.u_d[0];
+                he.TypeSpecificInformation.Mutant.Abandoned = (BOOL)wh.u_d[1];
+                he.TypeSpecificInformation.Mutant.OwnerProcessId = wh.u_d[2];
+                he.TypeSpecificInformation.Mutant.OwnerThreadId = wh.u_d[3];
+                break;
+            case 4:
+                he.TypeSpecificInformation.Event.ManualReset = (BOOL)wh.u_d[0];
+                he.TypeSpecificInformation.Event.Signaled = (BOOL)wh.u_d[1];
+                break;
+            case 5:
+                he.TypeSpecificInformation.Section.BaseAddress = (void *)(uintptr_t)wh.u_p0;
+                he.TypeSpecificInformation.Section.AllocationAttributes = wh.u_d[0];
+                he.TypeSpecificInformation.Section.MaximumSize = wh.u_i64;
+                break;
+            case 6:
+                he.TypeSpecificInformation.Semaphore.CurrentCount = (LONG)wh.u_d[0];
+                he.TypeSpecificInformation.Semaphore.MaximumCount = (LONG)wh.u_d[1];
+                break;
+            default: break;
+            }
+            if (wh.TypeNameLength) { he.TypeName = read_wstr(wh.TypeNameLength, &he.TypeNameLength); if (!he.TypeName) { pss_snapshot_destroy(s); return nullptr; } }
+            if (wh.ObjectNameLength) { he.ObjectName = read_wstr(wh.ObjectNameLength, &he.ObjectNameLength); if (!he.ObjectName) { pss_snapshot_destroy(s); return nullptr; } }
             s->handles.push_back(he);
         }
     }
     if (h.n_va) {
         if (!tt::try_vec_grow(s->va_regions, h.n_va)) { pss_snapshot_destroy(s); return nullptr; }
         for (uint32_t i = 0; i < h.n_va; i++) {
+            pss_wire_va wv = {};
+            if (!rd(&wv, sizeof wv)) { pss_snapshot_destroy(s); return nullptr; }
             PSS_VA_SPACE_ENTRY_ ve = {};
-            if (!rd(&ve, sizeof ve)) { pss_snapshot_destroy(s); return nullptr; }
-            uint16_t ml = ve.MappedFileNameLength;
-            ve.MappedFileName = nullptr; ve.MappedFileNameLength = 0;
-            if (ml) { ve.MappedFileName = read_wstr(ml, &ve.MappedFileNameLength); if (!ve.MappedFileName) { pss_snapshot_destroy(s); return nullptr; } }
+            ve.BaseAddress = (void *)(uintptr_t)wv.BaseAddress;
+            ve.AllocationBase = (void *)(uintptr_t)wv.AllocationBase;
+            ve.RegionSize = (ULONG_PTR)wv.RegionSize;
+            ve.ImageBase = (void *)(uintptr_t)wv.ImageBase;
+            ve.AllocationProtect = wv.AllocationProtect; ve.State = wv.State;
+            ve.Protect = wv.Protect; ve.Type = wv.Type;
+            ve.TimeDateStamp = wv.TimeDateStamp; ve.SizeOfImage = wv.SizeOfImage;
+            ve.CheckSum = wv.CheckSum;
+            if (wv.MappedFileNameLength) { ve.MappedFileName = read_wstr(wv.MappedFileNameLength, &ve.MappedFileNameLength); if (!ve.MappedFileName) { pss_snapshot_destroy(s); return nullptr; } }
             s->va_regions.push_back(ve);
         }
     }
+    if (pending_vc) {
+        s->va_clone = pending_vc;
+        if (override_vc && vc_used) *vc_used = true;
+    }
     return s;
+}
+
+static int pss_clone_wire_memfd_with_vc(int src_fd, uint32_t new_vc_h, uint32_t new_vc_owner)
+{
+    struct stat st = {};
+    if (fstat(src_fd, &st) != 0 || st.st_size < (off_t)sizeof(pss_wire_hdr)) return -1;
+    pss_wire_hdr h = {};
+    if (!tt_pread_all(src_fd, &h, sizeof h, 0) || memcmp(h.magic, PSS_WIRE_MAGIC, 8) != 0) return -1;
+    uint64_t seq = __atomic_add_fetch(&pss_wire_seq, 1, __ATOMIC_RELAXED);
+    h.snap_id = (((uint64_t)tt_self_pid() << 32) ^ (tt_monotonic_100ns() << 16) ^ seq) | 1ULL;
+    h.va_clone_h = new_vc_h;
+    h.va_clone_owner = new_vc_h ? new_vc_owner : 0u;
+    if (!new_vc_h) h.flags &= ~PSS_CAPTURE_VA_CLONE_;
+    int nfd = memfd_create("titania-pss", MFD_CLOEXEC);
+    if (nfd < 0) return -1;
+    if (!tt_write_all_fd(nfd, &h, sizeof h)) { close(nfd); return -1; }
+    off_t off = (off_t)sizeof h;
+    uint8_t buf[16384];
+    while (off < st.st_size) {
+        size_t chunk = (size_t)std::min<off_t>((off_t)sizeof buf, st.st_size - off);
+        if (!tt_pread_all(src_fd, buf, chunk, off) || !tt_write_all_fd(nfd, buf, chunk)) { close(nfd); return -1; }
+        off += (off_t)chunk;
+    }
+    return nfd;
 }
 
 static pss_snapshot *pss_snap(HANDLE h, tt::Ref &r, std::shared_ptr<pss_snapshot> &hold, uint64_t *out_snap_id = nullptr)
@@ -1265,6 +1613,8 @@ static pss_snapshot *pss_snap(HANDLE h, tt::Ref &r, std::shared_ptr<pss_snapshot
     if (!pss_imp_map) pss_imp_map = new (std::nothrow) std::unordered_map<pss_imp_key, std::shared_ptr<pss_snapshot>, pss_imp_hash>;
     if (pss_imp_map) {
         auto [it, ins] = pss_imp_map->emplace(key, sp);
+        /* If another thread published the winner first, clear va_clone on our losing copy so dropping sp does not close the winner's live handle. */
+        if (!ins) s->va_clone = NULL;
         hold = it->second;
     } else {
         hold = sp;
@@ -1798,22 +2148,43 @@ static WINAPI DWORD tt_PssDuplicateSnapshot(HANDLE src_proc, HANDLE hsnap, HANDL
         pss_snapshot *s = pss_snap(hsnap, r, hold, &sid);
         if (!s) return ERROR_INVALID_HANDLE;
         DWORD err = 0;
+        uint32_t rvc = 0;
+        if (s->va_clone && s->va_clone != (HANDLE)(LONG_PTR)-1) {
+            DWORD vc_err = 0;
+            rvc = tt_hbroker_put((pid_t)dpid, s->va_clone, 0, false, &vc_err);
+        }
         uint32_t rh = 0;
-        if (r->type == TT_OBJ_FILE) {
+        if (r->type == TT_OBJ_FILE && !rvc && !s->va_clone) {
             rh = tt_hbroker_put((pid_t)dpid, hsnap, 0x001F01FFu, false, &err);
         } else {
-            int mfd = pss_serialize_to_memfd(s);
-            if (mfd < 0) return ERROR_NOT_ENOUGH_MEMORY;
+            int mfd = r->type == TT_OBJ_FILE
+                ? pss_clone_wire_memfd_with_vc(r->u.file.fd, rvc, rvc ? 1u : 0u)
+                : pss_serialize_to_memfd(s, rvc, rvc ? 1u : 0u);
+            if (mfd < 0) {
+                if (rvc) { DWORD cerr = 0; tt_hbroker_close((pid_t)dpid, rvc, &cerr); }
+                return ERROR_NOT_ENOUGH_MEMORY;
+            }
             tt_object *fo = tt_object_new(TT_OBJ_FILE);
-            if (!fo) { close(mfd); return ERROR_NOT_ENOUGH_MEMORY; }
+            if (!fo) {
+                close(mfd);
+                if (rvc) { DWORD cerr = 0; tt_hbroker_close((pid_t)dpid, rvc, &cerr); }
+                return ERROR_NOT_ENOUGH_MEMORY;
+            }
             fo->u.file.fd = mfd;
             fo->u.file.access = 0x001F01FFu;
             HANDLE tmp = tt_handle_alloc(fo);
-            if (!tmp) { tt_object_release(fo); return ERROR_NOT_ENOUGH_MEMORY; }
+            if (!tmp) {
+                tt_object_release(fo);
+                if (rvc) { DWORD cerr = 0; tt_hbroker_close((pid_t)dpid, rvc, &cerr); }
+                return ERROR_NOT_ENOUGH_MEMORY;
+            }
             rh = tt_hbroker_put((pid_t)dpid, tmp, 0x001F01FFu, false, &err);
             tt_handle_close(tmp);
         }
-        if (!rh) return err ? err : ERROR_ACCESS_DENIED;
+        if (!rh) {
+            if (rvc) { DWORD cerr = 0; tt_hbroker_close((pid_t)dpid, rvc, &cerr); }
+            return err ? err : ERROR_ACCESS_DENIED;
+        }
         *dst_snap = (HANDLE)(uintptr_t)rh;
         if (flags & 1u) { tt_handle_close_if(hsnap, r.get()); pss_imp_evict_if_last(r.get(), sid); }
         return ERROR_SUCCESS;
@@ -1822,14 +2193,28 @@ static WINAPI DWORD tt_PssDuplicateSnapshot(HANDLE src_proc, HANDLE hsnap, HANDL
     DWORD acc = 0, err = 0; uint8_t hfl = 0;
     tt_object *o = tt_hbroker_get((pid_t)spid, (uint32_t)(uintptr_t)hsnap, false, &acc, &err, &hfl);
     if (!o) return err ? err : ERROR_INVALID_HANDLE;
-    if (!pss_is_wire_obj(o)) {
+    pss_wire_hdr wh = {};
+    if (!pss_is_wire_obj(o, nullptr, &wh)) {
         tt_object_release(o);
         return ERROR_INVALID_HANDLE;
     }
     if (dself) {
-        pss_snapshot *s = pss_deserialize_from_fd(o->u.file.fd);
+        HANDLE local_vc = NULL;
+        if (wh.va_clone_h) {
+            DWORD vc_acc = 0, vc_err = 0; uint8_t vc_fl = 0;
+            if (tt_object *vco = tt_hbroker_get((pid_t)spid, wh.va_clone_h, false, &vc_acc, &vc_err, &vc_fl)) {
+                local_vc = tt_handle_alloc_access(vco, vc_acc);
+                if (!local_vc) tt_object_release(vco);
+            }
+        }
+        bool vc_used = false;
+        pss_snapshot *s = pss_deserialize_from_fd(o->u.file.fd, local_vc, &vc_used);
         tt_object_release(o);
-        if (!s) return ERROR_INVALID_HANDLE;
+        if (!s) {
+            if (local_vc) tt_handle_close(local_vc);
+            return ERROR_INVALID_HANDLE;
+        }
+        if (local_vc && !vc_used) tt_handle_close(local_vc);
         tt_object *co = tt_object_new(TT_OBJ_CUSTOM);
         if (!co) { pss_snapshot_destroy(s); return ERROR_NOT_ENOUGH_MEMORY; }
         co->u.custom.kind = PSS_SNAP_KIND;
@@ -1838,18 +2223,70 @@ static WINAPI DWORD tt_PssDuplicateSnapshot(HANDLE src_proc, HANDLE hsnap, HANDL
         HANDLE dup = tt_handle_alloc(co);
         if (!dup) { tt_object_release(co); return ERROR_NOT_ENOUGH_MEMORY; }
         *dst_snap = dup;
-        if (flags & 1u) { DWORD cerr = 0; tt_hbroker_close((pid_t)spid, (uint32_t)(uintptr_t)hsnap, &cerr); }
+        if (flags & 1u) {
+            DWORD cerr = 0;
+            tt_hbroker_close((pid_t)spid, (uint32_t)(uintptr_t)hsnap, &cerr);
+            if (wh.va_clone_h && wh.va_clone_owner) tt_hbroker_close((pid_t)spid, wh.va_clone_h, &cerr);
+        }
         return ERROR_SUCCESS;
     }
-    /* Remote -> remote: wrap fetched memfd temporarily and push to dpid */
-    HANDLE tmp = tt_handle_alloc(o);
-    if (!tmp) { tt_object_release(o); return ERROR_NOT_ENOUGH_MEMORY; }
+    /* Remote -> remote: forward va_clone to dpid if present and push cloned wire memfd to dpid */
+    uint32_t rvc = 0;
+    if (wh.va_clone_h) {
+        DWORD vc_acc = 0, vc_err = 0; uint8_t vc_fl = 0;
+        if (tt_object *vco = tt_hbroker_get((pid_t)spid, wh.va_clone_h, false, &vc_acc, &vc_err, &vc_fl)) {
+            HANDLE vtmp = tt_handle_alloc_access(vco, vc_acc);
+            if (vtmp) {
+                rvc = tt_hbroker_put((pid_t)dpid, vtmp, 0, false, &vc_err);
+                tt_handle_close(vtmp);
+            } else tt_object_release(vco);
+        }
+    }
+    tt_object *send_o = o;
+    if (wh.va_clone_h || rvc) {
+        int cfd = pss_clone_wire_memfd_with_vc(o->u.file.fd, rvc, rvc ? 1u : 0u);
+        tt_object_release(o);
+        if (cfd < 0) {
+            if (rvc) { DWORD cerr = 0; tt_hbroker_close((pid_t)dpid, rvc, &cerr); }
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        send_o = tt_object_new(TT_OBJ_FILE);
+        if (!send_o) {
+            close(cfd);
+            if (rvc) { DWORD cerr = 0; tt_hbroker_close((pid_t)dpid, rvc, &cerr); }
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        send_o->u.file.fd = cfd;
+        send_o->u.file.access = 0x001F01FFu;
+    }
+    HANDLE tmp = tt_handle_alloc(send_o);
+    if (!tmp) {
+        tt_object_release(send_o);
+        if (rvc) { DWORD cerr = 0; tt_hbroker_close((pid_t)dpid, rvc, &cerr); }
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
     uint32_t rh = tt_hbroker_put((pid_t)dpid, tmp, 0x001F01FFu, false, &err);
     tt_handle_close(tmp);
-    if (!rh) return err ? err : ERROR_ACCESS_DENIED;
+    if (!rh) {
+        if (rvc) { DWORD cerr = 0; tt_hbroker_close((pid_t)dpid, rvc, &cerr); }
+        return err ? err : ERROR_ACCESS_DENIED;
+    }
     *dst_snap = (HANDLE)(uintptr_t)rh;
-    if (flags & 1u) { DWORD cerr = 0; tt_hbroker_close((pid_t)spid, (uint32_t)(uintptr_t)hsnap, &cerr); }
+    if (flags & 1u) {
+        DWORD cerr = 0;
+        tt_hbroker_close((pid_t)spid, (uint32_t)(uintptr_t)hsnap, &cerr);
+        if (wh.va_clone_h && wh.va_clone_owner) tt_hbroker_close((pid_t)spid, wh.va_clone_h, &cerr);
+    }
     return ERROR_SUCCESS;
+}
+
+int tt_pss_export_fd(const tt_object *o)
+{
+    if (!o || o->type != TT_OBJ_CUSTOM || o->u.custom.kind != PSS_SNAP_KIND || !o->u.custom.data) return -1;
+    const pss_snapshot *s = (const pss_snapshot *)o->u.custom.data;
+    HANDLE vh = s->va_clone;
+    uint32_t vc = (vh && vh != (HANDLE)(LONG_PTR)-1) ? (uint32_t)(uintptr_t)vh : 0u;
+    return pss_serialize_to_memfd(s, vc, 0u);
 }
 
 static WINAPI DWORD tt_PssFreeSnapshot(HANDLE hp, HANDLE hsnap)
@@ -1861,11 +2298,13 @@ static WINAPI DWORD tt_PssFreeSnapshot(HANDLE hp, HANDLE hsnap)
         DWORD acc = 0, err = 0; uint8_t hfl = 0;
         tt_object *o = tt_hbroker_get((pid_t)pid, (uint32_t)(uintptr_t)hsnap, false, &acc, &err, &hfl);
         if (!o) return err ? err : ERROR_INVALID_HANDLE;
-        bool is_pss = pss_is_wire_obj(o);
+        pss_wire_hdr wh = {};
+        bool is_pss = pss_is_wire_obj(o, nullptr, &wh);
         tt_object_release(o);
         if (!is_pss) return ERROR_INVALID_HANDLE;
         if (!tt_hbroker_close((pid_t)pid, (uint32_t)(uintptr_t)hsnap, &err))
             return err == (DWORD)0xC0000235u ? ERROR_INVALID_HANDLE : (err ? err : ERROR_INVALID_HANDLE);
+        if (wh.va_clone_h && wh.va_clone_owner) { DWORD cerr = 0; tt_hbroker_close((pid_t)pid, wh.va_clone_h, &cerr); }
         return ERROR_SUCCESS;
     }
     tt::Ref r; std::shared_ptr<pss_snapshot> hold; uint64_t sid = 0;

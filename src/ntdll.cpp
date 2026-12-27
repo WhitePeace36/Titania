@@ -894,7 +894,8 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
             if ((opts & 0x40u) && fobj->u.file.is_dir) { fobj->u.file.delete_on_close = false; tt_handle_close_if(h, fobj.get()); return io->Status = ST_FILE_IS_A_DIRECTORY; }
             if ((opts & 0x1u) && !fobj->u.file.is_dir) { fobj->u.file.delete_on_close = false; tt_handle_close_if(h, fobj.get()); return io->Status = ST_NOT_A_DIRECTORY; }
             if (opts & 0x10u) tt_file_set_mode_extra(fobj.get(), 0x10u);
-            tt_handle_set_access(h, tt_file_access(access | ((opts & 0x1000u) ? 0x00010000u : 0)) | (access & 0x01000000u) | 0x00800000u);
+            if (!(access & 0x02000000u /* MAXIMUM_ALLOWED */))
+                tt_handle_set_access(h, tt_file_access(access | ((opts & 0x1000u) ? 0x00010000u : 0)) | (access & 0x01000000u) | 0x00800000u);
         }
         memcpy(out, &h, sizeof h);
         io->Information = 1;

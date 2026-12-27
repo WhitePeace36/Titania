@@ -982,20 +982,26 @@ DWORD tt_rthread_open_check(HANDLE h, DWORD desired, DWORD *rights)
     }
     return 0;
 }
-/* SIB-SD-11: enforce user.wine.sd xattr DACL (with real owner defaults & TT_SD_DYNAMIC parent inheritance) on existing file/dir opens. */
-DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, DWORD *granted_out)
+/* SIB-SD-11 / NH-44: enforce user.wine.sd xattr DACL (with real owner defaults & TT_SD_DYNAMIC parent inheritance) on existing file/dir opens. */
+DWORD tt_file_fd_xattr_access_check(int fd, const char *upath, bool is_dir, DWORD desired, DWORD *granted_out)
 {
     if (granted_out) *granted_out = 0;
-    if (!upath || !desired) return 0;
-    if (getxattr(upath, "user.wine.sd", nullptr, 0) < 0) return 0;
+    if ((fd < 0 && !upath) || !desired) return 0;
+    ssize_t r = fd >= 0 ? fgetxattr(fd, "user.wine.sd", nullptr, 0) : -1;
+    if (r < 0 && upath) r = getxattr(upath, "user.wine.sd", nullptr, 0);
+    if (r < 0) return 0;
     DWORD err = 0;
-    std::vector<BYTE> sd = file_sd(-1, upath, 0x17 /* OWNER | GROUP | DACL | LABEL */, &err, is_dir ? 1 : 0);
+    std::vector<BYTE> sd = file_sd(fd, upath, 0x17 /* OWNER | GROUP | DACL | LABEL */, &err, is_dir ? 1 : 0);
     if (err || sd.size() < 20) return 0;
     DWORD g = 0;
     const DWORD wr_only = is_dir ? 0 : 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */;
     DWORD e = object_access((const SD_ *)sd.data(), desired, &file_mapping, &g, wr_only);
     if (!e && granted_out) *granted_out = g;
     return e;
+}
+DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, DWORD *granted_out)
+{
+    return tt_file_fd_xattr_access_check(-1, upath, is_dir, desired, granted_out);
 }
 /* May the image file be started or loaded (desired)? ERROR_ACCESS_DENIED only if an access list that a program set on this very file
  * says no: a file without a descriptor, on a file system that keeps none or with what it inherited is not refused here (PCR-1) */

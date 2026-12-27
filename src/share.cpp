@@ -2296,6 +2296,11 @@ NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, std::string *
             }
             tt_ci_cache_invalidate_dir(dst);
             if (target) tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
+            if (S_ISLNK(ss.st_mode)) {
+                std::string sp;
+                const char *src_p = tt_fd_path(o->u.file.fd, &sp) ? sp.c_str() : o->u.file.path;
+                if (src_p) tt_link_mark_copy(src_p, &ss, name ? name->c_str() : dst, false);
+            }
             tt_shortcuts_changed_unix(dst);
             if (ed && have_cdst_old) lnk_unlink_drop(ed, canon_dst_old);
         }

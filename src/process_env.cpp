@@ -987,7 +987,7 @@ static bool wow64_redirect(char *rest)
     if (!strncasecmp(r, "regedit.exe", 11) && (!r[11] || r[11] == ':')) return true;
     if (strncasecmp(r, "system32", 8) || (r[8] && r[8] != '/')) return false;
     const char *sub = r[8] ? r + 9 : "";
-    static const char *const exempt[] = { "catroot", "catroot2", "driverstore", "drivers/etc", "logfiles", "spool" };
+    static const char *const exempt[] = { "catroot", "catroot2", "driverstore", "drivers/etc", "logfiles", "spool", "tasks" };
     for (const char *e : exempt) {
         size_t l = strlen(e);
         if (!strncasecmp(sub, e, l) && (!sub[l] || sub[l] == '/')) return false;
@@ -1833,7 +1833,7 @@ static DIR *dup_opendir(int fd)
 }
 static int migrate_dir(int from, int to, const std::string &rel, int depth)
 {
-    static const char *const exempt[] = { "catroot", "catroot2", "driverstore", "drivers/etc", "logfiles", "spool" };
+    static const char *const exempt[] = { "catroot", "catroot2", "driverstore", "drivers/etc", "logfiles", "spool", "tasks" };
     /* what the target has, case-folded (a counterpart under another case counts: resolve_ci finds it) */
     std::vector<std::pair<std::string, std::string>> have;   /* folded, as it is */
     if (DIR *td = dup_opendir(to)) {

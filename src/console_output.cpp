@@ -65,6 +65,22 @@ const DWORD default_colors[16] = { 0x000000, 0x800000, 0x008000, 0x808000, 0x000
                                    0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff };
 
 using Cell = tt_console_cell;
+/* NH-05: fixed-width shared-memory backing for exported non-primary CreateConsoleScreenBuffer buffers (32<->64 safe). */
+constexpr uint32_t TT_ALT_BUF_MAGIC = 0x54435342u; /* "TCSB" */
+struct tt_alt_buf_shm {
+    uint32_t magic;
+    uint32_t dims;
+    int32_t top, cx, cy;
+    int16_t win_l, win_t, win_r, win_b;
+    uint16_t attr, popup;
+    uint32_t mode;
+    uint32_t cursor_size, cursor_visible;
+    uint32_t colors[16];
+    uint32_t pad;
+    Cell cells[1];
+};
+static_assert(offsetof(tt_alt_buf_shm, cells) == 112, "tt_alt_buf_shm 32/64 ABI");
+
 int rests;               /* atomic: how many buffers have Buffer::rest */
 struct Buffer {
     int w = 80, h = 25;
@@ -85,15 +101,77 @@ struct Buffer {
     bool vt_bold = false;
     void *shm_map = nullptr;
     size_t shm_map_bytes = 0;
+    int alt_fd = -1;
+    tt_alt_buf_shm *alt_shm = nullptr;
+    size_t alt_map_bytes = 0;
     tt_console_sess *sess = nullptr;
     int refs = 1;       /* handle references under console lock */
     unsigned rest_cp = 0;   /* the first bytes of a character that a write cut off (stream_text), in this code page */
     std::string rest;
     ~Buffer()
     {
+        if (alt_shm) munmap(alt_shm, alt_map_bytes);
+        if (alt_fd >= 0) close(alt_fd);
         if (shm_map) munmap(shm_map, shm_map_bytes);
         else if (!shm_backed) free(cells);
         tt_console_sess_release(sess);
+    }
+    bool alt_ensure_cells(size_t total, bool grow_fd)
+    {
+        if (alt_fd < 0 || !total) return false;
+        size_t cells_bytes = 0, need = 0;
+        if (!tt::checked_mul(total, sizeof(Cell), &cells_bytes) ||
+            !tt::checked_add(offsetof(tt_alt_buf_shm, cells), cells_bytes, &need) ||
+            need > (size_t)INT64_MAX) return false;
+        struct stat st;
+        if (fstat(alt_fd, &st) != 0) return false;
+        if ((size_t)st.st_size < need) {
+            if (!grow_fd || !tt_fd_fill(alt_fd, need)) return false;
+        }
+        if (alt_map_bytes < need) {
+            void *m = mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_SHARED, alt_fd, 0);
+            if (m == MAP_FAILED) return false;
+            if (alt_shm) munmap(alt_shm, alt_map_bytes);
+            alt_shm = (tt_alt_buf_shm *)m;
+            alt_map_bytes = need;
+        }
+        cells = alt_shm->cells;
+        shm_backed = true;
+        return true;
+    }
+    bool ensure_alt_shm()
+    {
+        if (primary) return false;
+        if (alt_fd >= 0 && alt_shm) return true;
+        size_t total = 0, cells_bytes = 0, need = 0;
+        if (w <= 0 || h <= 0 || !tt::checked_mul((size_t)w, (size_t)h, &total) ||
+            !tt::checked_mul(total, sizeof(Cell), &cells_bytes) ||
+            !tt::checked_add(offsetof(tt_alt_buf_shm, cells), cells_bytes, &need) ||
+            need > (size_t)INT64_MAX) return false;
+        int mfd = (int)syscall(SYS_memfd_create, "titania-csb", 1u /* MFD_CLOEXEC */);
+        if (mfd < 0) return false;
+        if (!tt_fd_fill(mfd, need)) { close(mfd); return false; }
+        void *m = mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+        if (m == MAP_FAILED) { close(mfd); return false; }
+        auto *ashm = (tt_alt_buf_shm *)m;
+        ashm->magic = TT_ALT_BUF_MAGIC;
+        ashm->top = top; ashm->cx = cx; ashm->cy = cy;
+        ashm->win_l = window.Left; ashm->win_t = window.Top;
+        ashm->win_r = window.Right; ashm->win_b = window.Bottom;
+        ashm->attr = attr; ashm->popup = popup;
+        ashm->mode = mode;
+        ashm->cursor_size = cursor_size;
+        ashm->cursor_visible = cursor_visible ? 1u : 0u;
+        memcpy(ashm->colors, colors, sizeof ashm->colors);
+        if (cells) memcpy(ashm->cells, cells, cells_bytes);
+        __atomic_store_n(&ashm->dims, (uint32_t)(uint16_t)w | ((uint32_t)(uint16_t)h << 16), __ATOMIC_RELEASE);
+        if (!shm_backed) free(cells);
+        alt_fd = mfd;
+        alt_shm = ashm;
+        alt_map_bytes = need;
+        cells = ashm->cells;
+        shm_backed = true;
+        return true;
     }
     bool shm_ensure_cells(size_t total, bool grow_fd)
     {
@@ -134,7 +212,11 @@ struct Buffer {
         if (!n) return false;
         for (size_t i = 0; i < total; i++) n[i] = Cell{ ' ', attr };
         for (int y = 0; y < h && y < nh; y++) for (int x = 0; x < w && x < nw; x++) n[(size_t)y * nw + x] = at(x, y);
-        if ((shm_backed || primary) && sess && sess->shm) {
+        if (!primary && alt_fd >= 0 && alt_shm) {
+            if (!alt_ensure_cells(total, true)) { free(n); return false; }
+            memcpy(cells, n, total * sizeof(Cell));
+            free(n);
+        } else if ((shm_backed || primary) && sess && sess->shm) {
             if (!shm_ensure_cells(total, true)) { free(n); return false; }
             memcpy(cells, n, total * sizeof(Cell));
             free(n);
@@ -239,7 +321,31 @@ static tt_console_sess *sess_create_new(int w, int h, bool has_window)
 }
 static void shm_pull(Buffer *b)
 {
-    if (!b || !b->primary || !b->sess || !b->sess->shm) return;
+    if (!b) return;
+    if (!b->primary && b->alt_shm) {
+        tt_alt_buf_shm *shm = b->alt_shm;
+        const uint32_t dims = __atomic_load_n(&shm->dims, __ATOMIC_ACQUIRE);
+        const int sw = (int)(dims & 0xFFFFu), sh = (int)(dims >> 16);
+        size_t total = 0;
+        if (sw > 0 && sh > 0 && sw <= 32767 && sh <= 32767 && tt::checked_mul((size_t)sw, (size_t)sh, &total) &&
+            b->alt_ensure_cells(total, false)) {
+            shm = b->alt_shm;
+            b->w = sw; b->h = sh;
+            b->top = shm->top % b->h;
+            if (b->top < 0) b->top = 0;
+            b->cx = shm->cx; if (b->cx < 0) b->cx = 0; if (b->cx >= b->w) b->cx = b->w - 1;
+            b->cy = shm->cy; if (b->cy < 0) b->cy = 0; if (b->cy >= b->h) b->cy = b->h - 1;
+            b->window = { shm->win_l, shm->win_t, shm->win_r, shm->win_b };
+            b->attr = shm->attr;
+            b->popup = shm->popup;
+            b->mode = shm->mode;
+            b->cursor_size = shm->cursor_size ? shm->cursor_size : 25;
+            b->cursor_visible = shm->cursor_visible != 0;
+            memcpy(b->colors, shm->colors, sizeof b->colors);
+        }
+        return;
+    }
+    if (!b->primary || !b->sess || !b->sess->shm) return;
     tt_console_shm *shm = b->sess->shm;
     const uint32_t dims = __atomic_load_n(&shm->dims, __ATOMIC_ACQUIRE);
     const int sw = (int)(dims & 0xFFFFu), sh = (int)(dims >> 16);
@@ -260,7 +366,23 @@ static void shm_pull(Buffer *b)
 }
 static void shm_push(Buffer *b)
 {
-    if (!b || !b->primary || !b->sess || !b->sess->shm) return;
+    if (!b) return;
+    if (!b->primary && b->alt_shm) {
+        tt_alt_buf_shm *shm = b->alt_shm;
+        shm->top = b->top;
+        shm->cx = b->cx; shm->cy = b->cy;
+        shm->win_l = b->window.Left; shm->win_t = b->window.Top;
+        shm->win_r = b->window.Right; shm->win_b = b->window.Bottom;
+        shm->attr = b->attr;
+        shm->popup = b->popup;
+        shm->mode = b->mode;
+        shm->cursor_size = b->cursor_size;
+        shm->cursor_visible = b->cursor_visible ? 1u : 0u;
+        memcpy(shm->colors, b->colors, sizeof shm->colors);
+        __atomic_store_n(&shm->dims, pack_dims(b->w, b->h), __ATOMIC_RELEASE);
+        return;
+    }
+    if (!b->primary || !b->sess || !b->sess->shm) return;
     tt_console_shm *shm = b->sess->shm;
     if (b->shm_backed) {
         shm->top = b->top;
@@ -718,13 +840,19 @@ Buffer *buffer_of(HANDLE h, DWORD *rights = nullptr)
         if (o->u.custom.kind == CSB_KIND) {
             if (rights) *rights = acc;
             Buffer *b = (Buffer *)o->u.custom.data;
-            if (b && b->primary) { shm_pull(b); sync_winch(b); }
+            if (b) {
+                if (b->primary) { shm_pull(b); sync_winch(b); }
+                else if (b->alt_shm) shm_pull(b);
+            }
             return b;
         }
         if (o->u.custom.kind == TT_CONDRV_OUT_KIND) {
             if (rights) *rights = acc;
             Buffer *b = active ? active : primary(isatty(1) ? 1 : -1);
-            if (b && b->primary) { shm_pull(b); sync_winch(b); }
+            if (b) {
+                if (b->primary) { shm_pull(b); sync_winch(b); }
+                else if (b->alt_shm) shm_pull(b);
+            }
             return b;
         }
         return nullptr;
@@ -1680,6 +1808,7 @@ static WINAPI BOOL tt_SetConsoleCursorInfo(HANDLE h, const CURSOR_INFO_ *ci)
     if (!b) return FALSE;
     if (in.dwSize < 1 || in.dwSize > 100) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     b->cursor_size = in.dwSize; b->cursor_visible = in.bVisible != 0;
+    shm_push(b);
     flush(b, b->cursor_visible ? "\033[?25h" : "\033[?25l");
     return TRUE;
 }
@@ -2607,6 +2736,61 @@ int tt_console_obj_export_fd(const tt_object *o)
     }
     if (!s || s->fd < 0) return -1;
     return fcntl(s->fd, F_DUPFD_CLOEXEC, 3);
+}
+int tt_console_obj_export_alt_fd(tt_object *o)
+{
+    if (!o || o->type != TT_OBJ_CUSTOM || o->u.custom.kind != TT_CSB_KIND || !o->u.custom.data) return -1;
+    Buffer *b = (Buffer *)o->u.custom.data;
+    tt::ScopedLock l(lock);
+    if (b->primary) return -1;
+    if (!b->ensure_alt_shm()) return -1;
+    shm_push(b);
+    return fcntl(b->alt_fd, F_DUPFD_CLOEXEC, 3);
+}
+tt_object *tt_console_obj_import_alt(int sfd, int afd, uint64_t meta)
+{
+    tt_console_sess *s = sess_from_fd(sfd);
+    if (!s) { if (afd >= 0) close(afd); return nullptr; }
+    if (afd < 0) { tt_console_sess_release(s); return nullptr; }
+    struct stat st;
+    if (fstat(afd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(tt_alt_buf_shm)) {
+        close(afd); tt_console_sess_release(s); return nullptr;
+    }
+    size_t map_sz = (size_t)st.st_size;
+    void *m = mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, afd, 0);
+    if (m == MAP_FAILED) { close(afd); tt_console_sess_release(s); return nullptr; }
+    auto *ashm = (tt_alt_buf_shm *)m;
+    if (ashm->magic != TT_ALT_BUF_MAGIC) {
+        munmap(m, map_sz); close(afd); tt_console_sess_release(s); return nullptr;
+    }
+    const uint32_t dims = __atomic_load_n(&ashm->dims, __ATOMIC_ACQUIRE);
+    const int sw = (int)(dims & 0xFFFFu), sh = (int)(dims >> 16);
+    size_t total = 0, cells_bytes = 0, need = 0;
+    if (sw <= 0 || sh <= 0 || sw > 32767 || sh > 32767 ||
+        !tt::checked_mul((size_t)sw, (size_t)sh, &total) ||
+        !tt::checked_mul(total, sizeof(Cell), &cells_bytes) ||
+        !tt::checked_add(offsetof(tt_alt_buf_shm, cells), cells_bytes, &need) ||
+        need > map_sz) {
+        munmap(m, map_sz); close(afd); tt_console_sess_release(s); return nullptr;
+    }
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { munmap(m, map_sz); close(afd); tt_console_sess_release(s); return nullptr; }
+    Buffer *b = new (std::nothrow) Buffer;
+    if (!b) { tt_object_release(o); munmap(m, map_sz); close(afd); tt_console_sess_release(s); return nullptr; }
+    (void)meta;
+    b->primary = false;
+    b->shm_backed = true;
+    b->sess = s;
+    b->alt_fd = afd;
+    b->alt_shm = ashm;
+    b->alt_map_bytes = map_sz;
+    b->cells = ashm->cells;
+    if (isatty(1)) b->fd = 1; else if (isatty(2)) b->fd = 2;
+    shm_pull(b);
+    o->u.custom.kind = TT_CSB_KIND;
+    o->u.custom.data = b;
+    o->u.custom.destroy = destroy;
+    return o;
 }
 tt_object *tt_console_obj_import_meta(uint32_t kind, int fd, uint64_t meta)
 {

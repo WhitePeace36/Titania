@@ -2099,10 +2099,24 @@ DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, t
         break;
     }
     case TT_MT_GETCTX: case TT_MT_SETCTX:
-        err = !c ? ERROR_INVALID_PARAMETER : ended ? ERROR_ACCESS_DENIED : thread_context(t, c, op == TT_MT_SETCTX, tt_ctx_ymm_of(c));
+        if (!c) { err = ERROR_INVALID_PARAMETER; break; }
+        if (ended) { err = ERROR_ACCESS_DENIED; break; }
+        {
+            extern bool tt_spawn_main_not_running(void);
+            extern DWORD tt_spawn_main_context(CONTEXT *c, bool set, tt_ymm *ymm);
+            DWORD se = (is_main && tt_spawn_main_not_running()) ? tt_spawn_main_context(c, op == TT_MT_SETCTX, tt_ctx_ymm_of(c)) : 0xFFFFFFFFu;
+            err = se != 0xFFFFFFFFu ? se : thread_context(t, c, op == TT_MT_SETCTX, tt_ctx_ymm_of(c));
+        }
         if (!err && op == TT_MT_GETCTX && arg) tt_dr_show_ran(t, c);   /* (arg: a 64-bit program asks a 32-bit one) */
         break;
-    case TT_MT_TERMINATE: err = terminate_for_peer(t, arg); break;
+    case TT_MT_TERMINATE:
+        {
+            extern bool tt_spawn_main_not_running(void);
+            extern DWORD tt_spawn_main_terminate(DWORD code);
+            DWORD se = (is_main && tt_spawn_main_not_running()) ? tt_spawn_main_terminate(arg) : 0xFFFFFFFFu;
+            err = se != 0xFFFFFFFFu ? se : terminate_for_peer(t, arg);
+        }
+        break;
     case TT_MT_BOOST:
         if (arg & 2u) thread_boost_set(t, arg & 1u);
         *out = tt_thread_boost_get(t);

@@ -1650,6 +1650,22 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
     } else if (st.st_dev != dev || st.st_ino != ino) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE;
     }
+    bool max_allow = (acc & 0x02000000u /* MAXIMUM_ALLOWED */) != 0;
+    {
+        DWORD check_acc = acc | ((flags & FILE_FLAG_DELETE_ON_CLOSE) ? 0x00010000u : 0u);
+        if (check_acc) {
+            extern DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, DWORD *granted_out);
+            DWORD sd_g = 0;
+            if (DWORD se = tt_file_xattr_access_check(up, S_ISDIR(st.st_mode), check_acc, &sd_g)) {
+                set_file_err(se, se == 1314 ? (NTSTATUS)0xC0000061 : (NTSTATUS)0xC0000022);
+                return INVALID_HANDLE_VALUE;
+            }
+            if (max_allow && sd_g) {
+                rights = sd_g;
+                granted = sd_g | (acc & 0x01000000u) | TT_FILE_ACCESS_TRACKED;
+            }
+        }
+    }
     if (S_ISLNK(st.st_mode)) {
         struct stat ls = st;
         int link = tt_link_kind(up, &st, nullptr);
@@ -1706,10 +1722,12 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
         if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
         return h;
     }
-    bool max_allow = (acc & 0x02000000u /* MAXIMUM_ALLOWED */) != 0;
     bool rd = acc & (GENERIC_READ | GENERIC_ALL | 1), wr = acc & (GENERIC_WRITE | GENERIC_ALL | 2 | FILE_APPEND_DATA);
     bool append = (rights & 6) == 4;   /* FILE_APPEND_DATA only: O_APPEND, as CreateFile */
-    int of = O_CLOEXEC | (follow_root ? 0 : O_NOFOLLOW) | (max_allow && !append ? O_RDWR : (rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY) | (append ? O_APPEND : 0);
+    bool eff_rd = (rights & 0x21u /* FILE_READ_DATA | FILE_EXECUTE */) != 0, eff_wr = (rights & (2u | FILE_APPEND_DATA)) != 0;
+    int acc_mode = max_allow ? ((eff_rd && eff_wr) ? O_RDWR : eff_wr ? O_WRONLY : O_RDONLY)
+                             : ((rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY);
+    int of = O_CLOEXEC | (follow_root ? 0 : O_NOFOLLOW) | acc_mode | (append ? O_APPEND : 0);
     if ((flags & 0x80000000u /* FILE_FLAG_WRITE_THROUGH */) && S_ISREG(st.st_mode))
         of |= O_DSYNC;
     if ((flags & FILE_FLAG_DELETE_ON_CLOSE) && !(st.st_mode & S_IWUSR)) { tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
@@ -3044,7 +3062,7 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
     DWORD saved_err = tt_get_last_error();
     NTSTATUS st = file_read(h, buf, len, &done, pov, key_val) ? STATUS_SUCCESS : nt_failed(pov, &done);
     tt_set_last_error(saved_err);
-    if (st == STATUS_SUCCESS && !done && len) st = (NTSTATUS)0xC0000011;   /* STATUS_END_OF_FILE */
+    if (st == STATUS_SUCCESS && !done && len && !fobj->u.file.sock) st = (NTSTATUS)0xC0000011;   /* STATUS_END_OF_FILE */
     if (st == (NTSTATUS)0xC00000B1 && !fobj->u.file.pipe) st = (NTSTATUS)0xC00000D9;   /* 232 of a read: STATUS_PIPE_EMPTY (PIPE_NOWAIT) */
     IO_STATUS_BLOCK_ out = { st, done };
     if (!tt_poke_copy(&io->Status, &st, sizeof st) ||

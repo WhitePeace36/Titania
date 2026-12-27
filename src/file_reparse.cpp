@@ -6,6 +6,7 @@
  * directory, file_path.cpp tt_link_mark_get); a host link as IO_REPARSE_TAG_SYMLINK. Other tags (third-party data) are
  * not supported. */
 #include "file_internal.h"
+#include "util/wow64_redir.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
@@ -356,7 +357,8 @@ NTSTATUS parse_target(const uint8_t *in, ULONG inl, ULONG tag, const std::string
             char drv = (lw && isalpha((unsigned char)lw[0]) && lw[1] == ':') ? lw[0] : 'C';
             free(lw);
             std::string dw = std::string(1, drv) + ":" + w;
-            char *u = tt_win_to_unix(dw.c_str());
+            char *u = nullptr;
+            { tt::Wow64NoRedir nr; u = tt_win_to_unix(dw.c_str()); }
             if (!u) { *target = ".tt-nt-bad/c0000033"; *save_rt = true; *rt_flags = 1; *rt_sub = orig_sub; *rt_print = orig_print; return ST_OK; }
             *target = u;
             free(u);
@@ -415,7 +417,8 @@ NTSTATUS parse_target(const uint8_t *in, ULONG inl, ULONG tag, const std::string
         }
         if (!strncasecmp(w.c_str(), "Volume{", 7) && w.size() >= 44 && w[43] == '}' && (w.size() == 44 || w[44] == '\\' || w[44] == '/')) {
             std::string vp = "\\\\?\\" + w + (w.size() == 44 ? "\\" : "");
-            char *u = tt_win_to_unix(vp.c_str());
+            char *u = nullptr;
+            { tt::Wow64NoRedir nr; u = tt_win_to_unix(vp.c_str()); }
             if (!u) return ST_DATA_INVALID;
             *target = u;
             free(u);
@@ -423,7 +426,8 @@ NTSTATUS parse_target(const uint8_t *in, ULONG inl, ULONG tag, const std::string
             return ST_OK;
         }
         if (w.size() >= 3 && w[1] == ':' && (w[2] == '\\' || w[2] == '/') && isalpha((unsigned char)w[0])) {
-            char *u = tt_win_to_unix(w.c_str());
+            char *u = nullptr;
+            { tt::Wow64NoRedir nr; u = tt_win_to_unix(w.c_str()); }
             if (!u) return ST_DATA_INVALID;
             *target = u;
             free(u);

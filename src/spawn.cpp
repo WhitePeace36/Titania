@@ -642,11 +642,22 @@ static bool object_export_obj(HANDLE h, DWORD rights, tt_object *o, tt_inherit_e
         extern DWORD tt_file_mode_extra(tt_object *o);   /* file.cpp: FILE_WRITE_THROUGH 2 .. FILE_SYNCHRONOUS_IO_ALERT 0x10 in bits 27-30 */
         e->flags |= (tt_file_mode_extra(o) & 0x1Eu) << 26;
         if (src >= 0 && src <= 2 && !o->u.file.path && isatty(src)) e->flags |= (uint32_t)(src + 1) << 25;   /* a console's std handle */
+        if (o->u.file.sock) {
+            extern uint32_t tt_sock_export_state(tt_object *o);
+            e->flags |= 0x80000000u;
+            e->b = tt_sock_export_state(o);
+        }
         { tt::Malloc<char> fp(tt_file_path_dup(o)); if (fp) *path = fp.get(); }
         if (path->empty() && src >= 0) {
             struct stat fst;
-            if (!fstat(src, &fst) && S_ISFIFO(fst.st_mode) && tt_object_sd_export(o, path))
-                e->flags |= (1u << 24);
+            if (!fstat(src, &fst)) {
+                if (S_ISFIFO(fst.st_mode) && tt_object_sd_export(o, path))
+                    e->flags |= (1u << 24);
+                else if (S_ISSOCK(fst.st_mode) && !(e->flags & 0x80000000u)) {
+                    e->flags |= 0x80000000u;
+                    e->b = o->u.file.overlapped ? 1u : 17u;
+                }
+            }
         }
         extern bool tt_share_info(tt_object *o, uint8_t *acc, uint8_t *deny);
         extern uint64_t tt_share_export(tt_object *o);
@@ -837,6 +848,19 @@ static bool object_export_obj(HANDLE h, DWORD rights, tt_object *o, tt_inherit_e
             *fd_out = dfd;
             return true;
         }
+        if (o->u.custom.kind == 0x50535353 /* PSS_SNAP_KIND */) {
+            extern int tt_pss_export_fd(const tt_object *o);
+            int pfd = tt_pss_export_fd(o);
+            if (pfd < 0) return false;
+            int dfd = export_dup(pfd);
+            close(pfd);
+            if (dfd < 0) { *fd_out = -2; return false; }
+            e->type = TT_OBJ_FILE;
+            e->flags = 0;
+            e->a = 0x001F01FFu;
+            *fd_out = dfd;
+            return true;
+        }
         if (o->u.custom.kind == TT_CSB_KIND || o->u.custom.kind == TT_CIB_KIND ||
             o->u.custom.kind == TT_CONDRV_IN_KIND || o->u.custom.kind == TT_CONDRV_OUT_KIND ||
             o->u.custom.kind == TT_CONDRV_SRV_KIND) {
@@ -845,12 +869,23 @@ static bool object_export_obj(HANDLE h, DWORD rights, tt_object *o, tt_inherit_e
             if (o->u.custom.kind != TT_CONDRV_SRV_KIND) {
                 int cfd = tt_console_obj_export_fd(o);
                 if (cfd < 0) return false;
+                if (o->u.custom.kind == TT_CSB_KIND) {
+                    extern int tt_console_obj_export_alt_fd(tt_object *o);
+                    int afd = tt_console_obj_export_alt_fd(o);
+                    if (afd >= 0) {
+                        int bfd = fd2_bundle(cfd, afd);
+                        close(cfd); close(afd);
+                        if (bfd < 0) { *fd_out = -2; return false; }
+                        cfd = bfd;
+                        e->b |= 2u;
+                    }
+                }
                 int dfd = export_dup(cfd);
                 close(cfd);
                 if (dfd < 0) { *fd_out = -2; return false; }
                 *fd_out = dfd;
             }
-            if (tt_object_sd_export(o, path)) e->b = 1;
+            if (tt_object_sd_export(o, path)) e->b |= 1u;
             return true;
         }
         return false;
@@ -931,7 +966,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         o->u.file.overlapped = e->flags & 1; o->u.file.append = (e->flags & 2) != 0;
         { uint8_t pf = (uint8_t)((e->flags >> 22) & 3u); __atomic_or_fetch(&o->port_flags, (uint8_t)(pf | TT_PORT_ELSEWHERE), __ATOMIC_RELEASE); }
         o->u.file.link = (uint8_t)((e->flags >> 16) & 3);
-        if (e->b && !(e->flags & 0x8000u)) { extern void tt_pipe_anon_import(tt_object *o, uint64_t state); tt_pipe_anon_import(o, e->b); }
+        if (e->b && !(e->flags & (0x8000u | 0x80000000u))) { extern void tt_pipe_anon_import(tt_object *o, uint64_t state); tt_pipe_anon_import(o, e->b); }
         o->u.file.is_dir = (e->flags & (1u << 18)) != 0;
         o->u.file.unbuffered = (e->flags & (1u << 19)) != 0;
         o->u.file.delete_on_close = (e->flags & (1u << 20)) != 0;
@@ -940,6 +975,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         if ((e->flags & (1u << 24)) && path && *path) tt_object_sd_import(o, path);
         else if (path) o->u.file.path = strdup(path);
         if (e->flags & 0x8000u) { extern void tt_share_adopt_ex(tt_object *o, uint8_t acc, uint8_t deny, uint64_t obj_id); tt_share_adopt_ex(o, (e->flags >> 8) & 7, (e->flags >> 11) & 7, e->b); }
+        if (e->flags & 0x80000000u) { extern void tt_sock_import_state(tt_object *o, uint32_t state); tt_sock_import_state(o, (uint32_t)e->b); }
         break;
     case TT_OBJ_MAPPING:
         if (fd < 0) break;
@@ -1191,9 +1227,18 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         } else if (e->flags == (uint32_t)TT_CSB_KIND || e->flags == (uint32_t)TT_CIB_KIND ||
                    e->flags == (uint32_t)TT_CONDRV_IN_KIND || e->flags == (uint32_t)TT_CONDRV_OUT_KIND ||
                    e->flags == (uint32_t)TT_CONDRV_SRV_KIND) {
-            o = tt_console_obj_import_meta(e->flags, fd, e->a);
-            fd = -1;
-            if (o && e->b && path && *path) tt_object_sd_import(o, path);
+            if (e->flags == (uint32_t)TT_CSB_KIND && (e->b & 2u)) {
+                int sfd = -1, afd = -1;
+                if (fd2_unbundle(fd, &sfd, &afd)) {
+                    extern tt_object *tt_console_obj_import_alt(int sfd, int afd, uint64_t meta);
+                    o = tt_console_obj_import_alt(sfd, afd, e->a);
+                }
+                fd = -1;
+            } else {
+                o = tt_console_obj_import_meta(e->flags, fd, e->a);
+                fd = -1;
+            }
+            if (o && (e->b & 1u) && path && *path) tt_object_sd_import(o, path);
         }
         break;
     }
@@ -1326,7 +1371,19 @@ void tt_spawn_child_init(void)
     /* the C runtime's inherited descriptors need their numbers: inherited handles that arrived there move up */
     const BYTE *crt = need_crt_fds ? (const BYTE *)m + tt_spawn_info->reserved2_off : NULL;
     int crt_count = 0;
-    if (crt) { memcpy(&crt_count, crt, sizeof crt_count); if (crt_count < 0 || (size_t)crt_count * (1 + sizeof(HANDLE)) + sizeof(int) > tt_spawn_info->reserved2_size) crt_count = 0; }
+    if (crt && tt_spawn_info->reserved2_size >= sizeof(int)) {
+        memcpy(&crt_count, crt, sizeof crt_count);
+        size_t body = tt_spawn_info->reserved2_size - sizeof(int);
+        size_t hsz = sizeof(HANDLE);
+        if (crt_count > 0 && (size_t)crt_count <= body) {
+            size_t rem = body - (size_t)crt_count;
+            if (rem == (size_t)crt_count * 8u) hsz = 8u;
+            else if (rem == (size_t)crt_count * 4u) hsz = 4u;
+            else if (rem / sizeof(HANDLE) < (size_t)crt_count && rem / (sizeof(HANDLE) == 8u ? 4u : 8u) >= (size_t)crt_count)
+                hsz = (sizeof(HANDLE) == 8u ? 4u : 8u);
+        }
+        if (crt_count < 0 || (size_t)crt_count > body || (body - (size_t)crt_count) / hsz < (size_t)crt_count) crt_count = 0;
+    }
     parent_start = tt_proc_start((pid_t)tt_spawn_info->parent_pid);
     /* its pid is another's by now: that one is younger than us; without a /proc of ours nobody knows who is younger (util/proc_id.h) */
     if (!tt_proc_ours()) { if (getppid() != (pid_t)tt_spawn_info->parent_pid) parent_start = 0; }
@@ -1450,6 +1507,72 @@ void tt_spawn_publish_peb(void)
 bool tt_spawn_main_is_suspended(void)
 {
     return tt_spawn_info && (__atomic_load_n(&tt_spawn_info->suspended, __ATOMIC_ACQUIRE) & 1u) != 0;
+}
+bool tt_spawn_main_not_running(void)
+{
+    return main_shared() && __atomic_load_n(&tt_spawn_info->main_state, __ATOMIC_ACQUIRE) <= TT_MAIN_READY;
+}
+/* NH-03: read/write initial main-thread CONTEXT in tt_spawn_info->ctx while the CREATE_SUSPENDED child has not started.
+ * Returns 0 on success, 0xFFFFFFFFu if the thread is already running (fall through), or a Win32 error. */
+DWORD tt_spawn_main_context(CONTEXT *c, bool set, tt_ymm *ymm)
+{
+    if (!main_shared()) return 0xFFFFFFFFu;
+    tt_spawn_shared *sh = tt_spawn_info;
+    uint32_t st = __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE);
+    while (st == TT_MAIN_STARTING) {
+        const struct timespec ts = { 0, 50000000 };
+        futex(&sh->main_state, FUTEX_WAIT, TT_MAIN_STARTING, &ts);
+        st = __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE);
+    }
+    if (st == TT_MAIN_RUNNING) return 0xFFFFFFFFu;
+    if (st != TT_MAIN_READY) return ERROR_ACCESS_DENIED;
+    extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
+    tt_spawn_xstate *xs = spawn_xstate(sh);
+    alignas(16) CONTEXT cur;
+    memcpy(&cur, sh->ctx, sizeof cur);
+    DWORD f = c->ContextFlags;
+    const DWORD arch = TT_64 ? 0x00100000u : 0x00010000u;
+    if (!set) {
+        if ((f & arch) == arch) tt_context_copy(c, &cur, f & ~(DWORD)0x40);
+        if (ymm) {
+            memset(ymm->h, 0, sizeof ymm->h);
+            if (xs && __atomic_load_n(&xs->has_ymm, __ATOMIC_ACQUIRE)) { ymm->state = 4; memcpy(ymm->h, xs->ymm, TT_64 ? 256u : 128u); }
+            else ymm->state = 0;
+        }
+        c->ContextFlags = (f & 0x40000000u) ? ((f & ~(DWORD)0x18000000u) | 0x88000000u) : f;
+        return 0;
+    }
+    DWORD all = cur.ContextFlags;
+    if ((f & arch) == arch) tt_context_copy(&cur, c, f & ~(DWORD)0x40);
+#ifdef __x86_64__
+    extern void tt_dr_sanitize(CONTEXT *c);
+    if ((f & (arch | 0x10u)) == (arch | 0x10u)) tt_dr_sanitize(&cur);
+#endif
+    cur.ContextFlags = all;
+    memcpy(sh->ctx, &cur, sizeof cur);
+    if (ymm && ymm->state && xs) { memcpy(xs->ymm, ymm->h, TT_64 ? 256u : 128u); __atomic_store_n(&xs->has_ymm, 1u, __ATOMIC_RELEASE); }
+    __atomic_store_n(&sh->ctx_dirty, 1, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) != TT_MAIN_READY) return ERROR_ACCESS_DENIED;
+    return 0;
+}
+/* NH-03: TerminateThread on an unstarted CREATE_SUSPENDED child's main thread via duplicated/OpenThread handle. */
+DWORD tt_spawn_main_terminate(DWORD code)
+{
+    if (!main_shared()) return 0xFFFFFFFFu;
+    tt_spawn_shared *sh = tt_spawn_info;
+    uint32_t st = __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE);
+    while (st == TT_MAIN_STARTING || st == TT_MAIN_READY) {
+        if (__atomic_compare_exchange_n(&sh->main_state, &st, TT_MAIN_ENDED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            sh->main_exit_code = code;
+            if (tt_spawn_times *ts = spawn_times(sh)) ts->main_ended = tt_now_ft100();
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            futex(&sh->main_state, FUTEX_WAKE, INT32_MAX);
+            tt_console_exit();
+            if (tt_own_exit_claim(code)) kill(getpid(), SIGKILL);
+            for (;;) pause();
+        }
+    }
+    return st == TT_MAIN_ENDED ? 0u : 0xFFFFFFFFu;
 }
 bool tt_spawn_main_try_resume(void)
 {
@@ -4150,7 +4273,10 @@ BOOL tt_rthread_terminate(tt_object *t, DWORD code)
 {
     if (t->u.thread.byid) {
         DWORD out, err = byid_call(t, TT_MT_TERMINATE, code, NULL, 0, 0, &out);
-        if (err && !rthread_gone(t)) { tt_set_last_error(err); return FALSE; }
+        bool gone = rthread_gone(t);
+        if (err && !gone && t->u.thread.proc && t->u.thread.proc->u.process.pidfd >= 0)
+            gone = pidfd_readable(t->u.thread.proc->u.process.pidfd, 250);
+        if (err && !gone) { tt_set_last_error(err); return FALSE; }
         tt_rthread_info info = {};   /* (signalled when we come back) */
         if (!err && !tt_hbroker_tthread(t->u.thread.proc->u.process.pid, t->u.thread.tid, TT_MT_INFO, 0, NULL, 0, 0, &out, &info, NULL, NULL) && info.ended) rthread_signal(t, info.exit_code);
         return TRUE;

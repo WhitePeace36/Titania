@@ -642,7 +642,13 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
         uint64_t rbase = (uint64_t)(uintptr_t)*base;
         uint64_t rsize = (uint64_t)*size;
         uint64_t rhi = hi_limit ? (uint64_t)hi_limit : (TT_64 ? 0ULL : (uint64_t)tt_max_app_address());
-        NTSTATUS st = tt_hbroker_vm_map_view(pid, o->u.mapping.fd, total, o->u.mapping.prot, offset,
+        DWORD rsec_prot = o->u.mapping.prot;
+        if (o->u.mapping.rsec) {
+            /* NH-04: mark SEC_RESERVE shared (same as spawn.cpp DuplicateHandle) so local & remote views stay coherent. */
+            tt_memory_section_shared(o->u.mapping.rsec);
+            rsec_prot &= ~0x4000000u /* SEC_RESERVE */;
+        }
+        NTSTATUS st = tt_hbroker_vm_map_view(pid, o->u.mapping.fd, total, rsec_prot, offset,
                                              &rbase, &rsize, (uint64_t)commit, rhi,
                                              alloc_type, prot, access);
         if (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE) {

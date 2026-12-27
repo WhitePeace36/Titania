@@ -1228,14 +1228,31 @@ extern "C" void tt_crt_inherit_fds(const BYTE *blob, size_t size)
     unsigned count; memcpy(&count, blob, sizeof count);
     size_t body = size - sizeof(int);
     if (count > body) return;
+    /* NH-06: detect parent handle width (8B from 64-bit, 4B from 32-bit) for 32<->64 lpReserved2 handoffs. */
+    size_t rem = body - count;
+    size_t hsz = sizeof(HANDLE);
+    if (count > 0) {
+        if (rem == (size_t)count * 8u) hsz = 8u;
+        else if (rem == (size_t)count * 4u) hsz = 4u;
+        else if (rem / sizeof(HANDLE) < (size_t)count && rem / (sizeof(HANDLE) == 8u ? 4u : 8u) >= (size_t)count)
+            hsz = (sizeof(HANDLE) == 8u ? 4u : 8u);
+    }
     /* the handles follow all count flag bytes; only the entries the size covers are used */
     const BYTE *flags = blob + sizeof(int), *hs = flags + count;
-    size_t hfit = (body - count) / sizeof(HANDLE);
+    size_t hfit = rem / hsz;
     unsigned n = count < hfit ? count : (unsigned)hfit;
     if (n > (unsigned)MAX_FILES) n = MAX_FILES;
     for (unsigned fd = 0; fd < n; fd++) {
-        HANDLE h; memcpy(&h, hs + (size_t)fd * sizeof(HANDLE), sizeof h);
-        if (!(flags[fd] & WX_OPEN) || h == INVALID_H || !h) continue;
+        uint64_t raw = 0;
+        if (hsz == 8u) {
+            memcpy(&raw, hs + (size_t)fd * 8u, 8u);
+        } else {
+            uint32_t r32 = 0;
+            memcpy(&r32, hs + (size_t)fd * 4u, 4u);
+            raw = (r32 == 0xFFFFFFFFu) ? ~0ULL : (uint64_t)r32;
+        }
+        if (!(flags[fd] & WX_OPEN) || raw == 0 || raw == ~0ULL || raw == 0xFFFFFFFFULL || raw > (uint64_t)(uintptr_t)-1) continue;
+        HANDLE h = (HANDLE)(uintptr_t)raw;
         tt_object *o = tt_handle_get(h, 0);   /* a handle the child has (inherited) */
         if (!o) continue;
         tt_object_release(o);

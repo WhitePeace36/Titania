@@ -200,6 +200,40 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
             if (raw & (1u << 26)) __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_RELEASE);
             if (raw & (1u << 27)) { r.s->sync_io = true; r.o->u.file.overlapped = false; }
         }
+        bool want_ov = (flags & WSA_FLAG_OVERLAPPED) != 0;
+        if (r.o->u.file.overlapped != want_ov) {
+            if (__atomic_load_n(&r.o->handles, __ATOMIC_ACQUIRE) <= 1) {
+                r.s->sync_io = !want_ov;
+                r.o->u.file.overlapped = want_ov;
+            } else {
+                /* Same-process duplicate with different overlapped flag: give this handle its own tt_object over a dup'd fd. */
+                int dfd = fcntl(r.fd, F_DUPFD_CLOEXEC, 0);
+                if (dfd >= 0) {
+                    tt_object *no = tt_object_new(TT_OBJ_FILE);
+                    if (no) {
+                        no->u.file.fd = dfd;
+                        no->u.file.access = r.o->u.file.access;
+                        no->u.file.overlapped = want_ov;
+                        /* Keep handles > 0 across adopt() so adopt()'s Dekker last-close check does not tear down no. */
+                        __atomic_add_fetch(&no->handles, 1, __ATOMIC_ACQ_REL);
+                        tt_sock *ns = adopt(no);
+                        __atomic_sub_fetch(&no->handles, 1, __ATOMIC_ACQ_REL);
+                        if (ns) {
+                            ns->nonblock = r.s->nonblock;
+                            if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) __atomic_store_n(&ns->rd_shut, true, __ATOMIC_RELEASE);
+                            if (__atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) __atomic_store_n(&ns->wr_shut, true, __ATOMIC_RELEASE);
+                            ns->sync_io = !want_ov;
+                            __atomic_store_n(&r.s->dup_other_proc, true, __ATOMIC_RELAXED);
+                            HANDLE nh = tt_handle_alloc(no);
+                            if (nh) {
+                                tt_handle_close((HANDLE)h);
+                                h = (SOCKET)nh;
+                            } else tt_object_release(no);
+                        } else tt_object_release(no);
+                    } else close(dfd);
+                }
+            }
+        }
         if (!(flags & WSA_FLAG_NO_HANDLE_INHERIT)) tt_handle_set_flags((HANDLE)h, 1, 1);
         if (user_writable(&info->dwProviderReserved, sizeof info->dwProviderReserved))
             info->dwProviderReserved = 0;

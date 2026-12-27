@@ -1179,6 +1179,13 @@ bool token_restricted(token *t)
     bool s0_dbg_off = tt_session0 && (k < 0 || !(t->p[k].attrs & 2u /* SE_PRIVILEGE_ENABLED */));
     return t->filtered || t->appcontainer || t->il >= 0 || t->nprivs < (t->elevated ? ADMIN_PRIVS : STANDARD_PRIVS) || s0_dbg_off;
 }
+bool token_needs_blob(token *t)
+{
+    if (token_restricted(t)) return true;
+    tt::ScopedLock l(t->lock);
+    return t->modified_state || t->dacl != nullptr || t->acct != TOK_ACCT_USER ||
+           t->other_session || t->src_advapi || t->deny_only != 0 || t->owner_admins != t->elevated;
+}
 } // namespace
 
 int tt_token_export_fd(void *tok_ptr, uint32_t *size_out, tt_object *obj = nullptr);
@@ -1194,7 +1201,7 @@ uint32_t tt_spawn_token_blob(uint8_t *buf, uint32_t cap)
     if (tt_spawn_elevate || tt_spawn_deelevate) return 0;   /* runas, Explorer: the default token of that elevation */
     token *t = spawn_parent ? spawn_parent : process_token();
     /* a user's program as the parent of a service's child: its token, not LocalSystem's */
-    return token_restricted(t) || (spawn_parent && tt_session0) ? token_blob(t, buf, cap) : 0;
+    return token_needs_blob(t) || (spawn_parent && tt_session0) ? token_blob(t, buf, cap) : 0;
 }
 /* the elevation of a child that gets no blob */
 bool tt_spawn_elevated(void) { return tt_spawn_elevate || (!tt_spawn_deelevate && (spawn_parent ? spawn_parent->elevated : tt_elevated)); }
@@ -1258,6 +1265,7 @@ void tt_token_adopt(const uint8_t *blob, uint32_t size, bool impersonation)
         if (!token_unblob(t, blob, size)) { TT_TRACE("spawn: the creator's token blob is not valid: the default token\n"); return; }
         tt::ScopedLock l(t->lock);
         t->kind = KIND_PRIMARY;
+        t->modified_state = true;
         t->other_session = false;   /* the process is in its session (tt_spawn_session0; bug: a CreateProcessAsUser child's token said 0) */
         /* the process's elevation is its token's (review 145 F2: an elevated service's CreateProcessAsUser with the
          * user's filtered token gave a child whose token said "not elevated" while IsUserAnAdmin, CreateService and

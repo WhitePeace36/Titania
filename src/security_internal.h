@@ -176,6 +176,7 @@ struct token {
     bool src_advapi;             /* LogonUser token: TokenSource "Advapi  " instead of "User32 " */
     bool lua;                    /* pure LUA_TOKEN (CreateRestrictedToken / NtFilterToken): elevatable by manifest/msiexec */
     bool appcontainer;           /* NtCreateLowBoxToken / CreateAppContainerToken */
+    bool modified_state;         /* privileges/owner/group/dacl mutated (propagated on CreateProcess) */
     sid_buf pkg_sid;             /* TokenAppContainerSid (S-1-15-2-...) when appcontainer */
     std::vector<group_def> caps; /* TokenCapabilities */
 };

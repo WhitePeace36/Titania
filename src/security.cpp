@@ -387,7 +387,7 @@ static uint64_t next_luid64(void) { static uint64_t n = 0x100000ull; return __at
 uint32_t next_luid(void) { return (uint32_t)next_luid64(); }
 static uint64_t next_serial(void) { static uint64_t n; return __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED); }
 /* after a change, under t->lock: a new ModifiedId, as Windows, and a new serial */
-void token_changed(token *t) { t->modified = { next_luid(), 0 }; __atomic_store_n(&t->serial, next_serial(), __ATOMIC_RELEASE); }
+void token_changed(token *t) { t->modified = { next_luid(), 0 }; t->modified_state = true; __atomic_store_n(&t->serial, next_serial(), __ATOMIC_RELEASE); }
 token *token_new(DWORD kind)
 {
     token *t = new (std::nothrow) token();
@@ -415,7 +415,7 @@ token *token_copy(token *src, DWORD kind)
         t->deny_only = src->deny_only; t->nrestrict = src->nrestrict; t->restrict_sids = src->restrict_sids;
         t->filtered = src->filtered; t->write_restricted = src->write_restricted; t->elevated = src->elevated; t->owner_admins = src->owner_admins; t->group = src->group; t->il = src->il;
         t->other_session = src->other_session; t->acct = src->acct; t->src_advapi = src->src_advapi;
-        t->lua = src->lua; t->appcontainer = src->appcontainer; t->pkg_sid = src->pkg_sid; t->caps = src->caps;
+        t->lua = src->lua; t->appcontainer = src->appcontainer; t->modified_state = src->modified_state; t->pkg_sid = src->pkg_sid; t->caps = src->caps;
         if (src->dacl) {
             t->dacl = new (std::nothrow) std::vector<BYTE>(*src->dacl);
             if (!t->dacl) oom = true;
