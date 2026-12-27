@@ -58,19 +58,20 @@ static constexpr HRESULT HR_FILE_NOT_FOUND_    = (HRESULT)0x80070002u;
 
 static bool probe_read_wstr(LPCWSTR s, size_t /*max_ch*/, std::u16string &out)
 {
+    out.clear();
     if (!s) return false;
     size_t len = 0;
     if (!tt_peek_len(s, &len)) return false;
-    size_t bytes = 0, probe = 0;
+    if (len > out.max_size()) return false;
+    size_t bytes = 0;
     if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (bytes) {
-        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe)) return false;
-        void *volatile p = malloc(probe);
-        if (!p) return false;
-        free(p);
+    if (len > out.capacity()) {
+        std::u16string().swap(out);
+        size_t probe = 0;
+        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe) || !tt::try_alloc_probe(probe)) return false;
     }
     out.resize(len);
-    if (bytes && !tt_peek_copy(out.data(), s, bytes)) { out.clear(); return false; }
+    if (bytes && !tt_peek_copy(out.data(), s, bytes)) { std::u16string().swap(out); return false; }
     return true;
 }
 
@@ -83,18 +84,18 @@ static bool probe_read_opt_wstr(LPCWSTR s, size_t max_ch, std::u16string &out)
 
 static bool probe_read_astr(LPCSTR s, size_t /*max_ch*/, std::string &out)
 {
+    out.clear();
     if (!s) return false;
     size_t len = 0;
     if (!tt_peek_len(s, &len)) return false;
-    if (len) {
+    if (len > out.max_size()) return false;
+    if (len > out.capacity()) {
+        std::string().swap(out);
         size_t probe = 0;
-        if (!tt::checked_add(len, 65u, &probe)) return false;
-        void *volatile p = malloc(probe);
-        if (!p) return false;
-        free(p);
+        if (!tt::checked_add(len, (size_t)65u, &probe) || !tt::try_alloc_probe(probe)) return false;
     }
     out.resize(len);
-    if (len && !tt_peek_copy(out.data(), s, len)) { out.clear(); return false; }
+    if (len && !tt_peek_copy(out.data(), s, len)) { std::string().swap(out); return false; }
     return true;
 }
 

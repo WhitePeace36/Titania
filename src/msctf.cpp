@@ -987,16 +987,15 @@ static HRESULT ctf_copy_guest_wstr_n(const WCHAR *src, size_t n, std::u16string 
     size_t bytes = 0;
     if (__builtin_mul_overflow(n, sizeof(WCHAR), &bytes)) return E_INVALIDARG;
     if (!tt_mem_readable(src, bytes)) return E_INVALIDARG;
-    tt::TryBuf tb;
-    WCHAR chunk[1024];
-    size_t off = 0;
-    while (off < n) {
-        size_t take = (n - off) < 1024 ? (n - off) : 1024;
-        if (!tt_peek_copy(chunk, src + off, take * sizeof(WCHAR))) return E_INVALIDARG;
-        if (!tb.append(chunk, take * sizeof(WCHAR))) return E_OUTOFMEMORY;
-        off += take;
+    if (n > out.max_size()) return E_OUTOFMEMORY;
+    if (n > out.capacity()) {
+        std::u16string().swap(out);
+        size_t probe = 0;
+        if (__builtin_add_overflow(bytes, sizeof(WCHAR) + 64u, &probe) || !tt::try_alloc_probe(probe))
+            return E_OUTOFMEMORY;
     }
-    out.assign(reinterpret_cast<const char16_t *>(tb.data()), n);
+    out.resize(n);
+    if (!tt_peek_copy(out.data(), src, bytes)) { std::u16string().swap(out); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -8070,16 +8069,12 @@ static BOOL WINAPI tt_TF_CUASAppFix(LPCSTR pszApp)
 {
     size_t len = 0;
     if (!pszApp || !tt_peek_len(pszApp, &len) || len == 0) return FALSE;
-    tt::TryBuf tb;
-    char chunk[1024];
-    size_t off = 0;
-    while (off < len) {
-        size_t take = (len - off) < sizeof(chunk) ? (len - off) : sizeof(chunk);
-        if (!tt_peek_copy(chunk, pszApp + off, take)) return FALSE;
-        if (!tb.append(chunk, take)) return FALSE;
-        off += take;
-    }
-    std::string app(reinterpret_cast<const char *>(tb.data()), len);
+    std::string app;
+    if (len > app.max_size()) return FALSE;
+    size_t probe = 0;
+    if (__builtin_add_overflow(len, (size_t)65u, &probe) || !tt::try_alloc_probe(probe)) return FALSE;
+    app.resize(len);
+    if (!tt_peek_copy(app.data(), pszApp, len)) return FALSE;
     for (char &c : app) {
         if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
     }

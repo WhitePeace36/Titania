@@ -62,18 +62,19 @@ using tt::IUnknown;
 static bool read_guest_wstr(const WCHAR *ws, std::u16string *out, size_t /*max_chars*/ = 0)
 {
     if (!out || !ws) return false;
+    out->clear();
     size_t len = 0;
     if (!tt_peek_len(ws, &len)) return false;
-    size_t bytes = 0, probe = 0;
+    if (len > out->max_size()) return false;
+    size_t bytes = 0;
     if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (bytes) {
-        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe)) return false;
-        void *volatile p = malloc(probe);
-        if (!p) return false;
-        free(p);
+    if (len > out->capacity()) {
+        std::u16string().swap(*out);
+        size_t probe = 0;
+        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe) || !tt::try_alloc_probe(probe)) return false;
     }
     out->resize(len);
-    if (bytes && !tt_peek_copy(out->data(), ws, bytes)) { out->clear(); return false; }
+    if (bytes && !tt_peek_copy(out->data(), ws, bytes)) { std::u16string().swap(*out); return false; }
     return true;
 }
 
@@ -83,31 +84,34 @@ static bool read_guest_wstr_len(const WCHAR *ws, size_t len, std::u16string *out
     out->clear();
     if (len == 0) return true;
     if (!ws) return false;
-    size_t bytes = 0, probe = 0;
+    size_t bytes = 0;
     if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe)) return false;
-    void *volatile p = malloc(probe);
-    if (!p) return false;
-    free(p);
+    if (!tt_mem_readable(ws, bytes)) return false;
+    if (len > out->max_size()) return false;
+    if (len > out->capacity()) {
+        std::u16string().swap(*out);
+        size_t probe = 0;
+        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe) || !tt::try_alloc_probe(probe)) return false;
+    }
     out->resize(len);
-    if (!tt_peek_copy(out->data(), ws, bytes)) { out->clear(); return false; }
+    if (!tt_peek_copy(out->data(), ws, bytes)) { std::u16string().swap(*out); return false; }
     return true;
 }
 
 static bool read_guest_astr(const char *s, std::string *out, size_t /*max_chars*/ = 0)
 {
     if (!out || !s) return false;
+    out->clear();
     size_t len = 0;
     if (!tt_peek_len(s, &len)) return false;
-    if (len) {
+    if (len > out->max_size()) return false;
+    if (len > out->capacity()) {
+        std::string().swap(*out);
         size_t probe = 0;
-        if (!tt::checked_add(len, 65u, &probe)) return false;
-        void *volatile p = malloc(probe);
-        if (!p) return false;
-        free(p);
+        if (!tt::checked_add(len, (size_t)65u, &probe) || !tt::try_alloc_probe(probe)) return false;
     }
     out->resize(len);
-    if (len && !tt_peek_copy(out->data(), s, len)) { out->clear(); return false; }
+    if (len && !tt_peek_copy(out->data(), s, len)) { std::string().swap(*out); return false; }
     return true;
 }
 
@@ -815,14 +819,12 @@ static std::u16string js_to_string_rec(JsValueObj *v, std::vector<JsValueObj *> 
         if (v->array_len > 1u) {
             size_t min_bytes = 0, min_probe = 0;
             if (!tt::checked_mul((size_t)(v->array_len - 1u), sizeof(char16_t), &min_bytes) ||
-                !tt::checked_add(min_bytes, sizeof(char16_t) + 64u, &min_probe)) {
+                !tt::checked_add(min_bytes, sizeof(char16_t) + 64u, &min_probe) ||
+                !tt::try_alloc_probe(min_probe)) {
                 visiting.pop_back();
                 if (oom) *oom = true;
                 return u"";
             }
-            void *volatile pr = malloc(min_probe);
-            if (!pr) { visiting.pop_back(); if (oom) *oom = true; return u""; }
-            free(pr);
         }
         tt::TryBuf rbuf;
         static constexpr char16_t kComma = u',';
@@ -844,12 +846,14 @@ static std::u16string js_to_string_rec(JsValueObj *v, std::vector<JsValueObj *> 
         if (failed) { if (oom) *oom = true; return u""; }
         std::u16string r;
         if (rbuf.size()) {
+            size_t nch = rbuf.size() / sizeof(char16_t);
             size_t probe = 0;
-            if (!tt::checked_add(rbuf.size(), sizeof(char16_t) + 64u, &probe)) { if (oom) *oom = true; return u""; }
-            void *volatile pr = malloc(probe);
-            if (!pr) { if (oom) *oom = true; return u""; }
-            free(pr);
-            r.assign(reinterpret_cast<const char16_t *>(rbuf.data()), rbuf.size() / sizeof(char16_t));
+            if (nch > r.max_size() || !tt::checked_add(rbuf.size(), sizeof(char16_t) + 64u, &probe) ||
+                !tt::try_alloc_probe(probe)) {
+                if (oom) *oom = true;
+                return u"";
+            }
+            r.assign(reinterpret_cast<const char16_t *>(rbuf.data()), nch);
         }
         return r;
     }
@@ -3621,16 +3625,16 @@ static bool js_decode_serialized(const uint8_t *buffer, std::u16string *out_code
     if (hdr.magic != kJsSerMagic || hdr.version != 1) return false;
     size_t payload = 0;
     if (!tt::checked_mul((size_t)hdr.char_count, sizeof(WCHAR), &payload)) return false;
-    if (payload) {
+    if (payload && !tt_mem_readable(buffer + sizeof(hdr), payload)) return false;
+    if ((size_t)hdr.char_count > out_code->max_size()) return false;
+    if ((size_t)hdr.char_count > out_code->capacity()) {
+        std::u16string().swap(*out_code);
         size_t probe = 0;
-        if (!tt::checked_add(payload, sizeof(WCHAR) + 64u, &probe)) return false;
-        void *volatile p = malloc(probe);
-        if (!p) return false;
-        free(p);
+        if (!tt::checked_add(payload, sizeof(WCHAR) + 64u, &probe) || !tt::try_alloc_probe(probe)) return false;
     }
     out_code->resize(hdr.char_count);
     if (payload && !tt_peek_copy(out_code->data(), buffer + sizeof(hdr), payload)) {
-        out_code->clear();
+        std::u16string().swap(*out_code);
         return false;
     }
     uint32_t crc = payload ? tt_crc32(out_code->data(), payload) : 0u;
@@ -5515,12 +5519,11 @@ static bool wire_get_str(const uint8_t *buf, size_t len, size_t &off, std::strin
 {
     uint32_t n = 0;
     if (!wire_get_u32(buf, len, off, &n) || (size_t)n > len - off) return false;
-    if (n) {
+    if ((size_t)n > out->max_size()) return false;
+    if ((size_t)n > out->capacity()) {
+        std::string().swap(*out);
         size_t probe = 0;
-        if (!tt::checked_add((size_t)n, 65u, &probe)) return false;
-        void *volatile p = malloc(probe);
-        if (!p) return false;
-        free(p);
+        if (!tt::checked_add((size_t)n, (size_t)65u, &probe) || !tt::try_alloc_probe(probe)) return false;
     }
     out->assign((const char *)buf + off, n);
     off += n;
@@ -5633,13 +5636,21 @@ static bool npp_deserialize_blob(const uint8_t *buf, size_t len, NppBlobObj *dst
         uint32_t fl = 0, ns = 0, ne = 0;
         if (!wire_get_u32(buf, len, off, &fl) || !wire_get_u32(buf, len, off, &ns) || (size_t)ns > len - off)
             return false;
-        if (ns) { void *volatile p = malloc(ns); if (!p) return false; free(p); }
+        if ((size_t)ns > dst->sap_table.max_size()) return false;
+        if ((size_t)ns > dst->sap_table.capacity()) {
+            std::vector<uint8_t>().swap(dst->sap_table);
+            if (!tt::try_alloc_probe(ns)) return false;
+        }
         dst->sap_table.assign(buf + off, buf + off + ns);
         off += ns;
         size_t eb = 0;
         if (!wire_get_u32(buf, len, off, &ne) || !tt::checked_mul((size_t)ne, sizeof(uint16_t), &eb) || eb > len - off)
             return false;
-        if (eb) { void *volatile p = malloc(eb); if (!p) return false; free(p); }
+        if ((size_t)ne > dst->etype_table.max_size()) return false;
+        if ((size_t)ne > dst->etype_table.capacity()) {
+            std::vector<uint16_t>().swap(dst->etype_table);
+            if (!tt::try_alloc_probe(eb)) return false;
+        }
         dst->etype_table.resize(ne);
         if (eb) memcpy(dst->etype_table.data(), buf + off, eb);
         off += eb;
@@ -5649,7 +5660,11 @@ static bool npp_deserialize_blob(const uint8_t *buf, size_t len, NppBlobObj *dst
     if (flags & 8u) {
         uint32_t ps = 0;
         if (!wire_get_u32(buf, len, off, &ps) || (size_t)ps > len - off) return false;
-        if (ps) { void *volatile p = malloc(ps); if (!p) return false; free(p); }
+        if ((size_t)ps > dst->pattern_expr.max_size()) return false;
+        if ((size_t)ps > dst->pattern_expr.capacity()) {
+            std::vector<uint8_t>().swap(dst->pattern_expr);
+            if (!tt::try_alloc_probe(ps)) return false;
+        }
         dst->pattern_expr.assign(buf + off, buf + off + ps);
         off += ps;
         dst->has_pattern_filter = true;
@@ -6251,10 +6266,9 @@ static CDECL BOOL tt_RaiseNMEvent(HMODULE hInstance, WORD EventType, DWORD Event
     }
     if (dwDataSize > 0) {
         size_t probe = 0;
-        if (!tt::checked_add((size_t)dwDataSize, 64u, &probe)) return FALSE;
-        void *volatile p = malloc(probe);
-        if (!p) return FALSE;
-        free(p);
+        if ((size_t)dwDataSize > rec.payload.max_size() ||
+            !tt::checked_add((size_t)dwDataSize, (size_t)64u, &probe) || !tt::try_alloc_probe(probe))
+            return FALSE;
         rec.payload.resize(dwDataSize);
         if (!tt_peek_copy(rec.payload.data(), lpvData, dwDataSize)) return FALSE;
     }

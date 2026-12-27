@@ -17250,3 +17250,17 @@ src/mfformat.cpp                     ^test_sib_unwind_b_1440\b
 src/advapi32_ext.cpp                 ^test_sib_unwind_b_1440\b
 src/p2_web_ifaces.cpp                ^test_sib_unwind_b_1440\b
 tests/test_sib_unwind_b_1440.c       ^test_sib_unwind_b_1440\b
+# SIB-UNCAP-OOM Batch C (12 clean P2 files)
+src/advpack.cpp                      ^test_sib_oom_c_1440\b
+src/esent.cpp                        ^test_sib_oom_c_1440\b
+src/msctf.cpp                        ^test_sib_oom_c_1440\b
+src/ntdll_ldr.cpp                    ^test_sib_oom_c_1440\b
+src/webservices_xml.cpp              ^test_sib_oom_c_1440\b
+src/mftransform.cpp                  ^test_sib_oom_c_1440\b
+src/crypt32_ext.cpp                  ^test_sib_oom_c_1440\b
+src/cli_wscript_exe.cpp              ^test_sib_oom_c_1440\b
+src/p3_nobuiltin_b.cpp               ^test_sib_oom_c_1440\b
+src/p3_nobuiltin_c.cpp               ^test_sib_oom_c_1440\b
+src/p4_doc_satellites.cpp            ^test_sib_oom_c_1440\b
+src/p4_tail_w2.cpp                   ^test_sib_oom_c_1440\b
+tests/test_sib_oom_c_1440.c          ^test_sib_oom_c_1440\b

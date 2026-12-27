@@ -737,6 +737,13 @@ LONG fread_str(FILE *f, uint64_t &rem, std::string &out)
         if (!tb.append(chunk, take)) return JET_errOutOfMemory;
         left -= take;
     }
+    if (tb.size() > out.max_size()) return JET_errOutOfMemory;
+    if (tb.size() > out.capacity()) {
+        std::string().swap(out);
+        size_t probe = 0;
+        if (!tt::checked_add(tb.size(), (size_t)65u, &probe) || !tt::try_alloc_probe(probe))
+            return JET_errOutOfMemory;
+    }
     out.assign(tb.data(), tb.size());
     return JET_errSuccess;
 }

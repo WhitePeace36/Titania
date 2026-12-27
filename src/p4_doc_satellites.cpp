@@ -72,16 +72,16 @@ static bool tt_read_guest_wstr(const WCHAR *ws, std::u16string &out, UnboundedSt
     if (!ws) return allow_null;
     size_t len = 0;
     if (!tt_peek_len(ws, &len)) return false;
-    size_t bytes = 0, probe = 0;
+    if (len > out.max_size()) return false;
+    size_t bytes = 0;
     if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (bytes) {
-        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe)) return false;
-        void *volatile p = malloc(probe);
-        if (!p) return false;
-        free(p);
+    if (len > out.capacity()) {
+        std::u16string().swap(out);
+        size_t probe = 0;
+        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe) || !tt::try_alloc_probe(probe)) return false;
     }
     out.resize(len);
-    if (bytes && !tt_peek_copy(out.data(), ws, bytes)) { out.clear(); return false; }
+    if (bytes && !tt_peek_copy(out.data(), ws, bytes)) { std::u16string().swap(out); return false; }
     return true;
 }
 
@@ -91,15 +91,14 @@ static bool tt_read_guest_astr(const char *s, std::string &out, UnboundedStr, bo
     if (!s) return allow_null;
     size_t len = 0;
     if (!tt_peek_len(s, &len)) return false;
-    if (len) {
+    if (len > out.max_size()) return false;
+    if (len > out.capacity()) {
+        std::string().swap(out);
         size_t probe = 0;
-        if (!tt::checked_add(len, 65u, &probe)) return false;
-        void *volatile p = malloc(probe);
-        if (!p) return false;
-        free(p);
+        if (!tt::checked_add(len, (size_t)65u, &probe) || !tt::try_alloc_probe(probe)) return false;
     }
     out.resize(len);
-    if (len && !tt_peek_copy(out.data(), s, len)) { out.clear(); return false; }
+    if (len && !tt_peek_copy(out.data(), s, len)) { std::string().swap(out); return false; }
     return true;
 }
 
@@ -2434,10 +2433,9 @@ static WINAPI HRESULT tt_DRMSetUsagePolicy(DRMPUBHANDLE_ hIssuanceLicense, UINT 
     if (cbDigest > 0) {
         if (!pbDigest) return E_INVALIDARG;
         size_t probe = 0;
-        if (!tt::checked_add((size_t)cbDigest, 64u, &probe)) return E_OUTOFMEMORY;
-        void *volatile p = malloc(probe);
-        if (!p) return E_OUTOFMEMORY;
-        free(p);
+        if ((size_t)cbDigest > e.digest.max_size() ||
+            !tt::checked_add((size_t)cbDigest, (size_t)64u, &probe) || !tt::try_alloc_probe(probe))
+            return E_OUTOFMEMORY;
         e.digest.resize(cbDigest);
         if (!tt_peek_copy(e.digest.data(), pbDigest, cbDigest)) return E_INVALIDARG;
     }

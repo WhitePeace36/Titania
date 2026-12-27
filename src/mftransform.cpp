@@ -5286,7 +5286,13 @@ void registry_mfts(const GUID &category, std::vector<Candidate> *out)
         DWORD f = 0, size = 4;
         if (!query(k, flagsv, nullptr, &type, (BYTE *)&f, &size) && f) c.flags = f;
         closek(k);
-        out->push_back(c);
+        if (out->size() == out->capacity()) {
+            size_t ncap = out->capacity() ? out->capacity() : 1u, need = 0;
+            if (!tt::checked_mul(ncap, (size_t)2u, &ncap) || ncap > out->max_size() ||
+                !tt::checked_mul(ncap, sizeof(Candidate), &need) || !tt::try_alloc_probe(need))
+                continue;
+        }
+        out->push_back(std::move(c));
     }
 }
 
@@ -5319,19 +5325,19 @@ std::vector<Candidate> enumerate(const GUID &category, UINT32 flags, const MFT_R
         Candidate c;
         c.clsid = *m.clsid; c.category = *m.category; c.name = m.name; c.flags = 1;
         c.in = types_of(m, true); c.out = types_of(m, false);
-        all.push_back(c);
+        all.push_back(std::move(c));
     }
     std::vector<Candidate> reg;
     if (!tt_guid_eq(category, null)) registry_mfts(category, &reg);
     for (auto &c : reg) {
         bool dup = false;
         for (auto &x : all) if (tt_guid_eq(x.clsid, c.clsid)) dup = true;
-        if (!dup) all.push_back(c);
+        if (!dup) all.push_back(std::move(c));
     }
     for (auto &c : all) {
         bool kind = c.factory ? (flags & 0x10) != 0 : ((c.flags & 0x7) ? (c.flags & 0x7 & flags) != 0 : (flags & 1) != 0);
         bool blocked = (flags & 0x40) && !tt_guid_eq(c.clsid, null) && tt_mf_plugin_is_disabled(0 /* MF_Plugin_Type_MFT */, c.clsid);
-        if (kind && !blocked && type_match(c.in, in) && type_match(c.out, out)) res.push_back(c);
+        if (kind && !blocked && type_match(c.in, in) && type_match(c.out, out)) res.push_back(std::move(c));
         else if (c.factory) c.factory->unpin();
     }
     return res;

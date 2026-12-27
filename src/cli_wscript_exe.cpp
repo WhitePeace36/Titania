@@ -10,6 +10,7 @@
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <atomic>
 #include <new>
@@ -99,16 +100,16 @@ static bool read_guest_bstr(const WCHAR *s, ws &out_s)
     if (!s) return true;
     size_t len = 0;
     if (!tt_peek_len(s, &len)) return false;
-    size_t bytes = 0, probe = 0;
+    if (len > out_s.max_size()) return false;
+    size_t bytes = 0;
     if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (bytes) {
-        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe)) return false;
-        void *volatile p = malloc(probe);
-        if (!p) return false;
-        free(p);
+    if (len > out_s.capacity()) {
+        ws().swap(out_s);
+        size_t probe = 0;
+        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe) || !tt::try_alloc_probe(probe)) return false;
     }
     out_s.resize(len);
-    if (bytes && !tt_peek_copy(out_s.data(), s, bytes)) { out_s.clear(); return false; }
+    if (bytes && !tt_peek_copy(out_s.data(), s, bytes)) { ws().swap(out_s); return false; }
     return true;
 }
 

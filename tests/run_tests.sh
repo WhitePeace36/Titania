@@ -7703,6 +7703,7 @@ run "test_s126_w3_post158_1440 (Sweep-126 W3 S126-OPEN-6/9 + Push-158 siblings p
 run "test_s127_w1_1440 (Sweep 127 Wave 1: S127-OPEN-3/4/5/7/8 Rebar cbSize, InternetCrackUrl http:///path, SetCurrentDirectory empty, BCryptSetProperty hash alg, VarParseNumFromStr cDig reset)" "TEST_S127_W1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s127_w1_1440.exe
 run "test_sib_oom_a_1440 (Systemic Sibling Batch A: UIA SEH/OOM, ProxyFactoryMapping, DDE/UxTheme growing watermarks, CredProtect peak OOM, RichEdit TOM/Open, WebSocket snap)" "TEST_SIB_OOM_A_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_oom_a_1440.exe
 run "test_sib_unwind_b_1440 (SIB-UNWIND-HEAP-LEAK + SIB-UNCAP-OOM Batch B: CUriObj, FileProtocol, XHR responseXML, WinRT DataWriter, D2D1 Effect, MF ASF/AMMediaType, Advapi32 TreeSet, VBSAX)" "TEST_SIB_UNWIND_B_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_unwind_b_1440.exe
+run "test_sib_oom_c_1440 (SIB-UNCAP-OOM Batch C: 12 clean P2 files OOM/max_size/swap/move guards)" "TEST_SIB_OOM_C_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_oom_c_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

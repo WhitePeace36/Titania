@@ -925,8 +925,36 @@ NTSTATUS walk_pe_imports_fd(int fd, const FdPeHdr &pe, void (WINAPI *cb)(void *,
                 uint64_t t_off = thunk_rva ? pe_fd_rva_to_off(pe, thunk_rva, 0u) : (uint64_t)-1;
                 if (t_off != (uint64_t)-1) {
                     size_t stride = pe.is_pe64 ? 8u : 4u;
-                    std::string dll_low(dll_buf.data(), dll_buf.size() - 1u);
+                    size_t dlen = dll_buf.size() ? dll_buf.size() - 1u : 0u;
+                    std::string dll_low;
+                    if (dlen > dll_low.max_size()) return ST_NO_MEMORY;
+                    if (dlen > dll_low.capacity()) {
+                        size_t dprobe = 0;
+                        if (__builtin_add_overflow(dlen, (size_t)65u, &dprobe) || !tt::try_alloc_probe(dprobe))
+                            return ST_NO_MEMORY;
+                    }
+                    if (dlen) dll_low.assign(dll_buf.data(), dlen);
+                    dll_buf = tt::TryBuf{};
                     for (char &c : dll_low) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                    auto push_pair = [&](std::string &&fn_s) -> bool {
+                        size_t need = 0;
+                        if (pairs_out->size() == pairs_out->capacity()) {
+                            size_t ncap = pairs_out->capacity() ? pairs_out->capacity() : 1u;
+                            if (__builtin_mul_overflow(ncap, (size_t)2u, &ncap) ||
+                                ncap > pairs_out->max_size() ||
+                                __builtin_mul_overflow(ncap, sizeof((*pairs_out)[0]), &need))
+                                return false;
+                        }
+                        if (dll_low.size() > 15u) {
+                            size_t dcopy = 0;
+                            if (__builtin_add_overflow(dll_low.size(), (size_t)65u, &dcopy) ||
+                                __builtin_add_overflow(need, dcopy, &need))
+                                return false;
+                        }
+                        if (need && !tt::try_alloc_probe(need)) return false;
+                        pairs_out->emplace_back(dll_low, std::move(fn_s));
+                        return true;
+                    };
                     uint8_t tbuf[1024];
                     uint64_t cur = t_off;
                     bool done = false;
@@ -945,7 +973,7 @@ NTSTATUS walk_pe_imports_fd(int fd, const FdPeHdr &pe, void (WINAPI *cb)(void *,
                                 if (val & (1ull << 63)) {
                                     char obuf[32];
                                     snprintf(obuf, sizeof obuf, "#%llu", (unsigned long long)(val & 0xFFFFu));
-                                    pairs_out->emplace_back(dll_low, obuf);
+                                    if (!push_pair(std::string(obuf))) return ST_NO_MEMORY;
                                     continue;
                                 }
                             } else {
@@ -954,7 +982,7 @@ NTSTATUS walk_pe_imports_fd(int fd, const FdPeHdr &pe, void (WINAPI *cb)(void *,
                                 if (v32 & 0x80000000u) {
                                     char obuf[32];
                                     snprintf(obuf, sizeof obuf, "#%u", (unsigned)(v32 & 0xFFFFu));
-                                    pairs_out->emplace_back(dll_low, obuf);
+                                    if (!push_pair(std::string(obuf))) return ST_NO_MEMORY;
                                     continue;
                                 }
                                 val = v32;
@@ -964,9 +992,18 @@ NTSTATUS walk_pe_imports_fd(int fd, const FdPeHdr &pe, void (WINAPI *cb)(void *,
                             NTSTATUS fst = read_fd_cstr(fd, pe, (uint32_t)(val + 2u), &fn_buf);
                             if (fst == ST_NO_MEMORY) return ST_NO_MEMORY;
                             if (fst == ST_SUCCESS) {
-                                std::string fn(fn_buf.data(), fn_buf.size() - 1u);
+                                size_t flen = fn_buf.size() ? fn_buf.size() - 1u : 0u;
+                                std::string fn;
+                                if (flen > fn.max_size()) return ST_NO_MEMORY;
+                                if (flen > fn.capacity()) {
+                                    size_t fprobe = 0;
+                                    if (__builtin_add_overflow(flen, (size_t)65u, &fprobe) || !tt::try_alloc_probe(fprobe))
+                                        return ST_NO_MEMORY;
+                                }
+                                if (flen) fn.assign(fn_buf.data(), flen);
+                                fn_buf = tt::TryBuf{};
                                 for (char &c : fn) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-                                pairs_out->emplace_back(dll_low, std::move(fn));
+                                if (!push_pair(std::move(fn))) return ST_NO_MEMORY;
                             }
                         }
                         cur += (uint64_t)(nent * stride);

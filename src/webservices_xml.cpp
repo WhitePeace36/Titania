@@ -1470,6 +1470,13 @@ static bool resolve_dict_id(uint32_t rawId, const WS_XML_DICTIONARY *staticDict,
                 if (!tmp.append(chunk, take)) return false;
                 off += take;
             }
+            if (tmp.size() > out.max_size()) return false;
+            if (tmp.size() > out.capacity()) {
+                std::string().swap(out);
+                size_t probe = 0;
+                if (!tt::checked_add(tmp.size(), (size_t)65u, &probe) || !tt::try_alloc_probe(probe))
+                    return false;
+            }
             out.assign(tmp.data(), tmp.size());
         }
     } else {
@@ -1485,6 +1492,12 @@ static bool read_bin_str(const BYTE *buf, size_t len, size_t &pos, std::string &
     uint32_t slen = 0;
     if (!read_mbint31(buf, len, pos, &slen)) return false;
     if (slen > len - pos) return false;
+    if (slen > out.max_size()) return false;
+    if (slen > out.capacity()) {
+        std::string().swap(out);
+        size_t probe = 0;
+        if (!tt::checked_add((size_t)slen, (size_t)65u, &probe) || !tt::try_alloc_probe(probe)) return false;
+    }
     out.assign((const char *)buf + pos, slen);
     pos += slen;
     return true;
