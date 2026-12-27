@@ -183,7 +183,7 @@ static void test_path_strings(void)
     /* extensions */
     strcpy(a, "file"); CHECK(PathAddExtensionA(a, NULL) && AEQ(a, "file.exe"));
     CHECK(!PathAddExtensionA(a, ".txt") && AEQ(a, "file.exe"));      /* has one */
-    strcpy(a, "file"); CHECK(PathAddExtensionA(a, "") && AEQ(a, "file.exe"));
+    strcpy(a, "file"); CHECK(PathAddExtensionA(a, "") && AEQ(a, "file")); /* Win11 26100 (sweep121_win26100_{x64,x86}.tsv): only NULL adds ".exe" */
     wcscpy(w, L"f"); CHECK(PathAddExtensionW(w, L".txt") && WEQ(w, L"f.txt") && !PathAddExtensionW(NULL, L".x"));
     memset(a, 'x', MAX_PATH - 3); a[MAX_PATH - 3] = 0; CHECK(!PathAddExtensionA(a, ".ab") && strlen(a) == MAX_PATH - 3);
     strcpy(a, "f.txt"); CHECK(PathRenameExtensionA(a, ".doc") && AEQ(a, "f.doc"));

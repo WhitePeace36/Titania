@@ -1676,6 +1676,14 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatus(HANDLE h, DWORD *bytes, 
     return TRUE;
 }
 struct OVERLAPPED_ENTRY_ { ULONG_PTR lpCompletionKey; OVERLAPPED_ *lpOverlapped; ULONG_PTR Internal; DWORD dwNumberOfBytesTransferred; };
+/* Slow-path heap buffer for batch dequeues > 64 entries: WINAPI noinline keeps hot TT_NOSP fast paths free of SysV calls / XMM spills. */
+static WINAPI __attribute__((noinline)) packet *iocp_alloc_packets(size_t count)
+{
+    size_t bytes = 0;
+    if (__builtin_mul_overflow(count, sizeof(packet), &bytes)) return nullptr;
+    return (packet *)malloc(bytes);
+}
+static WINAPI __attribute__((noinline)) void iocp_free_packets(packet *p) { free(p); }
 /* alertable: no packet but an APC: the APCs run and it fails with WAIT_IO_COMPLETION; queued packets
  * come first (bug: the port waited on a condition variable, so APCs never ran and
  * WAIT_IO_COMPLETION never came) */
@@ -1691,7 +1699,7 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatusEx(HANDLE h, OVERLAPPED_E
     DWORD rights = 0;
     tt_object *o = tt_handle_get_ms(h, TT_OBJ_IOCP, &rights);
     if (__builtin_expect(!o || !e || !count || !removed, 0)) {
-        if (removed) *removed = 0;
+        if (!o && removed) *removed = 0;
         tt_set_last_error(o ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);
         iocp_oref_drop(o);
         return FALSE;
@@ -1704,12 +1712,23 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatusEx(HANDLE h, OVERLAPPED_E
     }
     if (__builtin_expect(__atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
         ms_psn_pre_dequeue(o);
-    packet pk[64]; size_t n;
-    int r = port_remove(port_of(o), pk, count > 64 ? 64 : count, &n, ms, alertable);
+    packet pk_buf[64];
+    packet *pk = pk_buf;
+    if (__builtin_expect(count > 64, 0)) {
+        pk = iocp_alloc_packets(count);
+        if (!pk) {
+            iocp_oref_drop(o);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+    }
+    size_t n = 0;
+    int r = port_remove(port_of(o), pk, count, &n, ms, alertable);
     if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
         ms_psn_on_dequeue(o, pk, n);
     iocp_oref_drop(o);
     if (__builtin_expect(r != PR_OK, 0)) {
+        if (__builtin_expect(pk != pk_buf, 0)) iocp_free_packets(pk);
         ULONG zero = 0;
         if (__builtin_expect(!tt_poke_copy(removed, &zero, sizeof zero), 0)) {
             tt_set_last_error(998 /* ERROR_NOACCESS */);
@@ -1719,16 +1738,19 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatusEx(HANDLE h, OVERLAPPED_E
         tt_set_last_error(r == PR_ABANDONED ? 735 /* ERROR_ABANDONED_WAIT_0 */ : r == PR_ALERTED ? WAIT_IO_COMPLETION : WAIT_TIMEOUT);
         return FALSE;
     }
+    bool copy_ok = true;
     for (size_t i = 0; i < n; i++) {
         OVERLAPPED_ENTRY_ oe = {};
         oe.lpCompletionKey = pk[i].key;
         oe.lpOverlapped = (OVERLAPPED_ *)pk[i].ov;
         oe.Internal = pk[i].status;
         oe.dwNumberOfBytesTransferred = (DWORD)pk[i].bytes;
-        if (__builtin_expect(!tt_poke_copy(e + i, &oe, sizeof oe), 0)) {
-            tt_set_last_error(998 /* ERROR_NOACCESS */);
-            return FALSE;
-        }
+        if (__builtin_expect(!tt_poke_copy(e + i, &oe, sizeof oe), 0)) { copy_ok = false; break; }
+    }
+    if (__builtin_expect(pk != pk_buf, 0)) iocp_free_packets(pk);
+    if (__builtin_expect(!copy_ok, 0)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
     }
     ULONG rem_n = (ULONG)n;
     if (__builtin_expect(!tt_poke_copy(removed, &rem_n, sizeof rem_n), 0)) {
@@ -4030,28 +4052,47 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULO
     }
     if (__builtin_expect(__atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
         ms_psn_pre_dequeue(o);
-    packet pk[64]; size_t n;
-    int r = port_remove(port_of(o), pk, count > 64 ? 64 : count, &n, ms, alertable);
+    packet pk_buf[64];
+    packet *pk = pk_buf;
+    if (__builtin_expect(count > 64, 0)) {
+        pk = iocp_alloc_packets(count);
+        if (!pk) {
+            iocp_oref_drop(o);
+            return (LONG)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
+        }
+    }
+    size_t n = 0;
+    int r = port_remove(port_of(o), pk, count, &n, ms, alertable);
     if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
         ms_psn_on_dequeue(o, pk, n);
     iocp_oref_drop(o);
     ULONG w = (ULONG)n;
-    if (__builtin_expect(!tt_poke_copy(written, &w, sizeof w), 0)) return (LONG)0xC0000005;
-    if (__builtin_expect(r == PR_ALERTED, 0)) { run_apcs_now(); return 0xC0; /* STATUS_USER_APC */ }
+    if (__builtin_expect(!tt_poke_copy(written, &w, sizeof w), 0)) {
+        if (__builtin_expect(pk != pk_buf, 0)) iocp_free_packets(pk);
+        return (LONG)0xC0000005;
+    }
+    if (__builtin_expect(r == PR_ALERTED, 0)) {
+        if (__builtin_expect(pk != pk_buf, 0)) iocp_free_packets(pk);
+        run_apcs_now();
+        return 0xC0; /* STATUS_USER_APC */
+    }
     if (__builtin_expect(r != PR_OK, 0)) {
+        if (__builtin_expect(pk != pk_buf, 0)) iocp_free_packets(pk);
         if (r == PR_ABANDONED) return 0x80;
         if (tv > 0) tt_kuser_reach(tv);
         return 0x102;
     }
+    bool copy_ok = true;
     for (size_t i = 0; i < n; i++) {
         FIOCI_ fi = {};
         fi.CompletionKey = pk[i].key;
         fi.CompletionValue = (ULONG_PTR)pk[i].ov;
         fi.IoStatusBlock.Status = (LONG)pk[i].status;
         fi.IoStatusBlock.Information = pk[i].bytes;
-        if (__builtin_expect(!tt_poke_copy(info + i, &fi, sizeof fi), 0)) return (LONG)0xC0000005;
+        if (__builtin_expect(!tt_poke_copy(info + i, &fi, sizeof fi), 0)) { copy_ok = false; break; }
     }
-    return 0;
+    if (__builtin_expect(pk != pk_buf, 0)) iocp_free_packets(pk);
+    return copy_ok ? 0 : (LONG)0xC0000005;
 }
 
 /* WorkerFactory (ntdll_workerfactory.cpp): dequeue completion mini-packets directly from a referenced
@@ -4063,14 +4104,19 @@ LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *go
     if (!p || !max) return (LONG)0xC000000D;
     if (__builtin_expect(__atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
         ms_psn_pre_dequeue(o);
-    packet pk[64];
+    packet pk_buf[64];
+    packet *pk = pk_buf;
+    if (__builtin_expect(max > 64, 0)) {
+        pk = iocp_alloc_packets(max);
+        if (!pk) return (LONG)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
+    }
     size_t n = 0;
-    int r = port_remove(p, pk, max > 64 ? 64 : max, &n, ms, alertable, cancel_flag);
+    int r = port_remove(p, pk, max, &n, ms, alertable, cancel_flag);
     if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
         ms_psn_on_dequeue(o, pk, n);
     if (got) *got = n;
-    if (r == PR_ALERTED) { run_apcs_now(); return 0xC0; /* STATUS_USER_APC */ }
-    if (r != PR_OK) return r == PR_ABANDONED ? 0x80 : 0x102;
+    if (r == PR_ALERTED) { if (pk != pk_buf) iocp_free_packets(pk); run_apcs_now(); return 0xC0; /* STATUS_USER_APC */ }
+    if (r != PR_OK) { if (pk != pk_buf) iocp_free_packets(pk); return r == PR_ABANDONED ? 0x80 : 0x102; }
     FIOCI_ *out = (FIOCI_ *)fioci_buf;
     for (size_t i = 0; i < n; i++) {
         FIOCI_ fi = {};
@@ -4079,10 +4125,12 @@ LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *go
         fi.IoStatusBlock.Status = (LONG)pk[i].status;
         fi.IoStatusBlock.Information = pk[i].bytes;
         if (__builtin_expect(!tt_poke_copy(out + i, &fi, sizeof fi), 0)) {
+            if (pk != pk_buf) iocp_free_packets(pk);
             if (got) *got = i;
             return (LONG)0xC0000005;
         }
     }
+    if (pk != pk_buf) iocp_free_packets(pk);
     return 0;
 }
 

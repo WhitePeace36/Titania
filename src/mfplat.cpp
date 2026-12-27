@@ -2186,7 +2186,14 @@ static HRESULT pv_to_i64(const PROPVARIANT *p, LONGLONG *out, bool *unsigned_big
     case VT_R4: case VT_R8: {
         double d = p->vt == VT_R4 ? p->fltVal : p->dblVal;
         if (isnan(d) || d >= 9.2233720368547758e18 || d < -9.2233720368547758e18) return (HRESULT)0x80070216;   /* HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW) */
-        *out = (LONGLONG)llround(d);
+        /* Banker's rounding (round-half-to-even), independent of the thread's FP rounding mode */
+        if (d >= 4503599627370496.0 || d <= -4503599627370496.0) {
+            *out = (LONGLONG)d;
+        } else {
+            double f = floor(d), rem = d - f;
+            LONGLONG iv = (LONGLONG)f;
+            *out = (rem > 0.5 || (rem == 0.5 && (iv & 1))) ? iv + 1 : iv;
+        }
         return S_OK;
     }
     case VT_LPWSTR:
@@ -2195,15 +2202,18 @@ static HRESULT pv_to_i64(const PROPVARIANT *p, LONGLONG *out, bool *unsigned_big
         if (!p->pwszVal || !tt_safe_cwcsnlen(p->pwszVal, 512, &wlen)) return (HRESULT)0x80028ca0;   /* TYPE_E_TYPEMISMATCH */
         char *s = tt_w2u(p->pwszVal, (int)wlen), *end = nullptr;
         if (!s) return E_OUTOFMEMORY;
+        const char *p0 = s;
+        if (*p0 == '+' || *p0 == '-') p0++;
+        int base = (p0[0] == '0' && (p0[1] == 'x' || p0[1] == 'X')) ? 16 : 10;
         errno = 0;
-        long long v = strtoll(s, &end, 10);
+        long long v = strtoll(s, &end, base);
         int er = errno;
         bool ok = end && end != s && !*end;
         if (ok && er == ERANGE) {
             if (v == LLONG_MAX) {
                 char *end2 = nullptr;
                 errno = 0;
-                unsigned long long uv = strtoull(s, &end2, 10);
+                unsigned long long uv = strtoull(s, &end2, base);
                 if (errno == 0 && end2 && end2 != s && !*end2) {
                     free(s);
                     *out = (LONGLONG)uv;

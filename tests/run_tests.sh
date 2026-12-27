@@ -7641,6 +7641,7 @@ run "test_s121_prof_gditext_1440 (Sweep-121: S121-OPEN-1/17/40 INI padded args, 
 run "test_s120_e_u32_com_1440 (Sweep-120 Wave E UI/COM + Sweep-121 COM: S120-OPEN-1/16, S121-OPEN-10/14)" "TEST_S120_E_U32_COM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s120_e_u32_com_1440.exe
 run "test_s120_d_ole_re_1440 (Sweep-120 Wave D S120-OPEN-4/5/15, Sweep-121 S121-OPEN-9, SIB-DISP-BYREF-8 RichEdit TOM VT_BYREF)" "TEST_S120_D_OLE_RE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s120_d_ole_re_1440.exe
 run "test_sib_partial_p2_1440 (P2 SIB-PARTIAL-WRITE: GDI+ metafile/brush/image, usp10, dwrite, menu page-straddling partial-write clobber regression)" "TEST_SIB_PARTIAL_P2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_partial_p2_1440.exe
+run "test_s121_nt_iocp_1440 (Sweep-121 Wave 2: S121-OPEN-11/12/27/31/32/36)" "TEST_S121_NT_IOCP_1440 OK" ../titania test_s121_nt_iocp_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

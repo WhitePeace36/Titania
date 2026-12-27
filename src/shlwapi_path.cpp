@@ -191,13 +191,11 @@ template <class C> static C *WINAPI remove_backslash(C *p)
     if (*last == '\\' && !is_root(p)) *last = 0;
     return last;
 }
-/* PathAddExtension: NULL or an empty extension adds ".exe" (the documentation: "If pszExtension
- * points to a NULL string, an .exe extension will be added", where a "NULL string" is an empty one,
- * as for pszPath in the same paragraph; Wine fails NULL and appends nothing for "") */
+/* PathAddExtension: only NULL adds ".exe"; empty "" appends nothing and returns TRUE (Win11 26100). */
 template <class C> static BOOL WINAPI add_extension(C *p, const C *ext)
 {
     if (!p || *find_extension(p)) return FALSE;
-    std::basic_string<C> e = ext && *ext ? std::basic_string<C>(ext) : L<C>(".exe");
+    std::basic_string<C> e = ext ? std::basic_string<C>(ext) : L<C>(".exe");
     size_t n = slen(p);
     if (n + e.size() >= MAXP) return FALSE;
     put(p + n, e.c_str(), e.size(), e.size() + 1);

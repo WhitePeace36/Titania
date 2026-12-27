@@ -363,7 +363,7 @@ static DWORD WINAPI act_thread(void *arg)
     CHECK(*(void ***)((char *)NtCurrentTeb() + (sizeof(void *) == 8 ? 0x2c8 : 0x1a8)) == stack && *stack == NULL);
     CHECK(GetCurrentActCtx(&h) && h == NULL);
     DeleteFiber(f);
-    CHECK(guarded(deact_unknown) && seen_code == 0xC0150010 /* STATUS_SXS_INVALID_DEACTIVATION, as on Win11 */);
+    CHECK(guarded(deact_unknown) && seen_code == 0xC000000D /* STATUS_INVALID_PARAMETER for untagged cookie, Win11 26100 sweep121_win26100_{x64,x86}.tsv */);
     CHECK(ActivateActCtx(act_ctx, &k) && *stack != NULL && DeactivateActCtx(0, k) && *stack == NULL);
     int n = 0;
     while (n < 70 && ActivateActCtx(act_ctx, &cookies[n])) n++;

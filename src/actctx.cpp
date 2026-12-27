@@ -141,6 +141,10 @@ static void act_publish(void)
     TEB_ACT_STACK = &act_teb;
 }
 static void ctx_release(actctx *c);
+static constexpr int ACT_COOKIE_TYPE_SHIFT = (int)(sizeof(ULONG_PTR) * 8 - 4);
+static constexpr ULONG_PTR ACT_COOKIE_TYPE_MASK = (ULONG_PTR)0xFu << ACT_COOKIE_TYPE_SHIFT;
+static constexpr ULONG_PTR ACT_COOKIE_TYPE_NORMAL = (ULONG_PTR)1u << ACT_COOKIE_TYPE_SHIFT;
+static constexpr ULONG_PTR ACT_COOKIE_SEQ_MASK = ~ACT_COOKIE_TYPE_MASK;
 static ULONG_PTR next_cookie = 0x1000;
 __thread bool tt_actctx_used;   /* false: no context is active on this thread (threadpool.cpp asks at a submit and after a callback) */
 /* pushes c (the frame takes its reference) on the running stack; its cookie, 0 when there is no room (c released) */
@@ -169,8 +173,9 @@ static ULONG_PTR act_push(actctx *c)
         free(s.stack);
         s.stack = n; s.cap = ncap;
     }
-    ULONG_PTR k;
-    while (!(k = __atomic_add_fetch(&next_cookie, 1, __ATOMIC_RELAXED))) {}   /* 0: no cookie (a wrap on i386) */
+    ULONG_PTR seq;
+    while (!(seq = __atomic_add_fetch(&next_cookie, 1, __ATOMIC_RELAXED) & ACT_COOKIE_SEQ_MASK)) {}   /* 0: no cookie (a wrap on i386) */
+    ULONG_PTR k = ACT_COOKIE_TYPE_NORMAL | seq;
     act_frame &f = s.stack[s.depth];
     f = { c, k, { s.depth ? s.stack[s.depth - 1].shown : nullptr, c, 8 /* heap allocated: not a caller's frame */ }, nullptr };
     f.shown = &f.rtl;
@@ -2621,10 +2626,14 @@ static WINAPI BOOL tt_DeactivateActCtx(DWORD flags, ULONG_PTR cookie)
 {
     if (flags & ~1u /* DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!cookie) return TRUE;
+    if ((cookie & ACT_COOKIE_TYPE_MASK) != ACT_COOKIE_TYPE_NORMAL) {
+        tt_RaiseException(0xC000000D /* STATUS_INVALID_PARAMETER */, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+        return FALSE;
+    }
     int i = act_depth - 1;
     while (i >= 0 && act_stack[i].cookie != cookie) i--;
-    /* Win11 26100 raises STATUS_SXS_INVALID_DEACTIVATION for unknown cookies and STATUS_SXS_EARLY_DEACTIVATION
-     * for cookies below the top even with FORCE_EARLY_DEACTIVATION (continuable when forced, non-continuable else). */
+    /* Win11 26100 raises STATUS_INVALID_PARAMETER for untagged cookies, STATUS_SXS_INVALID_DEACTIVATION for valid-format
+     * cookies not on the stack, and STATUS_SXS_EARLY_DEACTIVATION below the top (continuable when forced, non-continuable else). */
     if (i < 0) { tt_RaiseException(0xC0150010 /* STATUS_SXS_INVALID_DEACTIVATION */, EXCEPTION_NONCONTINUABLE, 0, nullptr); return FALSE; }
     if (i != act_depth - 1) {
         tt_RaiseException(0xC015000F /* STATUS_SXS_EARLY_DEACTIVATION */, (flags & 1) ? 0 : EXCEPTION_NONCONTINUABLE, 0, nullptr);

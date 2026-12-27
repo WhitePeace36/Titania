@@ -16757,3 +16757,12 @@ src/usp10.cpp                        ^test_sib_partial_p2_1440\b
 src/dwrite.cpp                       ^test_sib_partial_p2_1440\b
 src/menu.cpp                         ^test_sib_partial_p2_1440\b
 tests/test_sib_partial_p2_1440.c     ^test_sib_partial_p2_1440\b
+
+# test_s121_nt_iocp_1440: Sweep-121 Wave 2 (S121-OPEN-11, 12, 27, 31, 32, 36)
+src/ntdll.cpp                        ^test_s121_nt_iocp_1440\b
+src/iocp.cpp                         ^test_s121_nt_iocp_1440\b
+src/actctx.cpp                       ^test_s121_nt_iocp_1440\b
+src/mfplat.cpp                       ^test_s121_nt_iocp_1440\b
+src/shlwapi_path.cpp                 ^test_s121_nt_iocp_1440\b
+src/shell_fileop.cpp                 ^test_s121_nt_iocp_1440\b
+tests/test_s121_nt_iocp_1440.c       ^test_s121_nt_iocp_1440\b

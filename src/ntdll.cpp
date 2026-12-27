@@ -61,6 +61,7 @@ extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD ac
 #include <dirent.h>
 #include <signal.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -701,6 +702,7 @@ extern NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *o
 extern NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_PTR *info);
 extern NTSTATUS tt_pipe_set_info(tt_object *o, int cls, void *buf, ULONG len);
 extern int tt_pipe_anon_mode(tt_object *o);
+extern uint64_t tt_pipe_anon_export(tt_object *o);
 namespace {
 /* true when oa names a pipe (or the pipe directory: *name empty) */
 bool nt_pipe_name_oa(const tt_oa &oa_in, std::string *name, bool *is_dir, bool *no_slash = nullptr)
@@ -1707,10 +1709,37 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
             io->Information = info;
             return io->Status = st;
         }
-        ULONG sz = cls == 23 ? 8u : 40u;
-        memset(buf, 0, sz);
-        if (cls == 23 && tt_pipe_anon_mode(o.get()) == 1) ((ULONG *)buf)[1] = 1;   /* CompletionMode: PIPE_NOWAIT */
-        io->Information = sz;
+        if (cls == 23) {
+            ULONG pi[2] = { 0, tt_pipe_anon_mode(o.get()) == 1 ? 1u : 0u };
+            memcpy(buf, pi, sizeof pi);
+            io->Information = 8;
+            return io->Status = ST_SUCCESS;
+        }
+        /* FilePipeLocalInformation (24) on an anonymous pipe: Win11 26100 reports read end as server (1),
+         * write end as client (0), CONNECTED (3) or CLOSING (4), live quotas & FIONREAD byte counts. */
+        int fd = o->u.file.fd;
+        bool is_read = fd < 0 || (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY;
+        ULONG quota = (ULONG)(tt_pipe_anon_export(o.get()) >> 32);
+        if (!quota) quota = 4096u;
+        int queued = 0;
+        if (fd >= 0 && ioctl(fd, FIONREAD, &queued) < 0) queued = 0;
+        if (queued < 0) queued = 0;
+        bool closed = false;
+        if (fd >= 0) {
+            struct pollfd pf = { fd, 0, 0 };
+            if (poll(&pf, 1, 0) == 1 && (pf.revents & (is_read ? POLLHUP : POLLERR))) closed = true;
+        }
+        ULONG li[10] = {};
+        li[2] = 1;                                                                      /* MaximumInstances */
+        li[3] = 1;                                                                      /* CurrentInstances */
+        li[4] = quota;                                                                  /* InboundQuota */
+        li[5] = is_read ? (ULONG)queued : 0u;                                           /* ReadDataAvailable */
+        li[6] = quota;                                                                  /* OutboundQuota */
+        li[7] = is_read ? quota : ((ULONG)queued < quota ? quota - (ULONG)queued : 0u); /* WriteQuotaAvailable */
+        li[8] = closed ? 4u : 3u;                                                       /* NamedPipeState: 3 conn, 4 closing */
+        li[9] = is_read ? 1u : 0u;                                                      /* NamedPipeEnd: client 0, server 1 */
+        memcpy(buf, li, sizeof li);
+        io->Information = 40;
         return io->Status = ST_SUCCESS;
     }
     if (is_pipe && (cls == 21 || cls == 22 || cls == 28 || cls == 34 || cls == 35 || cls == 46 ||
