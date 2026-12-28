@@ -1653,7 +1653,11 @@ static WINAPI void tt_OleUninitialize(void)
 {
     OleTls *o = ole_tls(false);
     if (!o || !o->ole_inits) return;   /* without its OleInitialize (one that failed, say) it ends nothing */
-    if (!--o->ole_inits) ole_dd_init = false;
+    if (!--o->ole_inits) {
+        ole_dd_init = false;
+        extern void tt_oleclip_apartment_teardown(long apt);
+        tt_oleclip_apartment_teardown((long)syscall(SYS_gettid));
+    }
     tt_CoUninitialize();
 }
 bool tt_ole_initialized(void) { OleTls *o = ole_tls(false); return o && o->ole_inits; }

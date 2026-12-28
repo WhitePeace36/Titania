@@ -8627,6 +8627,7 @@ finally:
 print("BUILD_INCREMENTAL_DEPS_1440 OK")
 ' "$B"
 run "test_steam_dwrite_1440 (Steam UI #3/#4: DirectWrite ClearType 3x1 LCD subpixel rendering, grid_fit hinting, metric-compatible aliases & deduplicated faces)" "TEST_STEAM_DWRITE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_steam_dwrite_1440.exe
+run "test_oleclip_uninit_1440 (W11IMP-CM-6: OleUninitialize clipboard teardown under outer CoInitializeEx + Win11 26100 uninit parity)" "TEST_OLECLIP_UNINIT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_oleclip_uninit_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
