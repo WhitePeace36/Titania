@@ -444,10 +444,12 @@ static void test_msls31(void)
     LSPOINTUV uv = { 30, 10 }, uv0 = { 0, 0 }, uv_out = { 0, 0 };
     CHECK(fXY(&org, 0, &uv, NULL) == -3, "LsPointXYFromPointUV NULL out -> -3");
     CHECK(fXY(&org, 9, &uv, &out_xy) == -1, "LsPointXYFromPointUV bad lstflow -> -1");
-    CHECK(fXY(&org, 0 /* ES */, &uv, &out_xy) == 0 && out_xy.x == 130 && out_xy.y == 210, "LsPointXYFromPointUV ES");
-    CHECK(fXY(&org, 2 /* WS */, &uv, &out_xy) == 0 && out_xy.x == 70 && out_xy.y == 210, "LsPointXYFromPointUV WS");
-    CHECK(fXY(&org, 5 /* SW */, &uv, &out_xy) == 0 && out_xy.x == 90 && out_xy.y == 230, "LsPointXYFromPointUV SW");
-    CHECK(fUV2(0, &uv0, &uv, 2 /* WS */, &uv_out) == 0 && uv_out.u == -30 && uv_out.v == 10, "LsPointUV2FromPointUV1 ES->WS");
+    /* Win11 26100 LSTFLOW: 0=ES, 1=EN, 2=SE, 3=SW, 4=WS, 5=WN, 6=NE, 7=NW (+v = ascent = -y for ES/WS) (#7003) */
+    CHECK(fXY(&org, 0 /* ES */, &uv, &out_xy) == 0 && out_xy.x == 130 && out_xy.y == 190, "LsPointXYFromPointUV ES");
+    CHECK(fXY(&org, 4 /* WS */, &uv, &out_xy) == 0 && out_xy.x == 70 && out_xy.y == 190, "LsPointXYFromPointUV WS");
+    CHECK(fXY(&org, 3 /* SW */, &uv, &out_xy) == 0 && out_xy.x == 110 && out_xy.y == 230, "LsPointXYFromPointUV SW");
+    CHECK(fUV2(0 /* ES */, &uv0, &uv, 2 /* SE */, &uv_out) == 0 && uv_out.u == -10 && uv_out.v == -30, "LsPointUV2FromPointUV1 ES->SE");
+    CHECK(fUV2(0 /* ES */, &uv0, &uv, 4 /* WS */, &uv_out) == 0 && uv_out.u == -30 && uv_out.v == 10, "LsPointUV2FromPointUV1 ES->WS");
     CHECK(fUV2(0, &uv0, &uv, 0, NULL) == -3, "LsPointUV2FromPointUV1 NULL out -> -3");
 
     /* 2. Built-in installed object method getters */

@@ -189,30 +189,43 @@ std::string u16_to_acp(const std::u16string &s)
 
 /* ---- Color Space APIs ---- */
 
+static inline bool valid_lcs_intent(DWORD intent)
+{
+    /* Win11 26100: 0 (default) or a single LCS_GM_* intent bit (1/2/4/8). */
+    return intent == 0 || intent == 1 || intent == 2 || intent == 4 || intent == 8;
+}
+
 static WINAPI HANDLE tt_CreateColorSpaceW(const LOGCOLORSPACEW_ *lplcs)
 {
-    if (!lplcs || !tt_mem_readable(lplcs, sizeof(LOGCOLORSPACEW_)) ||
-        lplcs->lcsSignature != LCS_SIGNATURE_ || lplcs->lcsSize != sizeof(LOGCOLORSPACEW_)) {
+    LOGCOLORSPACEW_ lcs;
+    if (!lplcs || !tt_peek_copy(&lcs, lplcs, sizeof(lcs)) ||
+        lcs.lcsSignature != LCS_SIGNATURE_ || lcs.lcsSize != sizeof(LOGCOLORSPACEW_) ||
+        !valid_lcs_intent(lcs.lcsIntent)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
     color_space_obj *cs = new (std::nothrow) color_space_obj();
     if (!cs) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    cs->lcs = *lplcs;
-    tt::ScopedLock l(gdi_ext_lock);
-    cs_table[(HANDLE)cs] = cs;
+    cs->lcs = lcs;
+    {
+        tt::ScopedLock l(gdi_ext_lock);
+        cs_table[(HANDLE)cs] = cs;
+    }
+    tt_set_last_error(0);
     return (HANDLE)cs;
 }
 
 static WINAPI HANDLE tt_CreateColorSpaceA(const LOGCOLORSPACEA_ *lplcs)
 {
-    if (!lplcs || !tt_mem_readable(lplcs, sizeof(LOGCOLORSPACEA_)) ||
-        lplcs->lcsSignature != LCS_SIGNATURE_ || lplcs->lcsSize != sizeof(LOGCOLORSPACEA_)) {
+    LOGCOLORSPACEA_ a;
+    if (!lplcs || !tt_peek_copy(&a, lplcs, sizeof(a)) ||
+        a.lcsSignature != LCS_SIGNATURE_ || a.lcsSize != sizeof(LOGCOLORSPACEA_) ||
+        !valid_lcs_intent(a.lcsIntent)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
     LOGCOLORSPACEW_ w = {};
-    lcs_a_to_w(*lplcs, w);
+    lcs_a_to_w(a, w);
     return tt_CreateColorSpaceW(&w);
 }
 
@@ -231,6 +244,7 @@ static WINAPI BOOL tt_DeleteColorSpace(HANDLE hcs)
     }
     tt::kill_magic(obj->magic);
     delete obj;
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -885,7 +899,7 @@ static WINAPI DWORD tt_GetGlyphOutline(HDC hdc, UINT uChar, UINT fuFormat, void 
 
 static WINAPI BOOL tt_MirrorRgn(HWND hwnd, HGDIOBJ hrgn)
 {
-    if (!tt_window_get(hwnd) || !hrgn) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!hrgn) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     typedef BOOL (WINAPI *gwr_t)(HWND, RECT *);
     typedef DWORD (WINAPI *grd_t)(HGDIOBJ, DWORD, void *);
     typedef HGDIOBJ (WINAPI *crr_t)(int, int, int, int);
@@ -898,11 +912,13 @@ static WINAPI BOOL tt_MirrorRgn(HWND hwnd, HGDIOBJ hrgn)
     auto pCr = g_fn<cr_t>(&s4, "gdi32", "CombineRgn");
     auto pDo = g_fn<do_t>(&s5, "gdi32", "DeleteObject");
     if (!pGwr || !pGrd || !pCrr || !pCr || !pDo) return FALSE;
+    DWORD sz = pGrd(hrgn, 0, nullptr);
+    if (sz < 32) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!hwnd) return TRUE;   /* Win11 26100: NULL hwnd is a no-op returning TRUE for a valid HRGN */
+    if (!tt_window_get(hwnd)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     RECT wr = {};
     if (!pGwr(hwnd, &wr)) return FALSE;
     LONG w = wr.right - wr.left;
-    DWORD sz = pGrd(hrgn, 0, nullptr);
-    if (sz < 32) return FALSE;
     std::vector<uint8_t> data(sz);
     if (!pGrd(hrgn, sz, data.data())) return FALSE;
     struct RDH_ { DWORD dwSize, iType, nCount, nRgnSize; RECT rcBound; };

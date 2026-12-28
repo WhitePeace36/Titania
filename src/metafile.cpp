@@ -1458,7 +1458,21 @@ HGDIOBJ close_recording(HDC h, bool emf)
     }
     return add_mf(emf ? G_ENHMETAFILE : G_METAFILE, std::move(d), ro_fh);
 }
-bool valid_wmf(const uint8_t *p, size_t n) { return n >= 18 && !(n & 1) && (get16(p) == 1 || get16(p) == 2) && get16(p + 2) == 9 && (get16(p + 4) == 0x300 || get16(p + 4) == 0x100); }
+bool valid_wmf_hdr(const uint8_t *p, size_t n) { return n >= 18 && (get16(p) == 1 || get16(p) == 2) && get16(p + 2) == 9 && (get16(p + 4) == 0x300 || get16(p + 4) == 0x100); }
+bool wmf_has_eof(const uint8_t *p, size_t n)
+{
+    if (n < 24) return false;
+    size_t hs = (size_t)get16(p + 2) * 2u;
+    if (hs < 18 || hs > n) return false;
+    for (size_t off = hs; n - off >= 6; ) {
+        if (get16(p + off + 4) == 0) return true;   /* META_EOF */
+        uint32_t words = get32(p + off);
+        if (words < 3 || words > (n - off) / 2) return false;
+        off += (size_t)words * 2u;
+    }
+    return false;
+}
+bool valid_wmf(const uint8_t *p, size_t n) { return valid_wmf_hdr(p, n) && wmf_has_eof(p, n); }
 bool valid_emf(const uint8_t *p, size_t n)
 {
     if (n < 88 || get32(p) != 1 || get32(p + 40) != 0x464D4520 || get16(p + 56) < 1) return false;
@@ -1575,9 +1589,8 @@ static WINAPI UINT tt_GetEnhMetaFileBits(HGDIOBJ h, UINT n, BYTE *out) { return 
 static WINAPI HGDIOBJ tt_SetMetaFileBitsEx(UINT n, const BYTE *p)
 {
     bytes d;   /* checked is what is kept: another thread can change the program's */
-    if (!p || n < 18 || !put_guest(d, p, n)) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
-    if (n & 1) return nullptr;   /* Win11: odd byte size fails without modifying LastError */
-    if (!valid_wmf(d.data(), n)) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
+    if (!p || n < 18 || !put_guest(d, p, n) || !valid_wmf_hdr(d.data(), n)) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
+    if (!wmf_has_eof(d.data(), n)) return nullptr;   /* Win11: missing META_EOF / truncated stream leaves LastError unchanged */
     uint32_t words = n / 2;
     memcpy(&d[6], &words, 4);   /* Win11 normalizes mtSize to n / 2 */
     return add_mf(G_METAFILE, std::move(d));
@@ -1585,8 +1598,9 @@ static WINAPI HGDIOBJ tt_SetMetaFileBitsEx(UINT n, const BYTE *p)
 static WINAPI HGDIOBJ tt_SetEnhMetaFileBits(UINT n, const BYTE *p)
 {
     bytes d;
-    if (!p || n < 88 || !put_guest(d, p, n) || get32(d.data()) != 1) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
-    if (!valid_emf(d.data(), n)) return nullptr;   /* Win11: leaves LastError unchanged on bad signature/alignment */
+    if (!p || n < 88 || !put_guest(d, p, n)) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
+    if (get32(d.data() + 48) < 88) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }   /* Win11: nBytes < sizeof(ENHMETAHEADER v1) sets ERROR_INVALID_DATA */
+    if (!valid_emf(d.data(), n)) return nullptr;   /* Win11: leaves LastError unchanged on bad iType/signature/alignment */
     d.resize(get32(d.data() + 48));   /* Win11 stores nBytes, trimming trailing bytes past nBytes */
     return add_mf(G_ENHMETAFILE, std::move(d));
 }
@@ -2591,6 +2605,13 @@ static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const REC
     /* Win11 26100: empty/inverted rclFrame ({0,0,-1,-1}) fails playback/enum onto a DC before callback */
     if (h && (s32(s->d + 32) < s32(s->d + 24) || s32(s->d + 36) < s32(s->d + 28))) {
         emf_enum_unwind(s);
+        tt_set_last_error(ERROR_INVALID_DATA);
+        return FALSE;
+    }
+    /* Win11 26100: non-positive szlDevice or szlMillimeters cannot build the playback transform */
+    if (h && (s32(s->d + 72) <= 0 || s32(s->d + 76) <= 0 || s32(s->d + 80) <= 0 || s32(s->d + 84) <= 0)) {
+        emf_enum_unwind(s);
+        tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */);
         return FALSE;
     }
     UINT nobjs = get16(&s->d[56]);

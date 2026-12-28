@@ -30,12 +30,16 @@ namespace {
 constexpr LONG T2_E_NONE = 0x0000;
 constexpr LONG T2_E_HDCINVALID = 0x0006;
 constexpr LONG T2_E_NOFREEMEMORY = 0x0007;
+constexpr LONG T2_E_FONTREFERENCEINVALID = 0x0008;
 constexpr LONG T2_E_NOTATRUETYPEFONT = 0x000A;
 constexpr LONG T2_E_ERRORACCESSINGFONTDATA = 0x000C;
 constexpr LONG T2_E_ERRORACCESSINGFACENAME = 0x000D;
 constexpr LONG T2_E_READFROMSTREAMFAILED = 0x0002;
 constexpr LONG T2_E_WRITETOSTREAMFAILED = 0x0003;
 constexpr LONG T2_E_INVALIDPARAM = 0x0101;
+constexpr LONG T2_E_FONTDATAINVALID = 0x0102;
+constexpr LONG T2_E_NAMECHANGEFAILED = 0x0103;
+constexpr LONG T2_E_EOT_READFROMSTREAMFAILED = 0x0107;
 constexpr LONG T2_E_FACENAMEINVALID = 0x0113;
 constexpr LONG T2_E_PERMISSIONSINVALID = 0x0117;
 constexpr LONG T2_E_PBENABLEDINVALID = 0x0118;
@@ -176,57 +180,72 @@ bool extract_ttc_face(const uint8_t *src, size_t src_len, unsigned short face_in
     return true;
 }
 
+enum class sfnt_extract_res { ok_sfnt, ok_eot, bad_eot_hdr };
+
 /* Extract raw SFNT bytes from either raw SFNT or an uncompressed EOT wrapper */
-bool extract_sfnt_payload(const uint8_t *raw_data, size_t raw_size, const uint8_t **out_ptr, size_t *out_len)
+sfnt_extract_res extract_sfnt_payload(const uint8_t *raw_data, size_t raw_size, const uint8_t **out_ptr, size_t *out_len)
 {
     if (is_valid_sfnt(raw_data, raw_size)) {
         *out_ptr = raw_data;
         *out_len = raw_size;
-        return true;
+        return sfnt_extract_res::ok_sfnt;
     }
-    /* Check EOT header (minimum 82 bytes, MagicNumber 0x504C at offset 34) */
-    if (raw_size >= 82 && le16(raw_data + 34) == 0x504Cu) {
-        uint32_t eot_size = le32(raw_data + 0);
-        uint32_t font_data_size = le32(raw_data + 4);
-        uint32_t ver = le32(raw_data + 8);
-        uint32_t flags = le32(raw_data + 12);
-        if ((flags & 1u) != 0) return false; /* MTX-compressed EOT not supported */
-        if (font_data_size < 12 || font_data_size > raw_size) return false;
-        size_t off = 82;
-        auto skip_str = [&]() -> bool {
-            if (off > raw_size || raw_size - off < 2) return false;
-            size_t sz = le16(raw_data + off);
-            off += 2;
-            if (raw_size - off < sz || raw_size - off - sz < 2) return false; /* +2 for Padding */
-            off += sz + 2;
-            return true;
-        };
-        /* FamilyName, StyleName, VersionName, FullName (4 strings) */
-        for (int i = 0; i < 4; i++) if (!skip_str()) return false;
-        if (ver == 0x00020001u || ver == 0x00020002u) {
-            if (!skip_str()) return false; /* RootString */
-        }
-        if (ver == 0x00020002u) {
-            if (off > raw_size || raw_size - off < 12) return false;
-            off += 12;
-            if (!skip_str()) return false;
-        }
-        /* Fallback: if calculated offset doesn't match eot_size - font_data_size, use tail */
-        if (off > raw_size || raw_size - off < font_data_size || !is_valid_sfnt(raw_data + off, font_data_size)) {
-            if (eot_size >= font_data_size && eot_size <= raw_size &&
-                is_valid_sfnt(raw_data + (eot_size - font_data_size), font_data_size)) {
-                off = eot_size - font_data_size;
-            } else if (is_valid_sfnt(raw_data + (raw_size - font_data_size), font_data_size)) {
-                off = raw_size - font_data_size;
-            } else {
-                return false;
-            }
-        }
-        *out_ptr = raw_data + off;
-        *out_len = font_data_size;
+    /* EOT header (minimum 82 bytes, MagicNumber 0x504C at offset 34, valid EOT version) */
+    if (raw_size < 82 || le16(raw_data + 34) != 0x504Cu)
+        return sfnt_extract_res::bad_eot_hdr;
+    uint32_t eot_size = le32(raw_data + 0);
+    uint32_t font_data_size = le32(raw_data + 4);
+    uint32_t ver = le32(raw_data + 8);
+    uint32_t flags = le32(raw_data + 12);
+    if (ver != 0x00010000u && ver != 0x00020001u && ver != 0x00020002u)
+        return sfnt_extract_res::bad_eot_hdr;
+    if ((flags & 1u) != 0)
+        return sfnt_extract_res::bad_eot_hdr; /* MTX-compressed EOT not supported */
+    if (eot_size < 82 || eot_size > raw_size || font_data_size < 12 || font_data_size > eot_size)
+        return sfnt_extract_res::bad_eot_hdr;
+    size_t off = 82;
+    auto skip_padded_str = [&]() -> bool {
+        if (off > eot_size || eot_size - off < 2) return false;
+        size_t sz = le16(raw_data + off);
+        off += 2;
+        if (eot_size - off < sz || eot_size - off - sz < 2) return false; /* +2 for Padding */
+        off += sz + 2;
         return true;
+    };
+    auto skip_str = [&]() -> bool {
+        if (off > eot_size || eot_size - off < 2) return false;
+        size_t sz = le16(raw_data + off);
+        off += 2;
+        if (eot_size - off < sz) return false;
+        off += sz;
+        return true;
+    };
+    /* FamilyName (+Pad2), StyleName (+Pad3), VersionName (+Pad4), FullName (no Pad5 in v1) */
+    for (int i = 0; i < 3; i++)
+        if (!skip_padded_str()) return sfnt_extract_res::bad_eot_hdr;
+    if (!skip_str()) return sfnt_extract_res::bad_eot_hdr;
+    if (ver == 0x00020001u || ver == 0x00020002u) {
+        if (off > eot_size || eot_size - off < 2) return sfnt_extract_res::bad_eot_hdr;
+        off += 2; /* Padding5 */
+        if (!skip_str()) return sfnt_extract_res::bad_eot_hdr; /* RootString */
     }
-    return false;
+    if (ver == 0x00020002u) {
+        /* RootStringCheckSum(4) + EUDCCodePage(4) + Padding6(2) */
+        if (off > eot_size || eot_size - off < 10) return sfnt_extract_res::bad_eot_hdr;
+        off += 10;
+        if (!skip_str()) return sfnt_extract_res::bad_eot_hdr; /* Signature */
+        /* EUDCFlags(4) + EUDCFontSize(4) + EUDCFontData */
+        if (off > eot_size || eot_size - off < 8) return sfnt_extract_res::bad_eot_hdr;
+        uint32_t eudc_sz = le32(raw_data + off + 4);
+        off += 8;
+        if (eot_size - off < eudc_sz) return sfnt_extract_res::bad_eot_hdr;
+        off += eudc_sz;
+    }
+    if (off > eot_size || eot_size - off != font_data_size)
+        return sfnt_extract_res::bad_eot_hdr;
+    *out_ptr = raw_data + off;
+    *out_len = font_data_size;
+    return sfnt_extract_res::ok_eot;
 }
 
 bool valid_dc(HDC hdc)
@@ -373,11 +392,18 @@ static WINAPI LONG tt_TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags,
     chunk_undo.end();
     tt_heap_free(chunk);
     chunk = nullptr;
-    if (raw->size() < 12) { free_raw(); return T2_E_NOTATRUETYPEFONT; }
+    if (raw->size() < 12) { free_raw(); return T2_E_EOT_READFROMSTREAMFAILED; }
 
     const uint8_t *sfnt = nullptr;
     size_t sfnt_len = 0;
-    if (!extract_sfnt_payload((const uint8_t *)raw->data(), raw->size(), &sfnt, &sfnt_len) || sfnt_len > UINT32_MAX) { free_raw(); return T2_E_NOTATRUETYPEFONT; }
+    sfnt_extract_res ex = extract_sfnt_payload((const uint8_t *)raw->data(), raw->size(), &sfnt, &sfnt_len);
+    if (ex == sfnt_extract_res::bad_eot_hdr) { free_raw(); return T2_E_FONTDATAINVALID; }
+    if (sfnt_len > UINT32_MAX) { free_raw(); return T2_E_NOTATRUETYPEFONT; }
+    bool from_eot = (ex == sfnt_extract_res::ok_eot);
+    if (from_eot && !is_valid_sfnt(sfnt, sfnt_len)) {
+        free_raw();
+        return T2_E_NAMECHANGEFAILED;
+    }
 
     ULONG perm = sfnt_embed_type(sfnt, sfnt_len);
     if (perm == EMBED_NOEMBEDDING_) {
@@ -410,7 +436,7 @@ static WINAPI LONG tt_TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags,
     ef->gdi_res = AddFontMemResourceEx_(const_cast<char *>(ef->data.data()), (DWORD)ef->data.size(), nullptr, &num_fonts);
     if (!ef->gdi_res) {
         delete ef;
-        return T2_E_NOTATRUETYPEFONT;
+        return from_eot ? T2_E_NAMECHANGEFAILED : T2_E_NOTATRUETYPEFONT;
     }
     auto rollback_ef = [&]() {
         UI("gdi32", RemoveFontMemResourceEx, BOOL (WINAPI *)(HANDLE));
@@ -434,6 +460,7 @@ static WINAPI LONG tt_TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags,
 static WINAPI LONG tt_TTDeleteEmbeddedFont(HANDLE hFontReference, ULONG flags, ULONG *status)
 {
     (void)flags;
+    if (!hFontReference) return T2_E_FONTREFERENCEINVALID;
     if (status) {
         NTSTATUS st = 0;
         if (!tt_probe_write_range(status, sizeof(ULONG), &st)) return T2_E_INVALIDPARAM;
@@ -443,7 +470,7 @@ static WINAPI LONG tt_TTDeleteEmbeddedFont(HANDLE hFontReference, ULONG flags, U
     {
         tt::ScopedLock g(t2_mu);
         auto it = t2_fonts.find((embedded_font *)hFontReference);
-        if (it == t2_fonts.end()) return T2_E_INVALIDPARAM;
+        if (it == t2_fonts.end()) return T2_E_FONTREFERENCEINVALID;
         ef = *it;
         t2_fonts.erase(it);
     }
@@ -668,7 +695,9 @@ static WINAPI LONG tt_TTGetEmbeddedFontInfo(ULONG ulFlags, ULONG *pulPrivStatus,
 
     const uint8_t *sfnt = nullptr;
     size_t sfnt_len = 0;
-    if (!extract_sfnt_payload((const uint8_t *)raw->data(), raw->size(), &sfnt, &sfnt_len)) { free_raw(); return T2_E_NOTATRUETYPEFONT; }
+    sfnt_extract_res ex = extract_sfnt_payload((const uint8_t *)raw->data(), raw->size(), &sfnt, &sfnt_len);
+    if (ex == sfnt_extract_res::bad_eot_hdr) { free_raw(); return T2_E_FONTDATAINVALID; }
+    if (!is_valid_sfnt(sfnt, sfnt_len)) { free_raw(); return T2_E_NOTATRUETYPEFONT; }
     ULONG perm = sfnt_embed_type(sfnt, sfnt_len);
     free_raw();
     ULONG zero_status = 0;
@@ -683,13 +712,13 @@ static WINAPI LONG tt_TTGetNewFontName(HANDLE *phFontReference, LPWSTR wzWinFami
     NTSTATUS st = 0;
     HANDLE href = nullptr;
     if (!phFontReference || !tt_probe_read_range(phFontReference, sizeof(HANDLE), &st) || !tt_peek_copy(&href, phFontReference, sizeof(href)))
-        return T2_E_INVALIDPARAM;
+        return T2_E_FONTREFERENCEINVALID;
     std::u16string wname;
     std::string mname;
     {
         tt::ScopedLock g(t2_mu);
         auto it = t2_fonts.find((embedded_font *)href);
-        if (it == t2_fonts.end()) return T2_E_INVALIDPARAM;
+        if (it == t2_fonts.end()) return T2_E_FONTREFERENCEINVALID;
         wname = (*it)->win_family;
         mname = (*it)->mac_family;
     }

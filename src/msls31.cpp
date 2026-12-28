@@ -49,10 +49,13 @@ constexpr LSERR lserrWrongSublineState        = -40;
 constexpr LSERR lserrInvalidSubline           = -41;
 constexpr LSERR lserrInvalidSublineContext    = -42;
 
-/* LSTFLOW bit flags: 0=ES, 1=SE, 2=WS, 3=NE, 4=EN, 5=SW, 6=WN, 7=NW */
-constexpr LSTFLOW LSTFLOW_VERTICAL  = 1u;
-constexpr LSTFLOW LSTFLOW_UREVERSE  = 2u;
-constexpr LSTFLOW LSTFLOW_VREVERSE  = 4u;
+/* Microsoft Line Services LSTFLOW encoding (0=ES, 1=EN, 2=SE, 3=SW, 4=WS, 5=WN, 6=NE, 7=NW):
+ * bit 0 = fVDirection (0: ascent +v is -y/-x; 1: +y/+x),
+ * bit 1 = fUVOrientation (0: horizontal u=x,v=y; 1: vertical u=y,v=x),
+ * bit 2 = fUDirection (0: +u is +x/+y; 1: -x/-y). */
+constexpr LSTFLOW LSTFLOW_VREVERSE  = 1u;
+constexpr LSTFLOW LSTFLOW_VERTICAL  = 2u;
+constexpr LSTFLOW LSTFLOW_UREVERSE  = 4u;
 
 struct LSPOINT_   { LONG x, y; };
 struct LSPOINTUV_ { LONG u, v; };
@@ -514,7 +517,7 @@ static WINAPI LONG tt_LsLwMultDivR(LONG a, LONG b, LONG c)
 static void uv_to_xy_delta(LSTFLOW tf, LONG u, LONG v, LONG *dx, LONG *dy)
 {
     LONG su = (tf & LSTFLOW_UREVERSE) ? -u : u;
-    LONG sv = (tf & LSTFLOW_VREVERSE) ? -v : v;
+    LONG sv = (tf & LSTFLOW_VREVERSE) ? v : -v;
     if (tf & LSTFLOW_VERTICAL) {
         *dx = sv;
         *dy = su;
@@ -529,7 +532,7 @@ static void xy_to_uv_delta(LSTFLOW tf, LONG dx, LONG dy, LONG *u, LONG *v)
     LONG raw_u = (tf & LSTFLOW_VERTICAL) ? dy : dx;
     LONG raw_v = (tf & LSTFLOW_VERTICAL) ? dx : dy;
     *u = (tf & LSTFLOW_UREVERSE) ? -raw_u : raw_u;
-    *v = (tf & LSTFLOW_VREVERSE) ? -raw_v : raw_v;
+    *v = (tf & LSTFLOW_VREVERSE) ? raw_v : -raw_v;
 }
 
 static WINAPI LSERR tt_LsPointXYFromPointUV(const LSPOINT_ *pptXYOrigin, LSTFLOW lstflow,
@@ -589,6 +592,7 @@ static WINAPI LSERR tt_LsCreateContext(const void *plsci, void **pplsc)
 
 static WINAPI LSERR tt_LsDestroyContext(void *plsc)
 {
+    if (!plsc) return lserrNone;   /* Win11 26100: NULL context is a no-op */
     LsContext *to_del = nullptr;
     {
         tt::ScopedLock lk(g_msls_lock);

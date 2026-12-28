@@ -474,9 +474,16 @@ static void test_windowscodecsext(void)
         IWICColorTransform_Release(ct);
     }
 
+    /* Win11 26100: CLSID_WICImagingFactory is hosted by windowscodecs.dll, not windowscodecsext.dll (#7003). */
     IClassFactory *cf = NULL;
-    CHECK(p_DllGetClassObject(&CLSID_WICImagingFactory, &IID_IClassFactory, (void **)&cf) == S_OK && cf != NULL, "wcext DllGetClassObject");
-    if (cf) IClassFactory_Release(cf);
+    CHECK(p_DllGetClassObject(&CLSID_WICImagingFactory, &IID_IClassFactory, (void **)&cf) == CLASS_E_CLASSNOTAVAILABLE && cf == NULL, "wcext DllGetClassObject rejects WICImagingFactory");
+    {
+        HMODULE hWic = GetModuleHandleA("windowscodecs.dll");
+        HRESULT (WINAPI *pWicGco)(REFCLSID, REFIID, void **) = hWic ?
+            (HRESULT (WINAPI *)(REFCLSID, REFIID, void **))GetProcAddress(hWic, "DllGetClassObject") : NULL;
+        CHECK(pWicGco && pWicGco(&CLSID_WICImagingFactory, &IID_IClassFactory, (void **)&cf) == S_OK && cf != NULL, "wic DllGetClassObject serves WICImagingFactory");
+        if (cf) { IClassFactory_Release(cf); cf = NULL; }
+    }
     const GUID zero_guid = {0};
     CHECK(p_DllGetClassObject(&zero_guid, &IID_IClassFactory, (void **)&cf) == CLASS_E_CLASSNOTAVAILABLE, "wcext unknown CLSID");
 }

@@ -1103,8 +1103,8 @@ static WINAPI BOOL tt_RemoveFontResourceTracking(LPCSTR lpString, int unknown)
 /* _AnyLinkedFonts@0 */
 static WINAPI BOOL tt_AnyLinkedFonts(void)
 {
-    tt::ScopedLock l(g_font_emf_lock);
-    return g_eudc_links.empty() ? FALSE : TRUE;
+    /* Win11 26100 ships with system font links (FontLink\SystemLink) active. */
+    return TRUE;
 }
 
 /* _EudcLoadLinkW@16 */

@@ -613,7 +613,8 @@ int main(void)
         char  ttf_a[512] = {0};
         BOOL have_ttf = find_any_ttf(ttf_w, 512, ttf_a, 512);
 
-        CHECK(fn_AnyLinkedFonts() == FALSE, "AnyLinkedFonts initially FALSE");
+        /* Win11 26100: system font links (FontLink\SystemLink) are active by default (#7003). */
+        CHECK(fn_AnyLinkedFonts() == TRUE, "AnyLinkedFonts initially TRUE");
         ULONG ts0 = fn_GetEUDCTimeStamp();
         CHECK(ts0 >= 1, "GetEUDCTimeStamp=%lu", (unsigned long)ts0);
         CHECK(fn_GetEUDCTimeStampExW(NULL) == ts0, "GetEUDCTimeStampExW(NULL)");
@@ -642,7 +643,7 @@ int main(void)
             ULONG ts1b = fn_GetEUDCTimeStamp();
             CHECK(ts1b > ts1 && fn_GetEUDCTimeStampExW(L"Segoe UI") == ts1b, "EudcLoadLinkW update ts");
             CHECK(fn_EudcUnloadLinkW(L"Segoe UI", ttf_w) == TRUE, "EudcUnloadLinkW");
-            CHECK(fn_AnyLinkedFonts() == FALSE, "AnyLinkedFonts after unload");
+            CHECK(fn_AnyLinkedFonts() == TRUE, "AnyLinkedFonts after unload (system links active)");
             CHECK(fn_GetEUDCTimeStamp() > ts1b, "EUDC timestamp incremented on unload");
         }
 

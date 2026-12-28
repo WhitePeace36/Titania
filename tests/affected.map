@@ -18904,3 +18904,11 @@ src/crt_c99.cpp                      ^test_fuzz_r2_1440\b
 src/vcruntime.cpp                    ^test_fuzz_r2_1440\b
 src/msvcrt_ext.cpp                   ^test_fuzz_r2_1440\b
 tests/test_fuzz_r2_1440.c            ^test_fuzz_r2_1440\b
+# test_fuzz_r5_1440: Pass-2 Win11 26100 Wave R5 GDI parity fixes
+src/gdi_ext.cpp                       ^test_fuzz_r5_1440\b
+src/gdi_font_emf_ext.cpp              ^test_fuzz_r5_1440\b
+src/msls31.cpp                        ^test_fuzz_r5_1440\b
+src/t2embed.cpp                       ^test_fuzz_r5_1440\b
+src/metafile.cpp                      ^test_fuzz_r5_1440\b
+src/wic_proxy.cpp                     ^test_fuzz_r5_1440\b
+tests/test_fuzz_r5_1440.c             ^test_fuzz_r5_1440\b

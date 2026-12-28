@@ -1070,9 +1070,7 @@ static WINAPI HRESULT tt_wcext_DllGetClassObject(const GUID *rclsid, const GUID 
     if (!wic_probe_guid_r(rclsid) || !wic_probe_guid_r(riid) || !wic_probe_out(ppv, sizeof(*ppv)))
         return E_INVALIDARG;
     *ppv = nullptr;
-    if (*rclsid == CLSID_WICImagingFactory || *rclsid == CLSID_WICImagingFactory2) {
-        return tt_dll_get_class_object(rclsid, riid, ppv);
-    }
+    /* Win11 26100: CLSID_WICImagingFactory is hosted by windowscodecs.dll, not windowscodecsext.dll. */
     return CLASS_E_CLASSNOTAVAILABLE;
 }
 
