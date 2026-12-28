@@ -8651,6 +8651,39 @@ run "test_h25_gfx_p0_1440 (Hunt-25 GFX/Vulkan/DComp/OpenGL/D3DKMT P0/P1: vk_nosu
 run "test_h25_com_p0_1440 (Hunt-25 COM/OLE/WinRT/OPC/XML P0 & P1: CoWaitForMultipleHandles COWAIT_WAITALL STA deadlock, CoWaitForMultipleObjects CWMO_*, 4 COM self-pin UAFs, CreateDispTypeInfo TOCTOU/OOM, XmlReader SetInput leak, CoRegisterClassObject WH_CBT unwind & QueryBlanket/CoGetObjectContext probing)" "TEST_H25_COM_P0_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h25_com_p0_1440.exe
 run "test_h25_net_1440 (Bug Hunt 25 Networking & Security: P0 crypto_ncrypt/iphlpapi TerminateThread + P1 TLS/iphlpapi/rpcrt4/wlanapi + P2 wipes/caps/HKDF)" "TEST_H25_NET_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h25_net_1440.exe
 run "test_h25_ui_rem_1440 (Bug Hunt 25 remaining User32/Win32u/Clipboard/CursorIcon P1/P2: SEH unwind BoxVecs, cursor SHM >64px/>64-slot/proc-slots, AttachThreadInput >64, kbd layouts >32, LBTEXT overflow, NtUserBuildNameList size query)" "TEST_H25_UI_REM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h25_ui_rem_1440.exe
+run "test_steam_url_1440 (Steam URL protocol launch via --builtin steam: verbatim URL, extra args, subreaper grandchild wait, ERROR_NO_ASSOCIATION on unregistered scheme, C:\\ drive path)" "TEST_STEAM_URL_1440 OK" sh -c '
+    P=$(mktemp -d) || exit 1
+    export WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$P"
+    ok=1
+    URL="titaniaurl1440://launchgame/1237950?platform=steam&theme=swbfii"
+    ../titania test_steam_url_1440.exe register || ok=0
+    timeout 15 ../titania --builtin steam -- "$URL" "extra arg"; r=$?
+    [ $r = 42 ] || { echo "FAIL url exit code $r (want 42)"; ok=0; }
+    grep -qxF "url=$URL" "$P/drive_c/url1440_handler.txt" || { echo "FAIL url mismatch:"; cat "$P/drive_c/url1440_handler.txt"; ok=0; }
+    grep -qxF "extra=extra arg" "$P/drive_c/url1440_handler.txt" || { echo "FAIL extra arg mismatch:"; cat "$P/drive_c/url1440_handler.txt"; ok=0; }
+    grep -qxF "pid_live=1" "$P/drive_c/url1440_handler.txt" || { echo "FAIL ActiveProcess pid not live in handler"; ok=0; }
+    grep -qxF "GRANDCHILD OK" "$P/drive_c/url1440_gc.txt" || { echo "FAIL subreaper did not wait for grandchild"; ok=0; }
+    ../titania test_steam_url_1440.exe check-pid-zero || ok=0
+    rm -f "$P/drive_c/url1440_handler.txt" "$P/drive_c/url1440_gc.txt"
+    SURL="titaniaurl1440:user@example.com?k=v"
+    timeout 15 ../titania --builtin steam -- "$SURL"; r=$?
+    [ $r = 42 ] && grep -qxF "url=$SURL" "$P/drive_c/url1440_handler.txt" && grep -qxF "GRANDCHILD OK" "$P/drive_c/url1440_gc.txt" || { echo "FAIL slashless url rc=$r"; ok=0; }
+    timeout 15 ../titania --builtin steam -- "titaniaunreg1440://missing" 2>"$P/unreg.err"; r=$?
+    [ $r -ne 0 ] && grep -q "ShellExecuteExW(titaniaunreg1440://missing) failed: error 1155" "$P/unreg.err" || { echo "FAIL unregistered rc=$r:"; cat "$P/unreg.err"; ok=0; }
+    ../titania test_steam_url_1440.exe check-pid-zero || ok=0
+    timeout 15 ../titania --builtin steam -- "C:\\url1440_drive.exe" --drive-child; r=$?
+    [ $r = 37 ] && grep -qxF "DRIVE_CHILD OK" "$P/drive_c/url1440_drive.txt" || { echo "FAIL drive path rc=$r"; ok=0; }
+    ../titania test_steam_url_1440.exe check-pid-zero || ok=0
+    rm -f "$P/drive_c/url1440_drive.txt"
+    mkdir -p "$P/NieR:Automata" && cp "$P/drive_c/url1440_drive.exe" "$P/NieR:Automata/game.exe"
+    RT="$PWD/../titania"
+    (cd "$P" && timeout 15 "$RT" --builtin steam -- "NieR:Automata/game.exe" --drive-child); r=$?
+    [ $r = 37 ] && grep -qxF "DRIVE_CHILD OK" "$P/drive_c/url1440_drive.txt" || { echo "FAIL relative colon path rc=$r"; ok=0; }
+    ../titania test_steam_url_1440.exe check-pid-zero || ok=0
+    ../titania --kill-prefix "$P" >/dev/null
+    rm -rf "$P"
+    [ $ok = 1 ] && echo "TEST_STEAM_URL_1440 OK"
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -19714,3 +19714,8 @@ src/user32_misc.cpp                   ^test_h25_ui_rem_1440\b
 src/user32_input.cpp                  ^test_h25_ui_rem_1440\b
 src/win32u_ext.cpp                    ^test_h25_ui_rem_1440\b
 tests/test_h25_ui_rem_1440.c          ^test_h25_ui_rem_1440\b
+# test_steam_url_1440: Steam URL protocol launch via --builtin steam + packaging/steam/proton
+src/steam.cpp                         ^test_steam_url_1440\b
+src/shell_ext.cpp                     ^test_steam_url_1440\b
+packaging/steam/proton                ^(steam tool|test_steam_url_1440)\b
+tests/test_steam_url_1440.c           ^test_steam_url_1440\b

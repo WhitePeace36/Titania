@@ -530,10 +530,26 @@ bool tt_steam_game(const char *unix_exe)
 void tt_steam_bridge_setup(const char *unix_exe) { steam_bridge_setup_impl(unix_exe, false); }
 void tt_steam_bridge_setup_launcher(const char *unix_exe) { steam_bridge_setup_impl(unix_exe, true); }
 
-/* Proton-model Windows Steam parent launcher (`titania --builtin steam [--] EXE [ARGS...]`):
+/* RFC 3986 scheme: ASCII letter followed by >= 1 [A-Za-z0-9+.-] chars before ':'
+ * (minimum 2 chars so Windows drive letters like C:\... or Z:/... are never matched). */
+static bool is_url_scheme(const char *s)
+{
+    if (!s) return false;
+    if (!((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z'))) return false;
+    size_t i = 1;
+    for (; s[i] && s[i] != ':'; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'))
+            return false;
+    }
+    return s[i] == ':' && i >= 2;
+}
+
+/* Proton-model Windows Steam parent launcher (`titania --builtin steam [--] EXE|URL [ARGS...]`):
  * registers as `C:\Program Files (x86)\Steam\steam.exe`, publishes its own PID in
- * `HKCU\Software\Valve\Steam\ActiveProcess\pid`, spawns the target game via Windows CreateProcessW
- * (inheriting args, cwd, environment, and stdio), forwards SIGTERM/SIGINT, and exits with the child's code. */
+ * `HKCU\Software\Valve\Steam\ActiveProcess\pid`, spawns the target game via CreateProcessW
+ * (or dispatches URL protocol launches via ShellExecuteExW), forwards SIGTERM/SIGINT, and exits with the child's code. */
 int tt_steam_launcher_main(int argc, char **argv)
 {
     if (argc < 1 || !argv || !argv[0] || !*argv[0]) return 2;
@@ -575,70 +591,119 @@ int tt_steam_launcher_main(int argc, char **argv)
         }
     };
 
-    std::string exe_win;
-    const char *raw_exe = argv[0];
-    if (((raw_exe[0] >= 'A' && raw_exe[0] <= 'Z') || (raw_exe[0] >= 'a' && raw_exe[0] <= 'z')) &&
-        raw_exe[1] == ':' && (raw_exe[2] == '\\' || raw_exe[2] == '/')) {
-        exe_win = raw_exe;
-    } else {
-        std::string unix_p = raw_exe;
-        if (unix_p[0] != '/') {
-            char cwd[PATH_MAX];
-            if (getcwd(cwd, sizeof cwd)) unix_p = std::string(cwd) + "/" + unix_p;
-        }
-        char *w = tt_unix_to_win(unix_p.c_str());
-        if (!w) { clear_pid(); return 2; }
-        exe_win = w;
-        free(w);
-    }
-
-    std::string cmd_u8;
-    append_win_arg(cmd_u8, exe_win.c_str());
-    for (int i = 1; i < argc; i++) append_win_arg(cmd_u8, argv[i] ? argv[i] : "");
-    WCHAR *app_w = tt_u2w(exe_win.c_str(), -1);
-    WCHAR *cmd_w = tt_u2w(cmd_u8.c_str(), -1);
-    if (!app_w || !cmd_w) { free(app_w); free(cmd_w); clear_pid(); return 2; }
-
-    struct steam_startup {
-        DWORD cb; WCHAR *reserved, *desktop, *title;
-        DWORD x, y, xs, ys, xcc, ycc, fill, flags;
-        WORD show, res2; BYTE *res2p;
-        HANDLE in, out, err;
-    };
-    struct steam_procinfo { HANDLE process, thread; DWORD pid, tid; };
-    typedef BOOL (WINAPI *cpw_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
     typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
     typedef BOOL (WINAPI *gecp_t)(HANDLE, DWORD *);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
     typedef DWORD (WINAPI *gle_t)(void);
-    auto cpw = (cpw_t)tt_builtin_lookup("kernel32", "CreateProcessW");
     auto wfso = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
     auto gecp = (gecp_t)tt_builtin_lookup("kernel32", "GetExitCodeProcess");
     auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
     auto gle = (gle_t)tt_builtin_lookup("kernel32", "GetLastError");
 
-    /* Adopt orphaned descendants of multi-stage launchers (e.g. bootstrapper -> game.exe)
-     * so steam.exe stays alive and keeps ActiveProcess\pid valid until the whole tree exits. */
+    /* Adopt orphaned descendants of multi-stage launchers (e.g. bootstrapper -> game.exe,
+     * or URL protocol handler Link2EA.exe -> EADesktop.exe -> game) so steam.exe stays alive
+     * and keeps ActiveProcess\pid valid until the whole user-session tree exits. */
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) < 0)
         TT_TRACE("steam: PR_SET_CHILD_SUBREAPER failed: %s\n", strerror(errno));
 
-    steam_startup si = {};
-    si.cb = sizeof si;
-    steam_procinfo pi = {};
     extern bool tt_log_game_end;   /* spawn.cpp */
     tt_log_game_end = true;
-    if (!cpw(app_w, cmd_w, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
-        DWORD err = gle ? gle() : 2;
-        tt_log("steam: CreateProcessW(%s) failed: error %u\n", exe_win.c_str(), (unsigned)err);
+
+    HANDLE hproc = NULL;
+    DWORD child_pid = 0;
+    const char *raw_exe = argv[0];
+    if (is_url_scheme(raw_exe) && access(raw_exe, F_OK) != 0) {
+        WCHAR *url_w = tt_u2w(raw_exe, -1);
+        WCHAR *params_w = NULL;
+        if (argc > 1) {
+            std::string params_u8;
+            for (int i = 1; i < argc; i++) append_win_arg(params_u8, argv[i] ? argv[i] : "");
+            params_w = tt_u2w(params_u8.c_str(), -1);
+        }
+        if (!url_w || (argc > 1 && !params_w)) {
+            free(url_w); free(params_w);
+            clear_pid();
+            return 2;
+        }
+        struct steam_shellexec {
+            DWORD cbSize; ULONG fMask; HWND hwnd; LPCWSTR lpVerb, lpFile, lpParameters, lpDirectory; int nShow;
+            HINSTANCE hInstApp; void *lpIDList; LPCWSTR lpClass; HANDLE hkeyClass; DWORD dwHotKey; HANDLE hIcon; HANDLE hProcess;
+        };
+        TT_ASSERT64(sizeof(steam_shellexec) == 112, "SHELLEXECUTEINFOW layout");
+        static_assert(TT_64 || sizeof(steam_shellexec) == 60, "SHELLEXECUTEINFOW x86 layout");
+        typedef BOOL (WINAPI *seew_t)(void *);
+        typedef DWORD (WINAPI *gpid_t)(HANDLE);
+        auto seew = (seew_t)tt_builtin_lookup("shell32", "ShellExecuteExW");
+        auto gpid = (gpid_t)tt_builtin_lookup("kernel32", "GetProcessId");
+        steam_shellexec se = {};
+        se.cbSize = sizeof se;
+        se.fMask = 0x40u /* SEE_MASK_NOCLOSEPROCESS */ | 0x400u /* SEE_MASK_FLAG_NO_UI */;
+        se.lpVerb = NULL;
+        se.lpFile = url_w;
+        se.lpParameters = params_w;
+        se.nShow = 1 /* SW_SHOWNORMAL */;
+        if (!seew || !seew(&se)) {
+            DWORD err = (seew && gle) ? gle() : 2;
+            tt_log("steam: ShellExecuteExW(%s) failed: error %lu\n", raw_exe, (unsigned long)err);
+            free(url_w); free(params_w);
+            clear_pid();
+            return err ? (int)err : 1;
+        }
+        free(url_w); free(params_w);
+        hproc = se.hProcess;
+        child_pid = (hproc && gpid) ? gpid(hproc) : 0;
+    } else {
+        std::string exe_win;
+        if (((raw_exe[0] >= 'A' && raw_exe[0] <= 'Z') || (raw_exe[0] >= 'a' && raw_exe[0] <= 'z')) &&
+            raw_exe[1] == ':' && (raw_exe[2] == '\\' || raw_exe[2] == '/')) {
+            exe_win = raw_exe;
+        } else {
+            std::string unix_p = raw_exe;
+            if (unix_p[0] != '/') {
+                char cwd[PATH_MAX];
+                if (getcwd(cwd, sizeof cwd)) unix_p = std::string(cwd) + "/" + unix_p;
+            }
+            char *w = tt_unix_to_win(unix_p.c_str());
+            if (!w) { clear_pid(); return 2; }
+            exe_win = w;
+            free(w);
+        }
+
+        std::string cmd_u8;
+        append_win_arg(cmd_u8, exe_win.c_str());
+        for (int i = 1; i < argc; i++) append_win_arg(cmd_u8, argv[i] ? argv[i] : "");
+        WCHAR *app_w = tt_u2w(exe_win.c_str(), -1);
+        WCHAR *cmd_w = tt_u2w(cmd_u8.c_str(), -1);
+        if (!app_w || !cmd_w) { free(app_w); free(cmd_w); clear_pid(); return 2; }
+
+        struct steam_startup {
+            DWORD cb; WCHAR *reserved, *desktop, *title;
+            DWORD x, y, xs, ys, xcc, ycc, fill, flags;
+            WORD show, res2; BYTE *res2p;
+            HANDLE in, out, err;
+        };
+        struct steam_procinfo { HANDLE process, thread; DWORD pid, tid; };
+        typedef BOOL (WINAPI *cpw_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
+        auto cpw = (cpw_t)tt_builtin_lookup("kernel32", "CreateProcessW");
+
+        steam_startup si = {};
+        si.cb = sizeof si;
+        steam_procinfo pi = {};
+        if (!cpw(app_w, cmd_w, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+            DWORD err = gle ? gle() : 2;
+            tt_log("steam: CreateProcessW(%s) failed: error %u\n", exe_win.c_str(), (unsigned)err);
+            free(app_w); free(cmd_w);
+            clear_pid();
+            return err ? (int)err : 1;
+        }
         free(app_w); free(cmd_w);
-        clear_pid();
-        return err ? (int)err : 1;
+        ch(pi.thread);
+        hproc = pi.process;
+        child_pid = pi.pid;
     }
-    free(app_w); free(cmd_w);
-    ch(pi.thread);
 
     snprintf(steam_children_path, sizeof steam_children_path, "/proc/self/task/%ld/children", (long)getpid());
-    steam_child_pid = (sig_atomic_t)tt_linux_id(pi.pid);
+    steam_child_pid = child_pid ? (sig_atomic_t)tt_linux_id(child_pid) : 0;
     struct sigaction sa = {}, old_term = {}, old_int = {};
     sa.sa_handler = steam_sig_forward;
     sa.sa_flags = SA_RESTART;
@@ -646,13 +711,14 @@ int tt_steam_launcher_main(int argc, char **argv)
     sigaction(SIGTERM, &sa, &old_term);
     sigaction(SIGINT, &sa, &old_int);
 
-    wfso(pi.process, 0xFFFFFFFFu);
-
     DWORD code = 0;
-    gecp(pi.process, &code);
-    ch(pi.process);
+    if (hproc) {
+        wfso(hproc, 0xFFFFFFFFu);
+        gecp(hproc, &code);
+        ch(hproc);
+    }
     steam_child_pid = 0;
-    TT_TRACE("steam: launcher child pid=%u exited code=0x%x; waiting for descendants\n", (unsigned)pi.pid, (unsigned)code);
+    TT_TRACE("steam: launcher child pid=%u exited code=0x%x; waiting for descendants\n", (unsigned)child_pid, (unsigned)code);
 
     signal(SIGCHLD, SIG_DFL);   /* ignored (as whoever started us may leave it), waitpid sleeps until the last child ends, a host too */
     unsigned reaped = 0;

@@ -190,6 +190,17 @@ px sh "$F/proton" run 'C:\windows\system32\x.exe' a; rc=$?
 ck "run: Windows path of the program converted (C: = drive_c)" '[ $rc -eq 7 ] && grep -qx "arg=$C/pfx/drive_c/windows/system32/x.exe" "$T/o"'
 px sh "$F/proton" runinprefix 'z:\usr\bin\x.exe'
 ck "runinprefix: Z: is /" 'grep -qx "arg=/usr/bin/x.exe" "$T/o"'
+px sh "$F/proton" waitforexitandrun "steam2ea://launchgame/1237950?platform=steam&theme=swbfii"; rc=$?
+ck "waitforexitandrun URL: passed verbatim to --builtin steam" '[ $rc -eq 7 ] && [ "$(grep ^arg= "$T/o" | tr "\n" "|")" = "arg=--builtin|arg=steam|arg=--|arg=steam2ea://launchgame/1237950?platform=steam&theme=swbfii|" ]'
+px sh "$F/proton" waitforexitandrun "mailto:test@example.com"; rc=$?
+ck "waitforexitandrun slashless URL: not misrouted to wine_program" '[ $rc -eq 7 ] && [ "$(grep ^arg= "$T/o" | tr "\n" "|")" = "arg=--builtin|arg=steam|arg=--|arg=mailto:test@example.com|" ]'
+px sh "$F/proton" runinprefix "steam2ea://launchgame/1237950?platform=steam&theme=swbfii"; rc=$?
+ck "runinprefix URL: dispatched via --open-uri" '[ $rc -eq 7 ] && [ "$(grep ^arg= "$T/o" | tr "\n" "|")" = "arg=--open-uri|arg=steam2ea://launchgame/1237950?platform=steam&theme=swbfii|" ]'
+px env PROTON_DISABLE_LSTEAMCLIENT=1 sh "$F/proton" waitforexitandrun "link2ea://launchgame/123"; rc=$?
+ck "waitforexitandrun URL with PROTON_DISABLE_LSTEAMCLIENT=1: dispatched via --open-uri" '[ $rc -eq 7 ] && [ "$(grep ^arg= "$T/o" | tr "\n" "|")" = "arg=--open-uri|arg=link2ea://launchgame/123|" ]'
+mkdir -p "$T/NieR:Automata" && : >"$T/NieR:Automata/game.exe"
+(cd "$T" && px sh "$F/proton" runinprefix "NieR:Automata/game.exe"); rc=$?
+ck "existing relative path with colon in first component stays a file, not a URL" '[ $rc -eq 7 ] && [ "$(grep ^arg= "$T/o" | tr "\n" "|")" = "arg=--|arg=NieR:Automata/game.exe|" ]'
 
 ck "getcompatpath: a path in drive_c is C:" '[ "$(px sh "$F/proton" getcompatpath "$C/pfx/drive_c/Program Files/G/g.exe")" = "C:\\Program Files\\G\\g.exe" ]'
 ck "getcompatpath: drive_c itself" '[ "$(px sh "$F/proton" getcompatpath "$C/pfx/drive_c")" = "C:\\" ]'
