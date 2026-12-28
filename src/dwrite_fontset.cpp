@@ -1944,16 +1944,16 @@ HRESULT dwrite_create_font_face_ref1(IDWriteFontFile *file, const std::string &u
     if ((!file && unix_path.empty()) || (file && !tt_probe_com_iface(file, 3, true)) || (sims & ~3) != 0 ||
         (num_axes && (!axes || !tt::checked_mul((size_t)num_axes, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(axes, cb))))
         return E_INVALIDARG;
+    tt::CallRefs refs;
+    if (file) {
+        { tt::AppCall app; file->AddRef(); }
+        refs.hold(file, tt_dwrite_fontset::com_release_app);
+    }
     std::vector<DWRITE_FONT_AXIS_VALUE_> own_axes;
     if (num_axes) {
         if (!tt::try_alloc_probe(cb)) return E_OUTOFMEMORY;
         own_axes.resize(num_axes);
         if (!tt_peek_copy(own_axes.data(), axes, cb)) return E_INVALIDARG;
-    }
-    tt::CallRefs refs;
-    if (file) {
-        { tt::AppCall app; file->AddRef(); }
-        refs.hold(file, tt_dwrite_fontset::com_release_app);
     }
     auto *r = new (std::nothrow) tt_dwrite_fontset::FontFaceReference();
     if (!r) return E_OUTOFMEMORY;
@@ -2130,12 +2130,29 @@ HRESULT dwrite_create_collection_from_font_set(IDWriteFontSet *fontset, IDWriteF
             descs.push_back(std::move(d));
         }
     } else {
-        /* External IDWriteFontSet implementation */
+        /* External IDWriteFontSet implementation: heap-box working state across guest AppCalls. */
         if (!tt_probe_com_slots(fontset, { 3, 4, 9 })) return E_INVALIDARG;
+        struct ExtState {
+            std::vector<DWriteFontDesc> descs;
+            std::vector<IDWriteFontFile *> held_files;
+            DWriteFontDesc cur;
+            std::vector<std::pair<ws, ws>> items;
+            ws tmp;
+        };
         tt::CallRefs refs;
+        struct ExtBox {
+            ExtState *p;
+            tt::UnwindUndo u;
+            __attribute__((always_inline)) ExtBox()
+                : p(new (std::nothrow) ExtState()),
+                  u(p, [](void *x) { delete static_cast<ExtState *>(x); }, false) {}
+            __attribute__((always_inline)) ~ExtBox() { u.end(); delete p; }
+            ExtBox(const ExtBox &) = delete;
+            ExtBox &operator=(const ExtBox &) = delete;
+        } st;
+        if (!st.p) return E_OUTOFMEMORY;
         UINT32 count = 0;
         { tt::AppCall app; count = fontset->GetFontCount(); }
-        std::vector<IDWriteFontFile *> held_files;
         for (UINT32 i = 0; i < count; i++) {
             IDWriteFontFaceReference *ref = NULL;
             HRESULT hr;
@@ -2146,57 +2163,61 @@ HRESULT dwrite_create_collection_from_font_set(IDWriteFontSet *fontset, IDWriteF
                 continue;
             }
             refs.hold(ref, com_release_app);
-            DWriteFontDesc d;
+            st.p->cur = DWriteFontDesc{};
             IDWriteFontFile *f = NULL, *raw_f = nullptr;
             { tt::AppCall app; hr = ref->GetFontFile(&f); }
             if (!FAILED(hr) && f && tt_probe_com_iface(f, 3, true)) {
                 refs.hold(f, com_release_app);
-                d.unix_path = dwrite_font_file_unix_path(f);
+                st.p->cur.unix_path = dwrite_font_file_unix_path(f);
                 raw_f = f;
             }
-            { tt::AppCall app; d.index = ref->GetFontFaceIndex(); d.sims = ref->GetSimulations(); }
+            { tt::AppCall app; st.p->cur.index = ref->GetFontFaceIndex(); st.p->cur.sims = ref->GetSimulations(); }
             refs.undo(ref);
-            auto get_first = [&](int pid) -> ws {
+            auto get_first = [&](int pid, ws &dst) {
+                dst.clear();
+                st.p->items.clear();
                 BOOL exists = FALSE; IDWriteLocalizedStrings *ls = NULL;
-                ws r;
                 HRESULT phr;
                 { tt::AppCall app; phr = fontset->GetPropertyValues(i, pid, &exists, &ls); }
                 if (!FAILED(phr) && exists && ls && tt_probe_com_iface(ls, 3, true)) {
                     refs.hold(ls, com_release_app);
-                    std::vector<std::pair<ws, ws>> items;
-                    read_localized_strings(ls, items);
-                    if (!items.empty()) r = std::move(items[0].second);
+                    read_localized_strings(ls, st.p->items);
                     refs.undo(ls);
+                    if (!st.p->items.empty()) dst = std::move(st.p->items[0].second);
+                    st.p->items.clear();
                 }
-                return r;
             };
             if (model == DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC_) {
-                d.family = get_first(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME_);
-                if (d.family.empty()) d.family = get_first(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME_);
-                if (d.family.empty()) d.family = get_first(DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME_);
-                d.face_name = get_first(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FACE_NAME_);
-                if (d.face_name.empty()) d.face_name = get_first(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FACE_NAME_);
+                get_first(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME_, st.p->cur.family);
+                if (st.p->cur.family.empty()) get_first(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME_, st.p->cur.family);
+                if (st.p->cur.family.empty()) get_first(DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME_, st.p->cur.family);
+                get_first(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FACE_NAME_, st.p->cur.face_name);
+                if (st.p->cur.face_name.empty()) get_first(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FACE_NAME_, st.p->cur.face_name);
             } else {
-                d.family = get_first(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME_);
-                if (d.family.empty()) d.family = get_first(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME_);
-                if (d.family.empty()) d.family = get_first(DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME_);
-                d.face_name = get_first(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FACE_NAME_);
-                if (d.face_name.empty()) d.face_name = get_first(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FACE_NAME_);
+                get_first(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME_, st.p->cur.family);
+                if (st.p->cur.family.empty()) get_first(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME_, st.p->cur.family);
+                if (st.p->cur.family.empty()) get_first(DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME_, st.p->cur.family);
+                get_first(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FACE_NAME_, st.p->cur.face_name);
+                if (st.p->cur.face_name.empty()) get_first(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FACE_NAME_, st.p->cur.face_name);
             }
-            d.full_name = get_first(DWRITE_FONT_PROPERTY_ID_FULL_NAME_);
-            d.postscript = get_first(DWRITE_FONT_PROPERTY_ID_POSTSCRIPT_NAME_);
+            get_first(DWRITE_FONT_PROPERTY_ID_FULL_NAME_, st.p->cur.full_name);
+            get_first(DWRITE_FONT_PROPERTY_ID_POSTSCRIPT_NAME_, st.p->cur.postscript);
             int parsed = 0;
-            if (parse_u16_int(get_first(DWRITE_FONT_PROPERTY_ID_WEIGHT_), &parsed) && parsed >= 1 && parsed <= 999) d.weight = parsed;
-            if (parse_u16_int(get_first(DWRITE_FONT_PROPERTY_ID_STRETCH_), &parsed) && parsed >= 1 && parsed <= 9) d.stretch = parsed;
-            if (parse_u16_int(get_first(DWRITE_FONT_PROPERTY_ID_STYLE_), &parsed) && parsed >= 0 && parsed <= 2) d.style = parsed;
-            if (!vec_ready(descs) || !vec_ready(held_files)) return E_OUTOFMEMORY;
-            descs.push_back(std::move(d));
-            held_files.push_back(raw_f);
+            get_first(DWRITE_FONT_PROPERTY_ID_WEIGHT_, st.p->tmp);
+            if (parse_u16_int(st.p->tmp, &parsed) && parsed >= 1 && parsed <= 999) st.p->cur.weight = parsed;
+            get_first(DWRITE_FONT_PROPERTY_ID_STRETCH_, st.p->tmp);
+            if (parse_u16_int(st.p->tmp, &parsed) && parsed >= 1 && parsed <= 9) st.p->cur.stretch = parsed;
+            get_first(DWRITE_FONT_PROPERTY_ID_STYLE_, st.p->tmp);
+            if (parse_u16_int(st.p->tmp, &parsed) && parsed >= 0 && parsed <= 2) st.p->cur.style = parsed;
+            if (!vec_ready(st.p->descs) || !vec_ready(st.p->held_files)) return E_OUTOFMEMORY;
+            st.p->descs.push_back(std::move(st.p->cur));
+            st.p->held_files.push_back(raw_f);
         }
         /* No more guest calls: hand over file refs from CallRefs into descs */
-        for (size_t i = 0; i < descs.size(); i++) {
-            if (held_files[i]) { refs.give(held_files[i]); descs[i].file = tt::ComPtr<IDWriteFontFile>(held_files[i]); }
+        for (size_t i = 0; i < st.p->descs.size(); i++) {
+            if (st.p->held_files[i]) { refs.give(st.p->held_files[i]); st.p->descs[i].file = tt::ComPtr<IDWriteFontFile>(st.p->held_files[i]); }
         }
+        descs = std::move(st.p->descs);
     }
     return dwrite_create_collection_from_descs(std::move(descs), fontset, out, model);
 }

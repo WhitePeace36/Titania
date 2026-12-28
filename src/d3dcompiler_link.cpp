@@ -516,6 +516,20 @@ static void asm_close_inc(ID3DInclude_ *h, const void *d, bool guest)
     }
 }
 
+/* Heap-boxed per-frame state guarded by UnwindUndo so guest ID3DInclude SEH unwinds never leak. */
+template <class T> struct AsmUnwindBox {
+    T *p;
+    tt::UnwindUndo u;
+    static void drop(void *x) { delete static_cast<T *>(x); }
+    __attribute__((always_inline)) AsmUnwindBox() : p(new (std::nothrow) T()), u(p, drop, false) {}
+    __attribute__((always_inline)) ~AsmUnwindBox() { u.end(); delete p; }
+    T *operator->() const { return p; }
+    T &operator*() const { return *p; }
+    explicit operator bool() const { return p != nullptr; }
+    AsmUnwindBox(const AsmUnwindBox &) = delete;
+    AsmUnwindBox &operator=(const AsmUnwindBox &) = delete;
+};
+
 bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                          std::unordered_map<std::string, std::string> &macros, ID3DInclude_ *inc, bool is_guest_inc,
                          tt::TryBuf &out, std::string &errors, bool nested)
@@ -523,13 +537,26 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
     if (tt_stack_ends(32768)) { errors += "error: #include nesting too deep\n"; return false; }
     if (len && (!src || !tt_mem_readable(src, len))) { errors += "error: unreadable shader source\n"; return false; }
 
-    tt::guest_array<char, 256> snap(len ? len : 1);
-    if (!snap.p) { errors += "error: out of memory\n"; return false; }
-    if (len && !snap.read(src, len)) { errors += "error: unreadable shader source\n"; return false; }
+    struct CondFrame { bool parent_active, this_active, any_taken, seen_else; };
+    struct FrameState {
+        std::unique_ptr<char[]> sbuf_heap;
+        std::vector<CondFrame> conds;
+        std::string line, dir, inc_name;
+    };
+    AsmUnwindBox<FrameState> fb;
+    if (!fb) { errors += "error: out of memory\n"; return false; }
+
+    char fixed[256];
+    char *sbuf = fixed;
+    if (len > sizeof(fixed)) {
+        fb->sbuf_heap.reset(new (std::nothrow) char[len]);
+        if (!fb->sbuf_heap) { errors += "error: out of memory\n"; return false; }
+        sbuf = fb->sbuf_heap.get();
+    }
+    if (len && !tt_peek_copy(sbuf, src, len)) { errors += "error: unreadable shader source\n"; return false; }
 
     /* Strip block comments and splice backslash-newline continuations in-place (clean_len <= i) */
     size_t clean_len = 0;
-    char *sbuf = snap.p;
     for (size_t i = 0; i < len; ) {
         if (i + 1 < len && sbuf[i] == '/' && sbuf[i + 1] == '*') {
             i += 2;
@@ -549,8 +576,10 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
         }
     }
 
-    struct CondFrame { bool parent_active, this_active, any_taken, seen_else; };
-    std::vector<CondFrame> conds;
+    auto &conds = fb->conds;
+    auto &line = fb->line;
+    auto &dir = fb->dir;
+    auto &inc_name = fb->inc_name;
     auto is_active = [&]() { return conds.empty() || (conds.back().parent_active && conds.back().this_active); };
     auto append_nl = [&]() -> bool {
         if (!out.append("\n", 1)) {
@@ -565,7 +594,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
     while (pos < clean_len) {
         const char *nlp = (const char *)memchr(sbuf + pos, '\n', clean_len - pos);
         size_t nl = nlp ? (size_t)(nlp - sbuf) : clean_len;
-        std::string line(sbuf + pos, nl - pos);
+        line.assign(sbuf + pos, nl - pos);
         pos = nl < clean_len ? nl + 1 : nl;
 
         /* Strip // and ; comments (outside quotes) */
@@ -585,7 +614,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
             while (s < line.size() && (line[s] == ' ' || line[s] == '\t')) s++;
             size_t e = s;
             while (e < line.size() && isalpha((unsigned char)line[e])) e++;
-            std::string dir = line.substr(s, e - s);
+            dir.assign(line, s, e - s);
             size_t a = e;
             while (a < line.size() && (line[a] == ' ' || line[a] == '\t')) a++;
 
@@ -672,7 +701,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                 char close = line[a] == '"' ? '"' : '>';
                 size_t endq = line.find(close, a + 1);
                 if (endq == std::string::npos) { errors += "error: unterminated #include\n"; return false; }
-                std::string inc_name = line.substr(a + 1, endq - a - 1);
+                inc_name.assign(line, a + 1, endq - a - 1);
                 const void *idata = nullptr;
                 UINT ibytes = 0;
                 HRESULT ihr = E_FAIL;
@@ -754,7 +783,8 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
 bool preprocess_asm(const char *src, size_t len, const char *filename, const SHADER_MACRO *defs, ID3DInclude_ *inc,
                     bool is_guest_inc, tt::TryBuf &out, std::string &errors)
 {
-    std::unordered_map<std::string, std::string> macros;
+    AsmUnwindBox<std::unordered_map<std::string, std::string>> macros;
+    if (!macros) { errors += "error: out of memory\n"; return false; }
     if (defs) {
         for (size_t i = 0; ; i++) {
             SHADER_MACRO m{};
@@ -768,10 +798,10 @@ bool preprocess_asm(const char *src, size_t len, const char *filename, const SHA
                 errors += "error: unreadable macro string\n";
                 return false;
             }
-            macros[std::move(name)] = std::move(val);
+            (*macros)[std::move(name)] = std::move(val);
         }
     }
-    return preprocess_asm_impl(src, len, filename, macros, inc, is_guest_inc, out, errors, false);
+    return preprocess_asm_impl(src, len, filename, *macros, inc, is_guest_inc, out, errors, false);
 }
 
 bool parse_int_expr(const char *&p, int &out)
@@ -4138,26 +4168,30 @@ static WINAPI HRESULT tt_D3DAssemble(const void *data, SIZE_T data_size, const c
     if (!data || !data_size || !tt_mem_readable(data, data_size))
         return D3DXERR_INVALIDDATA_;
 
-    GuestCStr fname;
-    if (filename && !read_guest_cstr_buf(filename, fname))
+    struct AsmCtx {
+        GuestCStr fname;
+        tt::TryBuf pp;
+        std::string pp_err;
+    };
+    AsmUnwindBox<AsmCtx> ctx;
+    if (!ctx) return E_OUTOFMEMORY;
+    if (filename && !read_guest_cstr_buf(filename, ctx->fname))
         return D3DXERR_INVALIDDATA_;
-    const char *fn_ptr = filename ? fname.c_str() : nullptr;
+    const char *fn_ptr = filename ? ctx->fname.c_str() : nullptr;
 
     StdIncludeHolder std_inc;
     include = std_inc.resolve(include, fn_ptr);
     bool is_guest_inc = include && !std_inc.impl;
 
-    tt::TryBuf pp;
-    std::string pp_err;
     ID3DBlob_ *loc_err = nullptr;
-    if (!preprocess_asm((const char *)data, data_size, fn_ptr, defines, include, is_guest_inc, pp, pp_err)) {
-        if (error_messages && !pp_err.empty() && new_blob(pp_err.c_str(), pp_err.size() + 1, &loc_err) == S_OK) {
+    if (!preprocess_asm((const char *)data, data_size, fn_ptr, defines, include, is_guest_inc, ctx->pp, ctx->pp_err)) {
+        if (error_messages && !ctx->pp_err.empty() && new_blob(ctx->pp_err.c_str(), ctx->pp_err.size() + 1, &loc_err) == S_OK) {
             if (!tt_poke(error_messages, loc_err)) loc_err->Release();
         }
         return D3DXERR_INVALIDDATA_;
     }
     ID3DBlob_ *loc_sh = nullptr;
-    HRESULT hr = assemble_sm13(pp.data() ? pp.data() : "", pp.size(), fn_ptr, shader ? &loc_sh : nullptr, error_messages ? &loc_err : nullptr);
+    HRESULT hr = assemble_sm13(ctx->pp.data() ? ctx->pp.data() : "", ctx->pp.size(), fn_ptr, shader ? &loc_sh : nullptr, error_messages ? &loc_err : nullptr);
     if (loc_err && !tt_poke(error_messages, loc_err)) loc_err->Release();
     if (loc_sh && !tt_poke(shader, loc_sh)) {
         loc_sh->Release();

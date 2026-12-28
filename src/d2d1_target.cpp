@@ -3617,9 +3617,11 @@ template <class I> struct DCFront : RTFront<I> {
             if (ff4 && tt_probe_com_iface(ff4, 3, true)) { tt::AppCall ac; ff4->Release(); }
             return FAILED(hr) ? hr : E_NOINTERFACE;
         }
+        tt::CallRefs refs;
+        refs.hold(ff4, [](void *p) { tt::AppCall ac; static_cast<tt::IUnknown *>(p)->Release(); });
         struct DataStage { GlyphImageData_ d; void *ctx; };
         auto *ds = (DataStage *)tt_heap_alloc(sizeof(DataStage), true);
-        if (!ds) { tt::AppCall ac; ff4->Release(); return E_OUTOFMEMORY; }
+        if (!ds) return E_OUTOFMEMORY;
         tt::UnwindUndo dsu(ds, tt_heap_free);
         typedef HRESULT (WINAPI *get_gid_t)(tt::IUnknown *, UINT16, UINT32, UINT32, GlyphImageData_ *, void **);
         auto fn = (get_gid_t)((*(void ***)ff4)[51]);
@@ -3628,11 +3630,8 @@ template <class I> struct DCFront : RTFront<I> {
         *out_ctx = ds->ctx;
         dsu.end();
         tt_heap_free(ds);
-        if (FAILED(hr)) {
-            tt::AppCall ac;
-            ff4->Release();
-            return hr;
-        }
+        if (FAILED(hr)) return hr;
+        refs.give(ff4);
         *out_ff4 = ff4;
         return S_OK;
     }

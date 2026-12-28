@@ -6,6 +6,7 @@
  * Design: docs/arch/graphics.md, "Direct2D".
  */
 #include "d2d1_internal.h"
+#include "util/box_vec.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
@@ -929,23 +930,30 @@ static HRESULT emit_path(const Path &path, const Mat *xf, bool lines_only, float
             if ((sg & 0x7f) == SEG_BEZIER) {
                 Pt a = apply(m, f.pts[i]), b = apply(m, f.pts[i + 1]), c = apply(m, f.pts[i + 2]);
                 if (lines_only) {
-                    std::vector<Pt> pts;
-                    simplify_bezier(pts, last, a, b, c, tol > 0 ? tol : 0.25f);
-                    if (!pts.empty()) {
-                        size_t cb = 0;
-                        if (!tt::checked_mul(pts.size(), sizeof(D2D1_POINT_2F), &cb)) return E_OUTOFMEMORY;
-                        auto *gpts = (D2D1_POINT_2F *)tt_heap_alloc(cb, false);
-                        if (!gpts) return E_OUTOFMEMORY;
-                        memcpy(gpts, pts.data(), cb);
+                    D2D1_POINT_2F *gpts = nullptr;
+                    size_t npts = 0;
+                    {
+                        std::vector<Pt> pts;
+                        simplify_bezier(pts, last, a, b, c, tol > 0 ? tol : 0.25f);
+                        npts = pts.size();
+                        if (npts) {
+                            size_t cb = 0;
+                            if (!tt::checked_mul(npts, sizeof(D2D1_POINT_2F), &cb)) return E_OUTOFMEMORY;
+                            gpts = (D2D1_POINT_2F *)tt_heap_alloc(cb, false);
+                            if (!gpts) return E_OUTOFMEMORY;
+                            memcpy(gpts, pts.data(), cb);
+                        }
+                    }
+                    if (gpts) {
                         tt::UnwindUndo g_undo(gpts, tt_heap_free);
                         {
                             tt::AppCall ac;
                             if (cur_flags != base_flags) { sink->SetSegmentFlags(base_flags); cur_flags = base_flags; }
                             sink->AddLines(gpts, 1);
-                            if (pts.size() > 1) {
+                            if (npts > 1) {
                                 UINT32 rf = base_flags | D2D1_PATH_SEGMENT_FORCE_ROUND_LINE_JOIN;
                                 if (cur_flags != rf) { sink->SetSegmentFlags(rf); cur_flags = rf; }
-                                sink->AddLines(gpts + 1, (UINT32)pts.size() - 1);
+                                sink->AddLines(gpts + 1, (UINT32)npts - 1);
                             }
                         }
                         g_undo.end();
@@ -1150,19 +1158,26 @@ template <class D, class I> struct Geom : Com<D, I> {
         Mat m;
         if (!sink || !read_xf(xf, &m) || !tt_probe_com_iface(sink, 5, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<ID2D1Geometry *>(this));
-        Filled a;
-        std::vector<D2D1_TRIANGLE> t;
-        area(core, &m, tol, a);
-        HRESULT hr = tessellate(a, t);
-        if (FAILED(hr)) return hr;
-        if (!t.empty()) {
-            size_t cb = 0;
-            if (!tt::checked_mul(t.size(), sizeof(D2D1_TRIANGLE), &cb)) return E_OUTOFMEMORY;
-            auto *gt = (D2D1_TRIANGLE *)tt_heap_alloc(cb, false);
-            if (!gt) return E_OUTOFMEMORY;
-            memcpy(gt, t.data(), cb);
+        D2D1_TRIANGLE *gt = nullptr;
+        size_t nt = 0;
+        {
+            Filled a;
+            std::vector<D2D1_TRIANGLE> t;
+            area(core, &m, tol, a);
+            HRESULT hr = tessellate(a, t);
+            if (FAILED(hr)) return hr;
+            nt = t.size();
+            if (nt) {
+                size_t cb = 0;
+                if (!tt::checked_mul(nt, sizeof(D2D1_TRIANGLE), &cb)) return E_OUTOFMEMORY;
+                gt = (D2D1_TRIANGLE *)tt_heap_alloc(cb, false);
+                if (!gt) return E_OUTOFMEMORY;
+                memcpy(gt, t.data(), cb);
+            }
+        }
+        if (gt) {
             tt::UnwindUndo g_undo(gt, tt_heap_free);
-            { tt::AppCall ac; sink->AddTriangles(gt, (UINT32)t.size()); }
+            { tt::AppCall ac; sink->AddTriangles(gt, (UINT32)nt); }
             g_undo.end();
             tt_heap_free(gt);
         }
@@ -1175,14 +1190,17 @@ template <class D, class I> struct Geom : Com<D, I> {
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
         if (!sink || mode > D2D1_COMBINE_MODE_EXCLUDE || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<ID2D1Geometry *>(this));
-        Filled a, b;
-        std::vector<Poly> loops;
-        HRESULT hr = other_area(g, xf, tol, b);
-        if (FAILED(hr)) return hr;
-        area(core, nullptr, tol, a);
-        hr = combine(a, &b, mode, loops);
-        if (FAILED(hr)) return hr;
-        emit_loops(loops, sink);
+        tt::BoxVec<Poly> loops;
+        if (!loops.v) return E_OUTOFMEMORY;
+        {
+            Filled a, b;
+            HRESULT hr = other_area(g, xf, tol, b);
+            if (FAILED(hr)) return hr;
+            area(core, nullptr, tol, a);
+            hr = combine(a, &b, mode, *loops.v);
+            if (FAILED(hr)) return hr;
+        }
+        emit_loops(*loops.v, sink);
         return S_OK;
     }
     HRESULT WINAPI Outline(const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
@@ -1192,12 +1210,15 @@ template <class D, class I> struct Geom : Com<D, I> {
         Mat m;
         if (!sink || !read_xf(xf, &m) || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<ID2D1Geometry *>(this));
-        Filled a;
-        std::vector<Poly> loops;
-        area(core, &m, tol, a);
-        HRESULT hr = combine(a, nullptr, D2D1_COMBINE_MODE_UNION, loops);
-        if (FAILED(hr)) return hr;
-        emit_loops(loops, sink);
+        tt::BoxVec<Poly> loops;
+        if (!loops.v) return E_OUTOFMEMORY;
+        {
+            Filled a;
+            area(core, &m, tol, a);
+            HRESULT hr = combine(a, nullptr, D2D1_COMBINE_MODE_UNION, *loops.v);
+            if (FAILED(hr)) return hr;
+        }
+        emit_loops(*loops.v, sink);
         return S_OK;
     }
     HRESULT WINAPI ComputeArea(const D2D1_MATRIX_3X2_F *xf, FLOAT tol, FLOAT *area) override
@@ -1276,18 +1297,19 @@ template <class D, class I> struct Geom : Com<D, I> {
     {
         if (!sink || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<ID2D1Geometry *>(this));
-        std::vector<Poly> polys;
-        HRESULT hr = widened(width, style, xf, tol, polys);
+        tt::BoxVec<Poly> polys;
+        if (!polys.v) return E_OUTOFMEMORY;
+        HRESULT hr = widened(width, style, xf, tol, *polys.v);
         if (FAILED(hr)) return hr;
         size_t max_pts = 0;
-        for (const Poly &p : polys) if (p.p.size() >= 3) max_pts = std::max(max_pts, p.p.size() - 1);
+        for (const Poly &p : *polys.v) if (p.p.size() >= 3) max_pts = std::max(max_pts, p.p.size() - 1);
         size_t cb = 0;
         if (max_pts && !tt::checked_mul(max_pts, sizeof(D2D1_POINT_2F), &cb)) return E_OUTOFMEMORY;
         auto *gpts = max_pts ? (D2D1_POINT_2F *)tt_heap_alloc(cb, false) : nullptr;
         if (max_pts && !gpts) return E_OUTOFMEMORY;
         tt::UnwindUndo g_undo(gpts, [](void *x) { if (x) tt_heap_free(x); });
         { tt::AppCall ac; sink->SetFillMode(D2D1_FILL_MODE_WINDING); }
-        for (const Poly &p : polys) {
+        for (const Poly &p : *polys.v) {
             if (p.p.size() < 3) continue;
             size_t cnt = p.p.size() - 1;
             memcpy(gpts, p.p.data() + 1, cnt * sizeof(D2D1_POINT_2F));

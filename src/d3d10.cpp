@@ -111,32 +111,44 @@ static HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, U
     if (adapter && !tt_probe_com_slots(adapter, { 6 }, true)) return E_INVALIDARG;
     auto core = (core_create_t)native("d3d10core.dll", "D3D10CoreCreateDevice");
     if (!core) return E_FAIL;
+    tt::CallRefs refs;
+    auto rel = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
     IDXGIFactory *factory = nullptr;
     HRESULT hr;
     if (adapter) {
         GUID iid_fac = IID_IDXGIFactory_;
         { tt::AppCall app; hr = adapter->GetParent(iid_fac, (void **)&factory); }
-        if (SUCCEEDED(hr)) tt::com_addref_safe(adapter);   /* the failure exit below releases only the factory */
+        if (SUCCEEDED(hr)) {
+            if (factory) refs.hold(factory, rel);
+            tt::com_addref_safe(adapter);
+            refs.hold(adapter, rel);
+        }
     } else {
         auto cf = (create_factory_t)native("dxgi.dll", "CreateDXGIFactory");
         if (!cf) return E_FAIL;
         hr = cf(IID_IDXGIFactory_, (void **)&factory);
         if (SUCCEEDED(hr)) {
+            if (factory) refs.hold(factory, rel);
             if (!tt_probe_com_slots(factory, { 7 }, true)) hr = E_FAIL;
-            else { tt::AppCall app; hr = factory->EnumAdapters(0, &adapter); }
+            else {
+                { tt::AppCall app; hr = factory->EnumAdapters(0, &adapter); }
+                if (SUCCEEDED(hr) && adapter) refs.hold(adapter, rel);
+            }
         }
     }
-    if (FAILED(hr)) { if (factory) tt::com_release_safe(factory); return hr; }
+    if (FAILED(hr)) return hr;
     tt::IUnknown *dev = nullptr;
     /* D3D10_DRIVER_TYPE_NULL accepts unknown high-word creation flags on Win11 26100 (e.g. 0xFFFF0000). */
     UINT core_flags = (type == D3D10_DRIVER_TYPE_NULL) ? (flags & 0xFFFFu) : flags;
     hr = core(factory, adapter, core_flags, level, &dev);
+    if (SUCCEEDED(hr) && dev) refs.hold(dev, rel);
     if (SUCCEEDED(hr) && v1) {
         tt::IUnknown *d1 = nullptr;
         if (!tt_probe_com_slots(dev, { 0 }, false)) hr = E_NOINTERFACE;
         else { GUID iid_dev1 = IID_ID3D10Device1_; tt::AppCall app; hr = dev->QueryInterface(iid_dev1, (void **)&d1); }
-        tt::com_release_safe(dev);
-        dev = d1;
+        if (SUCCEEDED(hr) && d1) refs.hold(d1, rel);
+        refs.undo(dev);
+        dev = SUCCEEDED(hr) ? d1 : nullptr;
     }
     tt::IUnknown *sc_obj = nullptr;
     if (SUCCEEDED(hr) && sc_desc && sc) {
@@ -150,35 +162,27 @@ static HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, U
             tt::AppCall app;
             hr = factory->CreateSwapChain(dev, sc_desc, &sc_obj);
         }
-        if (FAILED(hr)) {
-            if (sc_obj) { tt::com_release_safe(sc_obj); sc_obj = nullptr; }
-            tt::com_release_safe(dev);
-            dev = nullptr;
-        }
+        if (sc_obj) refs.hold(sc_obj, rel);
+        if (FAILED(hr)) return hr;
     }
-    tt::com_release_safe(adapter);
-    tt::com_release_safe(factory);
+    refs.undo(adapter);
+    refs.undo(factory);
     if (SUCCEEDED(hr)) {
         if (sc_desc && sc) {
-            if (!user_writable(sc, sizeof(*sc)) || !tt_poke_copy(sc, &sc_obj, sizeof(sc_obj))) {
-                if (sc_obj) tt::com_release_safe(sc_obj);
-                tt::com_release_safe(dev);
+            if (!user_writable(sc, sizeof(*sc)) || !tt_poke_copy(sc, &sc_obj, sizeof(sc_obj)))
                 return E_INVALIDARG;
-            }
         }
         if (out) {
             if (!user_writable(out, sizeof(*out)) || !tt_poke_copy(out, &dev, sizeof(dev))) {
                 if (sc_desc && sc) {
                     tt::IUnknown *nullp = nullptr;
                     if (user_writable(sc, sizeof(*sc))) (void)tt_poke_copy(sc, &nullp, sizeof(nullp));
-                    if (sc_obj) tt::com_release_safe(sc_obj);
                 }
-                tt::com_release_safe(dev);
                 return E_INVALIDARG;
             }
-        } else {
-            tt::com_release_safe(dev);
+            if (dev) refs.give(dev);
         }
+        if (sc_desc && sc && sc_obj) refs.give(sc_obj);
     }
     return hr;
 }

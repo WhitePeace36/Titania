@@ -31,6 +31,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/pad_layout.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
 #include <math.h>
@@ -2319,8 +2320,6 @@ public:
         if (!fileName) return DIERR_INVALIDPARAM;
         if (!cb_raw || !tt_code_callable(cb_raw) || (flags & ~DIFEF_MODIFYIFNEEDED))
             return DIERR_INVALIDPARAM;
-        std::u16string wpath;
-        if (!ffe_open_path(fileName, wpath)) return E_POINTER_;
         typedef HANDLE (WINAPI *cf_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
         typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
         typedef BOOL (WINAPI *ch_t)(HANDLE);
@@ -2329,32 +2328,18 @@ public:
         auto pRf = (rf_t)tt_cached_builtin(&s_rf, "kernel32", "ReadFile");
         auto pCh = (ch_t)tt_cached_builtin(&s_ch, "kernel32", "CloseHandle");
         if (!pCf || !pRf || !pCh) return DIERR_GENERIC;
-        HANDLE fh = pCf((LPCWSTR)wpath.c_str(), 0x80000000u /* GENERIC_READ */, 1u /* FILE_SHARE_READ */,
-                        nullptr, 3u /* OPEN_EXISTING */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+        HANDLE fh = INVALID_HANDLE_VALUE;
+        {
+            std::u16string wpath;
+            if (!ffe_open_path(fileName, wpath)) return E_POINTER_;
+            fh = pCf((LPCWSTR)wpath.c_str(), 0x80000000u /* GENERIC_READ */, 1u /* FILE_SHARE_READ */,
+                     nullptr, 3u /* OPEN_EXISTING */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+        }
         if (fh == INVALID_HANDLE_VALUE) {
             DWORD e = tt_get_last_error();
             /* Win11 26100 (S150-RP-09): preserve ERROR_PATH_NOT_FOUND (0x80070003) vs ERROR_FILE_NOT_FOUND (DIERR_NOTFOUND = 0x80070002). */
             return e ? (HRESULT)(0x80070000u | (e & 0xFFFFu)) : DIERR_GENERIC;
         }
-        std::vector<uint8_t> raw;
-        auto *chunk = (uint8_t *)malloc(65536u);
-        if (!chunk) { pCh(fh); return DIERR_OUTOFMEMORY; }
-        bool read_ok = true;
-        for (;;) {
-            DWORD got = 0;
-            if (!pRf(fh, chunk, 65536u, &got, nullptr)) { read_ok = false; break; }
-            if (got == 0) break;
-            raw.insert(raw.end(), chunk, chunk + got);
-        }
-        free(chunk);
-        pCh(fh);
-        if (!read_ok) return DIERR_GENERIC;
-        if (raw.size() < 12) return DIERR_INVALIDPARAM;
-        if (memcmp(raw.data(), "RIFF", 4) != 0 || memcmp(raw.data() + 8, "FORC", 4) != 0)
-            return DIERR_INVALIDPARAM;
-        uint32_t riff_sz = tt_rd32_le(raw.data() + 4);
-        if (riff_sz < 4) return DIERR_INVALIDPARAM;
-
         struct ParsedEff {
             GUID guid{};
             char name[260] = {};
@@ -2366,212 +2351,260 @@ public:
             std::vector<uint8_t> spec;
         };
         auto *effects = new (std::nothrow) std::vector<ParsedEff>();
-        if (!effects) return DIERR_OUTOFMEMORY;
-
-        /* Standard Win11 RIFF FORC layout has a 16-byte format GUID at offset 12..27 followed by
-         * LIST/efct entries; also retain support for direct LIST/efcl/eff containers at offset 12. */
-        bool is_legacy_list = (raw.size() >= 16 && memcmp(raw.data() + 12, "LIST", 4) == 0);
-        if (is_legacy_list) {
-            uint64_t riff_end = (uint64_t)riff_sz + 8ull;
-            if (riff_end > (uint64_t)raw.size()) { delete effects; return (HRESULT)0x8007001Bu; }
-            size_t file_end = (size_t)riff_end;
-
-            auto parse_efct_list = [&](const uint8_t *p, size_t len) -> bool {
-                ParsedEff pe{};
-                bool has_data = false;
-                size_t pos = 0;
-                while (pos + 8 <= len) {
-                    const uint8_t *cid = p + pos;
-                    uint32_t csz = tt_rd32_le(p + pos + 4);
-                    pos += 8;
-                    if (csz > len - pos) return false;
-                    if (memcmp(cid, "data", 4) == 0) {
-                        if (csz < 56) return false;
-                        memcpy(&pe.guid, p + pos, 16);
-                        pe.eff.dwSize = sizeof(DIEFFECT_);
-                        pe.eff.dwFlags = tt_rd32_le(p + pos + 16);
-                        pe.eff.dwDuration = tt_rd32_le(p + pos + 20);
-                        pe.eff.dwSamplePeriod = tt_rd32_le(p + pos + 24);
-                        pe.eff.dwGain = tt_rd32_le(p + pos + 28);
-                        pe.eff.dwTriggerButton = tt_rd32_le(p + pos + 32);
-                        pe.eff.dwTriggerRepeatInterval = tt_rd32_le(p + pos + 36);
-                        pe.eff.cAxes = tt_rd32_le(p + pos + 40);
-                        pe.eff.cbTypeSpecificParams = tt_rd32_le(p + pos + 44);
-                        pe.eff.dwStartDelay = tt_rd32_le(p + pos + 48);
-                        uint32_t env_flag = tt_rd32_le(p + pos + 52);
-                        if (env_flag > 1u) return false;
-                        size_t off = 56;
-                        if (env_flag) {
-                            if (off + sizeof(DIENVELOPE_) > csz) return false;
-                            memcpy(&pe.env, p + pos + off, sizeof(DIENVELOPE_));
-                            if (pe.env.dwSize != sizeof(DIENVELOPE_)) return false;
-                            pe.has_env = true;
-                            off += sizeof(DIENVELOPE_);
-                        }
-                        size_t ax_bytes = 0, dir_bytes = 0;
-                        if (!tt::checked_mul((size_t)pe.eff.cAxes, sizeof(DWORD), &ax_bytes) ||
-                            !tt::checked_mul((size_t)pe.eff.cAxes, sizeof(LONG), &dir_bytes) ||
-                            ax_bytes > csz - off) return false;
-                        pe.axes.resize(pe.eff.cAxes);
-                        if (ax_bytes) memcpy(pe.axes.data(), p + pos + off, ax_bytes);
-                        off += ax_bytes;
-                        if (dir_bytes > csz - off) return false;
-                        pe.dirs.resize(pe.eff.cAxes);
-                        if (dir_bytes) memcpy(pe.dirs.data(), p + pos + off, dir_bytes);
-                        off += dir_bytes;
-                        if (pe.eff.cbTypeSpecificParams > csz - off) return false;
-                        pe.spec.resize(pe.eff.cbTypeSpecificParams);
-                        if (pe.eff.cbTypeSpecificParams) memcpy(pe.spec.data(), p + pos + off, pe.eff.cbTypeSpecificParams);
-                        has_data = true;
-                    } else if (memcmp(cid, "name", 4) == 0) {
-                        size_t n = std::min<size_t>(csz, sizeof(pe.name) - 1);
-                        if (n) memcpy(pe.name, p + pos, n);
-                        pe.name[n] = 0;
-                    }
-                    size_t pad = ((csz & 1u) && (csz < len - pos)) ? 1u : 0u;
-                    pos += (size_t)csz + pad;
+        if (!effects) { pCh(fh); return DIERR_OUTOFMEMORY; }
+        /* Scope raw so its buffer is destroyed before any guest callback AppCall. */
+        {
+            std::vector<uint8_t> raw;
+            auto *chunk = (uint8_t *)malloc(65536u);
+            if (!chunk) { delete effects; pCh(fh); return DIERR_OUTOFMEMORY; }
+            bool read_ok = true;
+            bool read_oom = false;
+            for (;;) {
+                DWORD got = 0;
+                if (!pRf(fh, chunk, 65536u, &got, nullptr)) { read_ok = false; break; }
+                if (got == 0) break;
+                size_t need = 0;
+                if (!tt::checked_add(raw.size(), (size_t)got, &need) || !tt::try_vec_grow(raw, need)) {
+                    read_oom = true;
+                    break;
                 }
-                if (has_data) effects->push_back(std::move(pe));
-                return true;
-            };
-
-            bool riff_ok = true;
-            size_t pos = 12;
-            while (pos + 8 <= file_end) {
-                const uint8_t *cid = raw.data() + pos;
-                uint32_t csz = tt_rd32_le(raw.data() + pos + 4);
-                pos += 8;
-                if (csz > file_end - pos) { riff_ok = false; break; }
-                if (memcmp(cid, "LIST", 4) == 0) {
-                    if (csz < 4) { riff_ok = false; break; }
-                    if (memcmp(raw.data() + pos, "efct", 4) == 0 || memcmp(raw.data() + pos, "eff ", 4) == 0) {
-                        if (!parse_efct_list(raw.data() + pos + 4, csz - 4)) { riff_ok = false; break; }
-                    } else if (memcmp(raw.data() + pos, "efcs", 4) == 0 || memcmp(raw.data() + pos, "efcl", 4) == 0) {
-                        size_t sp = pos + 4, send = pos + csz;
-                        while (sp + 8 <= send) {
-                            uint32_t sub_sz = tt_rd32_le(raw.data() + sp + 4);
-                            sp += 8;
-                            if (sub_sz > send - sp) { riff_ok = false; break; }
-                            if (memcmp(raw.data() + sp - 8, "LIST", 4) == 0) {
-                                if (sub_sz < 4) { riff_ok = false; break; }
-                                if (memcmp(raw.data() + sp, "efct", 4) == 0 || memcmp(raw.data() + sp, "eff ", 4) == 0) {
-                                    if (!parse_efct_list(raw.data() + sp + 4, sub_sz - 4)) { riff_ok = false; break; }
-                                }
-                            }
-                            size_t spad = ((sub_sz & 1u) && (sub_sz < send - sp)) ? 1u : 0u;
-                            sp += (size_t)sub_sz + spad;
-                        }
-                        if (!riff_ok) break;
-                    }
-                }
-                size_t pad = ((csz & 1u) && (csz < file_end - pos)) ? 1u : 0u;
-                pos += (size_t)csz + pad;
+                raw.insert(raw.end(), chunk, chunk + got);
             }
-            if (!riff_ok) { delete effects; return DIERR_INVALIDPARAM; }
-        } else {
-            /* Win11 26100 (S150-RP-09 / F32 #123): FORC header requires 16-byte GUID at offset 12..27. */
-            if (raw.size() < 28) {
-                delete effects;
-                return ((uint64_t)riff_sz + 8ull > (uint64_t)raw.size()) ? (HRESULT)0x8007001Bu : DIERR_INVALIDPARAM;
-            }
-            if (memcmp(raw.data() + 12, &GUID_FORC_File, 16) != 0) {
+            free(chunk);
+            pCh(fh);
+            if (read_oom) { delete effects; return DIERR_OUTOFMEMORY; }
+            if (!read_ok) { delete effects; return DIERR_GENERIC; }
+            if (raw.size() < 12) { delete effects; return DIERR_INVALIDPARAM; }
+            if (memcmp(raw.data(), "RIFF", 4) != 0 || memcmp(raw.data() + 8, "FORC", 4) != 0) {
                 delete effects;
                 return DIERR_INVALIDPARAM;
             }
-            size_t pos = 28;
-            while (pos + 8 <= raw.size()) {
-                const uint8_t *cid = raw.data() + pos;
-                uint32_t csz = tt_rd32_le(raw.data() + pos + 4);
-                uint64_t next_pos = (uint64_t)pos + 8ull + (uint64_t)csz + (uint64_t)(csz & 1u);
-                if (memcmp(cid, "LIST", 4) != 0) {
-                    if (next_pos <= (uint64_t)pos || next_pos > (uint64_t)raw.size()) break;
-                    pos = (size_t)next_pos;
-                    continue;
-                }
-                if (pos + 12 > raw.size()) break;
-                if (memcmp(raw.data() + pos + 8, "efct", 4) != 0) {
-                    if (next_pos <= (uint64_t)pos || next_pos > (uint64_t)raw.size()) break;
-                    pos = (size_t)next_pos;
-                    continue;
-                }
-                size_t p = pos + 12;
-                if (raw.size() - p < 140u) { delete effects; return (HRESULT)0x8007001Bu; }
-                ParsedEff pe{};
-                memcpy(pe.name, raw.data() + p, 64);
-                pe.name[64] = 0;
-                const uint8_t *eb = raw.data() + p + 64;
-                uint32_t eff_dwSize = tt_rd32_le(eb + 0);
-                if (eff_dwSize != 56u && eff_dwSize != 52u) { delete effects; return DIERR_INVALIDPARAM; }
-                pe.eff.dwSize = sizeof(DIEFFECT_);
-                pe.eff.dwFlags = tt_rd32_le(eb + 4);
-                pe.eff.dwDuration = tt_rd32_le(eb + 8);
-                pe.eff.dwSamplePeriod = tt_rd32_le(eb + 12);
-                pe.eff.dwGain = tt_rd32_le(eb + 16);
-                pe.eff.dwTriggerButton = tt_rd32_le(eb + 20);
-                pe.eff.dwTriggerRepeatInterval = tt_rd32_le(eb + 24);
-                pe.eff.cAxes = tt_rd32_le(eb + 28);
-                uint32_t env_ptr = tt_rd32_le(eb + 40);
-                pe.eff.cbTypeSpecificParams = tt_rd32_le(eb + 44);
-                pe.eff.dwStartDelay = (eff_dwSize == 56u) ? tt_rd32_le(eb + 52) : 0u;
-                memcpy(&pe.guid, raw.data() + p + 120, 16);
+            uint32_t riff_sz = tt_rd32_le(raw.data() + 4);
+            if (riff_sz < 4) { delete effects; return DIERR_INVALIDPARAM; }
 
-                size_t q = p + 140u;
-                bool ok_eff = true;
-                auto take_data = [&](size_t want, const uint8_t **out_ptr) -> bool {
-                    if (q > raw.size() || raw.size() - q < 8u) return false;
-                    if (memcmp(raw.data() + q, "data", 4) != 0) return false;
-                    uint32_t dsz = tt_rd32_le(raw.data() + q + 4);
-                    q += 8u;
-                    if ((size_t)dsz != want || (size_t)dsz > raw.size() - q) return false;
-                    *out_ptr = raw.data() + q;
-                    size_t pad = ((dsz & 1u) && ((size_t)dsz < raw.size() - q)) ? 1u : 0u;
-                    q += (size_t)dsz + pad;
+            /* Standard Win11 RIFF FORC layout has a 16-byte format GUID at offset 12..27 followed by
+             * LIST/efct entries; also retain support for direct LIST/efcl/eff containers at offset 12. */
+            bool is_legacy_list = (raw.size() >= 16 && memcmp(raw.data() + 12, "LIST", 4) == 0);
+            if (is_legacy_list) {
+                uint64_t riff_end = (uint64_t)riff_sz + 8ull;
+                if (riff_end > (uint64_t)raw.size()) { delete effects; return (HRESULT)0x8007001Bu; }
+                size_t file_end = (size_t)riff_end;
+                bool parse_oom = false;
+
+                auto parse_efct_list = [&](const uint8_t *p, size_t len) -> bool {
+                    ParsedEff pe{};
+                    bool has_data = false;
+                    size_t pos = 0;
+                    while (pos + 8 <= len) {
+                        const uint8_t *cid = p + pos;
+                        uint32_t csz = tt_rd32_le(p + pos + 4);
+                        pos += 8;
+                        if (csz > len - pos) return false;
+                        if (memcmp(cid, "data", 4) == 0) {
+                            if (csz < 56) return false;
+                            memcpy(&pe.guid, p + pos, 16);
+                            pe.eff.dwSize = sizeof(DIEFFECT_);
+                            pe.eff.dwFlags = tt_rd32_le(p + pos + 16);
+                            pe.eff.dwDuration = tt_rd32_le(p + pos + 20);
+                            pe.eff.dwSamplePeriod = tt_rd32_le(p + pos + 24);
+                            pe.eff.dwGain = tt_rd32_le(p + pos + 28);
+                            pe.eff.dwTriggerButton = tt_rd32_le(p + pos + 32);
+                            pe.eff.dwTriggerRepeatInterval = tt_rd32_le(p + pos + 36);
+                            pe.eff.cAxes = tt_rd32_le(p + pos + 40);
+                            pe.eff.cbTypeSpecificParams = tt_rd32_le(p + pos + 44);
+                            pe.eff.dwStartDelay = tt_rd32_le(p + pos + 48);
+                            uint32_t env_flag = tt_rd32_le(p + pos + 52);
+                            if (env_flag > 1u) return false;
+                            size_t off = 56;
+                            if (env_flag) {
+                                if (off + sizeof(DIENVELOPE_) > csz) return false;
+                                memcpy(&pe.env, p + pos + off, sizeof(DIENVELOPE_));
+                                if (pe.env.dwSize != sizeof(DIENVELOPE_)) return false;
+                                pe.has_env = true;
+                                off += sizeof(DIENVELOPE_);
+                            }
+                            size_t ax_bytes = 0, dir_bytes = 0;
+                            if (!tt::checked_mul((size_t)pe.eff.cAxes, sizeof(DWORD), &ax_bytes) ||
+                                !tt::checked_mul((size_t)pe.eff.cAxes, sizeof(LONG), &dir_bytes) ||
+                                ax_bytes > csz - off) return false;
+                            if (ax_bytes && !tt::try_alloc_probe(ax_bytes)) { parse_oom = true; return false; }
+                            pe.axes.resize(pe.eff.cAxes);
+                            if (ax_bytes) memcpy(pe.axes.data(), p + pos + off, ax_bytes);
+                            off += ax_bytes;
+                            if (dir_bytes > csz - off) return false;
+                            if (dir_bytes && !tt::try_alloc_probe(dir_bytes)) { parse_oom = true; return false; }
+                            pe.dirs.resize(pe.eff.cAxes);
+                            if (dir_bytes) memcpy(pe.dirs.data(), p + pos + off, dir_bytes);
+                            off += dir_bytes;
+                            if (pe.eff.cbTypeSpecificParams > csz - off) return false;
+                            if (pe.eff.cbTypeSpecificParams && !tt::try_alloc_probe(pe.eff.cbTypeSpecificParams)) { parse_oom = true; return false; }
+                            pe.spec.resize(pe.eff.cbTypeSpecificParams);
+                            if (pe.eff.cbTypeSpecificParams) memcpy(pe.spec.data(), p + pos + off, pe.eff.cbTypeSpecificParams);
+                            has_data = true;
+                        } else if (memcmp(cid, "name", 4) == 0) {
+                            size_t n = std::min<size_t>(csz, sizeof(pe.name) - 1);
+                            if (n) memcpy(pe.name, p + pos, n);
+                            pe.name[n] = 0;
+                        }
+                        size_t pad = ((csz & 1u) && (csz < len - pos)) ? 1u : 0u;
+                        pos += (size_t)csz + pad;
+                    }
+                    if (has_data) {
+                        size_t need = 0;
+                        if (!tt::checked_add(effects->size(), (size_t)1, &need) || !tt::try_vec_grow(*effects, need)) {
+                            parse_oom = true;
+                            return false;
+                        }
+                        effects->push_back(std::move(pe));
+                    }
                     return true;
                 };
-                if (env_ptr != 0) {
-                    const uint8_t *ep = nullptr;
-                    if (!take_data(sizeof(DIENVELOPE_), &ep)) {
-                        ok_eff = false;
-                    } else {
-                        memcpy(&pe.env, ep, sizeof(DIENVELOPE_));
-                        if (pe.env.dwSize != sizeof(DIENVELOPE_)) ok_eff = false;
-                        else pe.has_env = true;
+
+                bool riff_ok = true;
+                size_t pos = 12;
+                while (pos + 8 <= file_end) {
+                    const uint8_t *cid = raw.data() + pos;
+                    uint32_t csz = tt_rd32_le(raw.data() + pos + 4);
+                    pos += 8;
+                    if (csz > file_end - pos) { riff_ok = false; break; }
+                    if (memcmp(cid, "LIST", 4) == 0) {
+                        if (csz < 4) { riff_ok = false; break; }
+                        if (memcmp(raw.data() + pos, "efct", 4) == 0 || memcmp(raw.data() + pos, "eff ", 4) == 0) {
+                            if (!parse_efct_list(raw.data() + pos + 4, csz - 4)) { riff_ok = false; break; }
+                        } else if (memcmp(raw.data() + pos, "efcs", 4) == 0 || memcmp(raw.data() + pos, "efcl", 4) == 0) {
+                            size_t sp = pos + 4, send = pos + csz;
+                            while (sp + 8 <= send) {
+                                uint32_t sub_sz = tt_rd32_le(raw.data() + sp + 4);
+                                sp += 8;
+                                if (sub_sz > send - sp) { riff_ok = false; break; }
+                                if (memcmp(raw.data() + sp - 8, "LIST", 4) == 0) {
+                                    if (sub_sz < 4) { riff_ok = false; break; }
+                                    if (memcmp(raw.data() + sp, "efct", 4) == 0 || memcmp(raw.data() + sp, "eff ", 4) == 0) {
+                                        if (!parse_efct_list(raw.data() + sp + 4, sub_sz - 4)) { riff_ok = false; break; }
+                                    }
+                                }
+                                size_t spad = ((sub_sz & 1u) && (sub_sz < send - sp)) ? 1u : 0u;
+                                sp += (size_t)sub_sz + spad;
+                            }
+                            if (!riff_ok) break;
+                        }
                     }
+                    size_t pad = ((csz & 1u) && (csz < file_end - pos)) ? 1u : 0u;
+                    pos += (size_t)csz + pad;
                 }
-                if (ok_eff && pe.eff.cAxes > 0) {
-                    size_t ax_bytes = 0, dir_bytes = 0;
-                    const uint8_t *ap = nullptr, *dp = nullptr;
-                    if (!tt::checked_mul((size_t)pe.eff.cAxes, sizeof(DWORD), &ax_bytes) ||
-                        !tt::checked_mul((size_t)pe.eff.cAxes, sizeof(LONG), &dir_bytes) ||
-                        !take_data(ax_bytes, &ap) || !take_data(dir_bytes, &dp)) {
-                        ok_eff = false;
-                    } else {
-                        if (!tt::try_alloc_probe(ax_bytes) || !tt::try_alloc_probe(dir_bytes)) {
+                if (!riff_ok) { delete effects; return parse_oom ? DIERR_OUTOFMEMORY : DIERR_INVALIDPARAM; }
+            } else {
+                /* Win11 26100 (S150-RP-09 / F32 #123): FORC header requires 16-byte GUID at offset 12..27. */
+                if (raw.size() < 28) {
+                    delete effects;
+                    return ((uint64_t)riff_sz + 8ull > (uint64_t)raw.size()) ? (HRESULT)0x8007001Bu : DIERR_INVALIDPARAM;
+                }
+                if (memcmp(raw.data() + 12, &GUID_FORC_File, 16) != 0) {
+                    delete effects;
+                    return DIERR_INVALIDPARAM;
+                }
+                size_t pos = 28;
+                while (pos + 8 <= raw.size()) {
+                    const uint8_t *cid = raw.data() + pos;
+                    uint32_t csz = tt_rd32_le(raw.data() + pos + 4);
+                    uint64_t next_pos = (uint64_t)pos + 8ull + (uint64_t)csz + (uint64_t)(csz & 1u);
+                    if (memcmp(cid, "LIST", 4) != 0) {
+                        if (next_pos <= (uint64_t)pos || next_pos > (uint64_t)raw.size()) break;
+                        pos = (size_t)next_pos;
+                        continue;
+                    }
+                    if (pos + 12 > raw.size()) break;
+                    if (memcmp(raw.data() + pos + 8, "efct", 4) != 0) {
+                        if (next_pos <= (uint64_t)pos || next_pos > (uint64_t)raw.size()) break;
+                        pos = (size_t)next_pos;
+                        continue;
+                    }
+                    size_t p = pos + 12;
+                    if (raw.size() - p < 140u) { delete effects; return (HRESULT)0x8007001Bu; }
+                    ParsedEff pe{};
+                    memcpy(pe.name, raw.data() + p, 64);
+                    pe.name[64] = 0;
+                    const uint8_t *eb = raw.data() + p + 64;
+                    uint32_t eff_dwSize = tt_rd32_le(eb + 0);
+                    if (eff_dwSize != 56u && eff_dwSize != 52u) { delete effects; return DIERR_INVALIDPARAM; }
+                    pe.eff.dwSize = sizeof(DIEFFECT_);
+                    pe.eff.dwFlags = tt_rd32_le(eb + 4);
+                    pe.eff.dwDuration = tt_rd32_le(eb + 8);
+                    pe.eff.dwSamplePeriod = tt_rd32_le(eb + 12);
+                    pe.eff.dwGain = tt_rd32_le(eb + 16);
+                    pe.eff.dwTriggerButton = tt_rd32_le(eb + 20);
+                    pe.eff.dwTriggerRepeatInterval = tt_rd32_le(eb + 24);
+                    pe.eff.cAxes = tt_rd32_le(eb + 28);
+                    uint32_t env_ptr = tt_rd32_le(eb + 40);
+                    pe.eff.cbTypeSpecificParams = tt_rd32_le(eb + 44);
+                    pe.eff.dwStartDelay = (eff_dwSize == 56u) ? tt_rd32_le(eb + 52) : 0u;
+                    memcpy(&pe.guid, raw.data() + p + 120, 16);
+
+                    size_t q = p + 140u;
+                    bool ok_eff = true;
+                    auto take_data = [&](size_t want, const uint8_t **out_ptr) -> bool {
+                        if (q > raw.size() || raw.size() - q < 8u) return false;
+                        if (memcmp(raw.data() + q, "data", 4) != 0) return false;
+                        uint32_t dsz = tt_rd32_le(raw.data() + q + 4);
+                        q += 8u;
+                        if ((size_t)dsz != want || (size_t)dsz > raw.size() - q) return false;
+                        *out_ptr = raw.data() + q;
+                        size_t pad = ((dsz & 1u) && ((size_t)dsz < raw.size() - q)) ? 1u : 0u;
+                        q += (size_t)dsz + pad;
+                        return true;
+                    };
+                    if (env_ptr != 0) {
+                        const uint8_t *ep = nullptr;
+                        if (!take_data(sizeof(DIENVELOPE_), &ep)) {
+                            ok_eff = false;
+                        } else {
+                            memcpy(&pe.env, ep, sizeof(DIENVELOPE_));
+                            if (pe.env.dwSize != sizeof(DIENVELOPE_)) ok_eff = false;
+                            else pe.has_env = true;
+                        }
+                    }
+                    if (ok_eff && pe.eff.cAxes > 0) {
+                        size_t ax_bytes = 0, dir_bytes = 0;
+                        const uint8_t *ap = nullptr, *dp = nullptr;
+                        if (!tt::checked_mul((size_t)pe.eff.cAxes, sizeof(DWORD), &ax_bytes) ||
+                            !tt::checked_mul((size_t)pe.eff.cAxes, sizeof(LONG), &dir_bytes) ||
+                            !take_data(ax_bytes, &ap) || !take_data(dir_bytes, &dp)) {
+                            ok_eff = false;
+                        } else {
+                            if (!tt::try_alloc_probe(ax_bytes) || !tt::try_alloc_probe(dir_bytes)) {
+                                delete effects;
+                                return DIERR_OUTOFMEMORY;
+                            }
+                            pe.axes.resize(pe.eff.cAxes);
+                            memcpy(pe.axes.data(), ap, ax_bytes);
+                            pe.dirs.resize(pe.eff.cAxes);
+                            memcpy(pe.dirs.data(), dp, dir_bytes);
+                        }
+                    }
+                    if (ok_eff && pe.eff.cbTypeSpecificParams > 0) {
+                        const uint8_t *sp = nullptr;
+                        if (!take_data((size_t)pe.eff.cbTypeSpecificParams, &sp)) {
+                            ok_eff = false;
+                        } else {
+                            if (!tt::try_alloc_probe((size_t)pe.eff.cbTypeSpecificParams)) {
+                                delete effects;
+                                return DIERR_OUTOFMEMORY;
+                            }
+                            pe.spec.resize(pe.eff.cbTypeSpecificParams);
+                            memcpy(pe.spec.data(), sp, pe.eff.cbTypeSpecificParams);
+                        }
+                    }
+                    if (ok_eff) {
+                        size_t need = 0;
+                        if (!tt::checked_add(effects->size(), (size_t)1, &need) || !tt::try_vec_grow(*effects, need)) {
                             delete effects;
                             return DIERR_OUTOFMEMORY;
                         }
-                        pe.axes.resize(pe.eff.cAxes);
-                        memcpy(pe.axes.data(), ap, ax_bytes);
-                        pe.dirs.resize(pe.eff.cAxes);
-                        memcpy(pe.dirs.data(), dp, dir_bytes);
+                        effects->push_back(std::move(pe));
                     }
+                    if (next_pos < (uint64_t)q || next_pos > (uint64_t)raw.size()) break;
+                    pos = (size_t)next_pos;
                 }
-                if (ok_eff && pe.eff.cbTypeSpecificParams > 0) {
-                    const uint8_t *sp = nullptr;
-                    if (!take_data((size_t)pe.eff.cbTypeSpecificParams, &sp)) {
-                        ok_eff = false;
-                    } else {
-                        if (!tt::try_alloc_probe((size_t)pe.eff.cbTypeSpecificParams)) {
-                            delete effects;
-                            return DIERR_OUTOFMEMORY;
-                        }
-                        pe.spec.resize(pe.eff.cbTypeSpecificParams);
-                        memcpy(pe.spec.data(), sp, pe.eff.cbTypeSpecificParams);
-                    }
-                }
-                if (ok_eff) effects->push_back(std::move(pe));
-                if (next_pos < (uint64_t)q || next_pos > (uint64_t)raw.size()) break;
-                pos = (size_t)next_pos;
             }
         }
 

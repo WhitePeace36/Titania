@@ -8,6 +8,8 @@
  * Titania's own: libpng, libjpeg-turbo (dlopen) and Titania's GIF/BMP/ICO/TIFF/DDS code.
  */
 #include "wic.h"
+#include "util/box_vec.h"
+#include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -884,16 +886,19 @@ HRESULT wic_palette_set(IWICPalette_ *p, const WICColor *c, UINT n, DWORD type)
     gc_undo.end();
     if (gc) tt_heap_free(gc);
     if (SUCCEEDED(hr) && type != WICBitmapPaletteTypeCustom) {
-        bool ok; std::vector<WICColor> pre = wic_predefined_palette(type, false, &ok);
-        if (ok && pre.size() == n && !memcmp(pre.data(), c, n * 4)) { tt::AppCall app; p->InitializePredefined(type, FALSE); }
+        bool match = false;
+        {
+            bool ok; std::vector<WICColor> pre = wic_predefined_palette(type, false, &ok);
+            match = ok && pre.size() == n && !memcmp(pre.data(), c, n * 4);
+        }
+        if (match) { tt::AppCall app; p->InitializePredefined(type, FALSE); }
     }
     return hr;
 }
 std::vector<WICColor> wic_palette_get(IWICPalette_ *p, DWORD *type)
 {
-    std::vector<WICColor> c;
     if (type) *type = WICBitmapPaletteTypeCustom;
-    if (!tt_probe_com_iface(p, 10, true)) return c;
+    if (!tt_probe_com_iface(p, 10, true)) return {};
     UINT n = 0;
     if (type) {
         DWORD t_out = WICBitmapPaletteTypeCustom;
@@ -903,12 +908,13 @@ std::vector<WICColor> wic_palette_get(IWICPalette_ *p, DWORD *type)
     HRESULT hr;
     { tt::AppCall app; hr = p->GetColorCount(&n); }
     size_t bytes = 0;
-    if (hr != S_OK || !n || !tt::checked_mul((size_t)n, sizeof(WICColor), &bytes)) return c;
+    if (hr != S_OK || !n || !tt::checked_mul((size_t)n, sizeof(WICColor), &bytes)) return {};
     auto *gc = (WICColor *)tt_heap_alloc(bytes, true);
-    if (!gc) return c;
+    if (!gc) return {};
     tt::UnwindUndo gc_undo(gc, tt_heap_free);
     UINT got = 0;
     { tt::AppCall app; hr = p->GetColors(n, gc, &got); }
+    std::vector<WICColor> c;
     if (hr == S_OK) {
         UINT cnt = std::min(got, n);
         if (cnt && tt::try_alloc_probe((size_t)cnt * sizeof(WICColor))) {
@@ -936,14 +942,15 @@ HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, wic_buf &out
     w = r.Width; h = r.Height;
     const wic_pf *spf = wic_pf_find(g);
     if (!spf || !spf->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
-    std::vector<WICColor> spal;
+    tt::BoxVec<WICColor> spal;
+    if (!spal.v) return E_OUTOFMEMORY;
     if (spf->flags & PF_INDEXED) {
         IWICPalette_ *p = nullptr;
         if (FAILED(hr = wic_create_palette(&p)) || !p) return FAILED(hr) ? hr : E_OUTOFMEMORY;
         tt::UnwindUndo p_undo(p, [](void *x) { ((IWICPalette_ *)x)->Release(); });
         HRESULT phr;
         { tt::AppCall app; phr = src->CopyPalette(p); }
-        if (phr == S_OK) spal = wic_palette_get(p);
+        if (phr == S_OK) *spal.v = wic_palette_get(p);
         p_undo.end();
         p->Release();
     }
@@ -969,7 +976,7 @@ HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, wic_buf &out
         } else if (!out.alloc(ssize)) {
             return E_OUTOFMEMORY;
         }
-        if (pal) *pal = spal;
+        if (pal) *pal = std::move(*spal.v);
         return S_OK;
     }
     if (!wic_can_convert(spf, want)) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
@@ -984,7 +991,7 @@ HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, wic_buf &out
     }
     stride = wic_default_stride(want->bpp, w);
     if (!out.alloc(dsize)) { tmp_undo.end(); tt_heap_free(tmp); return E_OUTOFMEMORY; }
-    wic_convert(spf, tmp, sstride, want, out.p, stride, w, h, spal.data(), (UINT)spal.size(), nullptr, 0, 0);
+    wic_convert(spf, tmp, sstride, want, out.p, stride, w, h, spal.v->data(), (UINT)spal.v->size(), nullptr, 0, 0);
     tmp_undo.end();
     tt_heap_free(tmp);
     if (pal) pal->clear();
@@ -1281,11 +1288,21 @@ public:
     HRESULT WINAPI Initialize(IWICBitmapSource_ *s, const GUID *dst, DWORD dither, IWICPalette_ *pal, double threshold, DWORD pal_type) override
     {
         (void)dither;
-        if (!tt_probe_com_iface(s, 8, true) || !dst || (pal && !tt_probe_com_iface(pal, 10, true))) return E_INVALIDARG;
+        GUID dst_guid{};
+        if (!tt_probe_com_iface(s, 8, true) || !dst || !tt_peek_copy(&dst_guid, dst, sizeof(dst_guid)) ||
+            (pal && !tt_probe_com_iface(pal, 10, true)))
+            return E_INVALIDARG;
         SelfPin self_pin(static_cast<IWICFormatConverter_ *>(this));
+        struct InitState {
+            std::vector<WICColor> spal, dpal;
+            wic_buf px;
+        };
+        auto *st = new (std::nothrow) InitState();
+        if (!st) return E_OUTOFMEMORY;
+        tt::UnwindUndo st_undo(st, [](void *x) { delete static_cast<InitState *>(x); });
         {
             tt::ScopedLock l(lock);
-            if (src || init_attempted) return WINCODEC_ERR_WRONGSTATE;
+            if (src || init_attempted) { st_undo.end(); delete st; return WINCODEC_ERR_WRONGSTATE; }
             init_attempted = true;
         }
         { tt::AppCall app; s->AddRef(); }
@@ -1293,13 +1310,12 @@ public:
         IWICPalette_ *p = nullptr;
         tt::UnwindUndo p_undo(nullptr, [](void *x) { if (x) ((IWICPalette_ *)x)->Release(); });
         const wic_pf *a = nullptr, *b = nullptr;
-        std::vector<WICColor> local_spal, local_dpal;
         DWORD local_dpal_type = WICBitmapPaletteTypeCustom;
         GUID g;
         HRESULT res;
         { tt::AppCall app; res = s->GetPixelFormat(&g); }
         if (SUCCEEDED(res)) {
-            if (!(a = wic_pf_find(g)) || !a->bpp || !(b = wic_pf_find(*dst)) || !b->bpp) res = WINCODEC_ERR_COMPONENTNOTFOUND;
+            if (!(a = wic_pf_find(g)) || !a->bpp || !(b = wic_pf_find(dst_guid)) || !b->bpp) res = WINCODEC_ERR_COMPONENTNOTFOUND;
             else if (a != b && !wic_can_convert(a, b)) res = WINCODEC_ERR_UNSUPPORTEDOPERATION;
         }
         if (SUCCEEDED(res) && (a->flags & PF_INDEXED)) {
@@ -1308,43 +1324,49 @@ public:
                 p_undo.held(p);
                 HRESULT hr;
                 { tt::AppCall app; hr = s->CopyPalette(p); }
-                if (SUCCEEDED(hr)) local_spal = wic_palette_get(p);
+                if (SUCCEEDED(hr)) st->spal = wic_palette_get(p);
                 if (FAILED(hr) && a != b) res = hr;
             } else if (SUCCEEDED(res)) {
                 res = E_OUTOFMEMORY;
             }
         }
         if (SUCCEEDED(res) && (b->flags & PF_INDEXED)) {
-            if (pal) local_dpal = wic_palette_get(pal, &local_dpal_type);
+            if (pal) st->dpal = wic_palette_get(pal, &local_dpal_type);
             else if (pal_type == WICBitmapPaletteTypeCustom) {
                 if (!(a->flags & PF_INDEXED)) res = E_INVALIDARG;
-                else local_dpal = local_spal;
+                else st->dpal = st->spal;
             } else if (pal_type == WICBitmapPaletteTypeMedianCut) {
-                wic_buf px; UINT w, h, st;
-                HRESULT hr = wic_read_source(s, wic_pf_find(GUID_WICPixelFormat32bppBGRA), px, w, h, st);
+                UINT w, h, st_stride;
+                HRESULT hr = wic_read_source(s, wic_pf_find(GUID_WICPixelFormat32bppBGRA), st->px, w, h, st_stride);
                 if (FAILED(hr)) res = hr;
                 else {
-                    local_dpal = wic_median_cut(px.p, st, w, h, 1u << std::min<UINT>(8, b->bpp), threshold > 0);
-                    if (local_dpal.empty()) res = E_OUTOFMEMORY;
+                    st->dpal = wic_median_cut(st->px.p, st_stride, w, h, 1u << std::min<UINT>(8, b->bpp), threshold > 0);
+                    if (st->dpal.empty()) res = E_OUTOFMEMORY;
                 }
             } else {
-                bool ok; local_dpal = wic_predefined_palette(pal_type, threshold > 0, &ok);
-                if (!ok || local_dpal.size() > (1u << b->bpp)) res = E_INVALIDARG;
+                bool ok; st->dpal = wic_predefined_palette(pal_type, threshold > 0, &ok);
+                if (!ok || st->dpal.size() > (1u << b->bpp)) res = E_INVALIDARG;
                 else local_dpal_type = pal_type;
             }
-            if (SUCCEEDED(res) && local_dpal.size() > (1u << b->bpp)) local_dpal.resize(1u << b->bpp);
+            if (SUCCEEDED(res) && st->dpal.size() > (1u << b->bpp)) st->dpal.resize(1u << b->bpp);
         }
         p_undo.end();
         if (p) p->Release();
         if (SUCCEEDED(res)) {
-            tt::ScopedLock l(lock);
-            spal = std::move(local_spal);
-            dpal = std::move(local_dpal);
-            dpal_type = local_dpal_type;
-            spf = a; dpf = b; thr = threshold;
-            src = s;
-            s_undo.end();
+            {
+                tt::ScopedLock l(lock);
+                spal = std::move(st->spal);
+                dpal = std::move(st->dpal);
+                dpal_type = local_dpal_type;
+                spf = a; dpf = b; thr = threshold;
+                src = s;
+                s_undo.end();
+            }
+            st_undo.end();
+            delete st;
         } else {
+            st_undo.end();
+            delete st;
             s_undo.end();
             tt::AppCall app; s->Release();
         }
@@ -3420,32 +3442,44 @@ static WINAPI HRESULT tt_WICMatchMetadataContent(const GUID *fmt, const GUID *ve
         static const GUID zero_g = {};
         has_vendor = (vend != zero_g);
     }
+    auto *items = new (std::nothrow) std::vector<tt::IUnknown *>();
+    if (!items) return E_OUTOFMEMORY;
+    tt::UnwindUndo items_undo(items, [](void *p) {
+        auto *v = static_cast<std::vector<tt::IUnknown *> *>(p);
+        for (tt::IUnknown *u : *v) u->Release();
+        delete v;
+    });
     uint64_t saved = 0, np = 0;
     { tt::AppCall app; (void)s->Seek(0, 1, &saved); }
-    std::vector<tt::IUnknown *> items;
-    wic_enum_metadata_handlers(WICMetadataReader, items);
+    wic_enum_metadata_handlers(WICMetadataReader, *items);
     GUID found = {};
     bool matched = false;
-    for (int pass = has_vendor ? 0 : 1; pass < 2 && !matched; pass++) {
-        for (tt::IUnknown *u : items) {
-            IWICMetadataReaderInfo_ *ri = nullptr;
-            GUID iid = IID_IWICMetadataReaderInfo;
-            if (FAILED(u->QueryInterface(iid, (void **)&ri)) || !ri) continue;
-            if (pass == 0) {
-                GUID vg = {};
-                if (FAILED(ri->GetVendorGUID(&vg)) || vg != vend) { ri->Release(); continue; }
+    {
+        tt::CallRefs refs;
+        for (int pass = has_vendor ? 0 : 1; pass < 2 && !matched; pass++) {
+            for (tt::IUnknown *u : *items) {
+                IWICMetadataReaderInfo_ *ri = nullptr;
+                GUID iid = IID_IWICMetadataReaderInfo;
+                if (FAILED(u->QueryInterface(iid, (void **)&ri)) || !ri) continue;
+                refs.hold(ri);
+                if (pass == 0) {
+                    GUID vg = {};
+                    if (FAILED(ri->GetVendorGUID(&vg)) || vg != vend) { refs.undo(ri); continue; }
+                }
+                { tt::AppCall app; (void)s->Seek((int64_t)saved, 0, &np); }
+                BOOL ok = FALSE;
+                HRESULT hr = ri->MatchesPattern(&container, s, &ok);
+                if (SUCCEEDED(hr) && ok) {
+                    if (SUCCEEDED(ri->GetMetadataFormat(&found))) matched = true;
+                }
+                refs.undo(ri);
+                if (matched) break;
             }
-            { tt::AppCall app; (void)s->Seek((int64_t)saved, 0, &np); }
-            BOOL ok = FALSE;
-            HRESULT hr = ri->MatchesPattern(&container, s, &ok);
-            if (SUCCEEDED(hr) && ok) {
-                if (SUCCEEDED(ri->GetMetadataFormat(&found))) matched = true;
-            }
-            ri->Release();
-            if (matched) break;
         }
     }
-    for (tt::IUnknown *u : items) u->Release();
+    items_undo.end();
+    for (tt::IUnknown *u : *items) u->Release();
+    delete items;
     { tt::AppCall app; (void)s->Seek((int64_t)saved, 0, &np); }
     if (!matched) {
         GUID z = {};

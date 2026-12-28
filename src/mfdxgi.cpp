@@ -18,6 +18,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/io_threads.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
@@ -1331,8 +1332,13 @@ HRESULT WINAPI DxgiIface::SetUnknown(const GUID &key, tt::IUnknown *unk)
                 break;
             }
         if (res == S_OK && !old && incoming) {
-            if (b->private_.size() >= 1024) { old = std::move(incoming); res = E_OUTOFMEMORY; }
-            else b->private_.push_back({ k, std::move(incoming) });
+            size_t need = 0;
+            if (!tt::checked_add(b->private_.size(), (size_t)1, &need) || !tt::try_vec_grow(b->private_, need)) {
+                old = std::move(incoming);
+                res = E_OUTOFMEMORY;
+            } else {
+                b->private_.push_back({ k, std::move(incoming) });
+            }
         }
     }
     old.reset();

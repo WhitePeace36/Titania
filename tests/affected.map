@@ -19279,3 +19279,14 @@ src/user32_input.cpp                  ^test_h23_s2_p0_1440\b
 src/user32_ui_ext.cpp                 ^test_h23_s2_p0_1440\b
 src/util/box_vec.h                    ^test_h23_s2_p0_1440\b
 tests/test_h23_s2_p0_1440.c           ^test_h23_s2_p0_1440\b
+src/dinput.cpp                       ^test_h23_s2_p1_1440\b
+src/wic.cpp                          ^test_h23_s2_p1_1440\b
+src/wic_meta.cpp                     ^test_h23_s2_p1_1440\b
+src/dwrite_fontset.cpp               ^test_h23_s2_p1_1440\b
+src/d2d1_geom.cpp                    ^test_h23_s2_p1_1440\b
+src/d2d1_target.cpp                  ^test_h23_s2_p1_1440\b
+src/d3dcompiler_link.cpp             ^test_h23_s2_p1_1440\b
+src/d3d10.cpp                        ^test_h23_s2_p1_1440\b
+src/gdiplus_image.cpp                ^test_h23_s2_p1_1440\b
+src/mfdxgi.cpp                       ^test_h23_s2_p1_1440\b
+tests/test_h23_s2_p1_1440.c          ^test_h23_s2_p1_1440\b
