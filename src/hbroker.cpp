@@ -30,6 +30,7 @@
 #include "util/fd_pass.h"
 #include "util/runtime_exe.h"
 #include "util/proc_id.h"
+#include "util/open_eintr.h"
 extern bool tt_vm_page_is_private(const void *va);
 extern int tt_console_current_shm_fd(void);
 extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
@@ -160,7 +161,7 @@ pthread_mutex_t rt_lock = PTHREAD_MUTEX_INITIALIZER;
 bool usable_dir(const char *d)
 {
     if (mkdir(d, 0700) && errno != EEXIST) return false;
-    int fd = open(d, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = tt_open_eintr(d, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return false;
     struct stat st;
     bool ok = !fstat(fd, &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 077) && !faccessat(fd, ".", W_OK, 0);
@@ -1494,7 +1495,7 @@ uint64_t read_start(pid_t pid, bool *unknown = nullptr)
 {
     char p[48], buf[512];
     snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
-    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr(p, O_RDONLY | O_CLOEXEC);
     if (unknown) *unknown = fd < 0 && tt_proc_shortage(errno);
     if (fd < 0) return 0;
     ssize_t n;
@@ -1627,7 +1628,7 @@ bool tt_pid_alive(pid_t pid)
     if (!proc_ours()) return true;
     char p[48], buf[512];
     snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
-    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr(p, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return tt_proc_shortage(errno);
     ssize_t n;
     do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);
@@ -1651,7 +1652,7 @@ uint64_t tt_ns_cookie(void)
     if (!proc_ours()) return 0;
     uint64_t st1 = read_start(1);
     char boot[64] = "";
-    int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
         ssize_t n;
         do { n = read(fd, boot, sizeof boot - 1); } while (n < 0 && errno == EINTR);

@@ -863,11 +863,11 @@ static BOOL u8_CreateDirectoryEx(LPCSTR t, LPCSTR p, const void *sa)
         tt_dos_attrib nd{ (td.attrs & ~0x00000410u /* ~REPARSE_POINT & ~DIRECTORY */) | 0x10u, 0 };
         tt_dos_attrib_set(du.c_str(), nd);
     }
-    int tfd = open(tu, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int tfd = open_eintr(tu, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (tfd >= 0) {
         int tfl = 0;
         if (!ioctl(tfd, FS_IOC_GETFLAGS, &tfl) && (tfl & FS_COMPR_FL)) {
-            int dfd = open(du.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            int dfd = open_eintr(du.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             if (dfd >= 0) {
                 int dfl = 0;
                 if (!ioctl(dfd, FS_IOC_GETFLAGS, &dfl)) {

@@ -19134,3 +19134,18 @@ src/d2d1_internal.h                   ^test_susp_futex_p0_1440\b
 src/d2d1.cpp                          ^test_susp_futex_p0_1440\b
 src/winspool.cpp                      ^test_susp_futex_p0_1440\b
 tests/test_susp_futex_p0_1440.c       ^test_susp_futex_p0_1440\b
+# test_h22_s1_1440: Bug Hunt 22 Slice 1 core fixes + i386 stack-room reset
+src/util/open_eintr.h                ^test_h22_s1_1440\b
+src/ntdll_sec_syscalls.cpp           ^test_h22_s1_1440\b
+src/ntdll_ldr.cpp                    ^test_h22_s1_1440\b
+src/kernel32_more.cpp                ^test_h22_s1_1440\b
+src/loader_api.cpp                   ^test_h22_s1_1440\b
+src/ntdll_syscalls_ext.cpp           ^test_h22_s1_1440\b
+src/kernel32_ext.cpp                 ^test_h22_s1_1440\b
+src/kernel32_vm.cpp                  ^test_h22_s1_1440\b
+src/pipe.cpp                         ^test_h22_s1_1440\b
+src/dirwatch.cpp                     ^test_h22_s1_1440\b
+src/file_path.cpp                    ^test_h22_s1_1440\b
+src/hbroker.cpp                      ^test_h22_s1_1440\b
+src/debugapi.cpp                     ^test_h22_s1_1440\b
+tests/test_h22_s1_1440.c             ^test_h22_s1_1440\b

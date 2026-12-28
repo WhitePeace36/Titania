@@ -622,6 +622,46 @@ WINAPI USHORT *tt_LdrProcessRelocationBlock(void *page, UINT count, USHORT *relo
 
 /* ================================================================== options */
 
+static NTSTATUS query_value_partial(HANDLE hk, const UNICODE_STRING *vs, std::vector<BYTE> &out,
+                                    ULONG *vtype, ULONG *dlen, ULONG max_data)
+{
+    BYTE sbuf[256];
+    ULONG got = 0;
+    NTSTATUS st = tt_nt_query_value_key_internal(hk, vs, 2 /* KeyValuePartialInformation */, sbuf, sizeof sbuf, &got);
+    const BYTE *src = sbuf;
+    size_t src_sz = sizeof sbuf;
+    for (int tries = 0; (st == ST_BUFFER_OVERFLOW || st == ST_BUFFER_TOO_SMALL) && got >= 12u && tries < 8; tries++) {
+        ULONG need_data = got - 12u;
+        if (need_data > max_data) {
+            if (vtype && src_sz >= 12u) memcpy(vtype, src + 4, 4);
+            if (dlen) *dlen = need_data;
+            return ST_BUFFER_OVERFLOW;
+        }
+        if (!tt::try_vec_grow(out, got)) return ST_NO_MEMORY;
+        out.resize(got);
+        st = tt_nt_query_value_key_internal(hk, vs, 2, out.data(), (ULONG)out.size(), &got);
+        src = out.data();
+        src_sz = out.size();
+    }
+    if (st == ST_BUFFER_OVERFLOW || st == ST_BUFFER_TOO_SMALL) {
+        if (vtype && src_sz >= 12u) memcpy(vtype, src + 4, 4);
+        if (dlen && got >= 12u) *dlen = got - 12u;
+        return st;
+    }
+    if (st) return st;
+    ULONG vt = 0, dl = 0;
+    memcpy(&vt, src + 4, 4);
+    memcpy(&dl, src + 8, 4);
+    if (vtype) *vtype = vt;
+    if (dlen) *dlen = dl;
+    if (dl > max_data) return ST_BUFFER_OVERFLOW;
+    if (src == sbuf) {
+        if (!tt::try_vec_grow(out, 12u + dl)) return ST_NO_MEMORY;
+        out.assign(sbuf, sbuf + 12u + dl);
+    }
+    return ST_SUCCESS;
+}
+
 /* key: the image path (its base name names the key); type REG_DWORD reads a number (a string value
  * as hex, as Windows), else the raw data */
 static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING *key, const WCHAR *value, ULONG type, void *data, ULONG in_size, ULONG *out_size)
@@ -647,15 +687,13 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING
     if (NTSTATUS st = tt_nt_open_key_ex_internal(&hk, 1 /* KEY_QUERY_VALUE */, &oa, 0, false)) return st;
     UNICODE_STRING vs = {}; vs.Length = vs.MaximumLength = (USHORT)(vn * 2); vs.Buffer = (WCHAR *)value;
     /* KEY_VALUE_PARTIAL_INFORMATION { TitleIndex, Type, DataLength, Data[] } */
-    ULONG cap = in_size > (1u << 20) ? (1u << 20) : in_size;
-    std::vector<BYTE> buf(12 + (type == 4 ? 128 : cap) + 2);
-    ULONG got = 0;
+    std::vector<BYTE> buf;
+    ULONG vt = 0, len = 0;
     NTSTATUS st;
     if (type == 4 /* REG_DWORD */) {
         if (out_size) *out_size = sizeof(ULONG);
         if (in_size < sizeof(ULONG)) st = ST_BUFFER_OVERFLOW;
-        else if (!(st = tt_nt_query_value_key_internal(hk, &vs, 2 /* KeyValuePartialInformation */, buf.data(), (ULONG)buf.size() - 2, &got))) {
-            ULONG vt = *(ULONG *)(buf.data() + 4), len = *(ULONG *)(buf.data() + 8);
+        else if (!(st = query_value_partial(hk, &vs, buf, &vt, &len, UINT32_MAX))) {
             ULONG v = 0;
             if (vt == 4 && len >= 4) memcpy(&v, buf.data() + 12, 4);
             else {   /* a string: hex digits */
@@ -671,9 +709,8 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING
             else memcpy(data, &v, sizeof v);
         }
     } else {
-        st = tt_nt_query_value_key_internal(hk, &vs, 2, buf.data(), (ULONG)buf.size() - 2, &got);
+        st = query_value_partial(hk, &vs, buf, &vt, &len, in_size);
         if (!st || st == ST_BUFFER_OVERFLOW) {
-            ULONG len = *(ULONG *)(buf.data() + 8);
             if (out_size) *out_size = len;
             if (!st && len) {
                 if (!data) st = ST_ACCESS_VIOLATION;
@@ -2364,30 +2401,29 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileKeyOption(HANDLE key, const WCHAR *va
     if (ret_len && !tt_probe_write_range(ret_len, sizeof *ret_len, &pst)) return pst;
     if (buf_size && !tt_probe_write_range(buf, buf_size, &pst)) return pst;
     std::u16string vn;
-    for (size_t i = 0; i < 1024; i++) {
+    bool terminated = false;
+    for (size_t i = 0; i < 16384u; i++) {
         WCHAR c = 0;
         if (!tt_probe_read_val(val_name + i, &c, &pst)) return pst;
-        if (!c) break;
+        if (!c) { terminated = true; break; }
+        if (!tt::try_str_reserve(vn, vn.size() + 1u)) return ST_NO_MEMORY;
         vn.push_back(c);
     }
+    if (!terminated) return (NTSTATUS)0xC0000106u; /* STATUS_NAME_TOO_LONG */
     UNICODE_STRING vus = {};
     vus.Length = (USHORT)(vn.size() * 2);
     vus.MaximumLength = (USHORT)((vn.size() + 1) * 2);
     vus.Buffer = (WCHAR *)vn.c_str();
-    size_t alloc_sz = 12u + (size_t)std::min<ULONG>(buf_size, 1u << 20) + 64u;
-    std::vector<uint8_t> kvi(alloc_sz);
-    ULONG need = 0;
-    NTSTATUS st = tt_nt_query_value_key_internal(key, &vus, 2 /* KeyValuePartialInformation */,
-                                                 kvi.data(), (ULONG)kvi.size(), &need);
+    std::vector<BYTE> kvi;
+    ULONG vtype = 0, dlen = 0;
+    NTSTATUS st = query_value_partial(key, &vus, kvi, &vtype, &dlen, buf_size);
+    if ((st == ST_SUCCESS || st == ST_BUFFER_OVERFLOW) && type != 0 && vtype != type)
+        return ST_OBJECT_TYPE_MISMATCH;
     if (st == ST_BUFFER_OVERFLOW || st == ST_BUFFER_TOO_SMALL) {
-        if (ret_len && need >= 12u) *ret_len = need - 12u;
+        if (ret_len) *ret_len = dlen;
         return st;
     }
     if (st) return st;
-    ULONG vtype = 0, dlen = 0;
-    memcpy(&vtype, kvi.data() + 4, 4);
-    memcpy(&dlen, kvi.data() + 8, 4);
-    if (type != 0 && vtype != type) return ST_OBJECT_TYPE_MISMATCH;
     if (ret_len) *ret_len = dlen;
     if (!buf || buf_size < dlen) return ST_BUFFER_OVERFLOW;
     if (dlen && 12u + dlen <= kvi.size()) memcpy(buf, kvi.data() + 12, dlen);

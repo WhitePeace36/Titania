@@ -2353,7 +2353,8 @@ static WINAPI NTSTATUS_S tt_RtlpMergeSecurityAttributeInformation(const void *ac
         if (sz < 8u) return ST_INVALID_ACL_S;
         if (!tt_probe_read_range(p, sz, &pst)) return (NTSTATUS_S)pst;
         out.resize(sz);
-        memcpy(out.data(), p, sz);
+        memcpy(out.data(), hdr, sizeof hdr);
+        if (sz > sizeof hdr) memcpy(out.data() + sizeof hdr, (const BYTE *)p + sizeof hdr, sz - sizeof hdr);
         size_t pos = 8u;
         for (WORD i = 0; i < cnt; i++) {
             if (pos + 4u > sz) return ST_INVALID_ACL_S;
@@ -2405,8 +2406,9 @@ static WINAPI NTSTATUS_S tt_RtlpMergeSecurityAttributeInformation(const void *ac
     if (!a1.empty()) {
         WORD cnt = tt_rd16_le(a1.data() + 4);
         size_t pos = 8u;
-        for (WORD i = 0; i < cnt; i++) {
+        for (WORD i = 0; i < cnt && pos + 4u <= a1.size(); i++) {
             WORD asz = tt_rd16_le(a1.data() + pos + 2);
+            if (asz < 4u || pos + asz > a1.size()) break;
             const BYTE *ace = a1.data() + pos;
             if (ace[0] == 0x12u && !(ace[1] & 0x10u) &&
                 !res_attr_ace_present(ace, asz, out, out_pos, false, nullptr)) {
@@ -2425,8 +2427,9 @@ static WINAPI NTSTATUS_S tt_RtlpMergeSecurityAttributeInformation(const void *ac
     if (!a2.empty() && include_second) {
         WORD cnt = tt_rd16_le(a2.data() + 4);
         size_t pos = 8u;
-        for (WORD i = 0; i < cnt; i++) {
+        for (WORD i = 0; i < cnt && pos + 4u <= a2.size(); i++) {
             WORD asz = tt_rd16_le(a2.data() + pos + 2);
+            if (asz < 4u || pos + asz > a2.size()) break;
             const BYTE *ace = a2.data() + pos;
             if (ace[0] == 0x12u && !(ace[1] & 0x10u) &&
                 !res_attr_ace_present(ace, asz, out, out_pos, false, nullptr)) {
@@ -2440,8 +2443,9 @@ static WINAPI NTSTATUS_S tt_RtlpMergeSecurityAttributeInformation(const void *ac
     if (!a1.empty()) {
         WORD cnt = tt_rd16_le(a1.data() + 4);
         size_t pos = 8u;
-        for (WORD i = 0; i < cnt; i++) {
+        for (WORD i = 0; i < cnt && pos + 4u <= a1.size(); i++) {
             WORD asz = tt_rd16_le(a1.data() + pos + 2);
+            if (asz < 4u || pos + asz > a1.size()) break;
             const BYTE *ace = a1.data() + pos;
             if (ace[0] == 0x12u && (ace[1] & 0x10u) &&
                 !res_attr_ace_present(ace, asz, out, out_pos, false, nullptr)) {
@@ -2459,8 +2463,9 @@ static WINAPI NTSTATUS_S tt_RtlpMergeSecurityAttributeInformation(const void *ac
     if (!a1.empty()) {
         WORD cnt = tt_rd16_le(a1.data() + 4);
         size_t pos = 8u;
-        for (WORD i = 0; i < cnt; i++) {
+        for (WORD i = 0; i < cnt && pos + 4u <= a1.size(); i++) {
             WORD asz = tt_rd16_le(a1.data() + pos + 2);
+            if (asz < 4u || pos + asz > a1.size()) break;
             const BYTE *ace = a1.data() + pos;
             if (ace[0] != 0x12u && !append_ace(ace, asz, 0, 0)) return fail_acl();
             pos += asz;
@@ -2471,8 +2476,9 @@ static WINAPI NTSTATUS_S tt_RtlpMergeSecurityAttributeInformation(const void *ac
     if (!a2.empty() && include_second) {
         WORD cnt = tt_rd16_le(a2.data() + 4);
         size_t pos = 8u;
-        for (WORD i = 0; i < cnt; i++) {
+        for (WORD i = 0; i < cnt && pos + 4u <= a2.size(); i++) {
             WORD asz = tt_rd16_le(a2.data() + pos + 2);
+            if (asz < 4u || pos + asz > a2.size()) break;
             const BYTE *ace = a2.data() + pos;
             if (ace[0] != 0x12u && !append_ace(ace, asz, 0, 0)) return fail_acl();
             pos += asz;

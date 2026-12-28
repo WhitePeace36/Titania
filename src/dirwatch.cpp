@@ -28,6 +28,7 @@
 #include "util/apc_hold.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
+#include "util/open_eintr.h"
 #include "frame_trace.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -1083,7 +1084,7 @@ static size_t add_missed(uint64_t id, char *buf, size_t bufsz)   /* so many dire
     for (auto &l : dirs) {
         if (names >= NAMES_AT_ONCE) break;
         done_dirs++;
-        const int fd = open(l.path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);   /* (a link in its place is not in the tree) */
+        const int fd = tt_open_eintr(l.path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);   /* (a link in its place is not in the tree) */
         DIR *d = fd < 0 ? nullptr : fdopendir(fd);
         if (!d) { if (fd >= 0) close(fd); continue; }
         l.ok = true;
@@ -1387,7 +1388,7 @@ static bool unwatched_state(const std::string &root, DWORD filter, const std::un
         const std::string rel = std::move(stack.back());
         stack.pop_back();
         const bool look = !watched.count(rel);
-        const int fd = open((rel.empty() ? root : root + "/" + rel).c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        const int fd = tt_open_eintr((rel.empty() ? root : root + "/" + rel).c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         DIR *d = fd < 0 ? nullptr : fdopendir(fd);
         struct statfs f;
         if (d && !fstatfs(fd, &f) && ((uint32_t)f.f_type == PROC_SUPER_MAGIC || (uint32_t)f.f_type == SYSFS_MAGIC)) { closedir(d); continue; }   /* the kernel's: another one at each look */
@@ -1497,7 +1498,7 @@ static tt_dirwatch *watch_build(const char *root, int fd, bool subtree, DWORD fi
     pthread_mutex_unlock(&dw_lock);
     if (!joined) { delete w; return nullptr; }
     w->root = w->at = root; w->subtree = subtree; w->filter = filter;
-    if (subtree && fd >= 0 && (w->at_fd = open(("/proc/self/fd/" + std::to_string(fd)).c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC)) >= 0) {
+    if (subtree && fd >= 0 && (w->at_fd = tt_open_eintr(("/proc/self/fd/" + std::to_string(fd)).c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC)) >= 0) {
         const std::string at = "/proc/self/fd/" + std::to_string(w->at_fd) + "/.";
         struct stat a, b;
         if (!fstat(fd, &a) && !stat(at.c_str(), &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino) w->at = at;   /* (a sandbox may have no /proc of its own) */

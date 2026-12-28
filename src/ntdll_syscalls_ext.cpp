@@ -32,6 +32,7 @@
 extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
 #include "util/handle_rights.h"
 #include "util/fd_sync.h"
+#include "util/open_eintr.h"
 #include "util/filetime.h"
 #include "util/guid.h"
 #include "util/sd_tail.h"
@@ -439,7 +440,7 @@ bool port_object_name(const tt_object *o, std::u16string &out)
     return true;
 }
 
-HANDLE alloc_port_handle(std::shared_ptr<PortChannel> ch, int kind, ULONG oa_attrs)
+static HANDLE alloc_port_handle_obj(std::shared_ptr<PortChannel> ch, int kind, ULONG oa_attrs, tt_object **out_obj)
 {
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return nullptr;
@@ -448,9 +449,20 @@ HANDLE alloc_port_handle(std::shared_ptr<PortChannel> ch, int kind, ULONG oa_att
     o->u.custom.kind = kind;
     o->u.custom.data = d;
     o->u.custom.destroy = port_handle_destroy;
+    if (out_obj) __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     HANDLE h = tt_handle_alloc_flags_access(o, (oa_attrs & 2 /* OBJ_INHERIT */) ? 1u : 0u, PORT_ALL_ACCESS);
-    if (!h) { tt_object_release(o); return nullptr; }
+    if (!h) {
+        if (out_obj) tt_object_release(o);
+        tt_object_release(o);
+        return nullptr;
+    }
+    if (out_obj) *out_obj = o;
     return h;
+}
+
+HANDLE alloc_port_handle(std::shared_ptr<PortChannel> ch, int kind, ULONG oa_attrs)
+{
+    return alloc_port_handle_obj(std::move(ch), kind, oa_attrs, nullptr);
 }
 
 CLIENT_ID_ current_cid()
@@ -742,10 +754,13 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
         if ((st = copy_port_msg_out(rep, conn_msg, conn_msg_sz))) return st;
     }
     if (!probe_wr(out, sizeof(HANDLE), &st)) return st;
-    HANDLE h = alloc_port_handle(client_ch, KIND_PORT_COMM, oa_copy.Attributes);
+    tt_object *po = nullptr;
+    HANDLE h = alloc_port_handle_obj(client_ch, KIND_PORT_COMM, oa_copy.Attributes, &po);
     if (!h) return ST_NO_MEMORY;
-    if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close(h); return ST_ACCESS_VIOLATION; }
-    return ST_OK;
+    bool poked = tt_poke_copy(out, &h, sizeof h);
+    if (!poked) tt_handle_close_if(h, po);
+    tt_object_release(po);
+    return poked ? ST_OK : ST_ACCESS_VIOLATION;
 }
 
 } // namespace tt_alpc
@@ -864,10 +879,13 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
         if (!tt_poke_copy(max_msg_len, &ml, sizeof ml)) return ST_ACCESS_VIOLATION;
     }
     if (!probe_wr(out, sizeof(HANDLE), &st)) return st;
-    HANDLE h = alloc_port_handle(client_ch, KIND_PORT_COMM, 0);
+    tt_object *po = nullptr;
+    HANDLE h = tt_alpc::alloc_port_handle_obj(client_ch, KIND_PORT_COMM, 0, &po);
     if (!h) return ST_NO_MEMORY;
-    if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close(h); return ST_ACCESS_VIOLATION; }
-    return ST_OK;
+    bool poked = tt_poke_copy(out, &h, sizeof h);
+    if (!poked) tt_handle_close_if(h, po);
+    tt_object_release(po);
+    return poked ? ST_OK : ST_ACCESS_VIOLATION;
 }
 
 static WINAPI NTSTATUS tt_NtConnectPort(HANDLE *out, const UNICODE_STRING *port_name, void *qos,
@@ -2672,7 +2690,7 @@ static WINAPI NTSTATUS tt_NtEnumerateSystemEnvironmentValuesEx(ULONG info_class,
         ULONG attr_v = 0;
         tt::TryBuf raw;
         if (info_class == 2) {
-            int fd = openat(dirfd(d), fn, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+            int fd = tt_openat_eintr(dirfd(d), fn, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
             if (fd < 0) { free(wn); continue; }
             struct stat fst{};
             bool ok = fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode);

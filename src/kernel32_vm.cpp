@@ -10,6 +10,7 @@ extern "C" { extern __attribute__((visibility("hidden"))) uint8_t tt_syscall_rec
 #include "util/rwlock.h"
 #include "util/share_map.h"
 #include "util/fd_io.h"
+#include "util/open_eintr.h"
 #include "util/x64_thunk.h"
 #include "util/vm_known.h"
 #include "util/keep_errno.h"
@@ -1990,6 +1991,8 @@ static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_post(void)
 static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_locked(void)
 {
     while (uintptr_t page = __atomic_exchange_n(&mem_stack_defer_page, 0, __ATOMIC_ACQ_REL)) {
+        tt_thread *t = __atomic_load_n(&mem_stack_defer_t, __ATOMIC_RELAXED);
+        uintptr_t sp = __atomic_load_n(&mem_stack_defer_sp, __ATOMIC_RELAXED);
         for (uintptr_t &own : mem_stack_own) {
             const uintptr_t p = __atomic_exchange_n(&own, 0, __ATOMIC_RELAXED);
             if (!p) continue;
@@ -1999,6 +2002,15 @@ static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_locked(voi
                 const int host = win_to_prot(prot), rw = PROT_READ | PROT_WRITE;
                 if (host != rw && (host & rw) == rw) mprotect((void *)p, 0x1000, host);   /* (never less than this code needs to go on) */
                 region_set((uint8_t *)p, 0x1000, prot, MEM_COMMIT);
+                if (t && t->teb) {
+                    const uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack);
+                    const uintptr_t hi = *(uintptr_t *)(t->teb + TEB_StackBase);
+                    if (lo && p >= lo && p < hi && p < lo + 0x1000 + stack_room(t, lo, hi, sp)) {
+                        region_in_fault = true;
+                        stack_grow_locked(t, p, sp);
+                        region_in_fault = false;
+                    }
+                }
             } else if (!n) {
                 int k = hguard_find(p);
                 if (k >= 0) {
@@ -2009,8 +2021,6 @@ static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_locked(voi
             }
         }
         if (page == 1) continue;
-        tt_thread *t = __atomic_load_n(&mem_stack_defer_t, __ATOMIC_RELAXED);
-        uintptr_t sp = __atomic_load_n(&mem_stack_defer_sp, __ATOMIC_RELAXED);
         if (!t || !t->teb) continue;
         uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack);
         uintptr_t hi = *(uintptr_t *)(t->teb + TEB_StackBase);
@@ -2072,8 +2082,9 @@ extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp)
             if (mprotect((void *)page, 0x1000, PROT_READ | PROT_WRITE) != 0) return 0;
             __atomic_store_n(&own, page, __ATOMIC_RELAXED);
             __atomic_store_n(&mem_stack_defer_t, t, __ATOMIC_RELAXED);
+            __atomic_store_n(&mem_stack_defer_sp, sp, __ATOMIC_RELAXED);
             if (!__atomic_load_n(&mem_stack_defer_page, __ATOMIC_RELAXED)) __atomic_store_n(&mem_stack_defer_page, 1, __ATOMIC_RELEASE);
-            return 1;
+            return page < lo + 0x1000 + stack_room(t, lo, hi, sp) ? 2 : 1;
         }
         return 0;
     }
@@ -4953,7 +4964,7 @@ static void huge_init_off_lock(void)
     if (__atomic_load_n(&pagemap_fd, __ATOMIC_ACQUIRE) == -1) pagemap_open();
     if (!__atomic_load_n(&thp_madvise_state, __ATOMIC_ACQUIRE)) {
         char b[64] = {};
-        int fd = open("/sys/kernel/mm/transparent_hugepage/enabled", O_RDONLY | O_CLOEXEC);
+        int fd = tt_open_eintr("/sys/kernel/mm/transparent_hugepage/enabled", O_RDONLY | O_CLOEXEC);
         bool m = false;
         if (fd >= 0) {
             ssize_t r;
@@ -5319,16 +5330,25 @@ static DWORD vm_reset_undo(uint8_t *a, size_t size)
  * lost), and so is a guard page that its own frames used up. */
 static inline void maybe_shrink_stack_limit(uintptr_t a, size_t len, DWORD prot)
 {
-    if (!TT_64 || !(prot & 0x100u /* PAGE_GUARD */) || !len || !tt_thread_has_teb()) return;
+    if (!(prot & 0x100u /* PAGE_GUARD */) || !len || !tt_thread_has_teb()) return;
     tt_thread *t = tt_current();
     if (!t || !t->teb) return;
     uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack);
     uintptr_t hi = *(uintptr_t *)(t->teb + TEB_StackBase);
     uintptr_t lim = *(uintptr_t *)(t->teb + TEB_StackLimit);
     uintptr_t end = a + len;
-    if (lo && hi > lo && end > a && a >= lo && end <= hi && end > lim && (tt_vm_program_prot((void *)(end - 1)) & 0x100 /* PAGE_GUARD, still */)) {
-        *(uintptr_t *)(t->teb + TEB_StackLimit) = end;
-        __atomic_store_n(&t->stack_limit, (void *)end, __ATOMIC_RELEASE);
+    if (lo && hi > lo && end > a && a >= lo && end <= hi) {
+        if (TT_64 && end > lim && (tt_vm_program_prot((void *)(end - 1)) & 0x100 /* PAGE_GUARD, still */)) {
+            *(uintptr_t *)(t->teb + TEB_StackLimit) = end;
+            __atomic_store_n(&t->stack_limit, (void *)end, __ATOMIC_RELEASE);
+        }
+        /* Static CRT _resetstkoflw re-arms PAGE_GUARD via VirtualProtect instead of _resetstkoflw:
+         * clear stack_end_told and re-close the room wall immediately when above it. */
+        uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+        if ((stack_end_told || stack_end_lost) && a >= lo + 0x1000 && sp > lo + 0x2000 && lo != tt_vm_stack_floor(lo)) {
+            stack_end_told = stack_end_lost = false;
+            stack_wall_close(t, lo);
+        }
     }
 }
 /* VirtualAlloc's work, the error in *err (no TEB needed: the handle broker serves VirtualAllocEx from other processes) */
@@ -6400,7 +6420,7 @@ static int pagemap_open(void)
     int fd = __atomic_load_n(&pagemap_fd, __ATOMIC_ACQUIRE);
     if (fd >= 0 || fd == -2) return fd;
     pthread_once(&maps_atfork_once, maps_atfork);
-    int nfd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC), expected = -1;
+    int nfd = tt_open_eintr("/proc/self/pagemap", O_RDONLY | O_CLOEXEC), expected = -1;
     if (nfd < 0) { __atomic_store_n(&pagemap_fd, -2, __ATOMIC_RELEASE); return -2; }
     pm_scan_arg_ parg = {};
     parg.size = sizeof parg;
@@ -9503,7 +9523,7 @@ static void leave_legacy_layout(char **argv)
         unsetenv("TITANIA_VA_LAYOUT");
     }
     char c = '0';
-    int fd = open("/proc/sys/vm/legacy_va_layout", O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr("/proc/sys/vm/legacy_va_layout", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
         ssize_t r;
         do { r = read(fd, &c, 1); } while (r < 0 && errno == EINTR);

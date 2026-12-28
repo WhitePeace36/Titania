@@ -28,6 +28,7 @@
 #include "util/byte_lock.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
+#include "util/open_eintr.h"
 #include "util/fd_pass.h"
 #include "util/keep_errno.h"
 #include "util/nosuspend.h"
@@ -565,7 +566,7 @@ static void write_tok_sidecar(const ns *n, int slot, uint64_t gen, void *tok)
     static uint64_t tok_tmp_seq = 0;
     std::string tmp = dst + ".tmp." + std::to_string((unsigned long)tt_self_pid()) + "." +
                       std::to_string((unsigned long long)__atomic_add_fetch(&tok_tmp_seq, 1u, __ATOMIC_RELAXED));
-    int fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int fd = tt_open_eintr(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
     /* Back small tmpfs sidecars with 4 KB pages instead of 2 MB huge pages (CRS-1). */
     bool ok = tt_fd_fill(fd, blob.size()) && tt_write_all_fd(fd, blob.data(), blob.size()) && !rename(tmp.c_str(), dst.c_str());
@@ -644,7 +645,7 @@ static ns_slab *ns_slab_get(ns *n, int chunk, bool create)
     tt::ScopedLock sl(n->slab_lock);
     if (idx < n->slabs.size() && n->slabs[idx]) return n->slabs[idx];
     std::string sp = n->base + ".ns." + std::to_string(chunk);
-    int fd = open(sp.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | (create ? O_CREAT : 0), 0600);
+    int fd = tt_open_eintr(sp.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | (create ? O_CREAT : 0), 0600);
     if (fd < 0) return nullptr;
     struct stat a = {};
     bool ok = !fstat(fd, &a) && S_ISREG(a.st_mode) && a.st_uid == geteuid() &&
@@ -734,7 +735,7 @@ ns *ns_open(const std::string &base, bool create)
                 }
             }
         }
-        int fd = open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | (create ? O_CREAT : 0), 0600);
+        int fd = tt_open_eintr(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | (create ? O_CREAT : 0), 0600);
         if (fd < 0) return NULL;
         tt_nosuspend_enter();
         lk(fd, F_OFD_SETLKW, F_WRLCK, 0);
@@ -1235,7 +1236,7 @@ static bool tid_is_dead(pid_t tid)
     if (kill(tid, 0) < 0 && errno == ESRCH) return true;
     char path[48], buf[256];
     snprintf(path, sizeof path, "/proc/%d/stat", (int)tid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return errno == ENOENT || errno == ESRCH;
     ssize_t n;
     do n = read(fd, buf, sizeof buf - 1); while (n < 0 && errno == EINTR);
@@ -1524,7 +1525,7 @@ template <class F> ssize_t spill_put(tt_pipe *p, const void *buf, size_t n, bool
         if (rr >= 0 || errno != EAGAIN) { int e = errno; unguard(p->n); errno = e; return rr; }
     }
     std::string path = spill_path(p->n, p->slot, gen, dir);
-    int sfd = open(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int sfd = tt_open_eintr(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (sfd < 0) { int e = errno; unguard(p->n); errno = e; return -1; }
     struct stat st = {};
     spill_hdr h = { sizeof(spill_hdr), sizeof(spill_hdr) };
@@ -1593,7 +1594,7 @@ NTSTATUS spill_read(tt_pipe *p, char *buf, DWORD n, DWORD *got, bool msg_mode)
     const uint64_t gen = p->server ? __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) : p->gen;
     if (!gen || __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) != gen) { unguard(p->n); return ST_PENDING; }
     std::string path = spill_path(p->n, p->slot, gen, dir);
-    int sfd = open(path.c_str(), O_RDWR | O_CLOEXEC);
+    int sfd = tt_open_eintr(path.c_str(), O_RDWR | O_CLOEXEC);
     if (sfd < 0) {
         if (errno == ENOENT) __atomic_and_fetch(&sl->c_sqos, ~sp_bit, __ATOMIC_SEQ_CST);
         unguard(p->n);
@@ -1710,7 +1711,7 @@ void spill_peek(tt_pipe *p, void *buf, DWORD n, DWORD &got, DWORD &total, DWORD 
     const uint64_t gen = p->server ? __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) : p->gen;
     if (!gen || __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) != gen) { unguard(p->n); return; }
     std::string path = spill_path(p->n, p->slot, gen, dir);
-    int sfd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int sfd = tt_open_eintr(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (sfd < 0) { unguard(p->n); return; }
     spill_hdr h = {};
     auto peek_copy = [&](uint64_t foff, void *dst, size_t len, DWORD &out_got) {
@@ -4438,9 +4439,9 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
         unguard(p->n);
         return 0;
     }
-    int fd = open(sp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    int fd = tt_open_eintr(sp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0 && errno == EEXIST) {
-        int probe = open(sp.c_str(), O_RDONLY | O_CLOEXEC);
+        int probe = tt_open_eintr(sp.c_str(), O_RDONLY | O_CLOEXEC);
         bool stale = probe >= 0 || errno == ENOENT;   /* (not when no descriptor is free) */
         if (probe >= 0) {
             struct flock fk = {};
@@ -4450,7 +4451,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
         }
         if (stale) {
             unlink(sp.c_str());
-            fd = open(sp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            fd = tt_open_eintr(sp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         }
     }
     if (fd < 0) { unguard(p->n); return 0; }
@@ -5829,7 +5830,7 @@ static void pipes_sweep(void)
     for (const std::string &ns_file : all) {
         if (ns_file.size() != 19 || ns_file.compare(16, 3, ".ns")) continue;
         const std::string path = dir + ns_file, own = ns_file.substr(0, 17);   /* "<hash>." */
-        const int fd = open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        const int fd = tt_open_eintr(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) continue;
         tt_nosuspend_enter();
         if (lk(fd, F_OFD_SETLK, F_WRLCK, 0)) {
@@ -5954,7 +5955,7 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     int saved_errno = 0;
     std::string bound_sp;
     if (!err) {
-        inst = open((n->base + ".ns").c_str(), O_RDWR | O_CLOEXEC);
+        inst = tt_open_eintr((n->base + ".ns").c_str(), O_RDWR | O_CLOEXEC);
         std::string sp = sock_path(n, slot, (uint32_t)tt_self_pid() | SERVER_KNOWS_LONG);
         unlink(sp.c_str());
         ls = socket(AF_UNIX, (pg->pipe_mode & 4 ? SOCK_SEQPACKET : SOCK_STREAM) | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -7667,7 +7668,7 @@ static int pipe_inh_bundle(int conn_fd, const std::string *ns_path, int slot, in
 {
     int h = -1;
     if (ns_path) {
-        h = open(ns_path->c_str(), O_RDWR | O_CLOEXEC);
+        h = tt_open_eintr(ns_path->c_str(), O_RDWR | O_CLOEXEC);
         if (h < 0) return -1;
         if (!lk(h, F_OFD_SETLK, F_RDLCK, 1 + slot)) { close(h); return -1; }
     }
@@ -7837,7 +7838,7 @@ tt_object *tt_pipe_inherited(int fd, const char *packed, uint32_t flags, bool ov
         if (bundled_inst_fd >= 0) {
             p->inst_fd = bundled_inst_fd;
         } else if (p->server && p->n && p->slot >= 0) {
-            p->inst_fd = open((p->n->base + ".ns").c_str(), O_RDWR | O_CLOEXEC);
+            p->inst_fd = tt_open_eintr((p->n->base + ".ns").c_str(), O_RDWR | O_CLOEXEC);
             if (p->inst_fd >= 0) lk(p->inst_fd, F_OFD_SETLK, F_RDLCK, 1 + p->slot);
         }
     }
@@ -7890,7 +7891,7 @@ void tt_pipe_enum(void (*cb)(const char *name, uint32_t cur_inst, uint32_t max_i
         size_t nl = strlen(de->d_name);
         if (nl < 4 || strcmp(de->d_name + nl - 3, ".ns") != 0) continue;
         std::string p = dir + "/" + de->d_name;
-        int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        int fd = tt_open_eintr(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) continue;
         char nm[sizeof(((ns_page *)0)->name)] = {};
         uint32_t live = 0, max_inst = 0;
@@ -7916,7 +7917,7 @@ void tt_pipe_enum(void (*cb)(const char *name, uint32_t cur_inst, uint32_t max_i
                         }
                         for (uint32_t chunk = 1; (uint64_t)chunk * (uint64_t)NSLOTS < (uint64_t)total; chunk++) {
                             std::string sp = p + "." + std::to_string(chunk);
-                            int sfd = open(sp.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+                            int sfd = tt_open_eintr(sp.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
                             if (sfd < 0) continue;
                             struct stat sst{};
                             if (!fstat(sfd, &sst) && (size_t)sst.st_size >= sizeof(ns_slab)) {

@@ -1881,17 +1881,32 @@ static __attribute__((noinline)) FARPROC manual_pe_get_proc_address(HMODULE h, L
         if (!ed.NumberOfNames || ed.NumberOfNames > 0x100000u) return NULL;
         if (!rva_in(img_size, ed.AddressOfNames, (uint64_t)ed.NumberOfNames * 4u)) return NULL;
         if (!rva_in(img_size, ed.AddressOfNameOrdinals, (uint64_t)ed.NumberOfNames * 2u)) return NULL;
-        /* Read caller-supplied export name safely before binary searching */
-        char target[512];
+        /* Read caller-supplied export name safely before binary searching (fast stack path, heap fallback for long mangled names) */
+        char sbuf[512];
+        std::string heap_target;
         size_t tlen = 0;
         for (;;) {
-            if (tlen >= sizeof target) return NULL;
             uint8_t ch = 0;
             if (!tt_peek_u8((const uint8_t *)name + tlen, &ch)) return NULL;
-            target[tlen] = (char)ch;
+            if (heap_target.empty()) {
+                if (tlen < sizeof sbuf) {
+                    sbuf[tlen] = (char)ch;
+                } else {
+                    if (!tt::try_str_reserve(heap_target, sizeof sbuf * 2u)) return NULL;
+                    heap_target.assign(sbuf, sizeof sbuf);
+                    if (ch) {
+                        if (!tt::try_str_reserve(heap_target, tlen + 1u)) return NULL;
+                        heap_target.push_back((char)ch);
+                    }
+                }
+            } else if (ch) {
+                if (!tt::try_str_reserve(heap_target, tlen + 1u)) return NULL;
+                heap_target.push_back((char)ch);
+            }
             if (!ch) break;
             tlen++;
         }
+        const char *target = heap_target.empty() ? sbuf : heap_target.c_str();
         int lo = 0, hi = (int)ed.NumberOfNames - 1;
         while (lo <= hi) {
             int mid = lo + (hi - lo) / 2;

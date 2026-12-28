@@ -258,22 +258,22 @@ static std::vector<std::pair<std::string, std::string>> dos_devices(const char *
     for (char d : dr) { std::string g = tt_fp::volume_guid(d); if (!g.empty()) all.push_back({ "Volume" + g, nt_volume(d) }); }
     return all;
 }
-static WINAPI DWORD tt_QueryDosDeviceW(const WCHAR *name, WCHAR *out, DWORD n)
+static bool query_dos_device_u16(const WCHAR *name, std::u16string &w_out)
 {
     std::string list;
     extern bool tt_query_custom_dos_devices(const char *name, std::vector<std::string> &out);
     if (name) {
         size_t nlen = 0;
-        if (!tt_safe_cwcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
-        if (!nlen) { tt_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
-        for (size_t i = 0; i < nlen; i++) if (name[i] == '\\') { tt_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
+        if (!tt_safe_cwcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+        if (!nlen) { tt_set_last_error(ERROR_INVALID_HANDLE_); return false; }
+        for (size_t i = 0; i < nlen; i++) if (name[i] == '\\') { tt_set_last_error(ERROR_INVALID_HANDLE_); return false; }
         tt::U8 u(name);
         std::vector<std::string> custom;
         if (tt_query_custom_dos_devices(u.c_str(), custom)) {
             for (const auto &t : custom) { list += t; list.push_back(0); }
         }
         for (auto &d : dos_devices(u.c_str())) if (!strcasecmp(u.c_str(), d.first.c_str())) { list += d.second; list.push_back(0); break; }
-        if (list.empty()) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return 0; }
+        if (list.empty()) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return false; }
     } else {
         std::vector<std::string> custom;
         tt_query_custom_dos_devices(nullptr, custom);
@@ -286,7 +286,13 @@ static WINAPI DWORD tt_QueryDosDeviceW(const WCHAR *name, WCHAR *out, DWORD n)
         }
     }
     list.push_back(0);
-    const std::u16string w = tt_utf8_to_u16(list);   /* (bug: each byte of a letter outside ASCII was a character) */
+    w_out = tt_utf8_to_u16(list);   /* (bug: each byte of a letter outside ASCII was a character) */
+    return true;
+}
+static WINAPI DWORD tt_QueryDosDeviceW(const WCHAR *name, WCHAR *out, DWORD n)
+{
+    std::u16string w;
+    if (!query_dos_device_u16(name, w)) return 0;
     if (!out || n < w.size()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
     if (!tt_mem_writable(out, w.size() * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
     memcpy(out, w.data(), w.size() * sizeof(WCHAR));
@@ -298,13 +304,11 @@ static WINAPI DWORD tt_QueryDosDeviceA(const char *name, char *out, DWORD n)
         size_t nlen = 0;
         if (!tt_safe_cstrnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
     }
-    tt::A16 w(name ? name : "");
-    DWORD cap = (!out || !n) ? 0 : (n > (1u << 20) ? (1u << 20) : n);
-    std::vector<WCHAR> buf(cap);
-    DWORD r = tt_QueryDosDeviceW(name ? w.c_str() : nullptr, cap ? buf.data() : nullptr, cap);
-    if (!r) return 0;
-    const std::string a = tt_u16_to_acp(buf.data(), r);
-    if (a.size() > n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
+    tt::A16 wname(name ? name : "");
+    std::u16string w;
+    if (!query_dos_device_u16(name ? wname.c_str() : nullptr, w)) return 0;
+    const std::string a = tt_u16_to_acp(w.data(), w.size());
+    if (!out || n < a.size()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
     if (!tt_mem_writable(out, a.size())) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
     memcpy(out, a.data(), a.size());
     return (DWORD)a.size();

@@ -63,6 +63,7 @@ extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD ac
 #include "module_lookup.h"
 #include "util/known_wait.h"
 #include "util/win_id.h"
+#include "util/open_eintr.h"
 #include "util/wow64_out.h"
 #include <new>
 struct SD_;
@@ -506,7 +507,7 @@ int image_fd(const mod_info &i)
 {
     char *conv = i.unix_path.empty() && !i.path.empty() ? tt_win_to_unix(i.path.c_str()) : NULL;
     const char *p = !i.unix_path.empty() ? i.unix_path.c_str() : conv;
-    int fd = p ? open(p, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK) : -1;
+    int fd = p ? tt_open_eintr(p, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK) : -1;
     free(conv);
     struct stat st;
     if (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode))) { close(fd); fd = -1; }
@@ -3315,7 +3316,7 @@ static WINAPI LONG_PTR tt_TitaniaDebugTest(int op, ULONG_PTR a, const char *s)
         char *u = s ? tt_win_to_unix(s) : NULL;
         if (!u) return 0;
         unlink(u);
-        int f = mkfifo(u, 0600) ? -1 : open(u, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        int f = mkfifo(u, 0600) ? -1 : tt_open_eintr(u, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         dbg_msg m = {}; m.op = DBGM_EVENT; m.tid = gettid_(); m.code = 6; m.a[0] = a;
         snprintf(m.path, sizeof m.path, "%s", s);
         alignas(16) CONTEXT c; capture(&c);

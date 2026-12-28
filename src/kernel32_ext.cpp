@@ -1470,11 +1470,11 @@ pss_snapshot *pss_deserialize_from_fd(int fd, HANDLE override_vc = NULL, bool *v
             te.CaptureTime = { wt.CaptureTimeLo, wt.CaptureTimeHi };
             if (wt.ctx_len) {
                 if (wt.ctx_len > 4096u) { pss_snapshot_destroy(s); return nullptr; }
-                uint8_t raw_ctx[4096];
-                if (!rd(raw_ctx, wt.ctx_len)) { pss_snapshot_destroy(s); return nullptr; }
+                std::unique_ptr<uint8_t[]> raw_ctx(new (std::nothrow) uint8_t[wt.ctx_len]);
+                if (!raw_ctx || !rd(raw_ctx.get(), wt.ctx_len)) { pss_snapshot_destroy(s); return nullptr; }
                 CONTEXT *cp = (CONTEXT *)s->arena.alloc(sizeof(CONTEXT), alignof(CONTEXT));
                 if (!cp) { pss_snapshot_destroy(s); return nullptr; }
-                pss_convert_ctx(wt.ctx_machine, raw_ctx, wt.ctx_len, cp);
+                pss_convert_ctx(wt.ctx_machine, raw_ctx.get(), wt.ctx_len, cp);
                 te.ContextRecord = cp;
                 te.SizeOfContextRecord = (WORD)sizeof(CONTEXT);
             }
@@ -1580,7 +1580,7 @@ static int pss_clone_wire_memfd_with_vc(int src_fd, uint32_t new_vc_h, uint32_t 
     if (nfd < 0) return -1;
     if (!tt_write_all_fd(nfd, &h, sizeof h)) { close(nfd); return -1; }
     off_t off = (off_t)sizeof h;
-    uint8_t buf[16384];
+    uint8_t buf[2048];
     while (off < st.st_size) {
         size_t chunk = (size_t)std::min<off_t>((off_t)sizeof buf, st.st_size - off);
         if (!tt_pread_all(src_fd, buf, chunk, off) || !tt_write_all_fd(nfd, buf, chunk)) { close(nfd); return -1; }
@@ -2174,14 +2174,17 @@ static WINAPI DWORD tt_PssDuplicateSnapshot(HANDLE src_proc, HANDLE hsnap, HANDL
             }
             fo->u.file.fd = mfd;
             fo->u.file.access = 0x001F01FFu;
+            __atomic_add_fetch(&fo->refs, 1, __ATOMIC_ACQ_REL);
             HANDLE tmp = tt_handle_alloc(fo);
             if (!tmp) {
+                tt_object_release(fo);
                 tt_object_release(fo);
                 if (rvc) { DWORD cerr = 0; tt_hbroker_close((pid_t)dpid, rvc, &cerr); }
                 return ERROR_NOT_ENOUGH_MEMORY;
             }
             rh = tt_hbroker_put((pid_t)dpid, tmp, 0x001F01FFu, false, &err);
-            tt_handle_close(tmp);
+            tt_handle_close_if(tmp, fo);
+            tt_object_release(fo);
         }
         if (!rh) {
             if (rvc) { DWORD cerr = 0; tt_hbroker_close((pid_t)dpid, rvc, &cerr); }
@@ -2202,21 +2205,26 @@ static WINAPI DWORD tt_PssDuplicateSnapshot(HANDLE src_proc, HANDLE hsnap, HANDL
     }
     if (dself) {
         HANDLE local_vc = NULL;
+        tt_object *local_vco = nullptr;
         if (wh.va_clone_h) {
             DWORD vc_acc = 0, vc_err = 0; uint8_t vc_fl = 0;
             if (tt_object *vco = tt_hbroker_get((pid_t)spid, wh.va_clone_h, false, &vc_acc, &vc_err, &vc_fl)) {
+                __atomic_add_fetch(&vco->refs, 1, __ATOMIC_ACQ_REL);
                 local_vc = tt_handle_alloc_access(vco, vc_acc);
-                if (!local_vc) tt_object_release(vco);
+                if (local_vc) local_vco = vco;
+                else { tt_object_release(vco); tt_object_release(vco); }
             }
         }
         bool vc_used = false;
         pss_snapshot *s = pss_deserialize_from_fd(o->u.file.fd, local_vc, &vc_used);
         tt_object_release(o);
         if (!s) {
-            if (local_vc) tt_handle_close(local_vc);
+            if (local_vc) tt_handle_close_if(local_vc, local_vco);
+            if (local_vco) tt_object_release(local_vco);
             return ERROR_INVALID_HANDLE;
         }
-        if (local_vc && !vc_used) tt_handle_close(local_vc);
+        if (local_vc && !vc_used) tt_handle_close_if(local_vc, local_vco);
+        if (local_vco) tt_object_release(local_vco);
         tt_object *co = tt_object_new(TT_OBJ_CUSTOM);
         if (!co) { pss_snapshot_destroy(s); return ERROR_NOT_ENOUGH_MEMORY; }
         co->u.custom.kind = PSS_SNAP_KIND;
@@ -2237,11 +2245,13 @@ static WINAPI DWORD tt_PssDuplicateSnapshot(HANDLE src_proc, HANDLE hsnap, HANDL
     if (wh.va_clone_h) {
         DWORD vc_acc = 0, vc_err = 0; uint8_t vc_fl = 0;
         if (tt_object *vco = tt_hbroker_get((pid_t)spid, wh.va_clone_h, false, &vc_acc, &vc_err, &vc_fl)) {
+            __atomic_add_fetch(&vco->refs, 1, __ATOMIC_ACQ_REL);
             HANDLE vtmp = tt_handle_alloc_access(vco, vc_acc);
             if (vtmp) {
                 rvc = tt_hbroker_put((pid_t)dpid, vtmp, 0, false, &vc_err);
-                tt_handle_close(vtmp);
-            } else tt_object_release(vco);
+                tt_handle_close_if(vtmp, vco);
+                tt_object_release(vco);
+            } else { tt_object_release(vco); tt_object_release(vco); }
         }
     }
     tt_object *send_o = o;
@@ -2261,14 +2271,17 @@ static WINAPI DWORD tt_PssDuplicateSnapshot(HANDLE src_proc, HANDLE hsnap, HANDL
         send_o->u.file.fd = cfd;
         send_o->u.file.access = 0x001F01FFu;
     }
+    __atomic_add_fetch(&send_o->refs, 1, __ATOMIC_ACQ_REL);
     HANDLE tmp = tt_handle_alloc(send_o);
     if (!tmp) {
+        tt_object_release(send_o);
         tt_object_release(send_o);
         if (rvc) { DWORD cerr = 0; tt_hbroker_close((pid_t)dpid, rvc, &cerr); }
         return ERROR_NOT_ENOUGH_MEMORY;
     }
     uint32_t rh = tt_hbroker_put((pid_t)dpid, tmp, 0x001F01FFu, false, &err);
-    tt_handle_close(tmp);
+    tt_handle_close_if(tmp, send_o);
+    tt_object_release(send_o);
     if (!rh) {
         if (rvc) { DWORD cerr = 0; tt_hbroker_close((pid_t)dpid, rvc, &cerr); }
         return err ? err : ERROR_ACCESS_DENIED;
