@@ -2980,7 +2980,8 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
         EVP_MD_CTX_free(ctx);
         return HR_CRYPT_XML_E_HASH_FAILED;
     }
-    tt::UnwindUndo ctx_undo(ctx, [](void *p) { EVP_MD_CTX_free((EVP_MD_CTX *)p); }, true);
+    /* Thread-private ctx/acc have no cross-thread waiter: at_end=false avoids free/EVP_MD_CTX_free under TerminateThread while stopped inside realloc/xmlReadMemory/EVP. */
+    tt::UnwindUndo ctx_undo(ctx, [](void *p) { EVP_MD_CTX_free((EVP_MD_CTX *)p); });
 
     struct XmlAcc {
         BYTE *data = nullptr;
@@ -2999,7 +3000,7 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
             return HR_E_OUTOFMEMORY;
         }
     }
-    tt::UnwindUndo acc_undo(acc, free_acc, true);
+    tt::UnwindUndo acc_undo(acc, free_acc);
 
     ULONG chunk_sz = dp.cbBufferSize ? std::min<ULONG>(dp.cbBufferSize, 65536u) : 4096u;
     size_t got_off = ((size_t)chunk_sz + 15u) & ~(size_t)15u;

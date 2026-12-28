@@ -44,7 +44,10 @@
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/random.h"
+#include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include "rpc_server_flag.h"
+#include <atomic>
 #include <errno.h>
 #include <poll.h>
 #include <sys/eventfd.h>
@@ -2107,16 +2110,19 @@ static std::unordered_map<void *, RasScriptSession> g_ras_scripts;
 static uintptr_t g_next_ras_script = 0x52530001u;
 struct RasNotifCtx {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    std::atomic<uint32_t> refs{1};
     bool cancelled = false;
+    bool in_cb = false;
+    pthread_t cb_tid{};
     void *pfn_callback = nullptr;
     void *pv_context = nullptr;
     HANDLE h_event = nullptr;
+    tt_object *ev_obj = nullptr;
     void *tp_wait = nullptr;
 };
 struct RasChangeNotif {
     HANDLE notif_handle = nullptr;
     std::u16string book_raw;
-    tt_object *ev_obj = nullptr;
     RasNotifCtx *ctx = nullptr;
     std::vector<std::string> unix_paths;
 };
@@ -2281,10 +2287,10 @@ static void *ras_watch_thread(void *)
                             }
                             if (!dup_local) {
                                 for (const auto &reg : g_ras_change_notifs) {
-                                    if (!reg.ev_obj) continue;
+                                    if (!reg.ctx || !reg.ctx->ev_obj) continue;
                                     for (const auto &up : reg.unix_paths) {
                                         if (ras_same_unix_path(up, full)) {
-                                            ras_push_unique_ev(to_signal, reg.ev_obj);
+                                            ras_push_unique_ev(to_signal, reg.ctx->ev_obj);
                                             break;
                                         }
                                     }
@@ -2326,10 +2332,10 @@ static void ras_local_write_end(const std::string &unix_path, bool written)
         if (!written || g_ras_change_notifs.empty()) return;
         ras_sync_watches_locked();
         for (const auto &reg : g_ras_change_notifs) {
-            if (!reg.ev_obj) continue;
+            if (!reg.ctx || !reg.ctx->ev_obj) continue;
             for (const auto &up : reg.unix_paths) {
                 if (ras_same_unix_path(up, unix_path)) {
-                    ras_push_unique_ev(to_signal, reg.ev_obj);
+                    ras_push_unique_ev(to_signal, reg.ctx->ev_obj);
                     break;
                 }
             }
@@ -2775,49 +2781,86 @@ static WINAPI DWORD tt_RasNQMStateEnteredNotification(DWORD state)
 }
 bool tt_code_callable(const void *p);             /* loader.cpp */
 void tt_threadpool_wait_quiet(void *w, HANDLE h); /* threadpool.cpp */
+static void ras_notif_unref(RasNotifCtx *ctx)
+{
+    if (ctx && ctx->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        if (ctx->ev_obj) tt_object_release(ctx->ev_obj);
+        pthread_mutex_destroy(&ctx->lock);
+        delete ctx;
+    }
+}
+static void ras_notif_cb_unwind(void *p)
+{
+    auto *c = static_cast<RasNotifCtx *>(p);
+    if (!c) return;
+    tt_mutex_lock_plain(&c->lock);
+    c->in_cb = false;
+    tt_mutex_unlock_plain(&c->lock);
+    if (!tt_unwind_ending) ras_notif_unref(c);
+}
 static WINAPI void ras_notif_tp_cb(void *, void *ctx_raw, void *wait, DWORD)
 {
     auto *c = static_cast<RasNotifCtx *>(ctx_raw);
     if (!c) return;
     void *cb = nullptr;
     void *pv = nullptr;
+    tt::UnwindUndo cb_undo((void *)nullptr, ras_notif_cb_unwind, /*at_end=*/true);
     {
         tt::ScopedLock lk(c->lock);
         if (c->cancelled) return;
+        c->refs.fetch_add(1, std::memory_order_relaxed);
+        c->in_cb = true;
+        c->cb_tid = pthread_self();
+        cb_undo.held(c);
         cb = c->pfn_callback;
         pv = c->pv_context;
-        if (c->h_event) tt_threadpool_wait_quiet(wait, c->h_event);
     }
     if (cb && tt_code_callable(cb)) {
         using fn_ras_cb = void (WINAPI *)(void *);
         tt::AppCall app;
         reinterpret_cast<fn_ras_cb>(cb)(pv);
     }
-}
-static void ras_notif_destroy(RasNotifCtx *ctx, tt_object *ev_obj)
-{
-    if (ctx) {
-        using fn_wait_cb = void (WINAPI *)(void *, BOOL);
-        using fn_close_wait = void (WINAPI *)(void *);
-        using fn_close_h = BOOL (WINAPI *)(HANDLE);
-        static void *s_wait_cb, *s_close_wait, *s_close_h;
-        auto pWaitCb = (fn_wait_cb)tt_cached_builtin(&s_wait_cb, "kernel32", "WaitForThreadpoolWaitCallbacks");
-        auto pCloseWait = (fn_close_wait)tt_cached_builtin(&s_close_wait, "kernel32", "CloseThreadpoolWait");
-        auto pCloseH = (fn_close_h)tt_cached_builtin(&s_close_h, "kernel32", "CloseHandle");
-        {
-            tt::ScopedLock lk(ctx->lock);
-            ctx->cancelled = true;
-            if (ctx->tp_wait) tt_threadpool_wait_quiet(ctx->tp_wait, nullptr);
+    {
+        tt::ScopedLock lk(c->lock);
+        c->in_cb = false;
+        cb_undo.end();
+        /* Re-arm after callback (auto-reset event retains any signal during cb) only if h_event still names ev_obj. */
+        if (!c->cancelled && c->h_event && c->ev_obj) {
+            if (tt::Ref cur = tt::handle(c->h_event, TT_OBJ_EVENT); cur.get() == c->ev_obj)
+                tt_threadpool_wait_quiet(wait, c->h_event);
         }
-        if (ctx->tp_wait) {
-            if (pWaitCb) pWaitCb(ctx->tp_wait, TRUE);
-            if (pCloseWait) pCloseWait(ctx->tp_wait);
-        }
-        if (ctx->h_event && pCloseH) pCloseH(ctx->h_event);
-        pthread_mutex_destroy(&ctx->lock);
-        delete ctx;
     }
-    if (ev_obj) tt_object_release(ev_obj);
+    ras_notif_unref(c);
+}
+static void ras_notif_destroy(RasNotifCtx *ctx)
+{
+    if (!ctx) return;
+    using fn_wait_cb = void (WINAPI *)(void *, BOOL);
+    using fn_close_wait = void (WINAPI *)(void *);
+    static void *s_wait_cb, *s_close_wait;
+    auto pWaitCb = (fn_wait_cb)tt_cached_builtin(&s_wait_cb, "kernel32", "WaitForThreadpoolWaitCallbacks");
+    auto pCloseWait = (fn_close_wait)tt_cached_builtin(&s_close_wait, "kernel32", "CloseThreadpoolWait");
+    bool self_cb = false;
+    void *tp_wait = nullptr;
+    HANDLE h_ev = nullptr;
+    tt_object *ev_obj = nullptr;
+    {
+        tt::ScopedLock lk(ctx->lock);
+        ctx->cancelled = true;
+        self_cb = ctx->in_cb && pthread_equal(ctx->cb_tid, pthread_self());
+        tp_wait = ctx->tp_wait;
+        ctx->tp_wait = nullptr;
+        h_ev = ctx->h_event;
+        ctx->h_event = nullptr;
+        ev_obj = ctx->ev_obj;
+    }
+    if (tp_wait) {
+        tt_threadpool_wait_quiet(tp_wait, nullptr);
+        if (!self_cb && pWaitCb) pWaitCb(tp_wait, TRUE);
+        if (pCloseWait) pCloseWait(tp_wait);
+    }
+    if (h_ev && ev_obj) tt_handle_close_if(h_ev, ev_obj);
+    ras_notif_unref(ctx);
 }
 /* phonebook change notification: Win11 26100 ABI is @24 (lpszPhonebook, lpszEntry, dwFlags, pfnCallback, pvContext, phNotif) */
 static WINAPI DWORD tt_RasRegisterEntryChangeNotification(const WCHAR *book, const WCHAR *entry, DWORD dwFlags,
@@ -2855,16 +2898,16 @@ static WINAPI DWORD tt_RasRegisterEntryChangeNotification(const WCHAR *book, con
     ctx->pfn_callback = pfnCallback;
     ctx->pv_context = pvContext;
     ctx->h_event = pCreateEv(nullptr, FALSE, FALSE, nullptr);
-    if (!ctx->h_event) { ras_notif_destroy(ctx, nullptr); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (!ctx->h_event) { ras_notif_destroy(ctx); return ERROR_NOT_ENOUGH_MEMORY; }
     tt::Ref ev_ref = tt::handle(ctx->h_event, TT_OBJ_EVENT);
-    if (!ev_ref) { ras_notif_destroy(ctx, nullptr); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (!ev_ref) { ras_notif_destroy(ctx); return ERROR_NOT_ENOUGH_MEMORY; }
+    ctx->ev_obj = ev_ref.release();
     ctx->tp_wait = pCreateWait(ras_notif_tp_cb, ctx, nullptr);
-    if (!ctx->tp_wait) { ras_notif_destroy(ctx, nullptr); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (!ctx->tp_wait) { ras_notif_destroy(ctx); return ERROR_NOT_ENOUGH_MEMORY; }
     tt_threadpool_wait_quiet(ctx->tp_wait, ctx->h_event);
 
     RasChangeNotif notif;
     notif.book_raw = std::move(b);
-    notif.ev_obj = ev_ref.release();
     notif.ctx = ctx;
     for (const auto &f : files) notif.unix_paths.push_back(f.unix_path);
     HANDLE h = nullptr;
@@ -2889,13 +2932,11 @@ static WINAPI DWORD tt_RasRegisterEntryChangeNotification(const WCHAR *book, con
         ras_wake_watcher_locked();
     }
     if (!tt_poke(phNotif, h)) {
-        tt_object *to_rel = nullptr;
         RasNotifCtx *to_free = nullptr;
         {
             tt::ScopedLock lk(ras_conn_lock);
             for (auto it = g_ras_change_notifs.begin(); it != g_ras_change_notifs.end(); ++it) {
                 if (it->notif_handle == h) {
-                    to_rel = it->ev_obj;
                     to_free = it->ctx;
                     g_ras_change_notifs.erase(it);
                     if (g_ras_change_notifs.empty()) g_ras_last_local.clear();
@@ -2905,7 +2946,7 @@ static WINAPI DWORD tt_RasRegisterEntryChangeNotification(const WCHAR *book, con
                 }
             }
         }
-        ras_notif_destroy(to_free, to_rel);
+        ras_notif_destroy(to_free);
         return ERROR_INVALID_PARAMETER;
     }
     return 0;
@@ -2913,14 +2954,12 @@ static WINAPI DWORD tt_RasRegisterEntryChangeNotification(const WCHAR *book, con
 static WINAPI DWORD tt_RasUnregisterEntryChangeNotification(HANDLE hNotif)
 {
     if (!hNotif) return ERROR_INVALID_PARAMETER;
-    tt_object *to_rel = nullptr;
     RasNotifCtx *to_free = nullptr;
     bool found_notif = false;
     {
         tt::ScopedLock lk(ras_conn_lock);
         for (auto it = g_ras_change_notifs.begin(); it != g_ras_change_notifs.end(); ++it) {
             if (it->notif_handle == hNotif) {
-                to_rel = it->ev_obj;
                 to_free = it->ctx;
                 g_ras_change_notifs.erase(it);
                 if (g_ras_change_notifs.empty()) g_ras_last_local.clear();
@@ -2931,7 +2970,7 @@ static WINAPI DWORD tt_RasUnregisterEntryChangeNotification(HANDLE hNotif)
             }
         }
     }
-    ras_notif_destroy(to_free, to_rel);
+    ras_notif_destroy(to_free);
     return found_notif ? 0 : ERROR_INVALID_HANDLE;
 }
 static WINAPI DWORD tt_RasRestoreDefaultLegacyProxySettings(void) { return 0; }

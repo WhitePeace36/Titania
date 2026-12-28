@@ -3883,42 +3883,73 @@ public:
             o_.methods.push_back(std::move(md));
         }
     }
-    static bool snapshot_param_sig(IWbemClassObject *sig, std::vector<prop> &props)
+    struct SigScratch {
+        BSTR pname = nullptr;
+        VARIANT val{};
+        LONG cim = CIM_STRING;
+    };
+    struct PutMethodState {
+        std::string mname;
+        std::vector<prop> in_props, out_props;
+        SigScratch *gs = nullptr;
+        static void cleanup(void *p) {
+            auto *st = static_cast<PutMethodState *>(p);
+            if (!st) return;
+            BSTR pn = nullptr;
+            VARIANT v{};
+            tt_VariantInit(&v);
+            if (SigScratch *gs = st->gs) {
+                st->gs = nullptr;
+                pn = gs->pname;
+                v = gs->val;
+                tt_heap_free(gs);
+            }
+            delete st;
+            if (pn) tt_SysFreeString(pn);
+            tt_VariantClear(&v);
+        }
+    };
+    static HRESULT snapshot_param_sig(IWbemClassObject *sig, SigScratch *gs, std::vector<prop> &props)
     {
-        if (!tt_probe_com_iface(sig, 11, true)) return false;
+        if (!tt_probe_com_iface(sig, 11, true)) return WBEM_E_INVALID_PARAMETER;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = sig->BeginEnumeration(WBEM_FLAG_NONSYSTEM_ONLY); }
-        if (FAILED(hr)) return false;
-        bool ok = true;
+        if (FAILED(hr)) return WBEM_E_INVALID_PARAMETER;
+        HRESULT res = S_OK;
         for (;;) {
-            BSTR pname = nullptr;
-            VARIANT val;
-            tt_VariantInit(&val);
-            LONG cim = CIM_STRING;
-            { tt::AppCall app; hr = sig->Next(0, &pname, &val, &cim, nullptr); }
-            tt::UnwindUndo u_name(pname, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
-            tt::UnwindUndo u_val(&val, [](void *p) { tt_VariantClear(static_cast<VARIANT *>(p)); });
+            gs->pname = nullptr;
+            tt_VariantInit(&gs->val);
+            gs->cim = CIM_STRING;
+            { tt::AppCall app; hr = sig->Next(0, &gs->pname, &gs->val, &gs->cim, nullptr); }
+            BSTR pname = gs->pname;
+            gs->pname = nullptr;
+            LONG cim = gs->cim;
             if (hr == S_OK) {
                 size_t plen = 0;
                 if (pname && tt_safe_cwcsnlen(pname, 4096, &plen) && plen > 0) {
-                    prop p;
-                    p.name = u8(pname);
-                    p.cim = cim ? cim : CIM_STRING;
-                    p.null = true;
-                    props.push_back(std::move(p));
+                    if (!tt::try_vec_grow(props, props.size() + 1)) {
+                        res = WBEM_E_OUT_OF_MEMORY;
+                    } else {
+                        prop p;
+                        p.name = u8(pname);
+                        p.cim = cim ? cim : CIM_STRING;
+                        p.null = true;
+                        props.push_back(std::move(p));
+                    }
                 }
             }
-            u_name.end();
             if (pname) tt_SysFreeString(pname);
-            u_val.end();
+            VARIANT val = gs->val;
+            tt_VariantInit(&gs->val);
             tt_VariantClear(&val);
+            if (FAILED(res)) break;
             if (hr != S_OK) {
-                if (FAILED(hr)) ok = false;
+                if (FAILED(hr)) res = WBEM_E_INVALID_PARAMETER;
                 break;
             }
         }
         { tt::AppCall app; sig->EndEnumeration(); }
-        return ok;
+        return res;
     }
     static HRESULT make_method_sig_objs(const method_def &md, IWbemClassObject **in, IWbemClassObject **out)
     {
@@ -3971,30 +4002,48 @@ public:
     {
         size_t nlen = 0;
         if (!name || !tt_safe_cwcsnlen(name, 4096, &nlen) || !nlen || flags != 0) return WBEM_E_INVALID_PARAMETER;
-        std::string mname = u8(name);
         lock_obj();
         LONG genus = o_.genus;
         unlock_obj();
         if (genus != WBEM_GENUS_CLASS) return WBEM_E_ILLEGAL_OPERATION;
-        SelfPin<ClassObject> pin(this);
-        std::vector<prop> in_props, out_props;
-        if (in && !snapshot_param_sig(in, in_props)) return WBEM_E_INVALID_PARAMETER;
-        if (out && !snapshot_param_sig(out, out_props)) return WBEM_E_INVALID_PARAMETER;
+        tt::CallRefs refs;
+        this->AddRef();
+        refs.hold(this);
+        auto *st = new (std::nothrow) PutMethodState();
+        if (!st) return WBEM_E_OUT_OF_MEMORY;
+        refs.hold(st, PutMethodState::cleanup);
+        st->mname = u8(name);
+        if (in || out) {
+            st->gs = static_cast<SigScratch *>(tt_heap_alloc(sizeof(SigScratch), true));
+            if (!st->gs) return WBEM_E_OUT_OF_MEMORY;
+            tt_VariantInit(&st->gs->val);
+        }
+        if (in) {
+            HRESULT hr = snapshot_param_sig(in, st->gs, st->in_props);
+            if (FAILED(hr)) return hr;
+        }
+        if (out) {
+            HRESULT hr = snapshot_param_sig(out, st->gs, st->out_props);
+            if (FAILED(hr)) return hr;
+        }
         lock_obj();
         if (o_.genus != WBEM_GENUS_CLASS) { unlock_obj(); return WBEM_E_ILLEGAL_OPERATION; }
         ensure_methods_locked();
         method_def md;
-        md.name = mname;
+        md.name = std::move(st->mname);
         md.origin = o_.cls;
         md.has_in = (in != nullptr);
         md.has_out = (out != nullptr);
-        md.in_props = std::move(in_props);
-        md.out_props = std::move(out_props);
+        md.in_props = std::move(st->in_props);
+        md.out_props = std::move(st->out_props);
         bool replaced = false;
         for (auto &m : o_.methods) {
-            if (ieq(m.name, mname)) { m = std::move(md); replaced = true; break; }
+            if (ieq(m.name, md.name)) { m = std::move(md); replaced = true; break; }
         }
-        if (!replaced) o_.methods.push_back(std::move(md));
+        if (!replaced) {
+            if (!tt::try_vec_grow(o_.methods, o_.methods.size() + 1)) { unlock_obj(); return WBEM_E_OUT_OF_MEMORY; }
+            o_.methods.push_back(std::move(md));
+        }
         unlock_obj();
         return S_OK;
     }
