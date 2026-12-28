@@ -297,6 +297,7 @@ static WINAPI int tt_TitaniaWlTestWarps(int *hints, int *pending)
  * for a window without a Wayland toplevel */
 extern int tt_imm_test_text_input_wanted(HWND h);
 extern int tt_wl_test_text_input(struct tt_wl_window *ww);
+extern int tt_wl_test_tray_classify(const tt_window *w);
 
 static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
 {
@@ -310,6 +311,9 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     if (what == 0x4F) return hooks_on() ? tt_wl_test_keyboard(nullptr, false) : -1;
     if (what == 0x50) return hooks_on() ? tt_imm_test_text_input_wanted(h) : -1;
     if (what == 0x51) return hooks_on() ? tt_wl_test_text_input(w ? w->wl : nullptr) : -1;
+    if (what == 0x57) { if (!hooks_on()) return -1; tt_wl_note_tray_menu(); return 1; }
+    if (what == 0x58) return hooks_on() ? tt_wl_test_tray_classify(nullptr) : -1;
+    if (what == 0x59) return hooks_on() && w ? tt_wl_test_tray_classify(w) : -1;
     if (what == 0x64) return hooks_on() ? tt_wl_test_h17b12() : -1;
     if (what == 0x65 && w) {
         return tt_wl_test_h18a_popup(w) | tt_wl_test_h18a_surface(w) |

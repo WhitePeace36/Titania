@@ -2158,13 +2158,19 @@ bool tt_wl_has_runtime_token(void)
     pthread_mutex_unlock(&startup_lock);
     return r;
 }
+extern "C" void tt_shm_tray_menu_publish(int64_t until_ns);
+extern "C" int64_t tt_shm_tray_menu_read(void);
 void tt_wl_note_tray_menu(void)
 {
-    __atomic_store_n(&tray_menu_until_ns, mono_ns() + TRAY_MENU_TTL_NS, __ATOMIC_RELEASE);
+    int64_t until = mono_ns() + TRAY_MENU_TTL_NS;
+    __atomic_store_n(&tray_menu_until_ns, until, __ATOMIC_RELEASE);
+    tt_shm_tray_menu_publish(until);
 }
 bool tt_wl::tray_menu_pending(void)
 {
     int64_t until = __atomic_load_n(&tray_menu_until_ns, __ATOMIC_ACQUIRE);
+    int64_t shm_until = tt_shm_tray_menu_read();
+    if (shm_until > until) until = shm_until;
     return until > 0 && mono_ns() <= until;
 }
 static bool have_startup_token(void)

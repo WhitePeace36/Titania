@@ -238,7 +238,7 @@ void tt_user_dinput_exclusive_mouse_lost(HWND h)
 
 /* a virtual key outside 0..255: 0 with ERROR_INVALID_PARAMETER (Windows). Bit 0: pressed since the last call, taken
  * with one exchange, so a tap between two polls (a load hitch) is still seen; read first, a key not pressed costs no
- * write. Cross-process key/mouse state is read wait-free from u32input3 (STS-1). */
+ * write. Cross-process key/mouse state is read wait-free from u32input4 (STS-1). */
 struct shm_input_state;
 static shm_input_state *shm_inp_ptr;
 static WINAPI __attribute__((noinline, cold)) SHORT get_async_key_state_init(int vk);
@@ -829,11 +829,12 @@ struct shm_input_state {
     uint32_t watch_pid[SHM_WATCH_SLOTS];               /* 0 = free, 0xFFFFFFFFu = reclaiming, else pid */
     uint32_t watch_overflow[SHM_WATCH_KINDS];          /* fallback count if all 64 slots are live */
     uint32_t watch_pad;
+    alignas(8) int64_t tray_menu_until_ns;             /* CLOCK_MONOTONIC deadline (ns) after SNI ContextMenu */
 };
-static_assert(sizeof(shm_input_state) == 1680 && offsetof(shm_input_state, cur_xy) == 8 &&
+static_assert(sizeof(shm_input_state) == 1688 && offsetof(shm_input_state, cur_xy) == 8 &&
               offsetof(shm_input_state, clip_slots) == 32 && offsetof(shm_input_state, fg_packed) == 72 &&
               offsetof(shm_input_state, key_down_pid) == 80 && offsetof(shm_input_state, key_pressed) == 1104 &&
-              offsetof(shm_input_state, watch_mask) == 1360,
+              offsetof(shm_input_state, watch_mask) == 1360 && offsetof(shm_input_state, tray_menu_until_ns) == 1680,
               "fixed 32/64-bit shm_input_state layout");
 static shm_input_state shm_inp_fallback;
 static int shm_inp_fd = -1;
@@ -882,14 +883,14 @@ static void shm_inp_init_once(void)
 {
     char name[96];
     uint64_t cookie = 0;
-    int fd = tt_session_shm_name(name, sizeof name, "u32input3", &cookie) ? tt_session_shm_open(name) : -1;
+    int fd = tt_session_shm_name(name, sizeof name, "u32input4", &cookie) ? tt_session_shm_open(name) : -1;
     if (fd < 0) { __atomic_store_n(&shm_inp_ptr, &shm_inp_fallback, __ATOMIC_RELEASE); return; }
     if (!tt_fd_fill(fd, sizeof(shm_input_state))) { close(fd); __atomic_store_n(&shm_inp_ptr, &shm_inp_fallback, __ATOMIC_RELEASE); return; }
     void *p = mmap(nullptr, sizeof(shm_input_state), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (p == MAP_FAILED) { close(fd); __atomic_store_n(&shm_inp_ptr, &shm_inp_fallback, __ATOMIC_RELEASE); return; }
     shm_input_state *t = (shm_input_state *)p;
     /* Take an independent OFD lock (separate from tt_session_shm_open's flock(LOCK_SH)):
-     * non-blocking F_WRLCK succeeds iff no other live process holds u32input2 open in this
+     * non-blocking F_WRLCK succeeds iff no other live process holds u32input4 open in this
      * prefix, letting us clear stale cursor/ClipCursor state from dead sessions before
      * downgrading to a persistent F_RDLCK for the process's lifetime. */
     if (tt_byte_lock(fd, 0, F_WRLCK)) {
@@ -1076,6 +1077,21 @@ void tt_shm_fg_clear_if(uint64_t expected)
     if (!t) return;
     uint64_t exp = expected;
     __atomic_compare_exchange_n(&t->fg_packed, &exp, 0ull, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+void tt_shm_tray_menu_publish(int64_t until_ns)
+{
+    shm_input_state *t = shm_inp_get();
+    if (!t) return;
+    int64_t cur = __atomic_load_n(&t->tray_menu_until_ns, __ATOMIC_RELAXED);
+    while (until_ns > cur) {
+        if (__atomic_compare_exchange_n(&t->tray_menu_until_ns, &cur, until_ns, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            break;
+    }
+}
+int64_t tt_shm_tray_menu_read(void)
+{
+    shm_input_state *t = shm_inp_get();
+    return t ? __atomic_load_n(&t->tray_menu_until_ns, __ATOMIC_ACQUIRE) : 0;
 }
 void tt_shm_key_publish(uint8_t vk, bool down, bool is_press)
 {
@@ -1373,8 +1389,10 @@ void tt_user_set_cursor_pos_hint(int x, int y)
     vcur_x = wx;
     vcur_y = wy;
     clamp_clip();
-    cursor_pos_store((LONG)vcur_x, (LONG)vcur_y);
+    LONG cx = (LONG)vcur_x, cy = (LONG)vcur_y;
+    cursor_pos_store(cx, cy);
     pthread_mutex_unlock(&input_state_lock);
+    shm_cur_write(cx, cy);
 }
 /* the top-level window under the cursor, cheaply: the locked pointer's window, the one the pointer is
  * on, the capture's, when the cursor is inside it; only else the full lookup (window_from_point

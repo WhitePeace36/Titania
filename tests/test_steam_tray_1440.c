@@ -1,0 +1,281 @@
+/*
+ * Regression test for Steam UI Issue #2A (cross-process system tray context menu placement):
+ *  1. Cross-process tray_menu_until_ns published via shared shm_input_state (u32input4) so
+ *     steam.exe's SNI ContextMenu arms tray_menu_pending() in steamwebhelper.exe.
+ *  2. Cross-process tt_user_set_cursor_pos_hint() publishing to shm_cur_write() so another
+ *     process calling GetCursorPos() sees the tray click coordinates (bidirectional).
+ *  3. should_use_layer() / tray_fits() and note_fits() accepting WM_NCCALCSIZE-borderless
+ *     SDL3/CEF tool popups & desktop toasts (style=0x84ca0000, ex=0x02000188, custom_frame=1,
+ *     including first-show 2x1 -> 200x456 promotion) while rejecting normal framed dialogs,
+ *     WS_DLGFRAME-only dialogs, custom-chrome main windows, and resizable tool palettes.
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_fails = 0;
+
+#define CHECK(cond, fmt, ...) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: " fmt " (gle=%lu)\n", __FILE__, __LINE__, ##__VA_ARGS__, (unsigned long)GetLastError()); \
+        g_fails++; \
+    } \
+} while (0)
+
+typedef int   (WINAPI *hints_t)(HWND, int);
+typedef DWORD (WINAPI *hotplug_t)(int, int, int);
+
+static hints_t   p_hints;
+static hotplug_t p_hotplug;
+
+static LRESULT CALLBACK plain_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static LRESULT CALLBACK borderless_nc_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_NCCALCSIZE) return 0;
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static void pump(void)
+{
+    MSG m;
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+}
+
+static void register_classes(HINSTANCE hi)
+{
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof wc);
+    wc.hInstance = hi;
+    wc.lpfnWndProc = plain_proc;
+    wc.lpszClassName = L"SteamTrayPlain1440";
+    CHECK(RegisterClassW(&wc) != 0, "RegisterClassW plain");
+    wc.lpfnWndProc = borderless_nc_proc;
+    wc.lpszClassName = L"SteamTrayNC1440";
+    CHECK(RegisterClassW(&wc) != 0, "RegisterClassW nc");
+}
+
+static DWORD spawn_self(const char *argv0, const char *args)
+{
+    char cmd[1024];
+    snprintf(cmd, sizeof cmd, "\"%s\" %s", argv0, args);
+    STARTUPINFOA si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        CHECK(0, "CreateProcessA(%s)", cmd);
+        return 999;
+    }
+    DWORD w = WaitForSingleObject(pi.hProcess, 5000);
+    DWORD ec = 998;
+    if (w == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &ec);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return ec;
+}
+
+static int run_pre_child(HINSTANCE hi)
+{
+    register_classes(hi);
+
+    /* Fresh session: tray_menu_pending() must start false */
+    CHECK(p_hints(NULL, 0x58) == 0, "pre-child tray_menu_pending == 0 (got %d)", p_hints(NULL, 0x58));
+
+    const DWORD steam_style = 0x84ca0000u; /* WS_POPUP|WS_CLIPSIBLINGS|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX */
+    const DWORD steam_ex    = 0x02000188u; /* WS_EX_COMPOSITED|WS_EX_WINDOWEDGE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST */
+
+    /* 1. Steam desktop toast (0x3001e) stripping NC frame via WM_NCCALCSIZE: fits tray & note */
+    HWND toast_nc = CreateWindowExW(steam_ex, L"SteamTrayNC1440", L"notificationtoasts_4_desktop",
+                                    steam_style, 100, 100, 283, 70, NULL, NULL, hi, NULL);
+    CHECK(toast_nc != NULL, "toast_nc created");
+    int c_toast = p_hints(toast_nc, 0x59);
+    CHECK(c_toast == 3, "toast_nc classify=%#x want 0x3 (tray_fits|note_fits, !pending)", c_toast);
+
+    /* 2. Same style WITHOUT WM_NCCALCSIZE (standard framed dialog): rejected for both tray & note */
+    HWND framed_cap = CreateWindowExW(steam_ex, L"SteamTrayPlain1440", L"FramedDlg",
+                                      steam_style, 100, 100, 283, 70, NULL, NULL, hi, NULL);
+    CHECK(framed_cap != NULL, "framed_cap created");
+    CHECK(p_hints(framed_cap, 0x59) == 0, "framed_cap classify=%#x want 0", p_hints(framed_cap, 0x59));
+
+    /* 3. WS_POPUP | WS_DLGFRAME (without WS_BORDER) + WS_EX_TOOLWINDOW, no WM_NCCALCSIZE: rejected */
+    HWND framed_dlg = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"SteamTrayPlain1440", L"DlgFrameOnly",
+                                      WS_POPUP | WS_DLGFRAME, 100, 100, 200, 120, NULL, NULL, hi, NULL);
+    CHECK(framed_dlg != NULL, "framed_dlg created");
+    CHECK(p_hints(framed_dlg, 0x59) == 0, "framed_dlg classify=%#x want 0", p_hints(framed_dlg, 0x59));
+
+    /* 4. Custom-chrome main app window (WM_NCCALCSIZE, NO WS_EX_TOOLWINDOW): rejected for both */
+    HWND main_nc = CreateWindowExW(WS_EX_TOPMOST, L"SteamTrayNC1440", L"CustomMain",
+                                   steam_style, 100, 100, 400, 300, NULL, NULL, hi, NULL);
+    CHECK(main_nc != NULL, "main_nc created");
+    CHECK(p_hints(main_nc, 0x59) == 0, "main_nc classify=%#x want 0", p_hints(main_nc, 0x59));
+
+    /* 5. Custom-chrome resizable tool palette (WS_THICKFRAME): rejected for both tray & note */
+    HWND thick_nc = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"SteamTrayNC1440", L"ThickTool",
+                                    WS_POPUP | WS_CAPTION | WS_THICKFRAME, 100, 100, 240, 180, NULL, NULL, hi, NULL);
+    CHECK(thick_nc != NULL, "thick_nc created");
+    CHECK(p_hints(thick_nc, 0x59) == 0, "thick_nc classify=%#x want 0", p_hints(thick_nc, 0x59));
+
+    /* 6. Normal WS_OVERLAPPEDWINDOW: rejected for both */
+    HWND over = CreateWindowExW(0, L"SteamTrayPlain1440", L"Overlapped",
+                                WS_OVERLAPPEDWINDOW, 100, 100, 300, 200, NULL, NULL, hi, NULL);
+    CHECK(over != NULL, "over created");
+    CHECK(p_hints(over, 0x59) == 0, "over classify=%#x want 0", p_hints(over, 0x59));
+
+    DestroyWindow(over);
+    DestroyWindow(thick_nc);
+    DestroyWindow(main_nc);
+    DestroyWindow(framed_dlg);
+    DestroyWindow(framed_cap);
+    DestroyWindow(toast_nc);
+    return g_fails ? 1 : 0;
+}
+
+static int run_post_child(HINSTANCE hi, int want_x, int want_y)
+{
+    register_classes(hi);
+
+    /* Part 2: Cross-process cursor position hint visible via GetCursorPos & GetPhysicalCursorPos */
+    POINT pt = { -1, -1 };
+    CHECK(GetCursorPos(&pt) && pt.x == want_x && pt.y == want_y,
+          "post-child GetCursorPos=(%ld,%ld) want (%d,%d)", (long)pt.x, (long)pt.y, want_x, want_y);
+    POINT ppt = { -1, -1 };
+    CHECK(GetPhysicalCursorPos(&ppt), "post-child GetPhysicalCursorPos succeeded");
+
+    /* Part 1: Cross-process tray_menu_pending() visible via SHM */
+    CHECK(p_hints(NULL, 0x58) == 1, "post-child tray_menu_pending == 1 (got %d)", p_hints(NULL, 0x58));
+
+    const DWORD steam_style = 0x84ca0000u;
+    const DWORD steam_ex    = 0x02000188u;
+
+    /* Hidden SDL dummy owner (0x50067) */
+    HWND dummy = CreateWindowExW(0, L"SteamTrayPlain1440", L"", 0x06000000u,
+                                 0, 0, 32, 32, NULL, NULL, hi, NULL);
+    CHECK(dummy != NULL, "dummy owner created");
+
+    /* Part 3a: Steam 0x30068 first-show lifecycle: created 2x1 -> shown -> resized 200x456 with WM_NCCALCSIZE */
+    HWND menu1 = CreateWindowExW(steam_ex, L"SteamTrayNC1440", L"Menu",
+                                 steam_style, want_x, want_y, 2, 1, dummy, NULL, hi, NULL);
+    CHECK(menu1 != NULL, "menu1 created");
+    /* At 2x1 (< frame insets), custom_frame is still false */
+    CHECK((p_hints(menu1, 0x59) & 1) == 0, "menu1 at 2x1 before resize has tray_fits==0 (got %#x)", p_hints(menu1, 0x59));
+    ShowWindow(menu1, SW_SHOWNA);
+    int mx = want_x >= 100 ? want_x - 100 : 20;
+    int my = want_y >= 100 ? want_y - 100 : 20;
+    CHECK(SetWindowPos(menu1, NULL, mx, my, 200, 456, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED),
+          "menu1 SetWindowPos 200x456");
+    pump();
+    int c_m1 = p_hints(menu1, 0x59);
+    CHECK((c_m1 & 5) == 5, "menu1 after 200x456 classify=%#x want tray_fits|pending (0x5)", c_m1);
+    if (p_hints(NULL, 0x45) == 1) {
+        CHECK(p_hints(menu1, 0x44) == 1, "menu1 promoted to live zwlr_layer_surface_v1");
+    }
+
+    /* Part 3b: Pre-sized Steam 0x30068 re-show qualifies immediately */
+    HWND menu2 = CreateWindowExW(steam_ex, L"SteamTrayNC1440", L"Menu2",
+                                 steam_style, mx, my, 200, 456, dummy, NULL, hi, NULL);
+    CHECK(menu2 != NULL, "menu2 created");
+    CHECK((p_hints(menu2, 0x59) & 5) == 5, "menu2 pre-sized classify=%#x want 0x5", p_hints(menu2, 0x59));
+
+    /* Part 3c: Classic frameless tray popup (Battle.net style) still qualifies */
+    HWND classic = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, L"SteamTrayPlain1440", L"",
+                                   WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                   mx, my, 200, 260, dummy, NULL, hi, NULL);
+    CHECK(classic != NULL, "classic tray popup created");
+    CHECK((p_hints(classic, 0x59) & 5) == 5, "classic tray popup classify=%#x want 0x5", p_hints(classic, 0x59));
+
+    /* Part 3d: Negative controls MUST stay rejected EVEN WHILE tray_menu_pending() == 1 */
+    HWND neg_cap = CreateWindowExW(steam_ex, L"SteamTrayPlain1440", L"NegCap",
+                                   steam_style, mx, my, 200, 200, dummy, NULL, hi, NULL);
+    HWND neg_dlg = CreateWindowExW(WS_EX_TOOLWINDOW, L"SteamTrayPlain1440", L"NegDlg",
+                                   WS_POPUP | WS_DLGFRAME, mx, my, 200, 200, dummy, NULL, hi, NULL);
+    HWND neg_main = CreateWindowExW(0, L"SteamTrayNC1440", L"NegMain",
+                                    steam_style, mx, my, 300, 200, NULL, NULL, hi, NULL);
+    HWND neg_thick = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"SteamTrayNC1440", L"NegThick",
+                                     WS_POPUP | WS_CAPTION | WS_THICKFRAME, mx, my, 240, 180, NULL, NULL, hi, NULL);
+    HWND neg_appwin = CreateWindowExW(steam_ex | WS_EX_APPWINDOW, L"SteamTrayNC1440", L"NegAppWin",
+                                      steam_style, mx, my, 200, 200, NULL, NULL, hi, NULL);
+    HWND neg_over = CreateWindowExW(0, L"SteamTrayPlain1440", L"NegOver",
+                                    WS_OVERLAPPEDWINDOW, mx, my, 300, 200, NULL, NULL, hi, NULL);
+    CHECK((p_hints(neg_cap, 0x59) & 5) == 0, "neg_cap rejected while pending (%#x)", p_hints(neg_cap, 0x59));
+    CHECK((p_hints(neg_dlg, 0x59) & 5) == 0, "neg_dlg rejected while pending (%#x)", p_hints(neg_dlg, 0x59));
+    CHECK((p_hints(neg_main, 0x59) & 5) == 0, "neg_main rejected while pending (%#x)", p_hints(neg_main, 0x59));
+    CHECK((p_hints(neg_thick, 0x59) & 5) == 0, "neg_thick rejected while pending (%#x)", p_hints(neg_thick, 0x59));
+    CHECK((p_hints(neg_appwin, 0x59) & 5) == 0, "neg_appwin rejected while pending (%#x)", p_hints(neg_appwin, 0x59));
+    CHECK((p_hints(neg_over, 0x59) & 5) == 0, "neg_over rejected while pending (%#x)", p_hints(neg_over, 0x59));
+
+    /* Reverse-direction cross-process cursor hint write back to parent */
+    CHECK(p_hotplug(6, want_x + 17, want_y + 23) == 1, "post-child cursor hint write");
+
+    DestroyWindow(neg_over);
+    DestroyWindow(neg_appwin);
+    DestroyWindow(neg_thick);
+    DestroyWindow(neg_main);
+    DestroyWindow(neg_dlg);
+    DestroyWindow(neg_cap);
+    DestroyWindow(classic);
+    DestroyWindow(menu2);
+    DestroyWindow(menu1);
+    DestroyWindow(dummy);
+    return g_fails ? 1 : 0;
+}
+
+int main(int argc, char **argv)
+{
+    HINSTANCE hi = GetModuleHandleW(NULL);
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    p_hints   = (hints_t)(void *)GetProcAddress(u32, "TitaniaWlTestHints");
+    p_hotplug = (hotplug_t)(void *)GetProcAddress(u32, "TitaniaWlTestHotplug");
+    CHECK(p_hints != NULL && p_hotplug != NULL, "test hooks exported");
+    if (!p_hints || !p_hotplug) return 1;
+
+    if (argc >= 2 && strcmp(argv[1], "--pre-child") == 0)
+        return run_pre_child(hi);
+    if (argc >= 4 && strcmp(argv[1], "--post-child") == 0)
+        return run_post_child(hi, atoi(argv[2]), atoi(argv[3]));
+
+    /* 1. Pre-arm child: verifies tray_menu_pending==0 and note_fits/tray_fits classification */
+    DWORD ec1 = spawn_self(argv[0], "--pre-child");
+    CHECK(ec1 == 0, "--pre-child exited %lu", (unsigned long)ec1);
+
+    /* 2. Parent simulates steam.exe SNI ContextMenu(x, y): cursor hint + tray menu deadline */
+    int sw = GetSystemMetrics(SM_CXSCREEN);
+    int sh = GetSystemMetrics(SM_CYSCREEN);
+    int hx = sw > 500 ? 420 : (sw > 40 ? sw / 2 : 10);
+    int hy = sh > 400 ? 310 : (sh > 40 ? sh / 2 : 10);
+    CHECK(p_hotplug(6, hx, hy) == 1, "parent TitaniaWlTestHotplug(6, %d, %d)", hx, hy);
+    POINT pt = { -1, -1 };
+    CHECK(GetCursorPos(&pt) && pt.x == hx && pt.y == hy,
+          "parent GetCursorPos=(%ld,%ld) want (%d,%d)", (long)pt.x, (long)pt.y, hx, hy);
+    CHECK(p_hints(NULL, 0x57) == 1, "parent tt_wl_note_tray_menu()");
+    CHECK(p_hints(NULL, 0x58) == 1, "parent tray_menu_pending == 1");
+
+    /* 3. Post-arm child (simulating steamwebhelper.exe): sees cursor hint, tray deadline & layer classification */
+    char args[64];
+    snprintf(args, sizeof args, "--post-child %d %d", hx, hy);
+    DWORD ec2 = spawn_self(argv[0], args);
+    CHECK(ec2 == 0, "--post-child exited %lu", (unsigned long)ec2);
+
+    /* 4. Parent (already SHM-initialized) sees child's reverse cursor hint via cur_seq bump */
+    int rx = hx + 17 < sw ? hx + 17 : sw - 1;
+    int ry = hy + 23 < sh ? hy + 23 : sh - 1;
+    POINT pt2 = { -1, -1 };
+    CHECK(GetCursorPos(&pt2) && pt2.x == rx && pt2.y == ry,
+          "parent observed child cursor hint (%ld,%ld) want (%d,%d)", (long)pt2.x, (long)pt2.y, rx, ry);
+
+    if (g_fails) {
+        printf("TEST_STEAM_TRAY_1440 FAILED (%d failures)\n", g_fails);
+        return 1;
+    }
+    printf("TEST_STEAM_TRAY_1440 OK\n");
+    return 0;
+}

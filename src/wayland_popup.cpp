@@ -905,29 +905,39 @@ static bool compute_layer_geom(struct tt_wl_window *ww, struct wl_output **out_o
     return true;
 }
 
-/* under the lock: may ww be a note: a frameless window shown without activation (a launcher's message, an overlay)? As a
+/* under the lock: may w be a note: a frameless window shown without activation (a launcher's message, an overlay)? As a
  * toplevel it would get the keyboard from the compositor and the program in front would lose it (bug: full-screen games paused);
  * a layer surface without the keyboard does not. Not what may be a program's main window: with a task bar entry, buttons, a
  * sizing border, or over the whole monitor (but for WS_EX_NOACTIVATE: an overlay). */
-static bool note_fits(struct tt_wl_window *ww)
+static bool note_fits(const tt_window *w)
 {
-    DWORD style = ww->win->style, ex = ww->win->exstyle;
-    if (!(style & 0x80000000u /* WS_POPUP */) || (style & 0x40470000u /* WS_CHILD, DLGFRAME, THICKFRAME, MINIMIZEBOX, MAXIMIZEBOX */) ||
-        (ex & 0x00040000u /* WS_EX_APPWINDOW */) || !(ex & 0x08000088u /* NOACTIVATE, TOOLWINDOW, TOPMOST */) || ww->win->minimized || ww->win->maximized) return false;
-    RECT r = tt_rect_load(&ww->win->rect), m = tt_user_monitor_rect(tt_user32::monitor_from_rect(&r, nullptr));
+    DWORD style = w->style, ex = w->exstyle;
+    /* SDL3/Chromium borderless tool toasts carry WS_CAPTION|WS_MINIMIZEBOX and strip the frame via WM_NCCALCSIZE */
+    bool custom_tool = __atomic_load_n(&w->custom_frame, __ATOMIC_ACQUIRE) && (ex & 0x00000080u /* WS_EX_TOOLWINDOW */);
+    DWORD forbid = custom_tool ? 0x40050000u /* WS_CHILD, THICKFRAME, MAXIMIZEBOX */
+                               : 0x40470000u /* WS_CHILD, DLGFRAME, THICKFRAME, MINIMIZEBOX, MAXIMIZEBOX */;
+    if (!(style & 0x80000000u /* WS_POPUP */) || (style & forbid) ||
+        (ex & 0x00040000u /* WS_EX_APPWINDOW */) || !(ex & 0x08000088u /* NOACTIVATE, TOOLWINDOW, TOPMOST */) || w->minimized || w->maximized) return false;
+    RECT r = tt_rect_load(&w->rect), m = tt_user_monitor_rect(tt_user32::monitor_from_rect(&r, nullptr));
     return (ex & 0x08000000u /* NOACTIVATE */) || r.left > m.left || r.top > m.top || r.right < m.right || r.bottom < m.bottom;
+}
+/* Borderless tool popup eligible for zwlr_layer_surface_v1 when a tray menu is pending (includes WM_NCCALCSIZE-borderless SDL3/CEF menus). */
+static bool tray_fits(const tt_window *w)
+{
+    DWORD style = w->style, ex = w->exstyle;
+    return (style & 0x80000000u /* WS_POPUP */) && !(style & 0x40050000u /* WS_CHILD, THICKFRAME, MAXIMIZEBOX */) &&
+           (!(style & 0x00400000u /* WS_DLGFRAME (covers WS_CAPTION) */) || __atomic_load_n(&w->custom_frame, __ATOMIC_ACQUIRE)) &&
+           (ex & 0x00000080u /* WS_EX_TOOLWINDOW */) && !(ex & 0x00040000u /* WS_EX_APPWINDOW */) &&
+           !w->minimized && !w->maximized && !w->fullscreen;
 }
 /* under the lock: true when ww qualifies to be mapped as a positioned zwlr_layer_surface_v1: a tray popup, or a note */
 static bool should_use_layer(struct tt_wl_window *ww, struct wl_output **out_out, int *mon_out, int *lx_out, int *ly_out, int *lw_out, int *lh_out)
 {
     if (!wl.layer_shell || !ww || !ww->win || ww->is_popup) return false;
     ww->layer_note = false;
-    DWORD style = ww->win->style, ex = ww->win->exstyle;
-    /* unowned (no visible/mapped Wayland owner) borderless tool popup: WS_POPUP, !WS_CHILD, !WS_DLGFRAME/WS_CAPTION, WS_EX_TOOLWINDOW */
-    bool tray = (tray_menu_pending() || !layer_stack.empty()) && (style & 0x80000000u /* WS_POPUP */) && !(style & 0x40400000u /* WS_CHILD, WS_DLGFRAME (covers WS_CAPTION) */) &&
-                (ex & 0x00000080u /* WS_EX_TOOLWINDOW */) && !ww->win->minimized && !ww->win->fullscreen && !ww->fullscreen;
+    bool tray = (tray_menu_pending() || !layer_stack.empty()) && tray_fits(ww->win) && !ww->fullscreen;
     if (tray) ww->passive = false;   /* the user's click on the icon opened it: it takes the keyboard, however it is shown */
-    else if (!(ww->layer_note = ww->passive && note_fits(ww))) return false;
+    else if (!(ww->layer_note = ww->passive && note_fits(ww->win))) return false;
     if (!toplevel_mapped(ww->owner_ww) && compute_layer_geom(ww, out_out, mon_out, lx_out, ly_out, lw_out, lh_out)) return true;
     return ww->layer_note = false;
 }
@@ -1048,8 +1058,16 @@ bool tt_wl_layer_update(struct tt_wl_window *ww)
         if (win && (lost & 2)) tt_user_on_focus(win, false);
         return true;
     }
-    if (ww->is_layer && ww->layer_note && ww->shown && ww->win && !note_fits(ww)) {   /* it became a window that only a toplevel can be */
+    if (ww->is_layer && ww->layer_note && ww->shown && ww->win && !note_fits(ww->win)) {   /* it became a window that only a toplevel can be */
         ww->passive = false;
+        tt_wl_unlock();
+        tt_wl_show(ww, false); tt_wl_show(ww, true);
+        return false;
+    }
+    /* SDL3/CEF tray menus may show at 2x1 before WM_NCCALCSIZE + resize sets custom_frame: promote once it qualifies */
+    if (!ww->is_layer && !ww->is_popup && ww->shown && ww->win && wl.layer_shell && !should_defer_empty(ww) &&
+        (tray_menu_pending() || !layer_stack.empty()) && tray_fits(ww->win) && !ww->fullscreen &&
+        !toplevel_mapped(ww->owner_ww) && compute_layer_geom(ww, NULL, NULL, NULL, NULL, NULL, NULL)) {
         tt_wl_unlock();
         tt_wl_show(ww, false); tt_wl_show(ww, true);
         return false;
@@ -1097,6 +1115,13 @@ int tt_wl_test_layer(struct tt_wl_window *ww, int what)
     else if (what == 10) r = (int)((unsigned)(ww->geom_w & 0xFFFF) | ((unsigned)(ww->geom_h & 0xFFFF) << 16));
     tt_wl_unlock();
     return r;
+}
+int tt_wl_test_tray_classify(const tt_window *w)
+{
+    bool pend = tray_menu_pending();
+    if (!w) return pend ? 1 : 0;
+    bool tf = tray_fits(w);
+    return (tf ? 1 : 0) | (note_fits(w) ? 2 : 0) | ((pend && tf) ? 4 : 0);
 }
 
 /* whether the coming show of ww is one without activation */

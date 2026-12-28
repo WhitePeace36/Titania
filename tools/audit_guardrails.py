@@ -6041,7 +6041,7 @@ SHARED_LAYOUTS: Tuple[str, ...] = (
     'embedded windows and frames of others | include/xwindow.h | - | tt_xwin_info tt_xp_msg tt_xp_formats XP_* XPP_* XPF_* XPB_* XE_* | f6f99b4a74a8',
     'atoms | src/atom.cpp | "atoms" | shared_file shared_bucket name_hash GLOBAL_ATOM_FIRST USER_ATOM_FIRST TOKEN_BASE WORD_* TABLE_INIT | e52705b1ae1e',
     'display modes | src/user32_display.cpp | "disp" | disp_shm_table | 91255f35324f',
-    'input state | src/user32_input.cpp | "u32input3" | shm_input_state | eb55eae2b69e',
+    'input state | src/user32_input.cpp | "u32input4" | shm_input_state | 75f1ac0d58c1',
     'clipboard | src/clipboard.cpp | CLIP_SHM_NAME="clipboard2" | ShmClipHdr ShmClipItem SHM_* CLIP_SHM_F_* CLIP_SHM_MAGIC | 64f4a100aee0',
     'cursors | src/cursoricon.cpp | SHM_CUR_MAGIC=0x54544352u | shm_cursor_table | d257a1351885',
     'WNF | src/wnf.cpp | MAGIC=0x326e7754u | page | cd02952e1f79',
