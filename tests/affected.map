@@ -19046,3 +19046,10 @@ src/wic_codecs.cpp                   ^test_guardrails_base_1440\b
 src/loader_api.cpp                   ^test_guardrails_base_1440\b
 src/xwindow.cpp                      ^test_guardrails_base_1440\b
 tests/test_guardrails_base_1440.c    ^test_guardrails_base_1440\b
+# test_fuzz_f31_1440: Pass-1 Wave F31 Win11 26100 parity fixes (rasapi32/urlmon/p2_web_ext/p2_web_script_classes/p2_web_mshtml_classes)
+src/rasapi32.cpp                     ^test_fuzz_f31_1440\b
+src/urlmon.cpp                       ^test_fuzz_f31_1440\b
+src/p2_web_ext.cpp                   ^test_fuzz_f31_1440\b
+src/p2_web_script_classes.cpp        ^test_fuzz_f31_1440\b
+src/p2_web_mshtml_classes.cpp        ^test_fuzz_f31_1440\b
+tests/test_fuzz_f31_1440.c           ^test_fuzz_f31_1440\b

@@ -587,8 +587,8 @@ static void test_files(void)
     DWORD r, cb, n;
     WCHAR keep[MAX_PATH], bad[MAX_PATH], huge[MAX_PATH], acp[MAX_PATH];
     path_in(keep, test_dir, L"keep.pbk");
-    static const char other[] = "[Other]\r\nWeird   =  spaced \r\nno equals line\r\n\r\n";
-    static const char last[] = "[Last]\nEncoding=1\nType=2";
+    static const char other[] = "[Other]\r\nWeird   =  spaced \r\nno equals line\r\nMEDIA=rastapi\r\nPort=VPN1-0\r\nDEVICE=vpn\r\n\r\n";
+    static const char last[] = "[Last]\nEncoding=1\nType=2\nMEDIA=rastapi\nPort=VPN1-0\nDEVICE=vpn";
     char text[2048];
     snprintf(text, sizeof text, "; written by hand\r\n%s[TT Keep]\r\nEncoding=1\r\nType=1\r\nFooUnknown=42\r\nMEDIA=rastapi\r\nPort=COM1\r\n"
              "Device=Old Modem\r\nBarLink=7\r\n\r\nDEVICE=modem\r\nPhoneNumber=111\r\nAreaCode=\r\nCountryCode=1\r\nCountryID=1\r\n"
@@ -605,14 +605,14 @@ static void test_files(void)
           e.dwFramingProtocol == RASFP_Ppp && (e.dwfOptions & RASEO_RemoteDefaultGateway), "a hand-written entry: %lu %ls", r, e.szLocalPhoneNumber);
     lstrcpyW(e.szLocalPhoneNumber, L"222");
     CHECK((r = RasSetEntryPropertiesW(keep, L"TT Keep", &e, sizeof e, NULL, 0)) == 0, "change it: %lu", r);
-    CHECK(file_has(keep, "; written by hand\r\n[Other]\r\nWeird   =  spaced \r\nno equals line\r\n\r\n[TT Keep]\r\n") &&
+    CHECK(file_has(keep, "; written by hand\r\n[Other]\r\nWeird   =  spaced \r\nno equals line\r\nMEDIA=rastapi\r\nPort=VPN1-0\r\nDEVICE=vpn\r\n\r\n[TT Keep]\r\n") &&
           file_has(keep, "FooUnknown=42") && file_has(keep, "BarLink=7") && file_has(keep, "Comment=keepme") &&
           file_has(keep, "PhoneNumber=222") && !file_has(keep, "PhoneNumber=111") && file_has(keep, last), "kept what it did not change");
     CHECK((r = RasGetEntryPropertiesW(keep, L"Last", &e, &cb, NULL, NULL)) == 0 && e.dwType == RASET_Vpn, "the last entry: %lu type %lu", r, e.dwType);
 
     /* Encoding=1 entries are UTF-8, others in the ANSI code page */
     path_in(acp, test_dir, L"acp.pbk");
-    static const char enc[] = "[Na\xc3\xafve]\r\nEncoding=1\r\nType=1\r\n\r\n[Caf\xe9]\r\nType=1\r\n";
+    static const char enc[] = "[Na\xc3\xafve]\r\nEncoding=1\r\nType=1\r\nMEDIA=rastapi\r\nPort=VPN1-0\r\nDEVICE=vpn\r\n\r\n[Caf\xe9]\r\nType=1\r\nMEDIA=rastapi\r\nPort=VPN1-0\r\nDEVICE=vpn\r\n";
     write_file(acp, enc, sizeof enc - 1);
     cb = sizeof names;
     CHECK(RasEnumEntriesW(NULL, acp, names, &cb, &n) == 0 && n == 2 && !lstrcmpW(names[0].szEntryName, L"Na\x00efve"), "UTF-8 name: %ls", names[0].szEntryName);
@@ -731,8 +731,9 @@ static void test_files(void)
     path_in(bigp, test_dir, L"big.pbk");
     size_t bs = (8u << 20) - 16384;
     char *bb = malloc(bs);
-    memcpy(bb, "[Pad]\r\n;", 8);
-    memset(bb + 8, 'x', bs - 8);
+    static const char pad_hdr[] = "[Pad]\r\nMEDIA=rastapi\r\nPort=VPN1-0\r\nDEVICE=vpn\r\n;";
+    memcpy(bb, pad_hdr, sizeof(pad_hdr) - 1);
+    memset(bb + sizeof(pad_hdr) - 1, 'x', bs - (sizeof(pad_hdr) - 1));
     write_file(bigp, bb, (DWORD)bs);
     free(bb);
     CHECK((r = RasSetEntryPropertiesW(bigp, L"Small", &e, sizeof e, NULL, 0)) == 0, "a small entry still fits: %lu", r);
@@ -773,7 +774,8 @@ static void test_cross_process(void)
 {
     WCHAR book[MAX_PATH], exe[MAX_PATH], cmd[3 * MAX_PATH];
     path_in(book, test_dir, L"xproc.pbk");
-    write_file(book, "[X0]\r\nType=1\r\nDialParamsUID=4242\r\n", 34);
+    static const char x0[] = "[X0]\r\nType=1\r\nDialParamsUID=4242\r\nMEDIA=rastapi\r\nPort=VPN1-0\r\nDEVICE=vpn\r\n";
+    write_file(book, x0, sizeof(x0) - 1);
     GetModuleFileNameW(NULL, exe, MAX_PATH);
     wsprintfW(cmd, L"\"%ls\" child \"%ls\"", exe, book);
     HANDLE go = CreateEventW(NULL, TRUE, FALSE, L"TitaniaRasTestGo");

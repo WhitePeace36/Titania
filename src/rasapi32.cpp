@@ -982,6 +982,82 @@ template <typename C> static DWORD enum_conns(rasconn<C> *buf, DWORD *cb, DWORD 
 }
 static WINAPI DWORD tt_RasEnumConnectionsW(rasconn<WCHAR> *c, DWORD *cb, DWORD *n) { return enum_conns(c, cb, n); }
 static WINAPI DWORD tt_RasEnumConnectionsA(rasconn<char> *c, DWORD *cb, DWORD *n) { return enum_conns(c, cb, n); }
+/* Win11 26100 rasapi32!RasEnumEntriesW (p8s6 m_ras_pbk): double-NUL (\0\0) terminates the phonebook stream
+ * and each enumerated entry requires a MEDIA= link with a Port= line and a DEVICE= line naming a valid RAS
+ * device type (empty DEVICE= is also accepted since RasSetEntryPropertiesW writes it when szDeviceType is unset). */
+static bool is_valid_pbk_device_type(const char *s, size_t n)
+{
+    if (n == 0) return true;
+    static const char *const kTypes[] = {
+        "modem", "isdn", "x25", "vpn", "pad", "switch", "serial", "null",
+        "pppoe", "generic", "atm", "frame", "sonet", "sw56", "irda", "parallel",
+    };
+    for (const char *t : kTypes) {
+        size_t tl = strlen(t);
+        if (tl == n && !strncasecmp(s, t, n)) return true;
+    }
+    return false;
+}
+
+static size_t pbk_double_nul_end(const std::string &bytes)
+{
+    const char *p = bytes.data();
+    size_t n = bytes.size();
+    for (size_t i = 0; i + 1 < n; i++) {
+        if (p[i] == '\0' && p[i + 1] == '\0') return i;
+    }
+    return n;
+}
+
+static bool pbk_section_enumerable(const pbk::file &f, size_t idx, size_t eof_off)
+{
+    const pbk::section &s = f.secs[idx];
+    if (s.gone || s.name_len == 0) return false;
+    if ((size_t)s.off >= eof_off || (size_t)s.name_off + (size_t)s.name_len > eof_off) return false;
+    size_t sec_end = (size_t)s.off + (size_t)s.len;
+    if (sec_end > eof_off) sec_end = eof_off;
+    const char *base = f.bytes.data();
+    const char *p = base + s.off, *end = base + sec_end;
+    const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+    if (!nl) return false;
+    p = nl + 1;
+    bool in_media = false, has_port = false, has_dev = false;
+    while (p < end) {
+        nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *le = nl ? nl : end;
+        const char *eq = (const char *)memchr(p, '=', (size_t)(le - p));
+        if (eq) {
+            const char *kb = p, *ke = eq;
+            while (kb < ke && (*kb == ' ' || *kb == '\t')) kb++;
+            while (ke > kb && (ke[-1] == ' ' || ke[-1] == '\t' || ke[-1] == '\r')) ke--;
+            size_t kl = (size_t)(ke - kb);
+            const char *vb = eq + 1, *ve = le;
+            while (vb < ve && (*vb == ' ' || *vb == '\t')) vb++;
+            while (ve > vb && (ve[-1] == ' ' || ve[-1] == '\t' || ve[-1] == '\r')) ve--;
+            size_t vl = (size_t)(ve - vb);
+            if (kl == 5 && !memcmp(kb, "MEDIA", 5)) {
+                if (in_media && has_port && has_dev) return true;
+                in_media = true;
+                has_port = false;
+                has_dev = false;
+            } else if (kl == 13 && !memcmp(kb, "NETCOMPONENTS", 13)) {
+                if (in_media && has_port && has_dev) return true;
+                in_media = false;
+                has_port = false;
+                has_dev = false;
+            } else if (in_media) {
+                if (kl == 4 && !strncasecmp(kb, "Port", 4)) {
+                    has_port = true;
+                } else if (kl == 6 && !memcmp(kb, "DEVICE", 6) && is_valid_pbk_device_type(vb, vl)) {
+                    has_dev = true;
+                }
+            }
+        }
+        p = nl ? nl + 1 : end;
+    }
+    return in_media && has_port && has_dev;
+}
+
 /* the entries of the phonebook named (NULL: the all-users one, then the user's), in file order */
 template <typename C> static DWORD enum_entries(const C *reserved, const C *book, rasentryname<C> *e, DWORD *cb, DWORD *n)
 {
@@ -1000,11 +1076,13 @@ template <typename C> static DWORD enum_entries(const C *reserved, const C *book
     if (DWORD r = open_books(wb, &books)) return r;
     struct item { const pbk::file *f; std::u16string name; };
     std::vector<item> all;
-    for (const pbk::file &f : books)
+    for (const pbk::file &f : books) {
+        size_t eof_off = pbk_double_nul_end(f.bytes);
         for (size_t i = 0; i < f.secs.size(); i++) {
-            std::u16string nm = f.name((int)i);
-            if (!nm.empty()) all.push_back({ &f, std::move(nm) });
+            if (!pbk_section_enumerable(f, i, eof_off)) continue;
+            all.push_back({ &f, f.name((int)i) });
         }
+    }
     uint64_t need = (uint64_t)esz * all.size();
     if (need > 0xFFFFFFFFu) return ERROR_NOT_ENOUGH_MEMORY;
     if (all.empty()) { *cb = 0; *n = 0; return 0; }

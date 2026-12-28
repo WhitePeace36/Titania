@@ -1438,11 +1438,14 @@ static void test_mshtml_w13(void)
                   "S143-OPEN-6 CreateMarkupContainer(NULL) -> E_INVALIDARG");
             hr = VSLOT(ms, 4, HRESULT (WINAPI *)(void *, void **))(ms, &mc);
             CHECK(hr == S_OK && mc != NULL, "IMarkupServices::CreateMarkupContainer hr=0x%08lx", (unsigned long)hr);
-            if (mc) ((IUnknown *)mc)->lpVtbl->Release((IUnknown *)mc);
 
             void *el = NULL, *cl = NULL, *mp1 = NULL, *mp2 = NULL;
             VSLOT(ms, 3, HRESULT (WINAPI *)(void *, void **))(ms, &mp1);
             VSLOT(ms, 3, HRESULT (WINAPI *)(void *, void **))(ms, &mp2);
+            /* Win11 26100 (p8s6 markup_imgctx): IMarkupPointer must be positioned before InsertElement/InsertText */
+            if (mc && mp1) VSLOT(mp1, 13, HRESULT (WINAPI *)(void *, void *, BOOL))(mp1, mc, TRUE);
+            if (mc && mp2) VSLOT(mp2, 13, HRESULT (WINAPI *)(void *, void *, BOOL))(mp2, mc, FALSE);
+            if (mc) ((IUnknown *)mc)->lpVtbl->Release((IUnknown *)mc);
             hr = VSLOT(ms, 5, HRESULT (WINAPI *)(void *, DWORD, WCHAR *, void **))(ms, 86 /* TAGID_SPAN */, NULL, &el);
             CHECK(hr == S_OK && el != NULL, "CreateElement(SPAN)");
             if (el) {
@@ -1576,7 +1579,7 @@ static void test_web_ext_w13(void)
     CHECK(hiert != NULL, "LoadLibraryA(iertutil.dll)");
     if (hiert) {
         typedef const WCHAR *(WINAPI *fn_gpn)(DWORD);
-        typedef HRESULT (WINAPI *fn_gpfn)(const WCHAR *, DWORD *);
+        typedef BOOL (WINAPI *fn_gpfn)(const WCHAR *, DWORD *);
         typedef HRESULT (WINAPI *fn_canon)(void *, DWORD, void **);
         typedef HRESULT (WINAPI *fn_uhs)(DWORD, const WCHAR *, DWORD, DWORD, DWORD, void **);
         typedef HRESULT (WINAPI *fn_ubd)(void *, DWORD, WCHAR **);
@@ -1596,9 +1599,9 @@ static void test_web_ext_w13(void)
             const WCHAR *nm = pGpn(6 /* Uri_PROPERTY_HOST */);
             DWORD pid = 999;
             CHECK(nm != NULL && nm[0] != 0, "GetPropertyName(HOST)");
-            if (nm) CHECK(pGpfn(nm, &pid) == S_OK && pid == 6, "GetPropertyFromName(%ls)=%lu", nm, (unsigned long)pid);
+            if (nm) CHECK(pGpfn(nm, &pid) == TRUE && pid == 6, "GetPropertyFromName(%ls)=%lu", nm, (unsigned long)pid);
             CHECK(pGpn(99) == NULL, "GetPropertyName(99)==NULL");
-            CHECK(FAILED(pGpfn(L"NoSuchProp", &pid)), "GetPropertyFromName(bad)");
+            CHECK(pGpfn(L"NoSuchProp", &pid) == FALSE, "GetPropertyFromName(bad)");
         }
 
         if (pUhs && pCanon) {

@@ -14436,12 +14436,12 @@ static WINAPI const WCHAR *tt_GetPropertyName(DWORD prop)
 {
     return prop < 19u ? (const WCHAR *)k_uri_prop_names[prop] : nullptr;
 }
-static WINAPI HRESULT tt_GetPropertyFromName(const WCHAR *name, DWORD *prop)
+static WINAPI BOOL tt_GetPropertyFromName(const WCHAR *name, DWORD *prop)
 {
-    if (!prop || !tt_mem_writable(prop, sizeof *prop)) return E_POINTER;
+    if (!prop || !tt_mem_writable(prop, sizeof *prop)) return FALSE;
     *prop = 0;
     std::u16string nm;
-    if (!um_safe_wstr(name, nm) || nm.empty()) return E_INVALIDARG_;
+    if (!um_safe_wstr(name, nm) || nm.empty()) return FALSE;
     for (DWORD i = 0; i < 19u; i++) {
         const char16_t *k = k_uri_prop_names[i];
         size_t kl = 0; while (k[kl]) kl++;
@@ -14452,9 +14452,9 @@ static WINAPI HRESULT tt_GetPropertyFromName(const WCHAR *name, DWORD *prop)
             if (a >= 'a' && a <= 'z') a = (char16_t)(a - 32);
             if (a != k[j]) { eq = false; break; }
         }
-        if (eq) { *prop = i; return S_OK; }
+        if (eq) { *prop = i; return TRUE; }
     }
-    return E_INVALIDARG_;
+    return FALSE;
 }
 static WINAPI HRESULT tt_GetPortFromUrlScheme(DWORD scheme, DWORD *port)
 {

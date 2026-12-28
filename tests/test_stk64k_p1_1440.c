@@ -219,7 +219,7 @@ static void test_ras(const char *tmp_dir)
     HANDLE f = CreateFileA(pbk_a, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     CHECK(f != INVALID_HANDLE_VALUE, "create pbk: %lu", GetLastError());
     if (f == INVALID_HANDLE_VALUE) return;
-    const char *body = "[Stk64kEntry]\r\nType=1\r\nPhoneNumber=555-0100\r\n";
+    const char *body = "[Stk64kEntry]\r\nType=1\r\nPhoneNumber=555-0100\r\nMEDIA=rastapi\r\nPort=VPN1-0\r\nDEVICE=vpn\r\n";
     DWORD nw = 0;
     WriteFile(f, body, (DWORD)strlen(body), &nw, NULL);
     CloseHandle(f);

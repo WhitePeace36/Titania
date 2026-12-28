@@ -37793,6 +37793,12 @@ public:
     HRESULT WINAPI Send(ISequentialStream_ *pBody, ULONGLONG cbBody) override
     {
         SelfPinS<FreeThreadedXMLHTTP60Obj> self_pin(this);
+        {
+            pthread_mutex_lock(&mu_);
+            bool is_open = opened_;
+            pthread_mutex_unlock(&mu_);
+            if (!is_open) return (HRESULT)0xC00C023Eu;
+        }
         std::string body_bytes;
         if (pBody) {
             if (!tt_probe_com_slots(pBody, {3})) return E_INVALIDARG;
@@ -37858,7 +37864,7 @@ public:
         }
         pthread_mutex_unlock(&mu_);
         if (old_req) tt_http_cancel(old_req.get());
-        if (!ok) return E_UNEXPECTED_;
+        if (!ok) return (HRESULT)0xC00C023Eu;
         if (oom_share) return E_OUTOFMEMORY;
 
         /* Validate guest callback QI synchronously so a hostile/lying-QI object is rejected before

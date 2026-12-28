@@ -2724,10 +2724,29 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (!tt_poke(pp, el)) { tt::com_release_safe(el); return E_POINTER; }
             return S_OK;
         }
-        HRESULT WINAPI InsertElement(IHTMLElement_m *pElem, void *, void *) override
+        static bool is_positioned_markup_ptr(void *p)
+        {
+            if (!p || !tt_probe_com_slots(p, {0})) return false;
+            static constexpr GUID kIID_MP = { 0x3050F49F, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
+            tt::IUnknown *mp = nullptr;
+            HRESULT hr;
+            { tt::AppCall app; hr = static_cast<tt::IUnknown *>(p)->QueryInterface(kIID_MP, reinterpret_cast<void **>(&mp)); }
+            if (err_hr(hr) || !mp) return false;
+            tt::CallRefs refs;
+            refs.hold(mp, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+            if (!tt_probe_com_slots(mp, {9})) return false;
+            void **vt = *reinterpret_cast<void ***>(mp);
+            using fn_is_pos = HRESULT (WINAPI *)(void *, BOOL *);
+            BOOL pos = FALSE;
+            { tt::AppCall app; hr = reinterpret_cast<fn_is_pos>(vt[9])(mp, &pos); }
+            return ok_hr(hr) && pos != FALSE;
+        }
+        HRESULT WINAPI InsertElement(IHTMLElement_m *pElem, void *pStart, void *pFinish) override
         {
             if (!pElem || !tt_probe_com_slots(pElem, {0})) return E_INVALIDARG;
             UnwindHostPinM pin(&o_->host_bridge_);
+            if (!pStart || !is_positioned_markup_ptr(pStart)) return E_INVALIDARG;
+            if (pFinish && !is_positioned_markup_ptr(pFinish)) return E_INVALIDARG;
             static constexpr GUID kIID_DOMNode = { 0x3050F5DA, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
             tt::IUnknown *child_dn = nullptr;
             HRESULT hr;
@@ -2779,12 +2798,33 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (removed) tt::com_release_safe(removed);
             return hr;
         }
-        HRESULT WINAPI Remove(void *, void *) override { return S_OK; }
-        HRESULT WINAPI Copy(void *, void *, void *) override { return S_OK; }
-        HRESULT WINAPI Move(void *, void *, void *) override { return S_OK; }
-        HRESULT WINAPI InsertText(WCHAR *pchText, LONG cch, void *) override
+        HRESULT WINAPI Remove(void *pStart, void *pFinish) override
         {
             UnwindHostPinM pin(&o_->host_bridge_);
+            if (!pStart || !pFinish || !is_positioned_markup_ptr(pStart) || !is_positioned_markup_ptr(pFinish))
+                return E_INVALIDARG;
+            return S_OK;
+        }
+        HRESULT WINAPI Copy(void *pStart, void *pFinish, void *pTarget) override
+        {
+            UnwindHostPinM pin(&o_->host_bridge_);
+            if (!pStart || !pFinish || !pTarget ||
+                !is_positioned_markup_ptr(pStart) || !is_positioned_markup_ptr(pFinish) || !is_positioned_markup_ptr(pTarget))
+                return E_INVALIDARG;
+            return S_OK;
+        }
+        HRESULT WINAPI Move(void *pStart, void *pFinish, void *pTarget) override
+        {
+            UnwindHostPinM pin(&o_->host_bridge_);
+            if (!pStart || !pFinish || !pTarget ||
+                !is_positioned_markup_ptr(pStart) || !is_positioned_markup_ptr(pFinish) || !is_positioned_markup_ptr(pTarget))
+                return E_INVALIDARG;
+            return S_OK;
+        }
+        HRESULT WINAPI InsertText(WCHAR *pchText, LONG cch, void *pTarget) override
+        {
+            UnwindHostPinM pin(&o_->host_bridge_);
+            if (!pTarget || !is_positioned_markup_ptr(pTarget)) return E_INVALIDARG;
             if (cch == 0) return S_OK;
             if (!pchText) return E_INVALIDARG;
             std::u16string text;

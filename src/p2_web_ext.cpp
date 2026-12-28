@@ -967,14 +967,14 @@ static WINAPI const WCHAR *tt_iertutil_GetPropertyName(DWORD prop)
     auto fn = (fn_t)tt_cached_builtin(&slot_, "urlmon", "GetPropertyName");
     return fn ? fn(prop) : nullptr;
 }
-static WINAPI HRESULT tt_iertutil_GetPropertyFromName(const WCHAR *name, DWORD *prop)
+static WINAPI BOOL tt_iertutil_GetPropertyFromName(const WCHAR *name, DWORD *prop)
 {
-    using fn_t = HRESULT (WINAPI *)(const WCHAR *, DWORD *);
+    using fn_t = BOOL (WINAPI *)(const WCHAR *, DWORD *);
     static void *slot_;
     auto fn = (fn_t)tt_cached_builtin(&slot_, "urlmon", "GetPropertyFromName");
     if (fn) return fn(name, prop);
     if (prop && tt_mem_writable(prop, sizeof(*prop))) *prop = 0;
-    return E_NOTIMPL;
+    return FALSE;
 }
 static WINAPI HRESULT tt_iertutil_GetIUriPriv(void *uri, void **out)
 {
