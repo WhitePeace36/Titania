@@ -34,6 +34,7 @@
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/guid.h"
+#include "util/random.h"
 #include "util/sized_read.h"
 #include "util/try_alloc.h"
 #include "util/io_threads.h"
@@ -2407,16 +2408,39 @@ static bool cm_mkdir_p(const std::string &dir)
 
 static bool cm_copy_file_chunked(const char *src, const char *dst)
 {
+    if (!src || !*src || !dst || !*dst) return false;
     int in_fd = -1;
     do { in_fd = open(src, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); } while (in_fd < 0 && errno == EINTR);
     if (in_fd < 0) return false;
     struct stat st = {};
     if (fstat(in_fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(in_fd); return false; }
+    struct stat dst_st = {};
+    if (lstat(dst, &dst_st) == 0) {
+        if (!S_ISREG(dst_st.st_mode)) { close(in_fd); return false; }
+    } else if (errno != ENOENT) {
+        close(in_fd);
+        return false;
+    }
+    const char *sl = strrchr(dst, '/');
+    size_t dir_len = sl ? (size_t)(sl - dst + 1) : 0;
+    size_t base_len = strlen(dst + dir_len);
+    static std::atomic<uint64_t> tmp_seq{ 0 };
+    std::string tmp;
     int out_fd = -1;
-    do { out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644); } while (out_fd < 0 && errno == EINTR);
+    for (int tries = 0; tries < 16; tries++) {
+        uint64_t r = 0;
+        if (!tt_getrandom_full(&r, sizeof r)) r = ((uint64_t)getpid() << 32);
+        r ^= tmp_seq.fetch_add(1, std::memory_order_relaxed);
+        char sfx[32];
+        snprintf(sfx, sizeof sfx, ".tt-tmp.%016llx", (unsigned long long)r);
+        tmp = base_len <= 220 ? (std::string(dst) + sfx) : (std::string(dst, dir_len) + sfx);
+        do { out_fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644); } while (out_fd < 0 && errno == EINTR);
+        if (out_fd >= 0) break;
+        if (errno != EEXIST) break;
+    }
     if (out_fd < 0) { close(in_fd); return false; }
     std::vector<uint8_t> chunk;
-    if (!tt::try_vec_grow(chunk, 65536)) { close(in_fd); close(out_fd); unlink(dst); return false; }
+    if (!tt::try_vec_grow(chunk, 65536)) { close(in_fd); close(out_fd); unlink(tmp.c_str()); return false; }
     chunk.resize(65536);
     bool ok = true;
     for (;;) {
@@ -2434,9 +2458,20 @@ static bool cm_copy_file_chunked(const char *src, const char *dst)
         if (!ok) break;
     }
     close(in_fd);
-    close(out_fd);
-    if (!ok) unlink(dst);
-    return ok;
+    if (ok) {
+        while (fsync(out_fd) != 0) {
+            if (errno == EINTR) continue;
+            if (errno == EINVAL) break;
+            ok = false;
+            break;
+        }
+    }
+    if (close(out_fd) != 0) ok = false;
+    if (!ok || rename(tmp.c_str(), dst) != 0) {
+        unlink(tmp.c_str());
+        return false;
+    }
+    return true;
 }
 } // namespace
 

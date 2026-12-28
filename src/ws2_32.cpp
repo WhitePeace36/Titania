@@ -2102,7 +2102,9 @@ bool tt_ws2::oob_drain_kernel_locked(tt_sock *s, int fd)
         pollfd pf = { fd, POLLPRI, 0 };
         if (poll(&pf, 1, 0) <= 0 || !(pf.revents & POLLPRI)) break;
         char ob = 0;
-        if (recv(fd, &ob, 1, MSG_OOB | MSG_DONTWAIT) != 1) break;
+        ssize_t rr;
+        do { rr = recv(fd, &ob, 1, MSG_OOB | MSG_DONTWAIT); } while (rr < 0 && errno == EINTR);
+        if (rr != 1) break;
         if (s->oob_q.size() >= 4096) break;
         if (s->oob_urg_in_skb && s->oob_urg_pos > 0 && s->oob_ghost_offsets.size() < 4096) {
             /* Linux overwrote its single urg_seq slot while unread normal bytes preceded the prior
@@ -2152,7 +2154,9 @@ static size_t oob_skip_leading_ghosts_locked(tt_sock *s, int fd)
 {
     while (!s->oob_ghost_offsets.empty() && s->oob_ghost_offsets.front() == 0) {
         char skip_b;
-        if (recv(fd, &skip_b, 1, MSG_DONTWAIT) != 1) break;
+        ssize_t rr;
+        do { rr = recv(fd, &skip_b, 1, MSG_DONTWAIT); } while (rr < 0 && errno == EINTR);
+        if (rr != 1) break;
         s->oob_ghost_offsets.pop_front();
     }
     return s->oob_ghost_offsets.empty() ? 0 : s->oob_ghost_offsets.front();

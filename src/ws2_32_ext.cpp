@@ -829,7 +829,8 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
                 pollfd pf = { r.fd, (short)(POLLIN | POLLRDHUP | POLLHUP | POLLERR), 0 };
                 if (poll(&pf, 1, 0) > 0 && !(pf.revents & POLLERR)) {
                     char c;
-                    ssize_t k = recv(r.fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+                    ssize_t k;
+                    do { k = recv(r.fd, &c, 1, MSG_PEEK | MSG_DONTWAIT); } while (k < 0 && errno == EINTR);
                     if (k > 0) {
                         fire |= WS_FD_READ;
                         s->errs[0] = 0;
@@ -838,7 +839,7 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
                             fire |= WS_FD_CLOSE;
                             s->errs[5] = 0;
                         }
-                    } else if (k < 0 && errno != EAGAIN && errno != EINTR) {
+                    } else if (k < 0 && errno != EAGAIN) {
                         int pe = errno;
                         note_stream_rst(s, pe);
                         if (!s->peek_err) s->peek_err = pe;

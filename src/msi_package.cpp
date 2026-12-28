@@ -1562,31 +1562,7 @@ static void drop_staged(const ustr &target)
 
 static bool write_whole(const std::string &path, const uint8_t *d, size_t n)
 {
-    std::string tmp = path + ".tt-msi";
-    unlink(tmp.c_str());
-    int fd;
-    do { fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return false;
-    size_t done = 0;
-    while (done < n) {
-        ssize_t w = write(fd, d + done, n - done);
-        if (w < 0) { if (errno == EINTR) continue; break; }
-        if (w == 0) break;
-        done += (size_t)w;
-    }
-    int werr = errno;
-    bool ok = (done == n);
-    if (ok) {
-        if (int ce = tt_fd_close_error(fd)) { ok = false; werr = ce; }
-    }
-    close(fd);
-    if (!ok || rename(tmp.c_str(), path.c_str())) {
-        int e = !ok ? werr : errno;
-        unlink(tmp.c_str());
-        errno = e;
-        return false;
-    }
-    return true;
+    return tt_write_file_atomic(path.c_str(), d, n, 0644, true);
 }
 
 /* Persistent meta-undo hooks for killed installations (defined in src/msi_rollback.cpp, IND-1) */

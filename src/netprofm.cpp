@@ -457,17 +457,21 @@ public:
     {
         return outer_->QueryInterface(iid, out);
     }
-    HRESULT WINAPI GetCost(DWORD *cost, void *) override { if (!cost) return E_POINTER; *cost = 1 /* NLM_CONNECTION_COST_UNRESTRICTED */; return S_OK; }
+    HRESULT WINAPI GetCost(DWORD *cost, void *) override
+    {
+        if (!cost || !tt_mem_writable(cost, sizeof *cost) || !tt_poke(cost, (DWORD)1 /* NLM_CONNECTION_COST_UNRESTRICTED */))
+            return E_POINTER;
+        return S_OK;
+    }
     HRESULT WINAPI GetDataPlanStatus(void *status, void *) override
     {
-        if (!status) return E_POINTER;
+        if (!status || !tt_mem_writable(status, 56)) return E_POINTER;
         /* NLM_DATAPLAN_STATUS (56 bytes): the adapter, usage, limit, bandwidths and transfer size unknown (no data plan) */
-        uint8_t *p = (uint8_t *)status;
-        memset(p, 0, 56);
+        uint8_t buf[56] = {};
         std::vector<tt_netlist_if> l = tt_netlist_connected();
-        if (!l.empty()) memcpy(p, l[0].guid, 16);
-        for (int off : { 16, 28, 32, 36, 48 }) memset(p + off, 0xFF, 4);   /* NLM_UNKNOWN_DATAPLAN_STATUS */
-        return S_OK;
+        if (!l.empty()) memcpy(buf, l[0].guid, 16);
+        for (int off : { 16, 28, 32, 36, 48 }) memset(buf + off, 0xFF, 4);   /* NLM_UNKNOWN_DATAPLAN_STATUS */
+        return tt_poke_copy(status, buf, sizeof buf) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetDestinationAddresses(UINT n, void *list, VARIANT_BOOL) override { if (n && !list) return E_POINTER; return S_OK; }
 };

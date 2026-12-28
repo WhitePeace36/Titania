@@ -954,7 +954,9 @@ bool ep_lookup_once(const GUID &itf, uint16_t vmaj, Protseq ps, std::string *ep)
     bool found = false;
     while (dirent *e = readdir(d)) {
         if (strncmp(e->d_name, pre.c_str(), pre.size())) continue;
-        DWORD pid = (DWORD)strtoul(e->d_name + pre.size(), nullptr, 10);
+        const char *ns = e->d_name + pre.size();
+        if (!*ns || strspn(ns, "0123456789") != strlen(ns)) continue;
+        DWORD pid = (DWORD)strtoul(ns, nullptr, 10);
         std::string path = dir + "/" + e->d_name;
         if (!pid_alive(pid)) { unlink(path.c_str()); continue; }
         int fd;
@@ -2026,20 +2028,8 @@ static LONG ep_register(const RPC_INTERFACE_ *spec, BindingVector *v, bool repla
         Protseq ps = protseq_of(protseq, &st);
         if (ps == PS_NONE) return (LONG)st;
         std::string path = dir + "/" + ep_prefix(sp.InterfaceId.guid, sp.InterfaceId.ver.major, ps) + std::to_string(getpid());
-        unlink(path.c_str());
-        int fd;
-        do { fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
-        if (fd < 0) return RPC_S_CANT_CREATE_ENDPOINT;
-        size_t off = 0;
-        bool ok = true;
-        while (off < endpoint.size()) {
-            ssize_t w = write(fd, endpoint.c_str() + off, endpoint.size() - off);
-            if (w < 0) { if (errno == EINTR) continue; ok = false; break; }
-            if (w == 0) { ok = false; break; }
-            off += (size_t)w;
-        }
-        close(fd);
-        if (!ok) return RPC_S_CANT_CREATE_ENDPOINT;
+        if (!tt_write_file_atomic(path.c_str(), endpoint.data(), endpoint.size(), 0600, false))
+            return RPC_S_CANT_CREATE_ENDPOINT;
     }
     return 0;
 }

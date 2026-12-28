@@ -38,6 +38,7 @@
 #include "util/io_threads.h"
 #include "util/memory_fault.h"
 #include "util/oleaut_decl.h"
+#include "util/open_eintr.h"
 #include "util/pe_view.h"
 #include "util/plain_lock.h"
 #include "util/random.h"
@@ -154,7 +155,7 @@ bool tt_safe_parent_dir(const char *d)
  * processes (bug: a plain mkdir used whatever was there; another user read and replaced our sockets and files). */
 static bool existing_private_dir(const char *p)
 {
-    int fd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = tt_open_eintr(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return false;
     struct stat st;
     bool ok = !fstat(fd, &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 077);
@@ -257,12 +258,6 @@ const char *com_dir(void)
     return ok ? dir_buf : "";
 }
 bool com_ok(void) { return *com_dir() != 0; }
-/* a file of the COM directory we create or replace: never through a symlink */
-int create_file(const char *path)
-{
-    unlink(path);
-    return open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-}
 std::string sock_path(DWORD pid) { return std::string(com_dir()) + "/c" + std::to_string(pid); }
 int dir_fd = -1;   /* the COM directory (O_PATH): sockets in a directory whose path is too long for sun_path */
 /* the address of pid's socket; a path longer than sun_path goes through /proc/self/fd/<dir_fd> */
@@ -274,7 +269,7 @@ bool sock_addr(DWORD pid, sockaddr_un *sa)
     if (path.size() < sizeof sa->sun_path) { memcpy(sa->sun_path, path.c_str(), path.size() + 1); return true; }
     int fd = __atomic_load_n(&dir_fd, __ATOMIC_ACQUIRE);
     if (fd < 0) {
-        int nfd = open(com_dir(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+        int nfd = tt_open_eintr(com_dir(), O_PATH | O_DIRECTORY | O_CLOEXEC);
         if (nfd < 0) return false;
         int expect = -1;
         if (!__atomic_compare_exchange_n(&dir_fd, &expect, nfd, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { close(nfd); nfd = expect; }
@@ -2509,7 +2504,7 @@ std::vector<DWORD> publishers(const GUID &clsid, int req_bits = 0)
         struct stat st;
         if (stat(f.c_str(), &st)) continue;
         if (req_bits) {
-            int fd = open(f.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            int fd = tt_open_eintr(f.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
             if (fd >= 0) {
                 char tag = 0;
                 ssize_t r = tt_read_some_fd(fd, &tag, 1);
@@ -2565,14 +2560,8 @@ void orpc::publish_class(const GUID &clsid, bool on)
     std::string p = class_path(clsid) + "." + std::to_string(getpid());
     if (!on) { unlink(p.c_str()); return; }
     if (!ensure_server()) return;
-    std::string tmp = p + ".tmp";
-    int fd = create_file(tmp.c_str());   /* atomic rename so concurrent readers never observe a 0-byte file */
-    if (fd >= 0) {
-        char tag = TT_64 ? '8' : '4';
-        bool ok = tt_write_all_fd(fd, &tag, 1);
-        if (close(fd) != 0 || !ok || rename(tmp.c_str(), p.c_str()) != 0)
-            unlink(tmp.c_str());
-    }
+    char tag = TT_64 ? '8' : '4';
+    tt_write_file_atomic(p.c_str(), &tag, 1, 0600, false);
 }
 
 namespace {
@@ -2750,7 +2739,7 @@ HRESULT tt_orpc_local_class_object_ctx(const GUID &clsid, DWORD ctx, const GUID 
     static const unsigned limit_ms = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TT_TEST_COM_LAUNCH_MS"); return h && h[0] == '1' && n ? (unsigned)atoi(n) : COM_LAUNCH_MS; }();
     /* one launch at a time per class (two clients must not start two servers) */
     std::string lp = cp + ".lock";
-    tt::ScopedFlockFd lfk(open(lp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600));
+    tt::ScopedFlockFd lfk(tt_open_eintr(lp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600));
     const bool busy = lfk.fd() >= 0 && lfk.lock_for(LOCK_EX, limit_ms) && errno == EWOULDBLOCK;
     if (ask_running(clsid, ctx, iid, out, &hr)) return hr;   /* another client started it meanwhile */
     if (busy) { TT_TRACE("COM: another client still starts the server of {%08x-...}\n", clsid.d1); return CO_E_SERVER_EXEC_FAILURE_; }
