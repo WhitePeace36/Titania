@@ -744,10 +744,10 @@ LONG key_property(nc_key *k, const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res)
         /* the key's provider, one more handle reference for the caller to free (as .NET does) */
         {
             tt::ScopedWrLock l(nc_lock);
+            nc_prov_ref(k->prov);
             if (!nc_handles->count(k->prov)) { k->prov->handles = 0; nc_handles->insert(k->prov); }
             k->prov->handles++;
         }
-        nc_prov_ref(k->prov);
         memcpy(out, &ph, sizeof ph);
         return 0;
     }

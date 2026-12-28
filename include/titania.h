@@ -1385,10 +1385,12 @@ struct tt_sem_state { LONG count, max; };
  * due is re-converted from it when the wall clock is set (sync.cpp, tt_clock_watch) */
 struct tt_timer_state { bool manual, signaled, armed; uint8_t pad_; uint32_t gen; int64_t due; int32_t period; uint32_t fires; int64_t due_ft; };
 #define TT_IOCP_CLOSED_BIT 0x80000000u   /* in tt_object::u.iocp.queued: the port is closed and stays signaled (sync.cpp tests != 0, iocp.cpp masks it for the depth) */
-typedef struct tt_object {
+typedef struct alignas(8) tt_object {
+    union {
+        struct { int refs; int handles; };    /* handles: handle-table entries naming it (refs counts those too); 64-bit CAS pair for tt_object_handle_pin */
+        uint64_t refs_handles;
+    };
     int type;
-    int refs;
-    int handles;                              /* handle-table entries naming it (refs counts those too): the last close cancels I/O */
     bool name_released;                       /* the last handle closed: the name is gone though references remain (sync.cpp) */
     char *name;
     /* per-object lock: guards the waitable state and the waiter list (tt_obj_lock; sync.cpp) */
@@ -1443,6 +1445,9 @@ typedef struct tt_object {
     struct tt_shobj *sh;                      /* events, mutexes, semaphores shared with other processes (shobj.cpp) */
     void *sd;                                 /* its security descriptor (security.cpp: DWORD length + self-relative), NULL: the defaults */
 } tt_object;
+static_assert(offsetof(tt_object, refs) == 0 && offsetof(tt_object, handles) == 4 &&
+              offsetof(tt_object, refs_handles) == 0 && sizeof(int) == 4 && alignof(tt_object) >= 8,
+              "tt_object: 8-byte-aligned (refs, handles) pair for 64-bit atomic CAS");
 
 /* ---- kernel objects shared between processes (shobj.cpp) ----
  * The state of a shared event/mutex/semaphore/timer lives in a page (a memfd for inherited objects, a

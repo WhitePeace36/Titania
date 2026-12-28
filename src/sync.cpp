@@ -327,11 +327,11 @@ tt_object *tt_object_new(int type)
         if (tls_free_objs_n) tls_free_objs_arm();
     }
     if (o) {
-        /* refs stays 0 until the rest is clear: a racing tt_handle_get never revives it early */
+        /* refs_handles stays 0 until the rest is clear: a racing tt_handle_get / tt_object_handle_pin never revives it early */
         memset((char *)o + offsetof(tt_object, name), 0, sizeof *o - offsetof(tt_object, name));
         o->type = type;
-        o->handles = 0; o->name_released = false;
-        __atomic_store_n(&o->refs, 1, __ATOMIC_RELEASE);
+        o->name_released = false;
+        __atomic_store_n(&o->refs_handles, 1ULL, __ATOMIC_RELEASE);
         return o;
     }
     /* cache-line aligned and padded: the lock and state of objects used by different threads
@@ -658,14 +658,15 @@ static void handle_count_drop(tt_object *o)
 bool tt_object_handle_pin(tt_object *o)
 {
     if (!o) return false;
-    int h = __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE);
-    while (h > 0) {
-        if (__atomic_compare_exchange_n(&o->handles, &h, h + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+    uint64_t cur = __atomic_load_n(&o->refs_handles, __ATOMIC_ACQUIRE);
+    for (;;) {
+        int r = (int)(uint32_t)cur;
+        int h = (int)(uint32_t)(cur >> 32);
+        if (r <= 0 || h <= 0 || r == INT_MAX || h == INT_MAX) return false;
+        uint64_t next = ((uint64_t)(uint32_t)(h + 1) << 32) | (uint32_t)(r + 1);
+        if (__atomic_compare_exchange_n(&o->refs_handles, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
             return true;
-        }
     }
-    return false;
 }
 void tt_object_handle_unpin(tt_object *o)
 {

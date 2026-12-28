@@ -19830,3 +19830,11 @@ src/wlanapi.cpp                       ^test_h25_tail_1440\b
 src/uiautomation.cpp                  ^test_h25_tail_1440\b
 src/p2_web_mshtml_classes.cpp         ^test_h25_tail_1440\b
 tests/test_h25_tail_1440.c            ^test_h25_tail_1440\b
+# test_obj_handle_pin_1440: tt_object_handle_pin 64-bit atomic (refs, handles) CAS + httpapi/ncrypt siblings
+include/titania.h                     ^test_obj_handle_pin_1440\b
+src/sync.cpp                          ^test_obj_handle_pin_1440\b
+src/httpapi.cpp                       ^test_obj_handle_pin_1440\b
+src/crypto_ncrypt.inc                 ^test_obj_handle_pin_1440\b
+src/ktm.cpp                           ^test_obj_handle_pin_1440\b
+src/ntdll_ktm_syscalls.cpp            ^test_obj_handle_pin_1440\b
+tests/test_obj_handle_pin_1440.c      ^test_obj_handle_pin_1440\b

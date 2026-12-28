@@ -5270,17 +5270,12 @@ static WINAPI ULONG tt_HttpCreateRequestQueue(HTTPAPI_VERSION_ v, const WCHAR *n
 
     if (!name_lower.empty()) {
         if (flags & HTTP_CREATE_RQ_OPEN_EXISTING) {
-            /* Atomically pin eobj->handles (> 0 -> +1) so concurrent last-close cannot race (H5) */
+            /* Atomically pin (refs, handles) (> 0 -> +1) so concurrent last-close cannot race (H5) */
             tt_object *pinned = nullptr;
             for (HttpQueue *q : g_queues) {
                 if (q->closed || q->name_lower != name_lower) continue;
-                tt_object *eobj = q->obj;
-                int cur_h = __atomic_load_n(&eobj->handles, __ATOMIC_ACQUIRE);
-                while (cur_h > 0 && !__atomic_compare_exchange_n(&eobj->handles, &cur_h, cur_h + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-                if (cur_h > 0) {
-                    /* +1 ref for tt_handle_alloc_sa, +1 pin ref held until bias decrement finishes (H5) */
-                    __atomic_add_fetch(&eobj->refs, 2, __ATOMIC_ACQ_REL);
-                    pinned = eobj;
+                if (tt_object_handle_pin(q->obj)) {
+                    pinned = q->obj;
                     break;
                 }
             }
@@ -5288,22 +5283,14 @@ static WINAPI ULONG tt_HttpCreateRequestQueue(HTTPAPI_VERSION_ v, const WCHAR *n
             if (!pinned) return ERR_FILE_NOT_FOUND;
             DWORD granted = 0;
             if (DWORD ae = tt_object_access_check(pinned, 0xC0100000u /* GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE */, false, &granted)) {
-                if (__atomic_sub_fetch(&pinned->handles, 1, __ATOMIC_ACQ_REL) == 0)
-                    http_queue_last_close(pinned->u.custom.data);
-                tt_object_release(pinned); /* alloc ref */
-                tt_object_release(pinned); /* pin ref */
+                tt_object_handle_unpin(pinned);
                 return ae;
             }
-            HANDLE h = tt_handle_alloc_counted(pinned, granted, sa_ptr && tt_sa_inherit(sa_ptr), false);
-            /* Drop temporary handles bias; if it reaches 0 (alloc failed or concurrent close), run last_close */
-            if (__atomic_sub_fetch(&pinned->handles, 1, __ATOMIC_ACQ_REL) == 0)
-                http_queue_last_close(pinned->u.custom.data);
+            HANDLE h = tt_handle_alloc_counted(pinned, granted, sa_ptr && tt_sa_inherit(sa_ptr), true);
             if (!h) {
-                tt_object_release(pinned); /* alloc ref */
-                tt_object_release(pinned); /* pin ref */
+                tt_object_release(pinned); /* handle_alloc_counted already dropped the counted handle on failure */
                 return ERR_NOT_ENOUGH_MEMORY;
             }
-            tt_object_release(pinned); /* pin ref */
             memcpy(out_handle, &h, sizeof h);
             return NO_ERROR;
         }
