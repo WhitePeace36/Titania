@@ -805,9 +805,21 @@ static int wsh_main(bool is_cscript)
         return 1;
     }
 
-    path_buf[0] = 0;
-    DWORD el = cli::GetModuleFileNameW_()(nullptr, path_buf, 1024);
-    ws full_name = (el && el < 1024) ? ws((const char16_t *)path_buf, el) : ws(is_cscript ? u"C:\\Windows\\System32\\cscript.exe" : u"C:\\Windows\\System32\\wscript.exe");
+    ws full_name;
+    {
+        std::vector<WCHAR> exe_buf;
+        DWORD cap = 1024;
+        for (;;) {
+            if (!tt::try_vec_grow(exe_buf, cap)) break;
+            exe_buf.resize(cap);
+            DWORD el = cli::GetModuleFileNameW_()(nullptr, exe_buf.data(), cap);
+            if (!el) break;
+            if (el < cap) { full_name.assign((const char16_t *)exe_buf.data(), el); break; }
+            if (cap > UINT32_MAX / 2u) break;
+            cap *= 2u;
+        }
+    }
+    if (full_name.empty()) full_name = is_cscript ? u"C:\\Windows\\System32\\cscript.exe" : u"C:\\Windows\\System32\\wscript.exe";
     size_t sl = full_name.find_last_of(u"\\/");
     ws host_path = (sl == ws::npos) ? ws() : full_name.substr(0, sl);
 

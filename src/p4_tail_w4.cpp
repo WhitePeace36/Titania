@@ -4440,14 +4440,16 @@ public:
         std::string nm, val;
         if (!w4_read_astr(header, nm, 512) || nm.empty()) return E_INVALIDARG;
         if (data && count > 0) {
-            if (count > 65536u || !tt_mem_readable(data, count)) return E_INVALIDARG;
+            if (!tt_mem_readable(data, count)) return E_INVALIDARG;
+            if (!tt::try_str_reserve(val, count)) return E_OUTOFMEMORY;
             val.assign(data, count);
         } else if (data) {
-            if (!w4_read_astr(data, val, 65536)) return E_INVALIDARG;
+            if (!w4_read_astr(data, val, SIZE_MAX)) return E_INVALIDARG;
         }
         uintptr_t id = 0;
         {
             tt::ScopedLock lk(mu_);
+            if (!tt::try_vec_grow(rows_, rows_.size() + 1u)) return E_OUTOFMEMORY;
             id = next_id_++;
             rows_.push_back({ id, std::move(nm), std::move(val) });
             dirty_ = true;
@@ -4490,10 +4492,11 @@ public:
     {
         std::string val;
         if (data && count > 0) {
-            if (count > 65536u || !tt_mem_readable(data, count)) return E_INVALIDARG;
+            if (!tt_mem_readable(data, count)) return E_INVALIDARG;
+            if (!tt::try_str_reserve(val, count)) return E_OUTOFMEMORY;
             val.assign(data, count);
         } else if (data) {
-            if (!w4_read_astr(data, val, 65536)) return E_INVALIDARG;
+            if (!w4_read_astr(data, val, SIZE_MAX)) return E_INVALIDARG;
         }
         tt::ScopedLock lk(mu_);
         for (auto &r : rows_) {

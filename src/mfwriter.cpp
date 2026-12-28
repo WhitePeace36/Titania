@@ -2303,18 +2303,29 @@ HRESULT WINAPI EncoderConfig::PlaceEncodingParameters(DWORD index, IMFAttributes
 HRESULT WINAPI SinkEvents::Invoke(IMFAsyncResult_ *r)
 {
     IMFMediaEvent_ *ev = nullptr;
-    HRESULT ehr;
-    { tt::AppCall app; ehr = sink_->EndGetEvent(r, &ev); }
+    HRESULT ehr = E_POINTER;
+    if (tt_probe_com_slots(sink_, { 5 }, true)) {
+        tt::AppCall app;
+        ehr = sink_->EndGetEvent(r, &ev);
+    }
     if (ehr < 0 || !ev) { Release(); return S_OK; }
     MediaEventType type = 0;
-    if (tt_probe_com_iface(ev, 34, true)) { tt::AppCall app; ev->GetType(&type); }
-    tt::com_release_safe(ev);
-    pthread_mutex_lock(&lock_);
-    bool alive = w_ != nullptr;
-    if (alive) w_->on_sink_event(index_, type);
-    pthread_mutex_unlock(&lock_);
+    {
+        tt::CallRefs ev_refs;
+        ev_refs.hold(ev, [](void *p) { tt::com_release_safe(static_cast<IMFMediaEvent_ *>(p)); });
+        if (tt_probe_com_iface(ev, 34, true)) { tt::AppCall app; ev->GetType(&type); }
+    }
+    bool alive;
+    {
+        tt::ScopedLock l(lock_);
+        alive = w_ != nullptr;
+        if (alive) w_->on_sink_event(index_, type);
+    }
     HRESULT bhr = E_FAIL;
-    if (alive) { tt::AppCall app; bhr = sink_->BeginGetEvent(this, nullptr); }
+    if (alive && tt_probe_com_slots(sink_, { 4 }, true)) {
+        tt::AppCall app;
+        bhr = sink_->BeginGetEvent(this, nullptr);
+    }
     if (!alive || bhr < 0) Release();   /* the pending request's reference */
     return S_OK;
 }

@@ -20,6 +20,7 @@
 #include "cli_internal.h"
 #include "util/close_error.h"
 #include "util/find_end.h"
+#include "util/try_alloc.h"
 #include <deque>
 #include <memory>
 #include <new>
@@ -3390,9 +3391,21 @@ int cmd_run_inproc(const ws &cmdline, IO io)
 int cmd_main()
 {
     const char16_t *cl = (const char16_t *)GetCommandLineW_()();
-    WCHAR mod[1024];
-    DWORD ml = GetModuleFileNameW_()(nullptr, mod, 1024);
-    self_path = full_path(ws((const char16_t *)mod, ml < 1024 ? ml : 0));
+    ws mod_path;
+    {
+        std::vector<WCHAR> mod;
+        DWORD cap = 1024;
+        for (;;) {
+            if (!tt::try_vec_grow(mod, cap)) break;
+            mod.resize(cap);
+            DWORD ml = GetModuleFileNameW_()(nullptr, mod.data(), cap);
+            if (!ml) break;
+            if (ml < cap) { mod_path.assign((const char16_t *)mod.data(), ml); break; }
+            if (cap > UINT32_MAX / 2u) break;
+            cap *= 2u;
+        }
+    }
+    self_path = full_path(mod_path);
     IO io = { GetStdHandle_()((DWORD)-10), GetStdHandle_()((DWORD)-11), GetStdHandle_()((DWORD)-12) };
     if (tt_console_attached()) { tt_ctrl_count_in(&events); SetConsoleCtrlHandler_()(on_ctrl, TRUE); }
     int rc = cmd_exec_cmdline(ws(cl), io);

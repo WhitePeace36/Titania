@@ -917,6 +917,25 @@ static WINAPI WORD tt_MLGetUILanguage(void)
     return K32(GetUserDefaultUILanguage, WORD, void)();
 }
 
+static bool get_module_path_w(HMODULE mod, wstr &out)
+{
+    std::vector<WCHAR> buf;
+    DWORD cap = 1024;
+    for (;;) {
+        if (!tt::try_vec_grow(buf, cap)) return false;
+        buf.resize(cap);
+        DWORD len = K32(GetModuleFileNameW, DWORD, HMODULE, WCHAR *, DWORD)(mod, buf.data(), cap);
+        if (!len) return false;
+        if (len < cap) {
+            if (!tt::try_str_reserve(out, len)) return false;
+            out.assign(buf.data(), len);
+            return true;
+        }
+        if (cap > UINT32_MAX / 2u) return false;
+        cap *= 2u;
+    }
+}
+
 static WINAPI HMODULE tt_MLLoadLibraryW(const WCHAR *new_mod, HMODULE inst, DWORD cross_cp)
 {
     (void)cross_cp;
@@ -927,10 +946,8 @@ static WINAPI HMODULE tt_MLLoadLibraryW(const WCHAR *new_mod, HMODULE inst, DWOR
     }
     /* Probe sibling directory of `inst` (including <langid> and mui\<langid> subdirs) first */
     if (inst && inst != INVALID_HANDLE_VALUE) {
-        WCHAR mod_path[1024];
-        DWORD len = K32(GetModuleFileNameW, DWORD, HMODULE, WCHAR *, DWORD)(inst, mod_path, 1024);
-        if (len > 0 && len < 1024) {
-            wstr base(mod_path, len);
+        wstr base;
+        if (get_module_path_w(inst, base)) {
             size_t slash = base.find_last_of(W_("\\/"));
             if (slash != wstr::npos) {
                 wstr dir = base.substr(0, slash + 1);
@@ -1004,11 +1021,11 @@ static HRESULT build_res_url_w(const wstr &wlib, HMODULE mod, DWORD flags, const
         return E_INVALIDARG;
     HMODULE loaded = tt_MLLoadLibraryW(wlib.c_str(), mod, flags);
     if (!loaded) return E_FAIL;
-    WCHAR mod_path[1024];
-    DWORD len = K32(GetModuleFileNameW, DWORD, HMODULE, WCHAR *, DWORD)(loaded, mod_path, 1024);
+    wstr mod_path;
+    bool ok = get_module_path_w(loaded, mod_path);
     tt_MLFreeLibrary(loaded);
-    if (!len || len >= 1024) return E_FAIL;
-    url_out = wstr(W_("res://")) + wstr(mod_path, len) + W_("/") + wres;
+    if (!ok) return E_FAIL;
+    url_out = wstr(W_("res://")) + mod_path + W_("/") + wres;
     return S_OK;
 }
 
@@ -1620,10 +1637,8 @@ static WINAPI DWORD tt_SHGetMachineInfo(DWORD flags)
 
 static WINAPI DWORD tt_SHGetAppCompatFlags(DWORD dwFlags)
 {
-    WCHAR exe[512] = {};
-    DWORD len = K32(GetModuleFileNameW, DWORD, HMODULE, WCHAR *, DWORD)(nullptr, exe, 512);
-    if (!len || len >= 512) return 0;
-    wstr path(exe, len);
+    wstr path;
+    if (!get_module_path_w(nullptr, path)) return 0;
     size_t sl = path.find_last_of(W_("\\/"));
     wstr base = (sl != wstr::npos) ? path.substr(sl + 1) : path;
     wstr key = wstr(W_("Software\\Microsoft\\Windows\\CurrentVersion\\ShellCompatibility\\Applications\\")) + base;

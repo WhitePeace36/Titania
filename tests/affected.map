@@ -20179,3 +20179,17 @@ src/ntdll_alpc_internal.h             ^test_h29_ktm_alpc_1440\b
 src/ntdll_syscalls_ext.cpp            ^test_h29_ktm_alpc_1440\b
 src/ntdll_obj.cpp                     ^test_h29_ktm_alpc_1440\b
 tests/test_h29_ktm_alpc_1440.c        ^test_h29_ktm_alpc_1440\b
+src/wmvcore.cpp                       ^test_h29_wmv_mf_sat_1440\b
+src/mfsource.cpp                      ^test_h29_wmv_mf_sat_1440\b
+src/mfwriter.cpp                      ^test_h29_wmv_mf_sat_1440\b
+src/p4_satellites.cpp                 ^test_h29_wmv_mf_sat_1440\b
+src/p3_kernel_sat.cpp                 ^test_h29_wmv_mf_sat_1440\b
+src/ieframe_webbrowser.cpp            ^test_h29_wmv_mf_sat_1440\b
+src/p3_nobuiltin_c.cpp                ^test_h29_wmv_mf_sat_1440\b
+src/dshow_render.cpp                  ^test_h29_wmv_mf_sat_1440\b
+src/shlwapi_ext.cpp                   ^test_h29_wmv_mf_sat_1440\b
+src/cmd_exe.cpp                       ^test_h29_wmv_mf_sat_1440\b
+src/cli_wscript_exe.cpp               ^test_h29_wmv_mf_sat_1440\b
+src/mshtml_location.cpp               ^test_h29_wmv_mf_sat_1440\b
+src/p4_tail_w4.cpp                    ^test_h29_wmv_mf_sat_1440\b
+tests/test_h29_wmv_mf_sat_1440.c      ^test_h29_wmv_mf_sat_1440\b

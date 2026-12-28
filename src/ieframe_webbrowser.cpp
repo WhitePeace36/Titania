@@ -30,6 +30,7 @@
 #include "util/disp_table.h"
 #include "util/oleaut_decl.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <cstring>
@@ -3202,11 +3203,15 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 if (ex) memset(ex, 0, sizeof(*ex));
                 if (!tt_probe_read_obj(dp)) return E_INVALIDARG;
                 const DISPPARAMS p = *reinterpret_cast<const DISPPARAMS *>(dp);
-                if (p.cNamedArgs > p.cArgs || p.cArgs > 4096 ||
+                if (p.cNamedArgs > p.cArgs ||
                     !tt_probe_read_array(p.rgvarg, p.cArgs, sizeof *p.rgvarg) ||
                     !tt_probe_read_array(p.rgdispidNamedArgs, p.cNamedArgs, sizeof *p.rgdispidNamedArgs))
                     return E_INVALIDARG;
-                std::vector<VARIANT> rev(p.cArgs);
+                std::vector<VARIANT> rev;
+                if (p.cArgs) {
+                    if (!tt::try_vec_grow(rev, p.cArgs)) return E_OUTOFMEMORY;
+                    rev.resize(p.cArgs);
+                }
                 for (UINT i = 0; i < p.cArgs; i++) rev[i] = p.rgvarg[p.cArgs - 1u - i];
                 HRESULT hr;
                 SAFEARRAY *passed_sa = nullptr;

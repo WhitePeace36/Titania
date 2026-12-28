@@ -4454,12 +4454,16 @@ static WINAPI DWORD tt_SetVirtualDiskMetadata(HANDLE h, const GUID *item, ULONG 
     VirtDiskObj *obj = virtdisk_get(h, ref);
     if (!obj) return ERROR_INVALID_HANDLE;
     if (!item || !tt_mem_readable(item, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
-    if (meta_size > 1048576u || (meta_size > 0 && (!meta_data || !tt_mem_readable(meta_data, meta_size))))
+    if (meta_size > 0 && (!meta_data || !tt_mem_readable(meta_data, meta_size)))
         return ERROR_INVALID_PARAMETER;
     GUID g = {};
     memcpy(&g, item, sizeof(GUID));
-    std::vector<uint8_t> data(meta_size);
-    if (meta_size) memcpy(data.data(), meta_data, meta_size);
+    std::vector<uint8_t> data;
+    if (meta_size) {
+        if (!tt::try_vec_grow(data, meta_size)) return ERROR_NOT_ENOUGH_MEMORY;
+        data.resize(meta_size);
+        memcpy(data.data(), meta_data, meta_size);
+    }
     tt::ScopedLock lk(g_vd_lock);
     obj->metadata[g] = std::move(data);
     return ERROR_SUCCESS;
@@ -4483,7 +4487,10 @@ static WINAPI DWORD tt_GetVirtualDiskMetadata(HANDLE h, const GUID *item, ULONG 
         auto it = obj->metadata.find(g);
         if (it == obj->metadata.end()) return ERROR_FILE_NOT_FOUND;
         need = (ULONG)it->second.size();
-        if (meta_data && cap >= need && need > 0) data = it->second;
+        if (meta_data && cap >= need && need > 0) {
+            if (!tt::try_vec_grow(data, need)) return ERROR_NOT_ENOUGH_MEMORY;
+            data = it->second;
+        }
     }
     if (!meta_data || cap < need) {
         *meta_size = need;

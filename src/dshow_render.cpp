@@ -518,7 +518,42 @@ static pthread_cond_t g_ui_cv = PTHREAD_COND_INITIALIZER;
 static bool g_ui_starting = false;
 static HWND g_quartz_ui_hwnd = nullptr;
 static DWORD g_quartz_ui_tid = 0;
-struct QuartzUiInit { HANDLE ready; };
+struct QuartzUiInit {
+    HANDLE ready;
+    HANDLE th = nullptr;
+    QuartzUiInit *next_retired = nullptr;
+    std::atomic<int> refs{2};
+};
+static QuartzUiInit *g_retired_ui_inits = nullptr;
+/* at_end=true safe: strictly atomic + PlainLock(g_ui_lock) intrusive retire (no tt_handle_close/delete/ScopedLock). */
+static void quartz_ui_init_retire(void *p)
+{
+    auto *q = static_cast<QuartzUiInit *>(p);
+    if (!q) return;
+    if (q->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        tt_mutex_lock_plain(&g_ui_lock);
+        q->next_retired = g_retired_ui_inits;
+        g_retired_ui_inits = q;
+        tt_mutex_unlock_plain(&g_ui_lock);
+    }
+}
+static void quartz_ui_drain_retired()
+{
+    QuartzUiInit *list = nullptr;
+    {
+        tt::ScopedLock l(g_ui_lock);
+        list = g_retired_ui_inits;
+        g_retired_ui_inits = nullptr;
+    }
+    while (list) {
+        QuartzUiInit *next = list->next_retired;
+        if (list->th) tt_handle_close(list->th);
+        if (list->ready) tt_handle_close(list->ready);
+        delete list;
+        list = next;
+    }
+}
+static void quartz_ui_drain_retired_undo(void *) { quartz_ui_drain_retired(); }
 static void ui_starting_undo(void *p)
 {
     if (!p) return;
@@ -530,16 +565,20 @@ static void ui_starting_undo(void *p)
 static void quartz_ui_thread_proc(void *arg)
 {
     auto *init = (QuartzUiInit *)arg;
-    tt::UnwindUndo init_undo(init, [](void *p) { delete (QuartzUiInit *)p; }, /*at_end=*/false);
+    tt::UnwindUndo drain_undo(nullptr, quartz_ui_drain_retired_undo, /*at_end=*/false);
+    tt::UnwindUndo init_undo(init, quartz_ui_init_retire, /*at_end=*/true);
     pthread_once(&class_once, register_class);
     HWND h = w32.CreateWindowExW(0, DSW("VideoRenderer"), DSW(""), 0, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
     __atomic_store_n(&g_quartz_ui_tid, w32.GetCurrentThreadId(), __ATOMIC_RELEASE);
     __atomic_store_n(&g_quartz_ui_hwnd, h, __ATOMIC_RELEASE);
-    init_undo.end();
-    if (init) {
-        if (init->ready) w32.SetEvent(init->ready);
-        delete init;
+    if (init && init->ready) w32.SetEvent(init->ready);
+    {
+        tt::NoStop ns;
+        init_undo.end();
+        quartz_ui_init_retire(init);
     }
+    drain_undo.end();
+    quartz_ui_drain_retired();
     if (!h) return;
     tt::GuestScratch<MSG> msg;
     if (!msg) return;
@@ -552,8 +591,10 @@ static void quartz_ui_thread_proc(void *arg)
 }
 static HWND ensure_quartz_ui_thread()
 {
+    quartz_ui_drain_retired();
     HWND h = __atomic_load_n(&g_quartz_ui_hwnd, __ATOMIC_ACQUIRE);
     if (h && w32.IsWindow(h)) return h;
+    tt::UnwindUndo drain_undo(nullptr, quartz_ui_drain_retired_undo, /*at_end=*/false);
     tt::UnwindUndo start_undo(nullptr, ui_starting_undo, /*at_end=*/true);
     {
         tt::ScopedLock l(g_ui_lock);
@@ -575,20 +616,33 @@ static HWND ensure_quartz_ui_thread()
     if (ev) {
         auto *init = new (std::nothrow) QuartzUiInit{ ev };
         if (init) {
+            tt::UnwindUndo init_undo(nullptr, quartz_ui_init_retire, /*at_end=*/true);
             HANDLE th = thread_start(quartz_ui_thread_proc, init);
             if (th) {
+                {
+                    tt::NoStop ns;
+                    init->th = th;
+                    init_undo.held(init);
+                }
                 if (wfmo) {
                     HANDLE hs[2] = { ev, th };
                     wfmo(2, hs, FALSE, 0xFFFFFFFFu /* INFINITE */);
                 } else {
                     w32.WaitForSingleObject(ev, 0xFFFFFFFFu /* INFINITE */);
                 }
-                w32.CloseHandle(th);
+                {
+                    tt::NoStop ns;
+                    init_undo.end();
+                    quartz_ui_init_retire(init);
+                }
             } else {
+                init_undo.end();
+                tt_handle_close(ev);
                 delete init;
             }
+        } else {
+            tt_handle_close(ev);
         }
-        w32.CloseHandle(ev);
     }
     {
         tt::ScopedLock l(g_ui_lock);
@@ -596,6 +650,8 @@ static HWND ensure_quartz_ui_thread()
         start_undo.end();
         pthread_cond_broadcast(&g_ui_cv);
     }
+    drain_undo.end();
+    quartz_ui_drain_retired();
     HWND out = __atomic_load_n(&g_quartz_ui_hwnd, __ATOMIC_ACQUIRE);
     return (out && w32.IsWindow(out)) ? out : nullptr;
 }

@@ -2386,6 +2386,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         IStream_sat *src = src_box->get();
         if (!hd && !src) return MIME_E_NO_DATA_;
         if (src && (ietEncoding == cur_enc || ietEncoding == 10 /* IET_CURRENT */)) {
+            if (!tt_probe_com_slots(src, { 12 }, true)) return E_POINTER;
             STATSTG_SAT st{};
             uint64_t sz = 0;
             HRESULT shr;
@@ -2393,6 +2394,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
             if (SUCCEEDED(shr)) sz = st.cbSize;
             ULONGLONG end_pos = 0;
             if (sz == 0) {
+                if (!tt_probe_com_slots(src, { 5 }, true)) return E_POINTER;
                 HRESULT khr;
                 { tt::AppCall app; khr = src->Seek(0, 2 /* STREAM_SEEK_END */, &end_pos); }
                 if (SUCCEEDED(khr)) sz = end_pos;
@@ -2404,6 +2406,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
             return S_OK;
         }
         if (src) {
+            if (!tt_probe_com_slots(src, { 3, 5 }, true)) return E_POINTER;
             ULONGLONG np = 0;
             { tt::AppCall app; src->Seek(0, 0, &np); }
             *raw = tt::TryBuf();
@@ -2412,6 +2415,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
             if (!buf) return E_OUTOFMEMORY;
             refs.hold(buf, tt_heap_free);
             for (;;) {
+                if (!tt_probe_com_slots(src, { 3 }, true)) return E_POINTER;
                 ULONG got = 0;
                 HRESULT hr;
                 { tt::AppCall app; hr = src->Read(buf, kChunk, &got); }
@@ -6515,7 +6519,11 @@ static WINAPI DWORD tt_drvGetDefaultCommConfigW(LPCWSTR lpszDevice, COMMCONFIG_S
     {
         tt::ScopedLock lk2(g_misc_mu);
         auto it = g_serial_cfg.find(key);
-        if (it != g_serial_cfg.end()) { snap = it->second; has_saved = true; }
+        if (it != g_serial_cfg.end()) {
+            if (!tt::try_vec_grow(snap, it->second.size())) return ERROR_NOT_ENOUGH_MEMORY;
+            snap = it->second;
+            has_saved = true;
+        }
         lk2.unlock();
     }
     DWORD need = has_saved ? (DWORD)snap.size() : (DWORD)sizeof(COMMCONFIG_SAT);
@@ -6544,11 +6552,13 @@ static WINAPI DWORD tt_drvGetDefaultCommConfigA(LPCSTR lpszDevice, COMMCONFIG_SA
 
 static WINAPI DWORD tt_drvSetDefaultCommConfigW(LPCWSTR lpszDevice, COMMCONFIG_SAT *lpCC, DWORD dwSize)
 {
-    if (!lpszDevice || !lpCC || dwSize < sizeof(COMMCONFIG_SAT) || dwSize > 65536 || !tt_mem_readable(lpCC, dwSize))
+    if (!lpszDevice || !lpCC || dwSize < sizeof(COMMCONFIG_SAT) || !tt_mem_readable(lpCC, dwSize))
         return ERROR_INVALID_PARAMETER;
     std::string key = lower_str(w2a(lpszDevice));
     if (!is_valid_serial_port_name(key)) return ERROR_BADKEY_SAT;
-    std::vector<uint8_t> data(dwSize);
+    std::vector<uint8_t> data;
+    if (!tt::try_vec_grow(data, dwSize)) return ERROR_NOT_ENOUGH_MEMORY;
+    data.resize(dwSize);
     memcpy(data.data(), lpCC, dwSize);
     tt::ScopedLock lk2(g_misc_mu);
     g_serial_cfg[key] = std::move(data);

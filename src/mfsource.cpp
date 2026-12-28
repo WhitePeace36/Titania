@@ -2784,12 +2784,13 @@ HRESULT WINAPI SourceStream::RequestSample(tt::IUnknown *token)
 {
     MediaSource *src = acquire_source();
     if (!src) return MF_E_SHUTDOWN;
+    tt::CallRefs refs;
+    refs.hold(src);
     if (token) {
-        if (!tt_probe_com_iface(token, 3, true)) { src->Release(); return E_INVALIDARG; }
-        tt::AppCall app;
-        token->AddRef();
+        if (!tt_probe_com_iface(token, 3, true)) return E_INVALIDARG;
+        { tt::AppCall app; token->AddRef(); }
+        refs.hold(token, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     }
-    bool pushed = false;
     HRESULT hr = S_OK;
     {
         tt::ScopedLock l(src->lock_);
@@ -2798,12 +2799,10 @@ HRESULT WINAPI SourceStream::RequestSample(tt::IUnknown *token)
         else if (eos) hr = MF_E_END_OF_STREAM;
         else {
             requests.push_back({ token, src->thin_ });
-            pushed = true;
+            if (token) refs.give(token);
             src->kick();
         }
     }
-    if (token && !pushed) tt::com_release_safe(token);
-    src->Release();
     return hr;
 }
 }   /* namespace */

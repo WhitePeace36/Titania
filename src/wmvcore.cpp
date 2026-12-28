@@ -3699,6 +3699,9 @@ class SyncReader final : public tt::Com<SyncReader, IWMSyncReader2_> {
             if (!tt_safe_cwcsnlen(path, 32767, &plen)) return E_POINTER;
             if (char *u = tt_mf_unix_url(path)) { url_s = u; free(u); }
         }
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         tt::UnwindLock l(core_.lock);
         if (core_.is_open()) return E_UNEXPECTED_;
         tt::AppCall app;
@@ -3724,6 +3727,9 @@ public:
     HRESULT WINAPI OpenStream(IStream_ *stm) override { if (!stm) return E_INVALIDARG; return open(nullptr, stm); }
     HRESULT WINAPI Close() override
     {
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         std::vector<AllocBox *> old_allocs;
         {
             tt::UnwindLock l(core_.lock);
@@ -3739,6 +3745,9 @@ public:
     }
     HRESULT WINAPI SetRange(QWORD start, LONGLONG duration) override
     {
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         tt::UnwindLock l(core_.lock);
         if (!core_.is_open()) return NS_E_INVALID_REQUEST;
         if ((LONGLONG)start < 0) return E_INVALIDARG;
@@ -3748,6 +3757,9 @@ public:
     HRESULT WINAPI SetRangeByFrameEx(WORD stream, QWORD frame, LONGLONG frames, QWORD *start) override
     {
         if (start && !tt_mem_writable(start, sizeof(*start))) return E_POINTER;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         LONGLONG t = 0;
         HRESULT hr = S_OK;
         {
@@ -3787,6 +3799,9 @@ public:
             memcpy(&en, pend, sizeof en);
             has_end = true;
         }
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         tt::UnwindLock l(core_.lock);
         if (!core_.is_open()) return NS_E_INVALID_REQUEST;
         WmStream *s = core_.by_number(stream);
@@ -3810,6 +3825,9 @@ public:
         if (stream_out && !tt_mem_writable(stream_out, sizeof(*stream_out))) return E_POINTER;
         *sample = nullptr;
         if (!stream && !output && !stream_out) return E_INVALIDARG;   /* the caller would not know what it got */
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         RawSample r;
         OutFmt f = {};
         AllocBox *app_box = nullptr;
@@ -5687,6 +5705,9 @@ public:
     HRESULT WINAPI OpenEx(const WCHAR *path, DWORD, DWORD) override { return Open(path); }
     HRESULT WINAPI Close() override
     {
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         std::vector<AllocBox *> old_allocs;
         {
             tt::UnwindLock l(core_.lock);

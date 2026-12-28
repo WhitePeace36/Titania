@@ -5404,10 +5404,18 @@ static WINAPI DWORD tt_SetNPPEtypeSapFilter(HBLOB hBlob, WORD nSaps, WORD nEtype
     if (nSaps > 0 && (!lpSapTable || !tt_mem_readable(lpSapTable, nSaps))) return NMERR_INVALID_PARAMETER_;
     size_t et_bytes = (size_t)nEtypes * sizeof(WORD);
     if (nEtypes > 0 && (!lpEtypeTable || !tt_mem_readable(lpEtypeTable, et_bytes))) return NMERR_INVALID_PARAMETER_;
-    std::vector<uint8_t> saps(nSaps);
-    std::vector<uint16_t> etypes(nEtypes);
-    if (nSaps) memcpy(saps.data(), lpSapTable, nSaps);
-    if (nEtypes) memcpy(etypes.data(), lpEtypeTable, et_bytes);
+    std::vector<uint8_t> saps;
+    std::vector<uint16_t> etypes;
+    if (nSaps) {
+        if (!tt::try_vec_grow(saps, nSaps)) return NMERR_OUT_OF_MEMORY_;
+        saps.resize(nSaps);
+        memcpy(saps.data(), lpSapTable, nSaps);
+    }
+    if (nEtypes) {
+        if (!tt::try_vec_grow(etypes, nEtypes)) return NMERR_OUT_OF_MEMORY_;
+        etypes.resize(nEtypes);
+        memcpy(etypes.data(), lpEtypeTable, et_bytes);
+    }
     NppToolsState &s = npp_state();
     tt::ScopedLock lk(s.mu);
     NppBlobObj *b = nullptr;
