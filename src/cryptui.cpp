@@ -556,7 +556,9 @@ static WINAPI BOOL tt_CryptUIDlgViewCertificateW(const CRYPTUI_VIEWCERTIFICATE_S
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (s.cStores > 256 || (s.cStores && (!s.rghStores || !tt_mem_readable(s.rghStores, s.cStores * sizeof(void *))))) {
+    size_t st_bytes = 0;
+    if (s.cStores && (!s.rghStores || !tt::checked_mul((size_t)s.cStores, sizeof(void *), &st_bytes) ||
+                      !tt_mem_readable(s.rghStores, st_bytes))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

@@ -37,6 +37,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/plain_lock.h"
@@ -3191,23 +3192,31 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (!rgcd || !tt_probe_write_array(rgcd, celt, sizeof(CONNECTDATA_m))) return E_POINTER;
             SelfPinM<EnumConnectionsObj> pin(this);
             tt::CallRefs refs;
-            std::vector<CONNECTDATA_m> out;
+            tt::BoxVec<CONNECTDATA_m> out_box;
+            if (!out_box.v) return E_OUTOFMEMORY;
+            auto &out = *out_box.v;
             size_t rem = (pos_ < items_.size()) ? (items_.size() - pos_) : 0;
-            out.reserve(std::min<size_t>(celt, rem));
+            size_t want = std::min<size_t>(celt, rem);
+            if (want && !tt::try_vec_grow(out, want)) return E_OUTOFMEMORY;
             while (out.size() < celt && pos_ < items_.size()) {
-                auto it = items_[pos_++];
-                tt::IUnknown *u = it.second.get();
+                DWORD cookie = items_[pos_].first;
+                tt::IUnknown *u = items_[pos_].second.get();
+                pos_++;
                 if (u) {
+                    if (!tt_probe_com_iface(u, 3, true)) return E_POINTER;
                     { tt::AppCall app; u->AddRef(); }
                     refs.hold(u, com_rel_m);
                 }
-                out.push_back(CONNECTDATA_m{ u, it.first });
+                if (!tt::try_vec_grow(out, out.size() + 1)) return E_OUTOFMEMORY;
+                out.push_back(CONNECTDATA_m{ u, cookie });
             }
             ULONG n = (ULONG)out.size();
-            if (n > 0 && !tt_poke_copy(rgcd, out.data(), n * sizeof(CONNECTDATA_m)))
+            size_t bytes = 0;
+            if (n > 0 && (!tt::checked_mul((size_t)n, sizeof(CONNECTDATA_m), &bytes) ||
+                          !tt_poke_copy(rgcd, out.data(), bytes)))
                 return E_POINTER;
             if (pcFetched && !tt_poke(pcFetched, n)) {
-                if (n > 0) tt_poke_zero(rgcd, n * sizeof(CONNECTDATA_m));
+                if (n > 0) tt_poke_zero(rgcd, bytes);
                 return E_POINTER;
             }
             for (const auto &cd : out) if (cd.pUnk) refs.give(cd.pUnk);
@@ -3563,7 +3572,6 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                     static constexpr GUID CGID_MSHTML_l = { 0xDE4BA900, 0x59CA, 0x11CF, { 0x95,0x92,0x44,0x45,0x53,0x54,0x00,0x00 } };
                     { tt::AppCall app; ct->Exec(StackGuid(CGID_MSHTML_l).ptr(), 2315 /* IDM_PARSECOMPLETE */, 0, nullptr, nullptr); }
                     size_t iframe_cnt = tt_mshtml::tt_mshtml_dom_count_tag(o_->dom_tree_, u"IFRAME");
-                    if (iframe_cnt > 16) iframe_cnt = 16;
                     for (size_t ic = 0; ic <= iframe_cnt; ic++) {
                         tt::AppCall app; ct->Exec(nullptr, 35 /* OLECMDID_HTTPEQUIV_DONE */, 0, nullptr, nullptr);
                     }

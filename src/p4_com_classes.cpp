@@ -20308,14 +20308,14 @@ class SpVoiceObj final : public ISpVoice_ {
         if (!mta_) mta_.emplace();
     }
 
-    /* Returns with mu_ held. Returns true if idle, false if caller is the active speaker/worker or ExitProcess is active. */
-    bool lock_until_idle(bool abort_first)
+    /* Acquires lk on mu_. Returns true if idle, false if caller is the active speaker/worker or ExitProcess is active. */
+    bool lock_until_idle(std::optional<tt::ScopedLock> &lk, bool abort_first)
     {
         tt::UnwindUndo join_ref_undo(nullptr, undo_life_ref);
         tt::UnwindUndo join_undo(nullptr, undo_joining, /*at_end=*/true);
         tt::UnwindUndo join_mark_undo(nullptr, undo_joining_mark);
         DWORD me = cur_tid();
-        pthread_mutex_lock(&mu_);
+        lk.emplace(mu_);
         for (;;) {
             if (abort_first && cur_cancel_)
                 __atomic_store_n(&cur_cancel_->flag, 1, __ATOMIC_RELEASE);
@@ -20338,7 +20338,7 @@ class SpVoiceObj final : public ISpVoice_ {
                 join_ref_undo.held(this);
                 join_undo.held(this);
                 join_mark_undo.held(this);
-                pthread_mutex_unlock(&mu_);
+                lk.reset();
                 using fn_wfso = DWORD (WINAPI *)(HANDLE, DWORD);
                 using fn_ch = BOOL (WINAPI *)(HANDLE);
                 auto wfso = lookup_fn<fn_wfso>("kernel32", "WaitForSingleObject");
@@ -20346,15 +20346,15 @@ class SpVoiceObj final : public ISpVoice_ {
                 if (wfso && (!me || me != wtid) && !tt_process_only_exiter())
                     wfso(h, 0xFFFFFFFFu);
                 if (ch) ch(h);
-                pthread_mutex_lock(&mu_);
+                lk.emplace(mu_);
                 joining_ = false;
                 join_mark_undo.held(nullptr);
                 join_undo.held(nullptr);
                 join_ref_undo.held(nullptr);
                 pthread_cond_broadcast(&cv_);
-                pthread_mutex_unlock(&mu_);
+                lk.reset();
                 drop_life_ref();
-                pthread_mutex_lock(&mu_);
+                lk.emplace(mu_);
                 continue;
             }
             if (speaking_) {
@@ -20985,11 +20985,13 @@ class SpVoiceObj final : public ISpVoice_ {
         ComBox<ISpObjectToken_> drop_v, drop_o;
         ComBox<ISpStreamFormat_> drop_s;
         { tt::ScopedLock lk(mu_); dead_ = true; }
-        lock_until_idle(true);
-        drop_v = std::move(voice_tok_);
-        drop_o = std::move(out_tok_);
-        drop_s = std::move(out_stream_);
-        pthread_mutex_unlock(&mu_);
+        {
+            std::optional<tt::ScopedLock> lk;
+            lock_until_idle(lk, true);
+            drop_v = std::move(voice_tok_);
+            drop_o = std::move(out_tok_);
+            drop_s = std::move(out_stream_);
+        }
         drop_v.reset();
         drop_o.reset();
         drop_s.reset();
@@ -21199,8 +21201,8 @@ public:
         ensure_mta();
         if (!pwcs) {
             if (dwFlags & SPF_PURGEBEFORESPEAK_) {
-                lock_until_idle(true);
-                pthread_mutex_unlock(&mu_);
+                std::optional<tt::ScopedLock> lk;
+                lock_until_idle(lk, true);
                 return S_OK;
             }
             return E_INVALIDARG;
@@ -21238,8 +21240,9 @@ public:
         tt::UnwindUndo speak_undo(nullptr, undo_speaking, /*at_end=*/true);
         tt::UnwindUndo speak_mark_undo(nullptr, undo_speaking_mark);
 
-        if (!lock_until_idle((dwFlags & SPF_PURGEBEFORESPEAK_) != 0) || dead_) {
-            pthread_mutex_unlock(&mu_);
+        std::optional<tt::ScopedLock> lk;
+        if (!lock_until_idle(lk, (dwFlags & SPF_PURGEBEFORESPEAK_) != 0) || dead_) {
+            lk.reset();
             job_undo.end();
             delete job;
             return (HRESULT)0x80045064u /* SPERR_REENTER_SYNCHRONIZE */;
@@ -21259,7 +21262,7 @@ public:
             spawning_ = true;
             add_life_ref(); /* worker's ref */
             add_life_ref(); /* spawner's ref until worker_ is published */
-            pthread_mutex_unlock(&mu_);
+            lk.reset();
 
             job_undo.held(nullptr);
             DWORD err = 0;
@@ -21308,7 +21311,7 @@ public:
         speak_ref_undo.held(this);
         speak_undo.held(this);
         speak_mark_undo.held(this);
-        pthread_mutex_unlock(&mu_);
+        lk.reset();
 
         hr = execute_speak_job(job);
         job_undo.held(nullptr);

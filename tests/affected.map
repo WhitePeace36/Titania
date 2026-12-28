@@ -19932,3 +19932,9 @@ src/d2d1_effect_render.cpp            ^test_h26_d2d1_p0_1440\b
 src/d2d1_ink.cpp                      ^test_h26_d2d1_p0_1440\b
 src/gdiplus.cpp                       ^test_h26_d2d1_p0_1440\b
 tests/test_h26_d2d1_p0_1440.c         ^test_h26_d2d1_p0_1440\b
+# test_h26_net_tail_1440: Bug Hunt 26 final 4-file tail (httpapi, SpVoice, mshtml, cryptui)
+src/httpapi.cpp                       ^test_h26_net_tail_1440\b
+src/p4_com_classes.cpp                ^test_h26_net_tail_1440\b
+src/p2_web_mshtml_classes.cpp         ^test_h26_net_tail_1440\b
+src/cryptui.cpp                       ^test_h26_net_tail_1440\b
+tests/test_h26_net_tail_1440.c        ^test_h26_net_tail_1440\b
