@@ -1,0 +1,1929 @@
+DIFF	fs_nt	0	0	get_file_stream_info	0	24	sz=0,cnt=0,h=0000000000000000
+DIFF	fs_nt	0	1	nt_qif_22	3221225476	0	sz=0,cnt=0,h=0000000000000000
+DIFF	fs_nt	0	2	get_file_stream_info	0	24	sz=8,cnt=0,h=0000000000000000
+DIFF	fs_nt	0	3	nt_qif_22	3221225476	0	sz=8,cnt=0,h=0000000000000000
+DIFF	fs_nt	0	4	get_file_stream_info	0	24	sz=24,cnt=0,h=0000000000000000
+DIFF	fs_nt	0	5	nt_qif_22	3221225476	0	sz=24,cnt=0,h=0000000000000000
+DIFF	fs_nt	0	6	get_file_stream_info	0	234	sz=40,cnt=0,h=0000000000000000
+DIFF	fs_nt	0	7	nt_qif_22	2147483653	0	sz=40,cnt=0,h=0000000000000000
+DIFF	fs_nt	0	8	get_file_stream_info	1	1437209140	sz=2048,cnt=3,h=5c532e7b7f7508bd
+DIFF	fs_nt	0	9	nt_qif_22	0	0	sz=2048,cnt=3,h=5c532e7b7f7508bd
+DIFF	fs_nt	0	10	get_file_stream_info_badh	0	6	
+DIFF	fs_nt	0	11	create_dir_ex_w	1	1437209140	ok=1
+DIFF	fs_nt	0	12	create_dir_ex_dup	0	183	dup
+DIFF	fs_nt	0	13	create_dir_ex_notmpl	0	2	
+DIFF	fs_nt	0	14	create_dir_ex_a	1	1437209140	
+DIFF	fs_nt	0	15	create_dir2_a	0	87	
+DIFF	fs_nt	0	16	delete_file2_a	1	0	
+DIFF	fs_nt	0	17	remove_dir2_a	0	2	
+DIFF	fs_nt	0	18	create_dir2_w	1	1437209140	fl=0x0
+DIFF	fs_nt	0	19	create_dir2_w	0	87	fl=0x1
+DIFF	fs_nt	0	20	create_dir2_w	1	1437209140	fl=0x2
+DIFF	fs_nt	0	21	create_dir2_w	0	87	fl=0xffffffff
+DIFF	fs_nt	0	22	create_dir2_null	0	3	
+DIFF	fs_nt	0	23	delete_file2_w	1	1437209140	fl=0x0
+DIFF	fs_nt	0	24	delete_file2_w	1	1437209140	fl=0x1
+DIFF	fs_nt	0	25	delete_file2_w	1	1437209140	fl=0x2
+DIFF	fs_nt	0	26	delete_file2_w	1	0	fl=0x10000
+DIFF	fs_nt	0	27	delete_file2_w	1	1437209140	fl=0x80000000
+DIFF	fs_nt	0	28	delete_file2_ro	0	5	fl=0
+DIFF	fs_nt	0	29	delete_file2_ro	0	5	fl=1
+DIFF	fs_nt	0	30	delete_file2_ro	0	5	fl=2
+DIFF	fs_nt	0	31	remove_dir2_w	1	1437209140	fl=0
+DIFF	fs_nt	0	32	remove_dir2_w	1	0	fl=1
+DIFF	fs_nt	0	33	remove_dir2_w	1	1437209140	fl=2
+DIFF	fs_nt	0	34	rtl_replace_sysdir	0	0	p=0,m=0x14c,l=58,h=e12b11d02452890f
+DIFF	fs_nt	0	35	rtl_replace_sysdir	0	0	p=0,m=0x8664,l=58,h=e12b11d02452890f
+DIFF	fs_nt	0	36	rtl_replace_sysdir	0	0	p=0,m=0xaa64,l=58,h=e12b11d02452890f
+DIFF	fs_nt	0	37	rtl_replace_sysdir	0	0	p=1,m=0x14c,l=64,h=5293f24b7e92bb8b
+DIFF	fs_nt	0	38	rtl_replace_sysdir	0	0	p=1,m=0x8664,l=64,h=571b215bdc866e83
+DIFF	fs_nt	0	39	rtl_replace_sysdir	0	0	p=1,m=0xaa64,l=64,h=571b215bdc866e83
+DIFF	fs_nt	0	40	rtl_replace_sysdir	0	0	p=2,m=0x14c,l=34,h=4c5155161685e7c1
+DIFF	fs_nt	0	41	rtl_replace_sysdir	0	0	p=2,m=0x8664,l=34,h=4c5155161685e7c1
+DIFF	fs_nt	0	42	rtl_replace_sysdir	0	0	p=2,m=0xaa64,l=34,h=4c5155161685e7c1
+DIFF	fs_nt	0	43	rtl_replace_sysdir	0	0	p=3,m=0x14c,l=0,h=cbf29ce484222325
+DIFF	fs_nt	0	44	rtl_replace_sysdir	0	0	p=3,m=0x8664,l=0,h=cbf29ce484222325
+DIFF	fs_nt	0	45	rtl_replace_sysdir	0	0	p=3,m=0xaa64,l=0,h=cbf29ce484222325
+DIFF	fs_nt	0	46	rtl_replace_sysdir_null	3221225477	0	
+DIFF	fs_nt	0	47	rtl_replace_sysdir_bad	0	0	
+DIFF	fs_nt	0	48	rtl_get_sys_global	3221225485	0	id=0,sz=0
+DIFF	fs_nt	0	49	rtl_get_sys_global	3221225485	0	id=0,sz=4
+DIFF	fs_nt	0	50	rtl_get_sys_global	3221225485	0	id=0,sz=8
+DIFF	fs_nt	0	51	rtl_get_sys_global	3221225485	0	id=0,sz=12
+DIFF	fs_nt	0	52	rtl_get_sys_global	3221225990	0	id=1,sz=0
+DIFF	fs_nt	0	53	rtl_get_sys_global	3221225990	0	id=1,sz=4
+DIFF	fs_nt	0	54	rtl_get_sys_global	0	0	id=1,sz=8
+DIFF	fs_nt	0	55	rtl_get_sys_global	3221225990	0	id=1,sz=12
+DIFF	fs_nt	0	56	rtl_get_sys_global	3221225990	0	id=2,sz=0
+DIFF	fs_nt	0	57	rtl_get_sys_global	3221225990	0	id=2,sz=4
+DIFF	fs_nt	0	58	rtl_get_sys_global	0	0	id=2,sz=8
+DIFF	fs_nt	0	59	rtl_get_sys_global	3221225990	0	id=2,sz=12
+DIFF	fs_nt	0	60	rtl_get_sys_global	3221225990	0	id=3,sz=0
+DIFF	fs_nt	0	61	rtl_get_sys_global	3221225990	0	id=3,sz=4
+DIFF	fs_nt	0	62	rtl_get_sys_global	0	0	id=3,sz=8
+DIFF	fs_nt	0	63	rtl_get_sys_global	3221225990	0	id=3,sz=12
+DIFF	fs_nt	0	64	rtl_get_sys_global	3221225990	0	id=4,sz=0
+DIFF	fs_nt	0	65	rtl_get_sys_global	3221225990	0	id=4,sz=4
+DIFF	fs_nt	0	66	rtl_get_sys_global	3221225990	0	id=4,sz=8
+DIFF	fs_nt	0	67	rtl_get_sys_global	3221225990	0	id=4,sz=12
+DIFF	fs_nt	0	68	rtl_get_sys_global	3221225990	0	id=6,sz=0
+DIFF	fs_nt	0	69	rtl_get_sys_global	0	0	id=6,sz=4
+DIFF	fs_nt	0	70	rtl_get_sys_global	3221225990	0	id=6,sz=8
+DIFF	fs_nt	0	71	rtl_get_sys_global	3221225990	0	id=6,sz=12
+DIFF	fs_nt	0	72	rtl_get_sys_global	3221225990	0	id=13,sz=0
+DIFF	fs_nt	0	73	rtl_get_sys_global	0	0	id=13,sz=4
+DIFF	fs_nt	0	74	rtl_get_sys_global	3221225990	0	id=13,sz=8
+DIFF	fs_nt	0	75	rtl_get_sys_global	3221225990	0	id=13,sz=12
+DIFF	fs_nt	0	76	rtl_get_sys_global	3221225485	0	id=255,sz=0
+DIFF	fs_nt	0	77	rtl_get_sys_global	3221225485	0	id=255,sz=4
+DIFF	fs_nt	0	78	rtl_get_sys_global	3221225485	0	id=255,sz=8
+DIFF	fs_nt	0	79	rtl_get_sys_global	3221225485	0	id=255,sz=12
+DIFF	fs_nt	0	80	rtl_is_partial_ph	3221225659	0	c=0,a=0x0,p=170
+DIFF	fs_nt	0	81	rtl_is_partial_ph	3221225659	0	c=0,a=0x400000,p=170
+DIFF	fs_nt	0	82	rtl_is_partial_ph	3221225659	0	c=0,a=0x1000,p=170
+DIFF	fs_nt	0	83	rtl_is_partial_ph	3221225659	0	c=0,a=0x400400,p=170
+DIFF	fs_nt	0	84	rtl_is_partial_ph	0	0	c=3,a=0x0,p=0
+DIFF	fs_nt	0	85	rtl_is_partial_ph	0	0	c=3,a=0x400000,p=1
+DIFF	fs_nt	0	86	rtl_is_partial_ph	0	0	c=3,a=0x1000,p=0
+DIFF	fs_nt	0	87	rtl_is_partial_ph	0	0	c=3,a=0x400400,p=1
+DIFF	fs_nt	0	88	rtl_is_partial_ph	0	0	c=37,a=0x0,p=0
+DIFF	fs_nt	0	89	rtl_is_partial_ph	0	0	c=37,a=0x400000,p=1
+DIFF	fs_nt	0	90	rtl_is_partial_ph	0	0	c=37,a=0x1000,p=0
+DIFF	fs_nt	0	91	rtl_is_partial_ph	0	0	c=37,a=0x400400,p=1
+DIFF	fs_nt	0	92	rtl_is_partial_ph	3221225475	0	c=255,a=0x0,p=170
+DIFF	fs_nt	0	93	rtl_is_partial_ph	3221225475	0	c=255,a=0x400000,p=170
+DIFF	fs_nt	0	94	rtl_is_partial_ph	3221225475	0	c=255,a=0x1000,p=170
+DIFF	fs_nt	0	95	rtl_is_partial_ph	3221225475	0	c=255,a=0x400400,p=170
+DIFF	fs_nt	0	96	rtl_is_partial_ph_null	3221225477	0	
+DIFF	fs_nt	0	97	get_geo_info_w	7	1437209140	id=244,t=2,ln=0,h=0000000000000000
+DIFF	fs_nt	0	98	get_geo_info_w	0	122	id=244,t=3,ln=2,h=0000000000000000
+DIFF	fs_nt	0	99	get_geo_info_w	3	1437209140	id=244,t=4,ln=128,h=598e9963f148cc53
+DIFF	fs_nt	0	100	get_geo_info_w	4	1437209140	id=244,t=5,ln=0,h=0000000000000000
+DIFF	fs_nt	0	101	get_geo_info_w	0	122	id=244,t=6,ln=2,h=0000000000000000
+DIFF	fs_nt	0	102	get_geo_info_w	0	1004	id=244,t=99,ln=128,h=0000000000000000
+DIFF	fs_nt	0	103	get_geo_info_w	0	122	id=94,t=2,ln=2,h=0000000000000000
+DIFF	fs_nt	0	104	get_geo_info_w	7	1437209140	id=94,t=3,ln=128,h=b666e37f3c14d0d3
+DIFF	fs_nt	0	105	get_geo_info_w	3	1437209140	id=94,t=4,ln=0,h=0000000000000000
+DIFF	fs_nt	0	106	get_geo_info_w	0	122	id=94,t=5,ln=2,h=0000000000000000
+DIFF	fs_nt	0	107	get_geo_info_w	6	1437209140	id=94,t=6,ln=128,h=9d8ab2aad4b86922
+DIFF	fs_nt	0	108	get_geo_info_w	0	1004	id=94,t=99,ln=0,h=0000000000000000
+DIFF	fs_nt	0	109	get_geo_info_w	7	1437209140	id=122,t=2,ln=128,h=8fe06d483ff68e57
+DIFF	fs_nt	0	110	get_geo_info_w	8	1437209140	id=122,t=3,ln=0,h=0000000000000000
+DIFF	fs_nt	0	111	get_geo_info_w	0	122	id=122,t=4,ln=2,h=0000000000000000
+DIFF	fs_nt	0	112	get_geo_info_w	4	1437209140	id=122,t=5,ln=128,h=800850e38a6f50f1
+DIFF	fs_nt	0	113	get_geo_info_w	6	1437209140	id=122,t=6,ln=0,h=0000000000000000
+DIFF	fs_nt	0	114	get_geo_info_w	0	1004	id=122,t=99,ln=2,h=0000000000000000
+DIFF	fs_nt	0	115	get_geo_info_w	0	87	id=0,t=2,ln=0,h=0000000000000000
+DIFF	fs_nt	0	116	get_geo_info_w	0	87	id=0,t=3,ln=2,h=0000000000000000
+DIFF	fs_nt	0	117	get_geo_info_w	0	87	id=0,t=4,ln=128,h=0000000000000000
+DIFF	fs_nt	0	118	get_geo_info_w	0	87	id=0,t=5,ln=0,h=0000000000000000
+DIFF	fs_nt	0	119	get_geo_info_w	0	87	id=0,t=6,ln=2,h=0000000000000000
+DIFF	fs_nt	0	120	get_geo_info_w	0	87	id=0,t=99,ln=128,h=0000000000000000
+DIFF	fs_nt	0	121	get_geo_info_w	0	1437209140	id=-1,t=2,ln=2,h=0000000000000000
+DIFF	fs_nt	0	122	get_geo_info_w	0	1437209140	id=-1,t=3,ln=128,h=0000000000000000
+DIFF	fs_nt	0	123	get_geo_info_w	0	1437209140	id=-1,t=4,ln=0,h=0000000000000000
+DIFF	fs_nt	0	124	get_geo_info_w	0	1437209140	id=-1,t=5,ln=2,h=0000000000000000
+DIFF	fs_nt	0	125	get_geo_info_w	0	1437209140	id=-1,t=6,ln=128,h=0000000000000000
+DIFF	fs_nt	0	126	get_geo_info_w	0	1437209140	id=-1,t=99,ln=0,h=0000000000000000
+DIFF	fs_nt	0	127	get_geo_info_ex	7	1437209140	g=0,t=2,h=614db11143273b98
+DIFF	fs_nt	0	128	get_geo_info_ex	8	1437209140	g=0,t=3,h=1cc748e7a04e79ae
+DIFF	fs_nt	0	129	get_geo_info_ex	0	1004	g=0,t=6,h=0000000000000000
+DIFF	fs_nt	0	130	get_geo_info_ex	0	1004	g=0,t=99,h=0000000000000000
+DIFF	fs_nt	0	131	get_geo_info_ex	7	1437209140	g=1,t=2,h=992f58cda439020f
+DIFF	fs_nt	0	132	get_geo_info_ex	7	1437209140	g=1,t=3,h=b666e37f3c14d0d3
+DIFF	fs_nt	0	133	get_geo_info_ex	0	1004	g=1,t=6,h=0000000000000000
+DIFF	fs_nt	0	134	get_geo_info_ex	0	1004	g=1,t=99,h=0000000000000000
+DIFF	fs_nt	0	135	get_geo_info_ex	7	1437209140	g=2,t=2,h=8fe06d483ff68e57
+DIFF	fs_nt	0	136	get_geo_info_ex	8	1437209140	g=2,t=3,h=738f280e7e575451
+DIFF	fs_nt	0	137	get_geo_info_ex	0	1004	g=2,t=6,h=0000000000000000
+DIFF	fs_nt	0	138	get_geo_info_ex	0	1004	g=2,t=99,h=0000000000000000
+DIFF	fs_nt	0	139	get_geo_info_ex	0	87	g=3,t=2,h=0000000000000000
+DIFF	fs_nt	0	140	get_geo_info_ex	0	87	g=3,t=3,h=0000000000000000
+DIFF	fs_nt	0	141	get_geo_info_ex	0	87	g=3,t=6,h=0000000000000000
+DIFF	fs_nt	0	142	get_geo_info_ex	0	87	g=3,t=99,h=0000000000000000
+DIFF	fs_nt	0	143	get_geo_info_ex	0	87	g=4,t=2,h=0000000000000000
+DIFF	fs_nt	0	144	get_geo_info_ex	0	87	g=4,t=3,h=0000000000000000
+DIFF	fs_nt	0	145	get_geo_info_ex	0	87	g=4,t=6,h=0000000000000000
+DIFF	fs_nt	0	146	get_geo_info_ex	0	87	g=4,t=99,h=0000000000000000
+DIFF	fs_nt	0	147	fsctl_alloc_ranges_full	1	1437209140	cnt=20
+DIFF	fs_nt	0	148	fsctl_alloc_ranges_16	0	234	cnt=16
+DIFF	fs_nt	0	149	fsctl_alloc_ranges_neg	0	87	
+DIFF	fs_nt	0	150	profapi_104	2147942450	0	fid=0,ne=0,drv=0
+DIFF	fs_nt	0	151	profapi_104	0	0	fid=1,ne=1,drv=1
+DIFF	fs_nt	0	152	profapi_104	0	0	fid=2,ne=1,drv=1
+DIFF	fs_nt	0	153	profapi_104	0	0	fid=4,ne=1,drv=1
+DIFF	fs_nt	0	154	profapi_104	0	0	fid=6,ne=1,drv=1
+DIFF	fs_nt	0	155	profapi_104	2147942450	0	fid=99,ne=0,drv=0
+DIFF	fs_nt	0	156	profapi_104_null	2147942450	0	
+DIFF	fs_nt	0	157	reg_exe_export	0	0	bom=1
+DIFF	fs_nt	1	0	del2_file	0	2	sl=3,ro=0,fl=0x0
+DIFF	fs_nt	1	1	del2_file	0	2	sl=1,ro=0,fl=0x10000
+DIFF	fs_nt	1	2	fs_close_slot	1	0	sl=4
+DIFF	fs_nt	1	3	rmdir2	0	2	d=1,fl=1
+DIFF	fs_nt	1	4	rmdir2	0	2	d=1,fl=2
+DIFF	fs_nt	1	5	fs_close_slot	1	0	sl=3
+DIFF	fs_nt	1	6	ads_enum_k32	0	6	sl=3,cnt=0,h=0000000000000000
+DIFF	fs_nt	1	7	ads_write	1	0	sl=1,a=2,wr=14
+DIFF	fs_nt	1	8	del2_file	0	2	sl=0,ro=1,fl=0x0
+DIFF	fs_nt	1	9	rmdir2	0	2	d=1,fl=0
+DIFF	fs_nt	1	10	dir2_create	1	1437209140	d=1,fl=0
+DIFF	fs_nt	1	11	rmdir2	1	1437209140	d=1,fl=2
+DIFF	fs_nt	1	12	fs_create_file	1	0	sl=0
+DIFF	fs_nt	1	13	ads_delete	1	1437209140	sl=1,a=2
+DIFF	fs_nt	1	14	replace_sysdir	0	0	l=50,h=fe27fe79b1e8e57b
+DIFF	fs_nt	1	15	sparse_query	0	6	sl=1,cnt=0
+DIFF	fs_nt	1	16	sparse_query	0	6	sl=1,cnt=0
+DIFF	fs_nt	1	17	ads_enum_nt	3221225508	0	sl=5,cnt=0,h=0000000000000000
+DIFF	fs_nt	1	18	fs_close_slot	1	0	sl=1
+DIFF	fs_nt	1	19	dir2_create	1	1437209140	d=0,fl=0
+DIFF	fs_nt	1	20	ads_enum_nt	3221225508	0	sl=2,cnt=0,h=0000000000000000
+DIFF	fs_nt	1	21	replace_sysdir	0	0	l=50,h=de4f8ec08befcdd3
+DIFF	fs_nt	1	22	fs_close_slot	1	0	sl=1
+DIFF	fs_nt	1	23	replace_sysdir	0	0	l=20,h=62870c26cf403562
+DIFF	fs_nt	2	0	ads_write	1	0	sl=2,a=2,wr=9
+DIFF	fs_nt	2	1	del2_file	0	2	sl=4,ro=1,fl=0x1
+DIFF	fs_nt	2	2	replace_sysdir	0	0	l=20,h=62870c26cf403562
+DIFF	fs_nt	2	3	fs_close_slot	1	0	sl=2
+DIFF	fs_nt	2	4	fs_close_slot	1	0	sl=2
+DIFF	fs_nt	2	5	fs_close_slot	1	0	sl=0
+DIFF	fs_nt	2	6	ads_write	1	0	sl=1,a=2,wr=11
+DIFF	fs_nt	2	7	dir2_create	0	87	d=3,fl=1
+DIFF	fs_nt	2	8	ads_write	1	0	sl=0,a=2,wr=23
+DIFF	fs_nt	2	9	ads_enum_nt	3221225508	0	sl=3,cnt=0,h=0000000000000000
+DIFF	fs_nt	2	10	ads_delete	1	1437209140	sl=1,a=2
+DIFF	fs_nt	2	11	fs_close_slot	1	0	sl=3
+DIFF	fs_nt	2	12	ads_delete	0	2	sl=4,a=3
+DIFF	fs_nt	2	13	replace_sysdir	0	0	l=50,h=fe27fe79b1e8e57b
+DIFF	fs_nt	2	14	ads_write	1	183	sl=2,a=2,wr=3
+DIFF	fs_nt	2	15	del2_file	0	2	sl=4,ro=1,fl=0x2
+DIFF	fs_nt	2	16	dir2_create	0	87	d=2,fl=1
+DIFF	fs_nt	2	17	ads_write	1	0	sl=5,a=1,wr=23
+DIFF	fs_nt	2	18	del2_file	0	5	sl=0,ro=1,fl=0x0
+DIFF	fs_nt	2	19	ads_write	1	0	sl=1,a=3,wr=29
+DIFF	fs_nt	2	20	fs_create_file	1	0	sl=3
+DIFF	fs_nt	2	21	sparse_query	0	6	sl=2,cnt=0
+DIFF	fs_nt	2	22	ads_enum_nt	3221225508	0	sl=1,cnt=0,h=0000000000000000
+DIFF	fs_nt	2	23	fs_close_slot	1	0	sl=5
+DIFF	fs_nt	3	0	ads_write	1	0	sl=2,a=2,wr=19
+DIFF	fs_nt	3	1	fs_create_file	1	0	sl=0
+DIFF	fs_nt	3	2	ads_write	1	0	sl=3,a=3,wr=20
+DIFF	fs_nt	3	3	fs_create_file	1	0	sl=4
+DIFF	fs_nt	3	4	ads_write	1	183	sl=3,a=3,wr=25
+DIFF	fs_nt	3	5	dir2_create	1	1437209140	d=2,fl=2
+DIFF	fs_nt	3	6	fs_close_slot	1	0	sl=5
+DIFF	fs_nt	3	7	replace_sysdir	0	0	l=50,h=45ac08d4feb594c0
+DIFF	fs_nt	3	8	dir2_create	1	1437209140	d=0,fl=2
+DIFF	fs_nt	3	9	ads_enum_k32	0	6	sl=5,cnt=0,h=0000000000000000
+DIFF	fs_nt	3	10	ads_write	1	0	sl=1,a=3,wr=26
+DIFF	fs_nt	3	11	sparse_query	1	1437209140	sl=4,cnt=1
+DIFF	fs_nt	3	12	dir2_create	0	87	d=3,fl=1
+DIFF	fs_nt	3	13	ads_write	1	0	sl=0,a=2,wr=29
+DIFF	fs_nt	3	14	fs_create_file	1	183	sl=4
+DIFF	fs_nt	3	15	ads_delete	0	2	sl=1,a=2
+DIFF	fs_nt	3	16	ads_delete	1	1437209140	sl=0,a=2
+DIFF	fs_nt	3	17	dir2_create	0	183	d=2,fl=0
+DIFF	fs_nt	3	18	ads_enum_nt	0	0	sl=4,cnt=1,h=2cd1db1280dce62c
+DIFF	fs_nt	3	19	replace_sysdir	0	0	l=50,h=de4f8ec08befcdd3
+DIFF	fs_nt	3	20	rmdir2	0	2	d=3,fl=0
+DIFF	fs_nt	3	21	ads_delete	0	2	sl=3,a=1
+DIFF	fs_nt	3	22	replace_sysdir	0	0	l=50,h=fe27fe79b1e8e57b
+DIFF	fs_nt	3	23	replace_sysdir	0	0	l=50,h=fe27fe79b1e8e57b
+DIFF	fs_nt	4	0	sparse_query	0	6	sl=5,cnt=0
+DIFF	fs_nt	4	1	ads_write	1	0	sl=2,a=2,wr=23
+DIFF	fs_nt	4	2	rmdir2	0	2	d=0,fl=1
+DIFF	fs_nt	4	3	sparse_query	0	6	sl=1,cnt=0
+DIFF	fs_nt	4	4	del2_file	0	2	sl=0,ro=0,fl=0x10000
+DIFF	fs_nt	4	5	rmdir2	0	2	d=3,fl=1
+DIFF	fs_nt	4	6	ads_delete	0	2	sl=5,a=0
+DIFF	fs_nt	4	7	dir2_create	1	1437209140	d=3,fl=2
+DIFF	fs_nt	4	8	rmdir2	0	2	d=0,fl=1
+DIFF	fs_nt	4	9	sparse_query	0	6	sl=4,cnt=0
+DIFF	fs_nt	4	10	fs_close_slot	1	0	sl=0
+DIFF	fs_nt	4	11	ads_enum_k32	0	6	sl=2,cnt=0,h=0000000000000000
+DIFF	fs_nt	4	12	del2_file	0	2	sl=4,ro=1,fl=0x1
+DIFF	fs_nt	4	13	sparse_query	0	6	sl=4,cnt=0
+DIFF	fs_nt	4	14	fs_close_slot	1	0	sl=1
+DIFF	fs_nt	4	15	fs_create_file	1	0	sl=1
+DIFF	fs_nt	4	16	replace_sysdir	0	0	l=50,h=45ac08d4feb594c0
+DIFF	fs_nt	4	17	ads_enum_k32	0	6	sl=0,cnt=0,h=0000000000000000
+DIFF	fs_nt	4	18	ads_enum_nt	3221225508	0	sl=0,cnt=0,h=0000000000000000
+DIFF	fs_nt	4	19	sparse_query	0	6	sl=5,cnt=0
+DIFF	fs_nt	4	20	fs_create_file	1	0	sl=5
+DIFF	fs_nt	4	21	ads_write	1	0	sl=1,a=3,wr=19
+DIFF	fs_nt	4	22	del2_file	0	2	sl=4,ro=1,fl=0x10000
+DIFF	fs_nt	4	23	rmdir2	0	2	d=1,fl=2
+DIFF	fs_nt	5	0	rmdir2	0	2	d=0,fl=1
+DIFF	fs_nt	5	1	ads_enum_k32	0	6	sl=2,cnt=0,h=0000000000000000
+DIFF	fs_nt	5	2	sparse_query	0	6	sl=1,cnt=0
+DIFF	fs_nt	5	3	dir2_create	0	87	d=1,fl=1
+DIFF	fs_nt	5	4	ads_write	1	0	sl=0,a=0,wr=13
+DIFF	fs_nt	5	5	ads_delete	0	2	sl=3,a=3
+DIFF	fs_nt	5	6	del2_file	0	2	sl=4,ro=1,fl=0x2
+DIFF	fs_nt	5	7	del2_file	0	2	sl=4,ro=1,fl=0x10000
+DIFF	fs_nt	5	8	fs_create_file	1	0	sl=2
+DIFF	fs_nt	5	9	del2_file	0	2	sl=3,ro=0,fl=0x2
+DIFF	fs_nt	5	10	del2_file	0	2	sl=3,ro=1,fl=0x0
+DIFF	fs_nt	5	11	ads_delete	0	2	sl=1,a=0
+DIFF	fs_nt	5	12	fs_create_file	1	0	sl=4
+DIFF	fs_nt	5	13	del2_file	0	2	sl=1,ro=0,fl=0x10000
+DIFF	fs_nt	5	14	fs_create_file	1	0	sl=3
+DIFF	fs_nt	5	15	rmdir2	0	2	d=1,fl=2
+DIFF	fs_nt	5	16	fs_close_slot	1	0	sl=3
+DIFF	fs_nt	5	17	ads_write	1	0	sl=1,a=1,wr=25
+DIFF	fs_nt	5	18	dir2_create	0	87	d=3,fl=1
+DIFF	fs_nt	5	19	ads_write	1	0	sl=2,a=2,wr=25
+DIFF	fs_nt	5	20	rmdir2	0	2	d=1,fl=0
+DIFF	fs_nt	5	21	ads_delete	0	2	sl=5,a=0
+DIFF	fs_nt	5	22	dir2_create	1	1437209140	d=2,fl=2
+DIFF	fs_nt	5	23	fs_close_slot	1	0	sl=1
+DIFF	fs_nt	6	0	ads_write	1	0	sl=4,a=0,wr=13
+DIFF	fs_nt	6	1	fs_create_file	1	0	sl=0
+DIFF	fs_nt	6	2	ads_write	1	0	sl=0,a=2,wr=26
+DIFF	fs_nt	6	3	fs_close_slot	1	0	sl=0
+DIFF	fs_nt	6	4	ads_write	1	0	sl=2,a=3,wr=28
+DIFF	fs_nt	6	5	ads_write	1	183	sl=0,a=2,wr=6
+DIFF	fs_nt	6	6	ads_write	1	0	sl=2,a=1,wr=6
+DIFF	fs_nt	6	7	ads_enum_k32	0	6	sl=0,cnt=0,h=0000000000000000
+DIFF	fs_nt	6	8	del2_file	1	1437209140	sl=4,ro=0,fl=0x1
+DIFF	fs_nt	6	9	rmdir2	0	2	d=2,fl=0
+DIFF	fs_nt	6	10	fs_close_slot	1	0	sl=1
+DIFF	fs_nt	6	11	dir2_create	0	87	d=0,fl=1
+DIFF	fs_nt	6	12	ads_delete	0	2	sl=3,a=2
+DIFF	fs_nt	6	13	fs_close_slot	1	0	sl=0
+DIFF	fs_nt	6	14	sparse_query	0	6	sl=2,cnt=0
+DIFF	fs_nt	6	15	sparse_query	0	6	sl=5,cnt=0
+DIFF	fs_nt	6	16	ads_enum_k32	0	6	sl=3,cnt=0,h=0000000000000000
+DIFF	fs_nt	6	17	fs_close_slot	1	0	sl=3
+DIFF	fs_nt	6	18	ads_write	1	0	sl=5,a=0,wr=31
+DIFF	fs_nt	6	19	sparse_query	0	6	sl=1,cnt=0
+DIFF	fs_nt	6	20	replace_sysdir	0	0	l=50,h=7245238ffeaf8dd8
+DIFF	fs_nt	6	21	sparse_query	0	6	sl=5,cnt=0
+DIFF	fs_nt	6	22	ads_write	1	0	sl=1,a=2,wr=4
+DIFF	fs_nt	6	23	fs_create_file	1	183	sl=1
+DIFF	fs_nt	7	0	ads_write	1	0	sl=1,a=3,wr=18
+DIFF	fs_nt	7	1	ads_delete	0	2	sl=2,a=1
+DIFF	fs_nt	7	2	sparse_query	0	6	sl=1,cnt=0
+DIFF	fs_nt	7	3	dir2_create	1	1437209140	d=0,fl=0
+DIFF	fs_nt	7	4	ads_write	1	0	sl=5,a=0,wr=28
+DIFF	fs_nt	7	5	fs_create_file	1	183	sl=5
+DIFF	fs_nt	7	6	sparse_query	0	6	sl=3,cnt=0
+DIFF	fs_nt	7	7	ads_delete	0	2	sl=2,a=0
+DIFF	fs_nt	7	8	del2_file	0	2	sl=2,ro=1,fl=0x10000
+DIFF	fs_nt	7	9	ads_write	1	0	sl=4,a=3,wr=11
+DIFF	fs_nt	7	10	fs_close_slot	1	0	sl=4
+DIFF	fs_nt	7	11	dir2_create	0	87	d=0,fl=1
+DIFF	fs_nt	7	12	rmdir2	0	2	d=2,fl=1
+DIFF	fs_nt	7	13	ads_write	1	0	sl=4,a=2,wr=18
+DIFF	fs_nt	7	14	ads_delete	0	2	sl=5,a=0
+DIFF	fs_nt	7	15	ads_delete	0	2	sl=5,a=3
+DIFF	fs_nt	7	16	replace_sysdir	0	0	l=50,h=45ac08d4feb594c0
+DIFF	fs_nt	7	17	rmdir2	0	2	d=3,fl=2
+DIFF	fs_nt	7	18	dir2_create	1	1437209140	d=2,fl=0
+DIFF	fs_nt	7	19	ads_delete	0	2	sl=2,a=2
+DIFF	fs_nt	7	20	rmdir2	0	2	d=1,fl=1
+DIFF	fs_nt	7	21	sparse_query	0	6	sl=1,cnt=0
+DIFF	fs_nt	7	22	ads_write	1	0	sl=2,a=3,wr=1
+DIFF	fs_nt	7	23	ads_delete	0	2	sl=0,a=3
+DIFF	fs_nt	8	0	rmdir2	0	2	d=0,fl=0
+DIFF	fs_nt	8	1	dir2_create	1	1437209140	d=3,fl=0
+DIFF	fs_nt	8	2	sparse_query	0	6	sl=3,cnt=0
+DIFF	fs_nt	8	3	ads_enum_nt	3221225508	0	sl=3,cnt=0,h=0000000000000000
+DIFF	fs_nt	8	4	del2_file	0	2	sl=3,ro=0,fl=0x10000
+DIFF	fs_nt	8	5	sparse_query	0	6	sl=5,cnt=0
+DIFF	fs_nt	8	6	rmdir2	1	0	d=3,fl=1
+DIFF	fs_nt	8	7	dir2_create	0	87	d=1,fl=1
+DIFF	fs_nt	8	8	fs_close_slot	1	0	sl=4
+DIFF	fs_nt	8	9	ads_delete	0	2	sl=2,a=3
+DIFF	fs_nt	8	10	dir2_create	1	1437209140	d=2,fl=2
+DIFF	fs_nt	8	11	replace_sysdir	0	0	l=50,h=fe27fe79b1e8e57b
+DIFF	fs_nt	8	12	fs_close_slot	1	0	sl=2
+DIFF	fs_nt	8	13	ads_delete	0	2	sl=4,a=3
+DIFF	fs_nt	8	14	ads_enum_k32	0	6	sl=4,cnt=0,h=0000000000000000
+DIFF	fs_nt	8	15	dir2_create	0	87	d=0,fl=1
+DIFF	fs_nt	8	16	ads_delete	0	2	sl=5,a=3
+DIFF	fs_nt	8	17	replace_sysdir	0	0	l=50,h=de4f8ec08befcdd3
+DIFF	fs_nt	8	18	replace_sysdir	0	0	l=50,h=fe27fe79b1e8e57b
+DIFF	fs_nt	8	19	fs_create_file	1	0	sl=2
+DIFF	fs_nt	8	20	ads_write	1	0	sl=0,a=2,wr=11
+DIFF	fs_nt	8	21	ads_write	1	183	sl=0,a=2,wr=19
+DIFF	fs_nt	8	22	replace_sysdir	0	0	l=50,h=7245238ffeaf8dd8
+DIFF	fs_nt	8	23	replace_sysdir	0	0	l=20,h=62870c26cf403562
+DIFF	fs_nt	9	0	ads_delete	0	2	sl=1,a=0
+DIFF	fs_nt	9	1	replace_sysdir	0	0	l=50,h=fe27fe79b1e8e57b
+DIFF	fs_nt	9	2	sparse_query	0	6	sl=0,cnt=0
+DIFF	fs_nt	9	3	ads_delete	0	2	sl=4,a=3
+DIFF	fs_nt	9	4	ads_delete	0	2	sl=5,a=0
+DIFF	fs_nt	9	5	sparse_query	0	6	sl=0,cnt=0
+DIFF	fs_nt	9	6	replace_sysdir	0	0	l=20,h=62870c26cf403562
+DIFF	fs_nt	9	7	ads_delete	0	2	sl=3,a=0
+DIFF	fs_nt	9	8	ads_enum_nt	3221225508	0	sl=5,cnt=0,h=0000000000000000
+DIFF	fs_nt	9	9	fs_create_file	1	0	sl=1
+DIFF	fs_nt	9	10	replace_sysdir	0	0	l=20,h=62870c26cf403562
+DIFF	fs_nt	9	11	fs_close_slot	1	0	sl=0
+DIFF	fs_nt	9	12	fs_create_file	1	0	sl=5
+DIFF	fs_nt	9	13	dir2_create	1	1437209140	d=1,fl=0
+DIFF	fs_nt	9	14	sparse_query	1	1437209140	sl=5,cnt=1
+DIFF	fs_nt	9	15	ads_write	1	0	sl=5,a=1,wr=24
+DIFF	fs_nt	9	16	replace_sysdir	0	0	l=50,h=fe27fe79b1e8e57b
+DIFF	fs_nt	9	17	dir2_create	0	87	d=2,fl=1
+DIFF	fs_nt	9	18	del2_file	0	2	sl=4,ro=1,fl=0x1
+DIFF	fs_nt	9	19	sparse_query	0	6	sl=2,cnt=0
+DIFF	fs_nt	9	20	dir2_create	1	1437209140	d=0,fl=2
+DIFF	fs_nt	9	21	ads_delete	0	2	sl=4,a=0
+DIFF	fs_nt	9	22	fs_create_file	1	183	sl=5
+DIFF	fs_nt	9	23	ads_delete	0	2	sl=0,a=1
+DIFF	fs_nt	10	0	fs_create_file	1	0	sl=3
+DIFF	fs_nt	10	1	ads_delete	0	2	sl=4,a=3
+DIFF	fs_nt	10	2	ads_write	1	0	sl=2,a=2,wr=12
+DIFF	fs_nt	10	3	del2_file	0	2	sl=0,ro=0,fl=0x0
+DIFF	fs_nt	10	4	ads_enum_k32	0	6	sl=5,cnt=0,h=0000000000000000
+DIFF	fs_nt	10	5	fs_create_file	1	0	sl=1
+DIFF	fs_nt	10	6	fs_create_file	1	183	sl=3
+DIFF	fs_nt	10	7	fs_create_file	1	183	sl=2
+DIFF	fs_nt	10	8	ads_enum_k32	1	1437209140	sl=2,cnt=1,h=2cd1db1280dce62c
+DIFF	fs_nt	10	9	ads_enum_nt	3221225508	0	sl=5,cnt=0,h=0000000000000000
+DIFF	fs_nt	10	10	ads_enum_nt	0	0	sl=2,cnt=1,h=2cd1db1280dce62c
+DIFF	fs_nt	10	11	ads_enum_k32	1	1437209140	sl=2,cnt=1,h=2cd1db1280dce62c
+DIFF	fs_nt	10	12	sparse_query	1	1437209140	sl=3,cnt=1
+DIFF	fs_nt	10	13	ads_write	1	0	sl=1,a=1,wr=10
+DIFF	fs_nt	10	14	ads_delete	0	2	sl=1,a=3
+DIFF	fs_nt	10	15	ads_write	1	0	sl=3,a=2,wr=7
+DIFF	fs_nt	10	16	rmdir2	0	2	d=2,fl=2
+DIFF	fs_nt	10	17	ads_write	1	0	sl=0,a=3,wr=28
+DIFF	fs_nt	10	18	ads_write	1	0	sl=5,a=1,wr=31
+DIFF	fs_nt	10	19	rmdir2	0	2	d=0,fl=1
+DIFF	fs_nt	10	20	fs_close_slot	1	0	sl=5
+DIFF	fs_nt	10	21	ads_enum_nt	0	0	sl=1,cnt=2,h=47c62d9f97e71cfb
+DIFF	fs_nt	10	22	fs_create_file	1	0	sl=4
+DIFF	fs_nt	10	23	rmdir2	0	2	d=2,fl=1
+DIFF	fs_nt	11	0	dir2_create	1	1437209140	d=3,fl=2
+DIFF	fs_nt	11	1	dir2_create	1	1437209140	d=2,fl=0
+DIFF	fs_nt	11	2	fs_create_file	1	0	sl=0
+DIFF	fs_nt	11	3	dir2_create	0	183	d=3,fl=2
+DIFF	fs_nt	11	4	dir2_create	0	183	d=3,fl=0
+DIFF	fs_nt	11	5	ads_write	1	0	sl=1,a=2,wr=17
+DIFF	fs_nt	11	6	ads_enum_k32	0	6	sl=1,cnt=0,h=0000000000000000
+DIFF	fs_nt	11	7	replace_sysdir	0	0	l=50,h=de4f8ec08befcdd3
+DIFF	fs_nt	11	8	fs_close_slot	1	0	sl=2
+DIFF	fs_nt	11	9	replace_sysdir	0	0	l=50,h=7245238ffeaf8dd8
+DIFF	fs_nt	11	10	sparse_query	1	1437209140	sl=0,cnt=1
+DIFF	fs_nt	11	11	ads_delete	0	2	sl=0,a=0
+DIFF	fs_nt	11	12	replace_sysdir	0	0	l=50,h=7245238ffeaf8dd8
+DIFF	fs_nt	11	13	replace_sysdir	0	0	l=50,h=7245238ffeaf8dd8
+DIFF	fs_nt	11	14	fs_close_slot	1	0	sl=5
+DIFF	fs_nt	11	15	ads_write	1	0	sl=3,a=3,wr=5
+DIFF	fs_nt	11	16	sparse_query	0	6	sl=2,cnt=0
+DIFF	fs_nt	11	17	del2_file	0	2	sl=2,ro=1,fl=0x1
+DIFF	fs_nt	11	18	fs_create_file	1	0	sl=5
+DIFF	fs_nt	11	19	ads_write	1	0	sl=0,a=3,wr=6
+DIFF	fs_nt	11	20	ads_delete	0	2	sl=3,a=1
+DIFF	fs_nt	11	21	ads_write	1	0	sl=0,a=0,wr=24
+DIFF	fs_nt	11	22	ads_enum_nt	3221225508	0	sl=1,cnt=0,h=0000000000000000
+DIFF	fs_nt	11	23	ads_write	1	183	sl=0,a=3,wr=12
+DIFF	fs_nt	12	0	del2_file	0	2	sl=2,ro=1,fl=0x1
+DIFF	fs_nt	12	1	fs_close_slot	1	0	sl=3
+DIFF	fs_nt	12	2	fs_close_slot	1	0	sl=1
+DIFF	fs_nt	12	3	fs_close_slot	1	0	sl=0
+DIFF	fs_nt	12	4	ads_write	1	0	sl=0,a=2,wr=22
+DIFF	fs_nt	12	5	rmdir2	0	2	d=2,fl=0
+DIFF	fs_nt	12	6	del2_file	0	2	sl=3,ro=0,fl=0x10000
+DIFF	fs_nt	12	7	ads_enum_nt	3221225508	0	sl=5,cnt=0,h=0000000000000000
+DIFF	fs_nt	12	8	ads_enum_k32	0	6	sl=0,cnt=0,h=0000000000000000
+DIFF	fs_nt	12	9	ads_write	1	0	sl=3,a=3,wr=11
+DIFF	fs_nt	12	10	ads_write	1	0	sl=2,a=1,wr=11
+DIFF	fs_nt	12	11	dir2_create	1	1437209140	d=1,fl=2
+DIFF	fs_nt	12	12	ads_delete	0	2	sl=2,a=0
+DIFF	fs_nt	12	13	fs_create_file	1	183	sl=2
+DIFF	fs_nt	12	14	dir2_create	1	1437209140	d=3,fl=2
+DIFF	fs_nt	12	15	dir2_create	0	87	d=0,fl=1
+DIFF	fs_nt	12	16	ads_enum_nt	3221225508	0	sl=1,cnt=0,h=0000000000000000
+DIFF	fs_nt	12	17	del2_file	0	2	sl=1,ro=0,fl=0x1
+DIFF	fs_nt	12	18	ads_delete	0	2	sl=1,a=1
+DIFF	fs_nt	12	19	fs_create_file	1	0	sl=5
+DIFF	fs_nt	12	20	fs_close_slot	1	0	sl=2
+DIFF	fs_nt	12	21	replace_sysdir	0	0	l=50,h=fe27fe79b1e8e57b
+DIFF	fs_nt	12	22	replace_sysdir	0	0	l=50,h=45ac08d4feb594c0
+DIFF	fs_nt	12	23	fs_close_slot	1	0	sl=5
+DIFF	fs_nt	13	0	replace_sysdir	0	0	l=20,h=62870c26cf403562
+DIFF	fs_nt	13	1	ads_enum_nt	3221225508	0	sl=4,cnt=0,h=0000000000000000
+DIFF	fs_nt	13	2	ads_write	1	0	sl=0,a=2,wr=28
+DIFF	fs_nt	13	3	replace_sysdir	0	0	l=50,h=fe27fe79b1e8e57b
+DIFF	fs_nt	13	4	fs_close_slot	1	0	sl=5
+DIFF	fs_nt	13	5	dir2_create	1	1437209140	d=3,fl=2
+DIFF	fs_nt	13	6	fs_close_slot	1	0	sl=4
+DIFF	fs_nt	13	7	fs_close_slot	1	0	sl=1
+DIFF	fs_nt	13	8	replace_sysdir	0	0	l=50,h=fe27fe79b1e8e57b
+DIFF	fs_nt	13	9	sparse_query	0	6	sl=4,cnt=0
+DIFF	fs_nt	13	10	replace_sysdir	0	0	l=20,h=62870c26cf403562
+DIFF	fs_nt	13	11	rmdir2	0	2	d=1,fl=2
+DIFF	fs_nt	13	12	ads_enum_nt	3221225508	0	sl=5,cnt=0,h=0000000000000000
+DIFF	fs_nt	13	13	fs_create_file	1	0	sl=5
+DIFF	fs_nt	13	14	replace_sysdir	0	0	l=20,h=62870c26cf403562
+DIFF	fs_nt	13	15	dir2_create	0	87	d=2,fl=1
+DIFF	fs_nt	13	16	ads_delete	0	2	sl=0,a=0
+DIFF	fs_nt	13	17	ads_write	1	0	sl=1,a=3,wr=27
+DIFF	fs_nt	13	18	fs_create_file	1	183	sl=0
+DIFF	fs_nt	13	19	ads_delete	0	2	sl=2,a=1
+DIFF	fs_nt	13	20	replace_sysdir	0	0	l=50,h=fe27fe79b1e8e57b
+DIFF	fs_nt	13	21	del2_file	0	2	sl=2,ro=0,fl=0x0
+DIFF	fs_nt	13	22	rmdir2	0	2	d=2,fl=2
+DIFF	fs_nt	13	23	rmdir2	1	1437209140	d=3,fl=0
+DIFF	fs_nt	14	0	ads_write	1	0	sl=2,a=2,wr=12
+DIFF	fs_nt	14	1	fs_create_file	1	0	sl=1
+DIFF	fs_nt	14	2	ads_delete	0	2	sl=2,a=0
+DIFF	fs_nt	14	3	replace_sysdir	0	0	l=50,h=7245238ffeaf8dd8
+DIFF	fs_nt	14	4	ads_enum_nt	3221225508	0	sl=0,cnt=0,h=0000000000000000
+DIFF	fs_nt	14	5	ads_delete	0	2	sl=1,a=1
+DIFF	fs_nt	14	6	fs_create_file	1	0	sl=5
+DIFF	fs_nt	14	7	ads_enum_nt	0	0	sl=5,cnt=1,h=2cd1db1280dce62c
+DIFF	fs_nt	14	8	fs_create_file	1	183	sl=2
+DIFF	fs_nt	14	9	ads_write	1	0	sl=3,a=1,wr=11
+DIFF	fs_nt	14	10	ads_write	1	0	sl=2,a=1,wr=25
+DIFF	fs_nt	14	11	del2_file	0	2	sl=4,ro=0,fl=0x1
+DIFF	fs_nt	14	12	fs_create_file	1	183	sl=5
+DIFF	fs_nt	14	13	sparse_query	1	1437209140	sl=1,cnt=1
+DIFF	fs_nt	14	14	dir2_create	1	1437209140	d=2,fl=0
+DIFF	fs_nt	14	15	ads_delete	0	2	sl=0,a=0
+DIFF	fs_nt	14	16	fs_close_slot	1	0	sl=5
+DIFF	fs_nt	14	17	ads_delete	0	2	sl=5,a=0
+DIFF	fs_nt	14	18	del2_file	0	2	sl=4,ro=0,fl=0x0
+DIFF	fs_nt	14	19	ads_write	1	0	sl=0,a=0,wr=28
+DIFF	fs_nt	14	20	sparse_query	0	6	sl=0,cnt=0
+DIFF	fs_nt	14	21	ads_enum_nt	3221225508	0	sl=3,cnt=0,h=0000000000000000
+DIFF	fs_nt	14	22	fs_close_slot	1	0	sl=1
+DIFF	fs_nt	14	23	del2_file	0	5	sl=0,ro=1,fl=0x1
+DIFF	fs_nt	15	0	rmdir2	0	2	d=3,fl=2
+DIFF	fs_nt	15	1	replace_sysdir	0	0	l=50,h=de4f8ec08befcdd3
+DIFF	fs_nt	15	2	del2_file	0	2	sl=4,ro=0,fl=0x1
+DIFF	fs_nt	15	3	dir2_create	0	87	d=3,fl=1
+DIFF	fs_nt	15	4	del2_file	0	2	sl=0,ro=0,fl=0x1
+DIFF	fs_nt	15	5	replace_sysdir	0	0	l=20,h=62870c26cf403562
+DIFF	fs_nt	15	6	dir2_create	0	87	d=3,fl=1
+DIFF	fs_nt	15	7	ads_enum_nt	3221225508	0	sl=3,cnt=0,h=0000000000000000
+DIFF	fs_nt	15	8	fs_create_file	1	0	sl=1
+DIFF	fs_nt	15	9	fs_create_file	1	0	sl=4
+DIFF	fs_nt	15	10	rmdir2	0	2	d=2,fl=2
+DIFF	fs_nt	15	11	del2_file	0	2	sl=5,ro=1,fl=0x0
+DIFF	fs_nt	15	12	fs_create_file	1	183	sl=1
+DIFF	fs_nt	15	13	sparse_query	0	6	sl=0,cnt=0
+DIFF	fs_nt	15	14	ads_write	1	0	sl=4,a=2,wr=31
+DIFF	fs_nt	15	15	dir2_create	0	87	d=0,fl=1
+DIFF	fs_nt	15	16	replace_sysdir	0	0	l=50,h=fe27fe79b1e8e57b
+DIFF	fs_nt	15	17	ads_delete	0	2	sl=5,a=1
+DIFF	fs_nt	15	18	replace_sysdir	0	0	l=20,h=62870c26cf403562
+DIFF	fs_nt	15	19	ads_write	1	0	sl=1,a=2,wr=12
+DIFF	fs_nt	15	20	ads_write	1	0	sl=4,a=0,wr=30
+DIFF	fs_nt	15	21	ads_delete	0	2	sl=3,a=0
+DIFF	fs_nt	15	22	fs_create_file	1	0	sl=5
+DIFF	fs_nt	15	23	sparse_query	0	6	sl=3,cnt=0
+DIFF	fs_nt	16	0	dir2_create	0	87	d=1,fl=1
+DIFF	fs_nt	16	1	replace_sysdir	0	0	l=50,h=de4f8ec08befcdd3
+DIFF	fs_nt	16	2	fs_close_slot	1	0	sl=5
+DIFF	fs_nt	16	3	del2_file	0	2	sl=0,ro=1,fl=0x1
+DIFF	fs_nt	16	4	sparse_query	0	6	sl=0,cnt=0
+DIFF	fs_nt	16	5	ads_write	1	0	sl=5,a=1,wr=31
+DIFF	fs_nt	16	6	replace_sysdir	0	0	l=50,h=45ac08d4feb594c0
+DIFF	fs_nt	16	7	ads_delete	0	2	sl=4,a=1
+DIFF	fs_nt	16	8	fs_close_slot	1	0	sl=4
+DIFF	fs_nt	16	9	del2_file	0	5	sl=5,ro=1,fl=0x10000
+DIFF	fs_nt	16	10	ads_enum_k32	0	6	sl=0,cnt=0,h=0000000000000000
+DIFF	fs_nt	16	11	ads_delete	0	2	sl=4,a=3
+DIFF	fs_nt	16	12	replace_sysdir	0	0	l=50,h=7245238ffeaf8dd8
+DIFF	fs_nt	16	13	del2_file	0	2	sl=0,ro=1,fl=0x2
+DIFF	fs_nt	16	14	dir2_create	1	1437209140	d=2,fl=0
+DIFF	fs_nt	16	15	del2_file	0	5	sl=5,ro=0,fl=0x2
+DIFF	fs_nt	16	16	ads_enum_nt	3221225508	0	sl=3,cnt=0,h=0000000000000000
+DIFF	fs_nt	16	17	del2_file	0	2	sl=1,ro=1,fl=0x1
+DIFF	fs_nt	16	18	del2_file	0	2	sl=4,ro=0,fl=0x1
+DIFF	fs_nt	16	19	fs_close_slot	1	0	sl=2
+DIFF	fs_nt	16	20	fs_create_file	0	5	sl=5
+DIFF	fs_nt	16	21	dir2_create	1	1437209140	d=0,fl=0
+DIFF	fs_nt	16	22	fs_create_file	1	0	sl=3
+DIFF	fs_nt	16	23	replace_sysdir	0	0	l=20,h=62870c26cf403562
+DIFF	fs_nt	1	8000	mut_partial_ph	3221225659	0	c=40,p=0
+DIFF	fs_nt	1	8100	mut_replace_sysdir	0	0	l=54,h=e347f6cfeb018f9d
+DIFF	fs_nt	1	8001	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	1	8101	mut_replace_sysdir	0	0	l=22,h=dfdd59ee0b8b8d83
+DIFF	fs_nt	1	8002	mut_partial_ph	3221225659	0	c=54,p=0
+DIFF	fs_nt	1	8102	mut_replace_sysdir	0	0	l=104,h=d19ce3c85319a85d
+DIFF	fs_nt	1	8003	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	1	8103	mut_replace_sysdir	0	0	l=54,h=23ad74b5984e9eac
+DIFF	fs_nt	2	8000	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	2	8100	mut_replace_sysdir	0	0	l=92,h=52e8e3309e954899
+DIFF	fs_nt	2	8001	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	2	8101	mut_replace_sysdir	0	0	l=68,h=18f2243830ff4773
+DIFF	fs_nt	2	8002	mut_partial_ph	3221225659	0	c=42,p=0
+DIFF	fs_nt	2	8102	mut_replace_sysdir	0	0	l=54,h=cd961f5c3a10ac4b
+DIFF	fs_nt	2	8003	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	2	8103	mut_replace_sysdir	0	0	l=72,h=0aa760df6f4f1935
+DIFF	fs_nt	3	8000	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	3	8100	mut_replace_sysdir	0	0	l=54,h=82cba40f91b8ddd1
+DIFF	fs_nt	3	8001	mut_partial_ph	3221225659	0	c=48,p=0
+DIFF	fs_nt	3	8101	mut_replace_sysdir	0	0	l=54,h=57c6d81678d6d503
+DIFF	fs_nt	3	8002	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	3	8102	mut_replace_sysdir	0	0	l=54,h=7903f3d324cf1ff2
+DIFF	fs_nt	3	8003	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	3	8103	mut_replace_sysdir	0	0	l=94,h=0e3f8071a627b410
+DIFF	fs_nt	4	8000	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	4	8100	mut_replace_sysdir	0	0	l=8,h=21a454f494a881d2
+DIFF	fs_nt	4	8001	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	4	8101	mut_replace_sysdir	0	0	l=54,h=0d1d1ff940e02637
+DIFF	fs_nt	4	8002	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	4	8102	mut_replace_sysdir	0	0	l=22,h=a459cf281b6296b3
+DIFF	fs_nt	4	8003	mut_partial_ph	3221225659	0	c=34,p=0
+DIFF	fs_nt	4	8103	mut_replace_sysdir	0	0	l=54,h=de5736041770ee4f
+DIFF	fs_nt	5	8000	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	5	8100	mut_replace_sysdir	0	0	l=54,h=25a7a2bed7a803b5
+DIFF	fs_nt	5	8001	mut_partial_ph	3221225659	0	c=19,p=0
+DIFF	fs_nt	5	8101	mut_replace_sysdir	0	0	l=54,h=ae31466d21d91454
+DIFF	fs_nt	5	8002	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	5	8102	mut_replace_sysdir	0	0	l=54,h=62e6d980a6e62233
+DIFF	fs_nt	5	8003	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	5	8103	mut_replace_sysdir	0	0	l=48,h=c62c43b05cf79a03
+DIFF	fs_nt	6	8000	mut_partial_ph	3221225659	0	c=20,p=0
+DIFF	fs_nt	6	8100	mut_replace_sysdir	0	0	l=54,h=f2e148a7aff8527b
+DIFF	fs_nt	6	8001	mut_partial_ph	3221225659	0	c=62,p=0
+DIFF	fs_nt	6	8101	mut_replace_sysdir	0	0	l=54,h=1845335c2c50cb16
+DIFF	fs_nt	6	8002	mut_partial_ph	0	0	c=2,p=1
+DIFF	fs_nt	6	8102	mut_replace_sysdir	0	0	l=84,h=cfb45e6360bea844
+DIFF	fs_nt	6	8003	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	6	8103	mut_replace_sysdir	0	0	l=52,h=a122bbc621b080c1
+DIFF	fs_nt	7	8000	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	7	8100	mut_replace_sysdir	0	0	l=54,h=cf37146ca8fc9102
+DIFF	fs_nt	7	8001	mut_partial_ph	3221225659	0	c=26,p=0
+DIFF	fs_nt	7	8101	mut_replace_sysdir	0	0	l=34,h=e2082db9fb0e0596
+DIFF	fs_nt	7	8002	mut_partial_ph	3221225659	0	c=7,p=0
+DIFF	fs_nt	7	8102	mut_replace_sysdir	0	0	l=14,h=cd480274b70ee3cc
+DIFF	fs_nt	7	8003	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	7	8103	mut_replace_sysdir	0	0	l=104,h=53de6a452be18c32
+DIFF	fs_nt	8	8000	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	8	8100	mut_replace_sysdir	0	0	l=54,h=e7200f862fbd6b91
+DIFF	fs_nt	8	8001	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	8	8101	mut_replace_sysdir	0	0	l=42,h=7d42f11e99e7f07d
+DIFF	fs_nt	8	8002	mut_partial_ph	0	0	c=37,p=0
+DIFF	fs_nt	8	8102	mut_replace_sysdir	0	0	l=104,h=fd2e7f774453a3b7
+DIFF	fs_nt	8	8003	mut_partial_ph	3221225659	0	c=49,p=0
+DIFF	fs_nt	8	8103	mut_replace_sysdir	0	0	l=30,h=66fdbf1ecff6b001
+DIFF	fs_nt	9	8000	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	9	8100	mut_replace_sysdir	0	0	l=54,h=4ecc628fe14e5e82
+DIFF	fs_nt	9	8001	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	9	8101	mut_replace_sysdir	0	0	l=92,h=78fe9ce85ac7df96
+DIFF	fs_nt	9	8002	mut_partial_ph	3221225659	0	c=54,p=0
+DIFF	fs_nt	9	8102	mut_replace_sysdir	0	0	l=54,h=23ad74b5984e9eac
+DIFF	fs_nt	9	8003	mut_partial_ph	3221225659	0	c=41,p=0
+DIFF	fs_nt	9	8103	mut_replace_sysdir	0	0	l=54,h=c466433434b5d8a6
+DIFF	fs_nt	10	8000	mut_partial_ph	3221225659	0	c=53,p=0
+DIFF	fs_nt	10	8100	mut_replace_sysdir	0	0	l=70,h=1273d1ab886c0fd7
+DIFF	fs_nt	10	8001	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	10	8101	mut_replace_sysdir	0	0	l=54,h=06e3039273c0cea4
+DIFF	fs_nt	10	8002	mut_partial_ph	3221225659	0	c=39,p=0
+DIFF	fs_nt	10	8102	mut_replace_sysdir	0	0	l=54,h=ac02d861239df56a
+DIFF	fs_nt	10	8003	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	10	8103	mut_replace_sysdir	0	0	l=54,h=f68a43ca7da2638a
+DIFF	fs_nt	11	8000	mut_partial_ph	3221225659	0	c=55,p=0
+DIFF	fs_nt	11	8100	mut_replace_sysdir	0	0	l=108,h=7f03f7873a927c4c
+DIFF	fs_nt	11	8001	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	11	8101	mut_replace_sysdir	0	0	l=6,h=26e5d27136fc900f
+DIFF	fs_nt	11	8002	mut_partial_ph	3221225659	0	c=4,p=0
+DIFF	fs_nt	11	8102	mut_replace_sysdir	0	0	l=6,h=98d34e9ffbf1bc90
+DIFF	fs_nt	11	8003	mut_partial_ph	3221225659	0	c=20,p=0
+DIFF	fs_nt	11	8103	mut_replace_sysdir	0	0	l=54,h=667d2723a970eb0e
+DIFF	fs_nt	12	8000	mut_partial_ph	3221225659	0	c=51,p=0
+DIFF	fs_nt	12	8100	mut_replace_sysdir	0	0	l=54,h=3ed893062a391aec
+DIFF	fs_nt	12	8001	mut_partial_ph	3221225659	0	c=27,p=0
+DIFF	fs_nt	12	8101	mut_replace_sysdir	0	0	l=54,h=be53ea7f2cbfc7d0
+DIFF	fs_nt	12	8002	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	12	8102	mut_replace_sysdir	0	0	l=16,h=099ce3fd5e99e394
+DIFF	fs_nt	12	8003	mut_partial_ph	3221225659	0	c=15,p=0
+DIFF	fs_nt	12	8103	mut_replace_sysdir	0	0	l=20,h=a2e4e0bf302b7472
+DIFF	fs_nt	13	8000	mut_partial_ph	3221225659	0	c=0,p=0
+DIFF	fs_nt	13	8100	mut_replace_sysdir	0	0	l=44,h=387ce389d66e33b2
+DIFF	fs_nt	13	8001	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	13	8101	mut_replace_sysdir	0	0	l=54,h=01140471e1b3f235
+DIFF	fs_nt	13	8002	mut_partial_ph	3221225659	0	c=17,p=0
+DIFF	fs_nt	13	8102	mut_replace_sysdir	0	0	l=54,h=76c48d2bfd92ca61
+DIFF	fs_nt	13	8003	mut_partial_ph	3221225659	0	c=12,p=0
+DIFF	fs_nt	13	8103	mut_replace_sysdir	0	0	l=54,h=a63a3cd20fa58510
+DIFF	fs_nt	14	8000	mut_partial_ph	3221225659	0	c=53,p=0
+DIFF	fs_nt	14	8100	mut_replace_sysdir	0	0	l=54,h=71905849c74d64e6
+DIFF	fs_nt	14	8001	mut_partial_ph	3221225659	0	c=27,p=0
+DIFF	fs_nt	14	8101	mut_replace_sysdir	0	0	l=2,h=0a99c907b6f64763
+DIFF	fs_nt	14	8002	mut_partial_ph	3221225659	0	c=48,p=0
+DIFF	fs_nt	14	8102	mut_replace_sysdir	0	0	l=54,h=63162e5fce1e4145
+DIFF	fs_nt	14	8003	mut_partial_ph	3221225659	0	c=31,p=0
+DIFF	fs_nt	14	8103	mut_replace_sysdir	0	0	l=90,h=d405865f7f63c739
+DIFF	fs_nt	15	8000	mut_partial_ph	3221225659	0	c=16,p=0
+DIFF	fs_nt	15	8100	mut_replace_sysdir	0	0	l=54,h=9a359392fa49210f
+DIFF	fs_nt	15	8001	mut_partial_ph	3221225659	0	c=51,p=0
+DIFF	fs_nt	15	8101	mut_replace_sysdir	0	0	l=70,h=822a1474a9c0ae3d
+DIFF	fs_nt	15	8002	mut_partial_ph	0	0	c=37,p=1
+DIFF	fs_nt	15	8102	mut_replace_sysdir	0	0	l=70,h=1c97648586163590
+DIFF	fs_nt	15	8003	mut_partial_ph	3221225659	0	c=21,p=0
+DIFF	fs_nt	15	8103	mut_replace_sysdir	0	0	l=54,h=7f085643fa1522e2
+DIFF	fs_nt	16	8000	mut_partial_ph	0	0	c=35,p=0
+DIFF	fs_nt	16	8100	mut_replace_sysdir	0	0	l=54,h=5322d69819956d59
+DIFF	fs_nt	16	8001	mut_partial_ph	3221225659	0	c=19,p=0
+DIFF	fs_nt	16	8101	mut_replace_sysdir	0	0	l=54,h=30b4ebba0931cee6
+DIFF	fs_nt	16	8002	mut_partial_ph	3221225659	0	c=6,p=0
+DIFF	fs_nt	16	8102	mut_replace_sysdir	0	0	l=34,h=5b1a9fae91684ef6
+DIFF	fs_nt	16	8003	mut_partial_ph	3221225659	0	c=22,p=0
+DIFF	fs_nt	16	8103	mut_replace_sysdir	0	0	l=46,h=9def8e0194955159
+DIFF	fs_nt	0	9999	mt_stress	0	0	ok=1
+DIFF	rtl_sec	0	0	rtl_owner_aces_null	0	0	
+DIFF	rtl_sec	0	1	rtl_owner_aces_no	0	0	
+DIFF	rtl_sec	0	2	rtl_owner_aces_yes	0	0	
+DIFF	rtl_sec	0	3	rtl_check_sandboxed	0	0	i=0,sb=0
+DIFF	rtl_sec	0	4	rtl_check_sandboxed	3221225508	0	i=1,sb=0
+DIFF	rtl_sec	0	5	rtl_check_sandboxed	0	0	i=2,sb=0
+DIFF	rtl_sec	0	6	rtl_check_sandboxed	0	0	i=3,sb=0
+DIFF	rtl_sec	0	7	rtl_check_sandboxed_nullout	3221225477	0	
+DIFF	rtl_sec	0	8	rtl_add_res_ace_ok	0	0	rl=84
+DIFF	rtl_sec	0	9	rtl_add_res_ace_small	3221225625	0	rl=84
+DIFF	rtl_sec	0	10	rtl_add_res_ace_rev	0	0	
+DIFF	rtl_sec	0	11	rtl_add_scoped_ace	3221225485	0	
+DIFF	rtl_sec	0	12	rtl_add_filter_ace	3221225485	0	
+DIFF	rtl_sec	0	13	rtl_find_ace_res	1	0	idx=0
+DIFF	rtl_sec	0	14	rtl_aces_buf_sz	0	0	sz=152
+DIFF	rtl_sec	0	15	rtl_norm_sd_check	1	0	nl=0
+DIFF	rtl_sec	0	16	rtl_norm_sd_alloc	1	0	nl=92,h=3ca70ffbf5caf0ff
+DIFF	rtl_sec	0	17	rtl_norm_sd_null	0	0	
+DIFF	rtl_sec	0	18	rtl_replace_sid_ok	0	0	repl=2,h=d97e5e5f70534bcb
+DIFF	rtl_sec	0	19	rtl_replace_sid_null	3221225477	0	
+DIFF	rtl_sec	0	20	rtl_remove_privs_null	3221225480	0	
+DIFF	rtl_sec	0	21	rtl_remove_privs_dup	0	0	
+DIFF	rtl_sec	0	22	rtlp_abs2rel_sz	3221225477	0	rl=0
+DIFF	rtl_sec	0	23	rtlp_abs2rel_ok	3221225477	0	rl=0,h=0000000000000000
+DIFF	rtl_sec	0	24	rtlp_rel2abs_sz	3221225485	0	al=0
+DIFF	rtl_sec	0	25	rtlp_rel2abs_ok	3221225485	0	cnt=0
+DIFF	rtl_sec	0	26	rtlp_merge_ok	3221225591	0	ml=512,h=0000000000000000
+DIFF	rtl_sec	0	27	rtlp_merge_null	0	0	
+DIFF	rtl_sec	0	28	rtl_create_env_ex	0	0	fl=0,h=88000784bee48e8d
+DIFF	rtl_sec	0	29	rtl_create_env_ex	0	0	fl=1,h=e0485734507df345
+DIFF	rtl_sec	0	30	rtl_create_env_ex	3221225713	0	fl=2,h=0000000000000000
+DIFF	rtl_sec	0	31	rtl_create_env_ex	0	0	fl=3,h=e0485734507df345
+DIFF	rtl_sec	0	32	rtl_create_env_ex	3221225520	0	fl=4,h=0000000000000000
+DIFF	rtl_sec	0	33	rtl_create_env_ex	3221225713	0	fl=8,h=0000000000000000
+DIFF	rtl_sec	0	34	rtl_create_pp_tmpl	0	0	il=54,cl=36
+DIFF	rtl_sec	0	35	rtl_create_pp_tmpl_null	3221225477	0	
+DIFF	rtl_sec	0	36	acc_mask2actrl	268435456	0	m=0x20000,ar=0x0
+DIFF	rtl_sec	0	37	acc_mask2actrl	2415919104	0	m=0x80000000,ar=0x0
+DIFF	rtl_sec	0	38	acc_mask2actrl	4160749568	0	m=0x10000000,ar=0x0
+DIFF	rtl_sec	0	39	acc_mask2actrl	4160749568	0	m=0x1f01ff,ar=0x0
+DIFF	rtl_sec	0	40	acc_sd2access	0	0	al=1
+DIFF	rtl_sec	0	41	acc_access2sd	0	0	sd=1
+DIFF	rtl_sec	0	42	acc_access2sd_ex	0	0	skip=1
+DIFF	rtl_sec	0	43	acc_acl2access	87	0	al=0
+DIFF	rtl_sec	0	44	acc_get_explicit	0	0	cnt=1
+DIFF	rtl_sec	0	45	acc_set_entries	0	0	ok=1
+DIFF	rtl_sec	0	46	acc_get_handle_rights	0	0	sd=1
+DIFF	rtl_sec	0	47	acc_set_handle_rights	1350	0	
+DIFF	rtl_sec	0	48	acc_set_handle_rights_null	6	0	
+DIFF	rtl_sec	0	49	acc_get_named_rights	0	0	sd=1
+DIFF	rtl_sec	0	50	acc_set_named_rights	0	0	
+DIFF	rtl_sec	0	51	lsa_connect	0	0	h=1
+DIFF	rtl_sec	0	52	lsa_lookup_pkg	0	0	
+DIFF	rtl_sec	0	53	lsa_logon_odd_pwd	3221225485	0	
+DIFF	rtl_sec	0	54	lsa_logon_trunc_s4u	3221225485	0	
+DIFF	rtl_sec	0	55	lsa_logon_bad_pkg	3221225659	0	
+DIFF	rtl_sec	0	56	authz_init_rm	1	0	h=1
+DIFF	rtl_sec	0	57	authz_init_ctx_sid	1	0	h=1
+DIFF	rtl_sec	0	58	dav_disk_space_badh	0	0	skip=1
+DIFF	rtl_sec	1	0	acl_add_res_ace	0	0	sl=0,rl=76
+DIFF	rtl_sec	1	1	env_create_ex	0	0	sl=0,fl=1
+DIFF	rtl_sec	1	2	attr_abs2rel	3221225477	0	sl=0,rl=0,h=0000000000000000
+DIFF	rtl_sec	1	3	sd_replace_sid	0	0	sl=1,repl=1
+DIFF	rtl_sec	1	4	env_create_ex	0	0	sl=1,fl=1
+DIFF	rtl_sec	1	5	attr_abs2rel	3221225477	0	sl=2,rl=0,h=0000000000000000
+DIFF	rtl_sec	1	6	acl_add_res_ace	0	0	sl=2,rl=76
+DIFF	rtl_sec	1	7	attr_abs2rel	3221225477	0	sl=3,rl=0,h=0000000000000000
+DIFF	rtl_sec	1	8	pp_create_tmpl	0	0	sl=3
+DIFF	rtl_sec	1	9	sd_normalize	1	0	sl=1,co=0,nl=72,h=ba749d771383c30e
+DIFF	rtl_sec	1	10	attr_abs2rel	3221225477	0	sl=1,rl=0,h=0000000000000000
+DIFF	rtl_sec	1	11	env_create_ex	0	0	sl=3,fl=1
+DIFF	rtl_sec	1	12	sd_replace_sid	0	0	sl=1,repl=2
+DIFF	rtl_sec	1	13	acl_add_res_ace	0	0	sl=2,rl=144
+DIFF	rtl_sec	1	14	pp_create_tmpl	0	0	sl=1
+DIFF	rtl_sec	1	15	sd_replace_sid	0	0	sl=3,repl=2
+DIFF	rtl_sec	1	16	attr_abs2rel	3221225477	0	sl=0,rl=0,h=0000000000000000
+DIFF	rtl_sec	1	17	attr_rel_merge	3221225485	0	sl=1,ml=0,h=0000000000000000
+DIFF	rtl_sec	1	18	env_create_ex	3221225520	0	sl=3,fl=4
+DIFF	rtl_sec	1	19	sd_replace_sid	0	0	sl=3,repl=1
+DIFF	rtl_sec	1	20	acl_add_res_ace	0	0	sl=1,rl=76
+DIFF	rtl_sec	1	21	acl_init	1	0	sl=2
+DIFF	rtl_sec	1	22	sd_build	1	0	sl=1,sz=236,or=0
+DIFF	rtl_sec	1	23	acl_add_res_ace	0	0	sl=2,rl=116
+DIFF	rtl_sec	2	0	acl_init	1	0	sl=1
+DIFF	rtl_sec	2	1	env_create_ex	3221225520	0	sl=3,fl=4
+DIFF	rtl_sec	2	2	acl_add_res_ace	0	0	sl=2,rl=76
+DIFF	rtl_sec	2	3	sd_normalize	1	0	sl=3,co=1,nl=0,h=0000000000000000
+DIFF	rtl_sec	2	4	sd_replace_sid	0	0	sl=1,repl=1
+DIFF	rtl_sec	2	5	sd_build	1	0	sl=3,sz=236,or=0
+DIFF	rtl_sec	2	6	sd_build	1	0	sl=2,sz=236,or=0
+DIFF	rtl_sec	2	7	attr_abs2rel	3221225477	0	sl=2,rl=0,h=0000000000000000
+DIFF	rtl_sec	2	8	pp_create_tmpl	0	0	sl=3
+DIFF	rtl_sec	2	9	sd_build	1	0	sl=2,sz=236,or=0
+DIFF	rtl_sec	2	10	sd_build	1	0	sl=2,sz=236,or=0
+DIFF	rtl_sec	2	11	attr_rel_merge	3221225485	0	sl=3,ml=0,h=0000000000000000
+DIFF	rtl_sec	2	12	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	2	13	acl_add_res_ace	0	0	sl=2,rl=144
+DIFF	rtl_sec	2	14	pp_create_tmpl	0	0	sl=3
+DIFF	rtl_sec	2	15	sd_build	1	0	sl=3,sz=236,or=0
+DIFF	rtl_sec	2	16	env_create_ex	0	0	sl=0,fl=1
+DIFF	rtl_sec	2	17	sd_replace_sid	0	0	sl=0,repl=2
+DIFF	rtl_sec	2	18	sd_normalize	1	0	sl=0,co=0,nl=72,h=89f00dfa1ff8a5c5
+DIFF	rtl_sec	2	19	sd_replace_sid	0	0	sl=2,repl=1
+DIFF	rtl_sec	2	20	acl_init	1	0	sl=2
+DIFF	rtl_sec	2	21	sd_replace_sid	0	0	sl=0,repl=0
+DIFF	rtl_sec	2	22	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	2	23	acl_init	1	0	sl=1
+DIFF	rtl_sec	3	0	attr_abs2rel	3221225477	0	sl=0,rl=0,h=0000000000000000
+DIFF	rtl_sec	3	1	attr_rel_merge	3221225485	0	sl=3,ml=0,h=0000000000000000
+DIFF	rtl_sec	3	2	sd_normalize	1	0	sl=3,co=0,nl=92,h=3ca70ffbf5caf0ff
+DIFF	rtl_sec	3	3	attr_abs2rel	3221225477	0	sl=1,rl=0,h=0000000000000000
+DIFF	rtl_sec	3	4	sd_replace_sid	0	0	sl=3,repl=1
+DIFF	rtl_sec	3	5	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	3	6	sd_replace_sid	0	0	sl=2,repl=2
+DIFF	rtl_sec	3	7	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	3	8	pp_create_tmpl	0	0	sl=1
+DIFF	rtl_sec	3	9	attr_abs2rel	3221225477	0	sl=2,rl=0,h=0000000000000000
+DIFF	rtl_sec	3	10	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	3	11	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	3	12	env_create_ex	0	0	sl=2,fl=1
+DIFF	rtl_sec	3	13	pp_create_tmpl	0	0	sl=1
+DIFF	rtl_sec	3	14	sd_build	1	0	sl=3,sz=236,or=0
+DIFF	rtl_sec	3	15	sd_replace_sid	0	0	sl=2,repl=0
+DIFF	rtl_sec	3	16	sd_normalize	1	0	sl=0,co=1,nl=0,h=0000000000000000
+DIFF	rtl_sec	3	17	pp_create_tmpl	0	0	sl=0
+DIFF	rtl_sec	3	18	attr_rel_merge	3221225485	0	sl=2,ml=0,h=0000000000000000
+DIFF	rtl_sec	3	19	pp_create_tmpl	0	0	sl=3
+DIFF	rtl_sec	3	20	attr_abs2rel	3221225477	0	sl=2,rl=0,h=0000000000000000
+DIFF	rtl_sec	3	21	sd_replace_sid	0	0	sl=0,repl=2
+DIFF	rtl_sec	3	22	acl_init	1	0	sl=1
+DIFF	rtl_sec	3	23	sd_replace_sid	0	0	sl=0,repl=0
+DIFF	rtl_sec	4	0	sd_replace_sid	0	0	sl=1,repl=1
+DIFF	rtl_sec	4	1	attr_abs2rel	3221225477	0	sl=1,rl=0,h=0000000000000000
+DIFF	rtl_sec	4	2	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	4	3	acl_init	1	0	sl=0
+DIFF	rtl_sec	4	4	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	4	5	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	4	6	acl_init	1	0	sl=1
+DIFF	rtl_sec	4	7	sd_replace_sid	0	0	sl=0,repl=2
+DIFF	rtl_sec	4	8	sd_normalize	1	0	sl=0,co=1,nl=0,h=0000000000000000
+DIFF	rtl_sec	4	9	acl_add_res_ace	0	0	sl=0,rl=136
+DIFF	rtl_sec	4	10	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	4	11	sd_normalize	1	0	sl=1,co=1,nl=0,h=0000000000000000
+DIFF	rtl_sec	4	12	sd_normalize	1	0	sl=3,co=1,nl=0,h=0000000000000000
+DIFF	rtl_sec	4	13	sd_normalize	1	0	sl=3,co=0,nl=92,h=3ca70ffbf5caf0ff
+DIFF	rtl_sec	4	14	pp_create_tmpl	0	0	sl=1
+DIFF	rtl_sec	4	15	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	4	16	sd_build	1	0	sl=1,sz=236,or=0
+DIFF	rtl_sec	4	17	env_create_ex	3221225520	0	sl=2,fl=4
+DIFF	rtl_sec	4	18	pp_create_tmpl	0	0	sl=0
+DIFF	rtl_sec	4	19	attr_abs2rel	3221225477	0	sl=3,rl=0,h=0000000000000000
+DIFF	rtl_sec	4	20	attr_abs2rel	3221225477	0	sl=1,rl=0,h=0000000000000000
+DIFF	rtl_sec	4	21	env_create_ex	3221225520	0	sl=3,fl=4
+DIFF	rtl_sec	4	22	sd_normalize	1	0	sl=0,co=1,nl=0,h=0000000000000000
+DIFF	rtl_sec	4	23	acl_add_res_ace	3221225625	0	sl=0,rl=204
+DIFF	rtl_sec	5	0	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	5	1	sd_build	1	0	sl=3,sz=236,or=0
+DIFF	rtl_sec	5	2	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	5	3	acl_init	1	0	sl=3
+DIFF	rtl_sec	5	4	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	5	5	attr_rel_merge	3221225485	0	sl=1,ml=0,h=0000000000000000
+DIFF	rtl_sec	5	6	pp_create_tmpl	0	0	sl=1
+DIFF	rtl_sec	5	7	env_create_ex	3221225520	0	sl=3,fl=4
+DIFF	rtl_sec	5	8	acl_add_res_ace	0	0	sl=0,rl=76
+DIFF	rtl_sec	5	9	acl_add_res_ace	0	0	sl=1,rl=76
+DIFF	rtl_sec	5	10	sd_normalize	1	0	sl=2,co=0,nl=72,h=3397e820a2a451be
+DIFF	rtl_sec	5	11	sd_replace_sid	0	0	sl=3,repl=1
+DIFF	rtl_sec	5	12	attr_abs2rel	3221225477	0	sl=3,rl=0,h=0000000000000000
+DIFF	rtl_sec	5	13	attr_abs2rel	3221225477	0	sl=3,rl=0,h=0000000000000000
+DIFF	rtl_sec	5	14	sd_normalize	0	0	sl=2,co=1,nl=0,h=0000000000000000
+DIFF	rtl_sec	5	15	sd_replace_sid	0	0	sl=3,repl=0
+DIFF	rtl_sec	5	16	sd_replace_sid	0	0	sl=0,repl=2
+DIFF	rtl_sec	5	17	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	5	18	acl_add_res_ace	0	0	sl=2,rl=76
+DIFF	rtl_sec	5	19	acl_init	1	0	sl=0
+DIFF	rtl_sec	5	20	acl_add_res_ace	0	0	sl=0,rl=116
+DIFF	rtl_sec	5	21	pp_create_tmpl	0	0	sl=2
+DIFF	rtl_sec	5	22	sd_build	1	0	sl=2,sz=236,or=0
+DIFF	rtl_sec	5	23	sd_replace_sid	0	0	sl=1,repl=1
+DIFF	rtl_sec	6	0	acl_init	1	0	sl=0
+DIFF	rtl_sec	6	1	pp_create_tmpl	0	0	sl=2
+DIFF	rtl_sec	6	2	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	6	3	sd_replace_sid	0	0	sl=3,repl=1
+DIFF	rtl_sec	6	4	acl_init	1	0	sl=0
+DIFF	rtl_sec	6	5	acl_init	1	0	sl=3
+DIFF	rtl_sec	6	6	sd_normalize	1	0	sl=1,co=0,nl=72,h=3397e820a2a451be
+DIFF	rtl_sec	6	7	attr_rel_merge	3221225485	0	sl=3,ml=0,h=0000000000000000
+DIFF	rtl_sec	6	8	pp_create_tmpl	0	0	sl=0
+DIFF	rtl_sec	6	9	pp_create_tmpl	0	0	sl=0
+DIFF	rtl_sec	6	10	acl_add_res_ace	0	0	sl=0,rl=116
+DIFF	rtl_sec	6	11	acl_add_res_ace	0	0	sl=0,rl=184
+DIFF	rtl_sec	6	12	sd_replace_sid	0	0	sl=2,repl=1
+DIFF	rtl_sec	6	13	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	6	14	acl_add_res_ace	0	0	sl=1,rl=76
+DIFF	rtl_sec	6	15	acl_add_res_ace	0	0	sl=2,rl=76
+DIFF	rtl_sec	6	16	acl_add_res_ace	0	0	sl=3,rl=136
+DIFF	rtl_sec	6	17	acl_add_res_ace	0	0	sl=1,rl=144
+DIFF	rtl_sec	6	18	attr_rel_merge	3221225485	0	sl=1,ml=0,h=0000000000000000
+DIFF	rtl_sec	6	19	acl_init	1	0	sl=3
+DIFF	rtl_sec	6	20	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	6	21	env_create_ex	3221225520	0	sl=2,fl=4
+DIFF	rtl_sec	6	22	attr_rel_merge	3221225485	0	sl=0,ml=0,h=0000000000000000
+DIFF	rtl_sec	6	23	sd_replace_sid	0	0	sl=2,repl=2
+DIFF	rtl_sec	7	0	sd_build	1	0	sl=3,sz=236,or=0
+DIFF	rtl_sec	7	1	sd_replace_sid	0	0	sl=0,repl=2
+DIFF	rtl_sec	7	2	sd_replace_sid	0	0	sl=2,repl=1
+DIFF	rtl_sec	7	3	acl_init	1	0	sl=1
+DIFF	rtl_sec	7	4	acl_add_res_ace	0	0	sl=3,rl=76
+DIFF	rtl_sec	7	5	acl_init	1	0	sl=2
+DIFF	rtl_sec	7	6	sd_normalize	1	0	sl=0,co=1,nl=0,h=0000000000000000
+DIFF	rtl_sec	7	7	sd_build	1	0	sl=3,sz=236,or=0
+DIFF	rtl_sec	7	8	env_create_ex	3221225520	0	sl=1,fl=4
+DIFF	rtl_sec	7	9	pp_create_tmpl	0	0	sl=2
+DIFF	rtl_sec	7	10	pp_create_tmpl	0	0	sl=2
+DIFF	rtl_sec	7	11	pp_create_tmpl	0	0	sl=2
+DIFF	rtl_sec	7	12	sd_build	1	0	sl=1,sz=236,or=0
+DIFF	rtl_sec	7	13	sd_normalize	1	0	sl=0,co=1,nl=0,h=0000000000000000
+DIFF	rtl_sec	7	14	env_create_ex	0	0	sl=2,fl=1
+DIFF	rtl_sec	7	15	acl_add_res_ace	0	0	sl=3,rl=144
+DIFF	rtl_sec	7	16	sd_build	1	0	sl=2,sz=236,or=0
+DIFF	rtl_sec	7	17	acl_add_res_ace	0	0	sl=2,rl=116
+DIFF	rtl_sec	7	18	sd_replace_sid	0	0	sl=0,repl=1
+DIFF	rtl_sec	7	19	attr_abs2rel	3221225477	0	sl=2,rl=0,h=0000000000000000
+DIFF	rtl_sec	7	20	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	7	21	acl_init	1	0	sl=1
+DIFF	rtl_sec	7	22	acl_add_res_ace	0	0	sl=2,rl=184
+DIFF	rtl_sec	7	23	acl_add_res_ace	0	0	sl=1,rl=116
+DIFF	rtl_sec	8	0	sd_normalize	1	0	sl=0,co=0,nl=92,h=3ca70ffbf5caf0ff
+DIFF	rtl_sec	8	1	sd_build	1	0	sl=2,sz=236,or=0
+DIFF	rtl_sec	8	2	acl_init	1	0	sl=2
+DIFF	rtl_sec	8	3	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	8	4	sd_normalize	1	0	sl=3,co=1,nl=0,h=0000000000000000
+DIFF	rtl_sec	8	5	acl_init	1	0	sl=3
+DIFF	rtl_sec	8	6	pp_create_tmpl	0	0	sl=2
+DIFF	rtl_sec	8	7	acl_init	1	0	sl=3
+DIFF	rtl_sec	8	8	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	8	9	attr_abs2rel	3221225477	0	sl=0,rl=0,h=0000000000000000
+DIFF	rtl_sec	8	10	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	8	11	sd_normalize	1	0	sl=3,co=1,nl=0,h=0000000000000000
+DIFF	rtl_sec	8	12	acl_init	1	0	sl=0
+DIFF	rtl_sec	8	13	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	8	14	sd_build	1	0	sl=0,sz=236,or=0
+DIFF	rtl_sec	8	15	acl_add_res_ace	0	0	sl=1,rl=76
+DIFF	rtl_sec	8	16	pp_create_tmpl	0	0	sl=2
+DIFF	rtl_sec	8	17	sd_build	1	0	sl=0,sz=236,or=0
+DIFF	rtl_sec	8	18	sd_normalize	1	0	sl=1,co=1,nl=0,h=0000000000000000
+DIFF	rtl_sec	8	19	pp_create_tmpl	0	0	sl=3
+DIFF	rtl_sec	8	20	sd_normalize	1	0	sl=2,co=1,nl=0,h=0000000000000000
+DIFF	rtl_sec	8	21	pp_create_tmpl	0	0	sl=1
+DIFF	rtl_sec	8	22	sd_normalize	1	0	sl=3,co=0,nl=92,h=aa91365770b6cfd8
+DIFF	rtl_sec	8	23	sd_normalize	0	0	sl=3,co=1,nl=0,h=0000000000000000
+DIFF	rtl_sec	9	0	env_create_ex	3221225520	0	sl=1,fl=4
+DIFF	rtl_sec	9	1	attr_abs2rel	3221225477	0	sl=2,rl=0,h=0000000000000000
+DIFF	rtl_sec	9	2	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	9	3	acl_init	1	0	sl=0
+DIFF	rtl_sec	9	4	attr_rel_merge	3221225485	0	sl=2,ml=0,h=0000000000000000
+DIFF	rtl_sec	9	5	acl_add_res_ace	0	0	sl=1,rl=76
+DIFF	rtl_sec	9	6	sd_replace_sid	0	0	sl=0,repl=1
+DIFF	rtl_sec	9	7	attr_abs2rel	3221225477	0	sl=0,rl=0,h=0000000000000000
+DIFF	rtl_sec	9	8	sd_build	1	0	sl=1,sz=236,or=0
+DIFF	rtl_sec	9	9	sd_build	1	0	sl=3,sz=236,or=0
+DIFF	rtl_sec	9	10	env_create_ex	3221225520	0	sl=0,fl=4
+DIFF	rtl_sec	9	11	env_create_ex	0	0	sl=1,fl=1
+DIFF	rtl_sec	9	12	attr_rel_merge	3221225485	0	sl=0,ml=0,h=0000000000000000
+DIFF	rtl_sec	9	13	attr_rel_merge	3221225485	0	sl=0,ml=0,h=0000000000000000
+DIFF	rtl_sec	9	14	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	9	15	sd_build	1	0	sl=2,sz=236,or=0
+DIFF	rtl_sec	9	16	attr_rel_merge	3221225485	0	sl=1,ml=0,h=0000000000000000
+DIFF	rtl_sec	9	17	attr_rel_merge	3221225485	0	sl=0,ml=0,h=0000000000000000
+DIFF	rtl_sec	9	18	sd_replace_sid	0	0	sl=2,repl=1
+DIFF	rtl_sec	9	19	attr_abs2rel	3221225477	0	sl=3,rl=0,h=0000000000000000
+DIFF	rtl_sec	9	20	pp_create_tmpl	0	0	sl=0
+DIFF	rtl_sec	9	21	sd_replace_sid	0	0	sl=1,repl=1
+DIFF	rtl_sec	9	22	sd_build	1	0	sl=1,sz=236,or=0
+DIFF	rtl_sec	9	23	pp_create_tmpl	0	0	sl=1
+DIFF	rtl_sec	10	0	sd_build	1	0	sl=3,sz=236,or=0
+DIFF	rtl_sec	10	1	sd_normalize	1	0	sl=0,co=1,nl=0,h=0000000000000000
+DIFF	rtl_sec	10	2	attr_abs2rel	3221225477	0	sl=0,rl=0,h=0000000000000000
+DIFF	rtl_sec	10	3	env_create_ex	3221225520	0	sl=3,fl=4
+DIFF	rtl_sec	10	4	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	10	5	attr_rel_merge	3221225485	0	sl=1,ml=0,h=0000000000000000
+DIFF	rtl_sec	10	6	acl_init	1	0	sl=0
+DIFF	rtl_sec	10	7	sd_replace_sid	0	0	sl=1,repl=2
+DIFF	rtl_sec	10	8	pp_create_tmpl	0	0	sl=1
+DIFF	rtl_sec	10	9	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	10	10	env_create_ex	0	0	sl=0,fl=1
+DIFF	rtl_sec	10	11	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	10	12	attr_abs2rel	3221225477	0	sl=2,rl=0,h=0000000000000000
+DIFF	rtl_sec	10	13	acl_init	1	0	sl=3
+DIFF	rtl_sec	10	14	acl_add_res_ace	0	0	sl=2,rl=76
+DIFF	rtl_sec	10	15	pp_create_tmpl	0	0	sl=0
+DIFF	rtl_sec	10	16	sd_replace_sid	0	0	sl=0,repl=3
+DIFF	rtl_sec	10	17	attr_rel_merge	3221225485	0	sl=3,ml=0,h=0000000000000000
+DIFF	rtl_sec	10	18	acl_init	1	0	sl=3
+DIFF	rtl_sec	10	19	sd_replace_sid	0	0	sl=2,repl=1
+DIFF	rtl_sec	10	20	attr_rel_merge	3221225485	0	sl=1,ml=0,h=0000000000000000
+DIFF	rtl_sec	10	21	pp_create_tmpl	0	0	sl=2
+DIFF	rtl_sec	10	22	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	10	23	acl_init	1	0	sl=3
+DIFF	rtl_sec	11	0	sd_build	1	0	sl=0,sz=236,or=0
+DIFF	rtl_sec	11	1	attr_rel_merge	3221225485	0	sl=2,ml=0,h=0000000000000000
+DIFF	rtl_sec	11	2	attr_abs2rel	3221225477	0	sl=0,rl=0,h=0000000000000000
+DIFF	rtl_sec	11	3	attr_abs2rel	3221225477	0	sl=3,rl=0,h=0000000000000000
+DIFF	rtl_sec	11	4	sd_normalize	1	0	sl=0,co=1,nl=0,h=0000000000000000
+DIFF	rtl_sec	11	5	sd_replace_sid	0	0	sl=2,repl=2
+DIFF	rtl_sec	11	6	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	11	7	attr_rel_merge	3221225485	0	sl=1,ml=0,h=0000000000000000
+DIFF	rtl_sec	11	8	pp_create_tmpl	0	0	sl=2
+DIFF	rtl_sec	11	9	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	11	10	acl_init	1	0	sl=0
+DIFF	rtl_sec	11	11	sd_replace_sid	0	0	sl=3,repl=2
+DIFF	rtl_sec	11	12	pp_create_tmpl	0	0	sl=3
+DIFF	rtl_sec	11	13	sd_replace_sid	0	0	sl=1,repl=2
+DIFF	rtl_sec	11	14	acl_add_res_ace	0	0	sl=2,rl=76
+DIFF	rtl_sec	11	15	attr_rel_merge	3221225485	0	sl=1,ml=0,h=0000000000000000
+DIFF	rtl_sec	11	16	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	11	17	sd_build	1	0	sl=2,sz=236,or=0
+DIFF	rtl_sec	11	18	attr_rel_merge	3221225485	0	sl=1,ml=0,h=0000000000000000
+DIFF	rtl_sec	11	19	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	11	20	attr_abs2rel	3221225477	0	sl=0,rl=0,h=0000000000000000
+DIFF	rtl_sec	11	21	acl_add_res_ace	0	0	sl=2,rl=144
+DIFF	rtl_sec	11	22	acl_init	1	0	sl=2
+DIFF	rtl_sec	11	23	attr_rel_merge	3221225485	0	sl=1,ml=0,h=0000000000000000
+DIFF	rtl_sec	12	0	sd_build	1	0	sl=2,sz=236,or=0
+DIFF	rtl_sec	12	1	env_create_ex	3221225520	0	sl=1,fl=4
+DIFF	rtl_sec	12	2	attr_rel_merge	3221225485	0	sl=3,ml=0,h=0000000000000000
+DIFF	rtl_sec	12	3	acl_init	1	0	sl=3
+DIFF	rtl_sec	12	4	pp_create_tmpl	0	0	sl=0
+DIFF	rtl_sec	12	5	acl_init	1	0	sl=1
+DIFF	rtl_sec	12	6	attr_rel_merge	3221225485	0	sl=0,ml=0,h=0000000000000000
+DIFF	rtl_sec	12	7	sd_build	1	0	sl=3,sz=236,or=0
+DIFF	rtl_sec	12	8	acl_add_res_ace	0	0	sl=2,rl=76
+DIFF	rtl_sec	12	9	acl_init	1	0	sl=1
+DIFF	rtl_sec	12	10	sd_replace_sid	0	0	sl=1,repl=1
+DIFF	rtl_sec	12	11	sd_replace_sid	0	0	sl=0,repl=2
+DIFF	rtl_sec	12	12	sd_normalize	1	0	sl=1,co=0,nl=72,h=ba749d771383c30e
+DIFF	rtl_sec	12	13	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	12	14	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	12	15	sd_replace_sid	0	0	sl=3,repl=1
+DIFF	rtl_sec	12	16	sd_replace_sid	0	0	sl=2,repl=1
+DIFF	rtl_sec	12	17	attr_abs2rel	3221225477	0	sl=3,rl=0,h=0000000000000000
+DIFF	rtl_sec	12	18	acl_add_res_ace	0	0	sl=0,rl=76
+DIFF	rtl_sec	12	19	pp_create_tmpl	0	0	sl=0
+DIFF	rtl_sec	12	20	acl_init	1	0	sl=0
+DIFF	rtl_sec	12	21	attr_abs2rel	3221225477	0	sl=3,rl=0,h=0000000000000000
+DIFF	rtl_sec	12	22	sd_build	1	0	sl=3,sz=236,or=0
+DIFF	rtl_sec	12	23	attr_abs2rel	3221225477	0	sl=2,rl=0,h=0000000000000000
+DIFF	rtl_sec	13	0	env_create_ex	3221225520	0	sl=1,fl=4
+DIFF	rtl_sec	13	1	attr_abs2rel	3221225477	0	sl=3,rl=0,h=0000000000000000
+DIFF	rtl_sec	13	2	pp_create_tmpl	0	0	sl=3
+DIFF	rtl_sec	13	3	sd_replace_sid	0	0	sl=1,repl=1
+DIFF	rtl_sec	13	4	acl_init	1	0	sl=3
+DIFF	rtl_sec	13	5	env_create_ex	3221225520	0	sl=1,fl=4
+DIFF	rtl_sec	13	6	acl_init	1	0	sl=1
+DIFF	rtl_sec	13	7	sd_replace_sid	0	0	sl=1,repl=2
+DIFF	rtl_sec	13	8	env_create_ex	3221225520	0	sl=0,fl=4
+DIFF	rtl_sec	13	9	env_create_ex	0	0	sl=3,fl=1
+DIFF	rtl_sec	13	10	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	13	11	pp_create_tmpl	0	0	sl=0
+DIFF	rtl_sec	13	12	sd_normalize	1	0	sl=1,co=1,nl=0,h=0000000000000000
+DIFF	rtl_sec	13	13	attr_rel_merge	3221225485	0	sl=2,ml=0,h=0000000000000000
+DIFF	rtl_sec	13	14	attr_abs2rel	3221225477	0	sl=0,rl=0,h=0000000000000000
+DIFF	rtl_sec	13	15	env_create_ex	3221225520	0	sl=2,fl=4
+DIFF	rtl_sec	13	16	attr_rel_merge	3221225485	0	sl=1,ml=0,h=0000000000000000
+DIFF	rtl_sec	13	17	env_create_ex	3221225520	0	sl=3,fl=4
+DIFF	rtl_sec	13	18	sd_build	1	0	sl=0,sz=236,or=0
+DIFF	rtl_sec	13	19	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	13	20	attr_rel_merge	3221225485	0	sl=2,ml=0,h=0000000000000000
+DIFF	rtl_sec	13	21	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	13	22	sd_normalize	1	0	sl=1,co=0,nl=72,h=29c01a4527dc46de
+DIFF	rtl_sec	13	23	env_create_ex	0	0	sl=0,fl=1
+DIFF	rtl_sec	14	0	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	14	1	acl_init	1	0	sl=2
+DIFF	rtl_sec	14	2	pp_create_tmpl	0	0	sl=0
+DIFF	rtl_sec	14	3	attr_rel_merge	3221225485	0	sl=1,ml=0,h=0000000000000000
+DIFF	rtl_sec	14	4	sd_replace_sid	0	0	sl=2,repl=2
+DIFF	rtl_sec	14	5	acl_init	1	0	sl=3
+DIFF	rtl_sec	14	6	acl_init	1	0	sl=2
+DIFF	rtl_sec	14	7	sd_replace_sid	0	0	sl=2,repl=0
+DIFF	rtl_sec	14	8	acl_add_res_ace	0	0	sl=1,rl=76
+DIFF	rtl_sec	14	9	sd_build	1	0	sl=2,sz=236,or=0
+DIFF	rtl_sec	14	10	attr_abs2rel	3221225477	0	sl=3,rl=0,h=0000000000000000
+DIFF	rtl_sec	14	11	env_create_ex	3221225520	0	sl=1,fl=4
+DIFF	rtl_sec	14	12	env_create_ex	3221225520	0	sl=2,fl=4
+DIFF	rtl_sec	14	13	attr_abs2rel	3221225477	0	sl=0,rl=0,h=0000000000000000
+DIFF	rtl_sec	14	14	attr_rel_merge	3221225485	0	sl=3,ml=0,h=0000000000000000
+DIFF	rtl_sec	14	15	sd_build	1	0	sl=1,sz=236,or=0
+DIFF	rtl_sec	14	16	sd_build	1	0	sl=2,sz=236,or=0
+DIFF	rtl_sec	14	17	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	14	18	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	14	19	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	14	20	acl_add_res_ace	0	0	sl=0,rl=76
+DIFF	rtl_sec	14	21	env_create_ex	3221225520	0	sl=2,fl=4
+DIFF	rtl_sec	14	22	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	14	23	attr_abs2rel	3221225477	0	sl=2,rl=0,h=0000000000000000
+DIFF	rtl_sec	15	0	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	15	1	sd_build	1	0	sl=1,sz=236,or=0
+DIFF	rtl_sec	15	2	sd_build	1	0	sl=2,sz=236,or=0
+DIFF	rtl_sec	15	3	pp_create_tmpl	0	0	sl=1
+DIFF	rtl_sec	15	4	acl_add_res_ace	0	0	sl=3,rl=76
+DIFF	rtl_sec	15	5	env_create_ex	3221225520	0	sl=2,fl=4
+DIFF	rtl_sec	15	6	sd_build	1	0	sl=1,sz=236,or=0
+DIFF	rtl_sec	15	7	sd_build	1	0	sl=2,sz=236,or=0
+DIFF	rtl_sec	15	8	attr_rel_merge	3221225485	0	sl=2,ml=0,h=0000000000000000
+DIFF	rtl_sec	15	9	sd_replace_sid	0	0	sl=1,repl=1
+DIFF	rtl_sec	15	10	pp_create_tmpl	0	0	sl=1
+DIFF	rtl_sec	15	11	env_create_ex	3221225520	0	sl=2,fl=4
+DIFF	rtl_sec	15	12	acl_init	1	0	sl=2
+DIFF	rtl_sec	15	13	sd_normalize	1	0	sl=1,co=1,nl=0,h=0000000000000000
+DIFF	rtl_sec	15	14	acl_init	1	0	sl=2
+DIFF	rtl_sec	15	15	attr_abs2rel	3221225477	0	sl=2,rl=0,h=0000000000000000
+DIFF	rtl_sec	15	16	sd_build	1	0	sl=2,sz=236,or=0
+DIFF	rtl_sec	15	17	attr_rel_merge	3221225485	0	sl=0,ml=0,h=0000000000000000
+DIFF	rtl_sec	15	18	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	15	19	attr_rel_merge	3221225485	0	sl=0,ml=0,h=0000000000000000
+DIFF	rtl_sec	15	20	attr_abs2rel	3221225477	0	sl=3,rl=0,h=0000000000000000
+DIFF	rtl_sec	15	21	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	15	22	env_create_ex	0	0	sl=3,fl=1
+DIFF	rtl_sec	15	23	acl_add_res_ace	0	0	sl=0,rl=76
+DIFF	rtl_sec	16	0	acl_add_res_ace	0	0	sl=1,rl=76
+DIFF	rtl_sec	16	1	env_create_ex	3221225520	0	sl=1,fl=4
+DIFF	rtl_sec	16	2	env_create_ex	3221225520	0	sl=3,fl=4
+DIFF	rtl_sec	16	3	acl_add_res_ace	0	0	sl=1,rl=144
+DIFF	rtl_sec	16	4	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	16	5	acl_init	1	0	sl=3
+DIFF	rtl_sec	16	6	sd_build	1	0	sl=0,sz=236,or=0
+DIFF	rtl_sec	16	7	sd_replace_sid	0	0	sl=3,repl=1
+DIFF	rtl_sec	16	8	attr_rel_merge	3221225485	0	sl=2,ml=0,h=0000000000000000
+DIFF	rtl_sec	16	9	attr_abs2rel	3221225477	0	sl=1,rl=0,h=0000000000000000
+DIFF	rtl_sec	16	10	sd_replace_sid	0	0	sl=3,repl=0
+DIFF	rtl_sec	16	11	acl_init	1	0	sl=0
+DIFF	rtl_sec	16	12	attr_rel_merge	3221225485	0	sl=2,ml=0,h=0000000000000000
+DIFF	rtl_sec	16	13	acl_add_res_ace	0	0	sl=0,rl=116
+DIFF	rtl_sec	16	14	pp_create_tmpl	0	0	sl=3
+DIFF	rtl_sec	16	15	attr_abs2rel	3221225477	0	sl=3,rl=0,h=0000000000000000
+DIFF	rtl_sec	16	16	acc_handle_rt	1350	0	gerr=0
+DIFF	rtl_sec	16	17	env_create_ex	0	0	sl=2,fl=1
+DIFF	rtl_sec	16	18	acl_add_res_ace	0	0	sl=2,rl=76
+DIFF	rtl_sec	16	19	env_create_ex	0	0	sl=0,fl=1
+DIFF	rtl_sec	16	20	env_create_ex	3221225520	0	sl=2,fl=4
+DIFF	rtl_sec	16	21	sd_build	1	0	sl=3,sz=236,or=0
+DIFF	rtl_sec	16	22	attr_rel_merge	3221225485	0	sl=3,ml=0,h=0000000000000000
+DIFF	rtl_sec	16	23	sd_build	1	0	sl=2,sz=236,or=0
+DIFF	rtl_sec	1	8000	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	1	8100	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	1	8200	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	1	8001	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	1	8101	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	1	8201	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	1	8002	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	1	8102	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	1	8202	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	1	8003	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	1	8103	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	1	8203	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	2	8000	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	2	8100	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	2	8200	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	2	8001	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	2	8101	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	2	8201	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	2	8002	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	2	8102	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	2	8202	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	2	8003	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	2	8103	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	2	8203	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	3	8000	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	3	8100	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	3	8200	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	3	8001	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	3	8101	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	3	8201	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	3	8002	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	3	8102	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	3	8202	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	3	8003	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	3	8103	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	3	8203	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	4	8000	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	4	8100	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	4	8200	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	4	8001	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	4	8101	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	4	8201	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	4	8002	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	4	8102	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	4	8202	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	4	8003	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	4	8103	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	4	8203	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	5	8000	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	5	8100	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	5	8200	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	5	8001	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	5	8101	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	5	8201	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	5	8002	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	5	8102	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	5	8202	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	5	8003	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	5	8103	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	5	8203	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	6	8000	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	6	8100	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	6	8200	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	6	8001	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	6	8101	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	6	8201	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	6	8002	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	6	8102	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	6	8202	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	6	8003	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	6	8103	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	6	8203	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	7	8000	mut_sd_blob	1	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	7	8100	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	7	8200	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	7	8001	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	7	8101	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	7	8201	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	7	8002	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	7	8102	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	7	8202	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	7	8003	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	7	8103	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	7	8203	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	8	8000	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	8	8100	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	8	8200	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	8	8001	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	8	8101	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	8	8201	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	8	8002	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	8	8102	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	8	8202	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	8	8003	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	8	8103	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	8	8203	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	9	8000	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	9	8100	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	9	8200	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	9	8001	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	9	8101	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	9	8201	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	9	8002	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	9	8102	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	9	8202	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	9	8003	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	9	8103	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	9	8203	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	10	8000	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	10	8100	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	10	8200	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	10	8001	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	10	8101	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	10	8201	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	10	8002	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	10	8102	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	10	8202	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	10	8003	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	10	8103	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	10	8203	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	11	8000	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	11	8100	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	11	8200	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	11	8001	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	11	8101	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	11	8201	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	11	8002	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	11	8102	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	11	8202	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	11	8003	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	11	8103	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	11	8203	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	12	8000	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	12	8100	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	12	8200	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	12	8001	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	12	8101	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	12	8201	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	12	8002	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	12	8102	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	12	8202	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	12	8003	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	12	8103	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	12	8203	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	13	8000	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	13	8100	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	13	8200	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	13	8001	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	13	8101	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	13	8201	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	13	8002	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	13	8102	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	13	8202	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	13	8003	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	13	8103	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	13	8203	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	14	8000	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	14	8100	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	14	8200	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	14	8001	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	14	8101	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	14	8201	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	14	8002	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	14	8102	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	14	8202	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	14	8003	mut_sd_blob	1	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	14	8103	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	14	8203	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	15	8000	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	15	8100	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	15	8200	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	15	8001	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	15	8101	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	15	8201	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	15	8002	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	15	8102	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	15	8202	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	15	8003	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	15	8103	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	15	8203	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	16	8000	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	16	8100	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	16	8200	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	16	8001	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	16	8101	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	16	8201	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	16	8002	mut_sd_blob	1	0	or=0,nc=1,seh=0x0
+DIFF	rtl_sec	16	8102	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	16	8202	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	16	8003	mut_sd_blob	0	0	or=0,nc=0,seh=0x0
+DIFF	rtl_sec	16	8103	mut_rel_secattr	0	0	skip=1
+DIFF	rtl_sec	16	8203	mut_acl_blob	0	0	fa=0,seh=0x0
+DIFF	rtl_sec	0	9999	mt_stress	0	0	ok=1
+DIFF	proc_alpc	0	0	pwr_standby_null	87	0	
+DIFF	proc_alpc	0	1	pwr_standby_sz	50	0	sz=0
+DIFF	proc_alpc	0	2	pwr_standby_short	50	0	sz=0
+DIFF	proc_alpc	0	3	pwr_standby_ok	50	0	sz=0,v=0,ds=0
+DIFF	proc_alpc	0	4	wds_create_nullout	0	0	
+DIFF	proc_alpc	0	5	wds_create_ok	0	0	h=0
+DIFF	proc_alpc	0	6	wds_destroy_ok	0	0	
+DIFF	proc_alpc	0	7	wds_destroy_null	0	0	
+DIFF	proc_alpc	0	8	wds_reg_prov_null	0	0	
+DIFF	proc_alpc	0	9	wds_unreg_prov_null	1	0	
+DIFF	proc_alpc	0	10	pss_capture	0	0	h=1
+DIFF	proc_alpc	0	11	pss_query_short	24	0	c=0
+DIFF	proc_alpc	0	12	pss_query_short	24	0	c=1
+DIFF	proc_alpc	0	13	pss_query_short	1168	0	c=2
+DIFF	proc_alpc	0	14	pss_query_short	1168	0	c=3
+DIFF	proc_alpc	0	15	pss_query_short	1168	0	c=4
+DIFF	proc_alpc	0	16	pss_query_short	24	0	c=5
+DIFF	proc_alpc	0	17	pss_query_short	24	0	c=6
+DIFF	proc_alpc	0	18	pss_dup	0	0	h=1
+DIFF	proc_alpc	0	19	pss_free	0	0	
+DIFF	proc_alpc	0	20	pss_free_nonpss	3221225477	0	seh=0xc0000005
+DIFF	proc_alpc	0	21	pss_wm_create	0	0	h=1
+DIFF	proc_alpc	0	22	pss_wm_getpos	0	0	p=0
+DIFF	proc_alpc	0	23	pss_wm_setpos	0	0	
+DIFF	proc_alpc	0	24	pss_wm_seek0	0	0	
+DIFF	proc_alpc	0	25	pss_wm_free	0	0	
+DIFF	proc_alpc	0	26	pss_wm_free_null	6	0	
+DIFF	proc_alpc	0	27	tprof_en_badfl	3221225712	0	
+DIFF	proc_alpc	0	28	tprof_en_badcnt	3221225713	0	
+DIFF	proc_alpc	0	29	tprof_en_ok	0	0	h=1
+DIFF	proc_alpc	0	30	tprof_query_on	0	0	en=1
+DIFF	proc_alpc	0	31	tprof_read_ok	0	0	sz=288,v=1
+DIFF	proc_alpc	0	32	tprof_read_badv	3221225713	0	
+DIFF	proc_alpc	0	33	tprof_dis_ok	0	0	
+DIFF	proc_alpc	0	34	tprof_query_off	0	0	en=0
+DIFF	proc_alpc	0	35	alpc_max_msg	65535	0	
+DIFF	proc_alpc	0	36	alpc_regcl_null	3221225485	0	
+DIFF	proc_alpc	0	37	tp_tmr_out_null	3221225485	0	
+DIFF	proc_alpc	0	38	tp_tmr_out_cycle	0	0	c0=0,c1=0,c2=0
+DIFF	proc_alpc	0	39	icontext_get	0	0	ok=1
+DIFF	proc_alpc	0	40	icontext_prop_rt	2147500037	0	g1=0x0,r1=0x80004005,g2=0x0
+DIFF	proc_alpc	0	41	job_nest6_assign	6	0	
+DIFF	proc_alpc	0	42	job_nest6_pidlist	1	1437209140	na=1,nl=1,eq=1
+DIFF	proc_alpc	0	43	job_nest6_pidlist_short	0	24	
+DIFF	proc_alpc	0	44	alpc_set_zone	0	0	short=0xc000000d
+DIFF	proc_alpc	1	0	pss_cap	0	0	sl=2
+DIFF	proc_alpc	1	1	job_nest_assign	1	0	depth=1
+DIFF	proc_alpc	1	2	alpc_cl_reg	0	0	
+DIFF	proc_alpc	1	3	alpc_qinfo	0	0	
+DIFF	proc_alpc	1	4	ictx_set	2147500037	0	g=1
+DIFF	proc_alpc	1	5	pss_cap	0	0	sl=0
+DIFF	proc_alpc	1	6	alpc_cl_unreg	0	0	
+DIFF	proc_alpc	1	7	tprof_enable	0	0	
+DIFF	proc_alpc	1	8	alpc_qinfo	0	0	
+DIFF	proc_alpc	1	9	pss_wm_new	0	0	m=1
+DIFF	proc_alpc	1	10	alpc_qinfo	0	0	
+DIFF	proc_alpc	1	11	job_nest_assign	1	0	depth=2
+DIFF	proc_alpc	1	12	job_nest_assign	1	0	depth=3
+DIFF	proc_alpc	1	13	alpc_cl_reg	0	0	
+DIFF	proc_alpc	1	14	pss_cap	0	0	sl=1
+DIFF	proc_alpc	1	15	job_nest_assign	1	0	depth=4
+DIFF	proc_alpc	1	16	tprof_disable	0	0	
+DIFF	proc_alpc	1	17	job_nest_assign	1	0	depth=5
+DIFF	proc_alpc	1	18	wds_create	0	0	w=2
+DIFF	proc_alpc	1	19	wds_create	0	0	w=3
+DIFF	proc_alpc	1	20	alpc_cl_unreg	0	0	
+DIFF	proc_alpc	1	21	tp_tmr_step	0	0	ti=0,arm=0
+DIFF	proc_alpc	1	22	alpc_cl_reg	0	0	
+DIFF	proc_alpc	1	23	ictx_set	2147500037	0	g=2
+DIFF	proc_alpc	2	0	proc_noop	0	0	
+DIFF	proc_alpc	2	1	tprof_enable	0	0	
+DIFF	proc_alpc	2	2	wds_create	0	0	w=3
+DIFF	proc_alpc	2	3	proc_noop	0	0	
+DIFF	proc_alpc	2	4	pss_cap	0	0	sl=1
+DIFF	proc_alpc	2	5	job_nest_assign	1	0	depth=1
+DIFF	proc_alpc	2	6	wds_create	0	0	w=0
+DIFF	proc_alpc	2	7	wds_create	0	0	w=0
+DIFF	proc_alpc	2	8	pss_wm_new	0	0	m=0
+DIFF	proc_alpc	2	9	wds_create	0	0	w=3
+DIFF	proc_alpc	2	10	pss_free_sl	0	0	sl=1
+DIFF	proc_alpc	2	11	job_nest_assign	1	0	depth=2
+DIFF	proc_alpc	2	12	proc_noop	0	0	
+DIFF	proc_alpc	2	13	tp_tmr_step	0	0	ti=0,arm=1
+DIFF	proc_alpc	2	14	proc_noop	0	0	
+DIFF	proc_alpc	2	15	ictx_rem	2147500037	0	g=1
+DIFF	proc_alpc	2	16	proc_noop	0	0	
+DIFF	proc_alpc	2	17	job_pid_list	1	1437209140	d=2,na=1,nl=1,eq=1
+DIFF	proc_alpc	2	18	pss_wm_del	0	0	m=0
+DIFF	proc_alpc	2	19	pss_wm_new	0	0	m=0
+DIFF	proc_alpc	2	20	tp_tmr_step	0	0	ti=1,arm=0
+DIFF	proc_alpc	2	21	tprof_disable	0	0	
+DIFF	proc_alpc	2	22	pss_cap	0	0	sl=0
+DIFF	proc_alpc	2	23	tprof_enable	0	0	
+DIFF	proc_alpc	3	0	alpc_cl_reg	0	0	
+DIFF	proc_alpc	3	1	ictx_rem	2147500037	0	g=0
+DIFF	proc_alpc	3	2	pss_cap	0	0	sl=1
+DIFF	proc_alpc	3	3	pss_cap	0	0	sl=0
+DIFF	proc_alpc	3	4	tp_tmr_step	0	0	ti=1,arm=0
+DIFF	proc_alpc	3	5	wds_create	0	0	w=1
+DIFF	proc_alpc	3	6	pss_wm_new	0	0	m=0
+DIFF	proc_alpc	3	7	pss_cap	0	0	sl=2
+DIFF	proc_alpc	3	8	tp_tmr_step	0	0	ti=0,arm=0
+DIFF	proc_alpc	3	9	wds_create	0	0	w=3
+DIFF	proc_alpc	3	10	ictx_enum	0	0	cnt=0
+DIFF	proc_alpc	3	11	job_nest_assign	1	0	depth=1
+DIFF	proc_alpc	3	12	alpc_cl_msg	0	0	c1=1,got=1,aeq=1,gl=1,c2=0
+DIFF	proc_alpc	3	13	tprof_enable	0	0	
+DIFF	proc_alpc	3	14	ictx_set	2147500037	0	g=0
+DIFF	proc_alpc	3	15	tp_tmr_step	0	0	ti=1,arm=1
+DIFF	proc_alpc	3	16	alpc_qinfo	0	0	
+DIFF	proc_alpc	3	17	alpc_cl_unreg	0	0	
+DIFF	proc_alpc	3	18	alpc_qinfo	0	0	
+DIFF	proc_alpc	3	19	pss_wm_del	0	0	m=0
+DIFF	proc_alpc	3	20	wds_create	0	0	w=0
+DIFF	proc_alpc	3	21	wds_create	0	0	w=3
+DIFF	proc_alpc	3	22	tprof_read	0	0	en=1
+DIFF	proc_alpc	3	23	job_nest_assign	1	0	depth=2
+DIFF	proc_alpc	4	0	pss_cap	0	0	sl=2
+DIFF	proc_alpc	4	1	proc_noop	0	0	
+DIFF	proc_alpc	4	2	proc_noop	0	0	
+DIFF	proc_alpc	4	3	ictx_rem	2147500037	0	g=0
+DIFF	proc_alpc	4	4	wds_create	0	0	w=0
+DIFF	proc_alpc	4	5	proc_noop	0	0	
+DIFF	proc_alpc	4	6	pss_cap	0	0	sl=0
+DIFF	proc_alpc	4	7	job_nest_assign	1	0	depth=1
+DIFF	proc_alpc	4	8	pss_wm_new	0	0	m=1
+DIFF	proc_alpc	4	9	pss_wm_del	0	0	m=1
+DIFF	proc_alpc	4	10	pss_dup_sl	0	0	src=2,dst=0
+DIFF	proc_alpc	4	11	tprof_enable	0	0	
+DIFF	proc_alpc	4	12	proc_noop	0	0	
+DIFF	proc_alpc	4	13	pss_dup_sl	0	0	src=0,dst=1
+DIFF	proc_alpc	4	14	proc_noop	0	0	
+DIFF	proc_alpc	4	15	pss_free_sl	0	0	sl=2
+DIFF	proc_alpc	4	16	tprof_disable	0	0	
+DIFF	proc_alpc	4	17	alpc_cl_reg	0	0	
+DIFF	proc_alpc	4	18	tp_tmr_step	0	0	ti=0,arm=1
+DIFF	proc_alpc	4	19	tp_tmr_step	0	0	ti=1,arm=1
+DIFF	proc_alpc	4	20	wds_create	0	0	w=1
+DIFF	proc_alpc	4	21	wds_create	0	0	w=2
+DIFF	proc_alpc	4	22	job_pid_list	1	1437209140	d=1,na=1,nl=1,eq=1
+DIFF	proc_alpc	4	23	wds_create	0	0	w=0
+DIFF	proc_alpc	5	0	ictx_enum	0	0	cnt=0
+DIFF	proc_alpc	5	1	pss_cap	0	0	sl=0
+DIFF	proc_alpc	5	2	pss_dup_sl	0	0	src=0,dst=1
+DIFF	proc_alpc	5	3	proc_noop	0	0	
+DIFF	proc_alpc	5	4	pss_cap	0	0	sl=2
+DIFF	proc_alpc	5	5	tprof_enable	0	0	
+DIFF	proc_alpc	5	6	alpc_cl_reg	0	0	
+DIFF	proc_alpc	5	7	job_nest_assign	1	0	depth=1
+DIFF	proc_alpc	5	8	alpc_cl_msg	0	0	c1=1,got=1,aeq=1,gl=1,c2=0
+DIFF	proc_alpc	5	9	wds_create	0	0	w=3
+DIFF	proc_alpc	5	10	wds_create	0	0	w=0
+DIFF	proc_alpc	5	11	wds_create	0	0	w=0
+DIFF	proc_alpc	5	12	ictx_get	0	0	g=3,fl=0
+DIFF	proc_alpc	5	13	alpc_qinfo	0	0	
+DIFF	proc_alpc	5	14	pss_free_sl	0	0	sl=2
+DIFF	proc_alpc	5	15	alpc_qinfo	0	0	
+DIFF	proc_alpc	5	16	pss_cap	0	0	sl=2
+DIFF	proc_alpc	5	17	job_nest_assign	1	0	depth=2
+DIFF	proc_alpc	5	18	pss_wm_new	0	0	m=1
+DIFF	proc_alpc	5	19	wds_create	0	0	w=3
+DIFF	proc_alpc	5	20	alpc_qinfo	0	0	
+DIFF	proc_alpc	5	21	tp_tmr_step	0	0	ti=1,arm=0
+DIFF	proc_alpc	5	22	job_pid_list	1	1437209140	d=2,na=1,nl=1,eq=1
+DIFF	proc_alpc	5	23	alpc_cl_msg	0	0	c1=1,got=1,aeq=1,gl=1,c2=0
+DIFF	proc_alpc	6	0	tprof_enable	0	0	
+DIFF	proc_alpc	6	1	pss_cap	0	0	sl=2
+DIFF	proc_alpc	6	2	pss_cap	0	0	sl=0
+DIFF	proc_alpc	6	3	tprof_read	0	0	en=1
+DIFF	proc_alpc	6	4	job_nest_assign	1	0	depth=1
+DIFF	proc_alpc	6	5	ictx_enum	0	0	cnt=0
+DIFF	proc_alpc	6	6	proc_noop	0	0	
+DIFF	proc_alpc	6	7	pss_cap	0	0	sl=1
+DIFF	proc_alpc	6	8	wds_create	0	0	w=3
+DIFF	proc_alpc	6	9	wds_create	0	0	w=0
+DIFF	proc_alpc	6	10	pss_wm_new	0	0	m=0
+DIFF	proc_alpc	6	11	pss_wm_new	0	0	m=1
+DIFF	proc_alpc	6	12	job_pid_list	1	1437209140	d=1,na=1,nl=1,eq=1
+DIFF	proc_alpc	6	13	pss_dup_sl	0	0	src=1,dst=2
+DIFF	proc_alpc	6	14	ictx_rem	2147500037	0	g=1
+DIFF	proc_alpc	6	15	proc_noop	0	0	
+DIFF	proc_alpc	6	16	tp_tmr_step	0	0	ti=1,arm=1
+DIFF	proc_alpc	6	17	wds_create	0	0	w=3
+DIFF	proc_alpc	6	18	pss_free_sl	0	0	sl=1
+DIFF	proc_alpc	6	19	job_nest_assign	1	0	depth=2
+DIFF	proc_alpc	6	20	pss_wm_del	0	0	m=0
+DIFF	proc_alpc	6	21	alpc_cl_reg	0	0	
+DIFF	proc_alpc	6	22	pss_cap	0	0	sl=1
+DIFF	proc_alpc	6	23	tp_tmr_step	0	0	ti=1,arm=1
+DIFF	proc_alpc	7	0	pss_cap	0	0	sl=1
+DIFF	proc_alpc	7	1	ictx_enum	0	0	cnt=0
+DIFF	proc_alpc	7	2	pss_wm_new	0	0	m=1
+DIFF	proc_alpc	7	3	pss_cap	0	0	sl=0
+DIFF	proc_alpc	7	4	alpc_cl_reg	0	0	
+DIFF	proc_alpc	7	5	alpc_qinfo	0	0	
+DIFF	proc_alpc	7	6	ictx_set	2147500037	0	g=3
+DIFF	proc_alpc	7	7	pss_free_sl	0	0	sl=1
+DIFF	proc_alpc	7	8	ictx_enum	0	0	cnt=0
+DIFF	proc_alpc	7	9	pss_cap	0	0	sl=1
+DIFF	proc_alpc	7	10	tprof_enable	0	0	
+DIFF	proc_alpc	7	11	tp_tmr_step	0	0	ti=1,arm=0
+DIFF	proc_alpc	7	12	job_nest_assign	1	0	depth=1
+DIFF	proc_alpc	7	13	pss_free_sl	0	0	sl=0
+DIFF	proc_alpc	7	14	alpc_cl_unreg	0	0	
+DIFF	proc_alpc	7	15	tprof_read	0	0	en=1
+DIFF	proc_alpc	7	16	wds_create	0	0	w=2
+DIFF	proc_alpc	7	17	alpc_qinfo	0	0	
+DIFF	proc_alpc	7	18	alpc_cl_reg	0	0	
+DIFF	proc_alpc	7	19	tprof_read	0	0	en=1
+DIFF	proc_alpc	7	20	job_nest_assign	1	0	depth=2
+DIFF	proc_alpc	7	21	ictx_enum	0	0	cnt=0
+DIFF	proc_alpc	7	22	alpc_qinfo	0	0	
+DIFF	proc_alpc	7	23	pss_wm_new	0	0	m=0
+DIFF	proc_alpc	8	0	pss_wm_new	0	0	m=1
+DIFF	proc_alpc	8	1	proc_noop	0	0	
+DIFF	proc_alpc	8	2	proc_noop	0	0	
+DIFF	proc_alpc	8	3	tprof_enable	0	0	
+DIFF	proc_alpc	8	4	ictx_get	0	0	g=3,fl=0
+DIFF	proc_alpc	8	5	proc_noop	0	0	
+DIFF	proc_alpc	8	6	proc_noop	0	0	
+DIFF	proc_alpc	8	7	alpc_cl_reg	0	0	
+DIFF	proc_alpc	8	8	alpc_cl_unreg	0	0	
+DIFF	proc_alpc	8	9	alpc_cl_reg	0	0	
+DIFF	proc_alpc	8	10	tprof_read	0	0	en=1
+DIFF	proc_alpc	8	11	wds_create	0	0	w=3
+DIFF	proc_alpc	8	12	ictx_rem	2147500037	0	g=1
+DIFF	proc_alpc	8	13	wds_create	0	0	w=0
+DIFF	proc_alpc	8	14	alpc_qinfo	0	0	
+DIFF	proc_alpc	8	15	job_nest_assign	1	0	depth=1
+DIFF	proc_alpc	8	16	job_nest_assign	1	0	depth=2
+DIFF	proc_alpc	8	17	job_pid_list	1	1437209140	d=2,na=1,nl=1,eq=1
+DIFF	proc_alpc	8	18	pss_cap	0	0	sl=2
+DIFF	proc_alpc	8	19	ictx_set	2147500037	0	g=2
+DIFF	proc_alpc	8	20	ictx_rem	2147500037	0	g=3
+DIFF	proc_alpc	8	21	alpc_qinfo	0	0	
+DIFF	proc_alpc	8	22	alpc_cl_unreg	0	0	
+DIFF	proc_alpc	8	23	wds_create	0	0	w=0
+DIFF	proc_alpc	9	0	pss_wm_new	0	0	m=1
+DIFF	proc_alpc	9	1	wds_create	0	0	w=0
+DIFF	proc_alpc	9	2	alpc_cl_reg	0	0	
+DIFF	proc_alpc	9	3	alpc_qinfo	0	0	
+DIFF	proc_alpc	9	4	tp_tmr_step	0	0	ti=0,arm=0
+DIFF	proc_alpc	9	5	wds_create	0	0	w=0
+DIFF	proc_alpc	9	6	tprof_enable	0	0	
+DIFF	proc_alpc	9	7	pss_wm_del	0	0	m=1
+DIFF	proc_alpc	9	8	tp_tmr_step	0	0	ti=1,arm=1
+DIFF	proc_alpc	9	9	alpc_qinfo	0	0	
+DIFF	proc_alpc	9	10	ictx_enum	0	0	cnt=0
+DIFF	proc_alpc	9	11	tp_tmr_step	0	0	ti=1,arm=1
+DIFF	proc_alpc	9	12	alpc_cl_unreg	0	0	
+DIFF	proc_alpc	9	13	tprof_disable	0	0	
+DIFF	proc_alpc	9	14	tprof_enable	0	0	
+DIFF	proc_alpc	9	15	pss_wm_new	0	0	m=1
+DIFF	proc_alpc	9	16	ictx_rem	2147500037	0	g=3
+DIFF	proc_alpc	9	17	alpc_qinfo	0	0	
+DIFF	proc_alpc	9	18	wds_create	0	0	w=3
+DIFF	proc_alpc	9	19	pss_cap	0	0	sl=0
+DIFF	proc_alpc	9	20	pss_wm_new	0	0	m=0
+DIFF	proc_alpc	9	21	job_nest_assign	1	0	depth=1
+DIFF	proc_alpc	9	22	pss_wm_del	0	0	m=0
+DIFF	proc_alpc	9	23	ictx_enum	0	0	cnt=0
+DIFF	proc_alpc	10	0	proc_noop	0	0	
+DIFF	proc_alpc	10	1	job_nest_assign	1	0	depth=1
+DIFF	proc_alpc	10	2	pss_wm_new	0	0	m=1
+DIFF	proc_alpc	10	3	tp_tmr_step	0	0	ti=0,arm=0
+DIFF	proc_alpc	10	4	alpc_cl_reg	0	0	
+DIFF	proc_alpc	10	5	wds_create	0	0	w=3
+DIFF	proc_alpc	10	6	alpc_cl_unreg	0	0	
+DIFF	proc_alpc	10	7	wds_create	0	0	w=3
+DIFF	proc_alpc	10	8	ictx_get	0	0	g=0,fl=0
+DIFF	proc_alpc	10	9	pss_cap	0	0	sl=1
+DIFF	proc_alpc	10	10	pss_cap	0	0	sl=2
+DIFF	proc_alpc	10	11	job_pid_list	1	1437209140	d=1,na=1,nl=1,eq=1
+DIFF	proc_alpc	10	12	pss_free_sl	0	0	sl=1
+DIFF	proc_alpc	10	13	alpc_qinfo	0	0	
+DIFF	proc_alpc	10	14	alpc_qinfo	0	0	
+DIFF	proc_alpc	10	15	job_pid_list	1	1437209140	d=1,na=1,nl=1,eq=1
+DIFF	proc_alpc	10	16	tp_tmr_step	0	0	ti=0,arm=1
+DIFF	proc_alpc	10	17	tprof_enable	0	0	
+DIFF	proc_alpc	10	18	wds_create	0	0	w=2
+DIFF	proc_alpc	10	19	alpc_cl_reg	0	0	
+DIFF	proc_alpc	10	20	tp_tmr_step	0	0	ti=1,arm=0
+DIFF	proc_alpc	10	21	wds_create	0	0	w=2
+DIFF	proc_alpc	10	22	wds_create	0	0	w=1
+DIFF	proc_alpc	10	23	alpc_cl_unreg	0	0	
+DIFF	proc_alpc	11	0	tp_tmr_step	0	0	ti=0,arm=0
+DIFF	proc_alpc	11	1	wds_create	0	0	w=2
+DIFF	proc_alpc	11	2	job_nest_assign	1	0	depth=1
+DIFF	proc_alpc	11	3	wds_create	0	0	w=0
+DIFF	proc_alpc	11	4	alpc_cl_reg	0	0	
+DIFF	proc_alpc	11	5	alpc_qinfo	0	0	
+DIFF	proc_alpc	11	6	alpc_cl_msg	0	0	c1=1,got=1,aeq=1,gl=1,c2=0
+DIFF	proc_alpc	11	7	job_pid_list	1	1437209140	d=1,na=1,nl=1,eq=1
+DIFF	proc_alpc	11	8	alpc_cl_msg	0	0	c1=1,got=1,aeq=1,gl=1,c2=0
+DIFF	proc_alpc	11	9	alpc_cl_unreg	0	0	
+DIFF	proc_alpc	11	10	job_pid_list	1	1437209140	d=1,na=1,nl=1,eq=1
+DIFF	proc_alpc	11	11	alpc_qinfo	0	0	
+DIFF	proc_alpc	11	12	alpc_cl_reg	0	0	
+DIFF	proc_alpc	11	13	alpc_cl_unreg	0	0	
+DIFF	proc_alpc	11	14	tp_tmr_step	0	0	ti=1,arm=0
+DIFF	proc_alpc	11	15	alpc_qinfo	0	0	
+DIFF	proc_alpc	11	16	alpc_cl_reg	0	0	
+DIFF	proc_alpc	11	17	alpc_cl_unreg	0	0	
+DIFF	proc_alpc	11	18	pss_cap	0	0	sl=1
+DIFF	proc_alpc	11	19	job_nest_assign	1	0	depth=2
+DIFF	proc_alpc	11	20	alpc_qinfo	0	0	
+DIFF	proc_alpc	11	21	alpc_qinfo	0	0	
+DIFF	proc_alpc	11	22	job_nest_assign	1	0	depth=3
+DIFF	proc_alpc	11	23	job_nest_assign	1	0	depth=4
+DIFF	proc_alpc	12	0	pss_wm_new	0	0	m=1
+DIFF	proc_alpc	12	1	proc_noop	0	0	
+DIFF	proc_alpc	12	2	wds_create	0	0	w=3
+DIFF	proc_alpc	12	3	pss_cap	0	0	sl=0
+DIFF	proc_alpc	12	4	alpc_cl_reg	0	0	
+DIFF	proc_alpc	12	5	alpc_cl_unreg	0	0	
+DIFF	proc_alpc	12	6	ictx_rem	2147500037	0	g=0
+DIFF	proc_alpc	12	7	alpc_cl_reg	0	0	
+DIFF	proc_alpc	12	8	alpc_cl_msg	0	0	c1=1,got=1,aeq=1,gl=1,c2=0
+DIFF	proc_alpc	12	9	tprof_enable	0	0	
+DIFF	proc_alpc	12	10	pss_cap	0	0	sl=1
+DIFF	proc_alpc	12	11	pss_wm_new	0	0	m=0
+DIFF	proc_alpc	12	12	alpc_cl_unreg	0	0	
+DIFF	proc_alpc	12	13	wds_create	0	0	w=3
+DIFF	proc_alpc	12	14	pss_free_sl	0	0	sl=0
+DIFF	proc_alpc	12	15	tp_tmr_step	0	0	ti=0,arm=0
+DIFF	proc_alpc	12	16	tp_tmr_step	0	0	ti=1,arm=1
+DIFF	proc_alpc	12	17	alpc_qinfo	0	0	
+DIFF	proc_alpc	12	18	pss_cap	0	0	sl=2
+DIFF	proc_alpc	12	19	tp_tmr_step	0	0	ti=0,arm=0
+DIFF	proc_alpc	12	20	alpc_cl_reg	0	0	
+DIFF	proc_alpc	12	21	job_nest_assign	1	0	depth=1
+DIFF	proc_alpc	12	22	job_pid_list	1	1437209140	d=1,na=1,nl=1,eq=1
+DIFF	proc_alpc	12	23	alpc_cl_unreg	0	0	
+DIFF	proc_alpc	13	0	pss_cap	0	0	sl=0
+DIFF	proc_alpc	13	1	tp_tmr_step	0	0	ti=1,arm=1
+DIFF	proc_alpc	13	2	alpc_cl_reg	0	0	
+DIFF	proc_alpc	13	3	tp_tmr_step	0	0	ti=0,arm=1
+DIFF	proc_alpc	13	4	alpc_cl_unreg	0	0	
+DIFF	proc_alpc	13	5	job_nest_assign	1	0	depth=1
+DIFF	proc_alpc	13	6	alpc_qinfo	0	0	
+DIFF	proc_alpc	13	7	alpc_qinfo	0	0	
+DIFF	proc_alpc	13	8	ictx_enum	0	0	cnt=0
+DIFF	proc_alpc	13	9	alpc_qinfo	0	0	
+DIFF	proc_alpc	13	10	wds_create	0	0	w=1
+DIFF	proc_alpc	13	11	alpc_cl_reg	0	0	
+DIFF	proc_alpc	13	12	wds_create	0	0	w=2
+DIFF	proc_alpc	13	13	wds_create	0	0	w=1
+DIFF	proc_alpc	13	14	tp_tmr_step	0	0	ti=0,arm=1
+DIFF	proc_alpc	13	15	alpc_qinfo	0	0	
+DIFF	proc_alpc	13	16	alpc_cl_msg	0	0	c1=1,got=1,aeq=1,gl=1,c2=0
+DIFF	proc_alpc	13	17	pss_cap	0	0	sl=1
+DIFF	proc_alpc	13	18	wds_create	0	0	w=2
+DIFF	proc_alpc	13	19	wds_create	0	0	w=3
+DIFF	proc_alpc	13	20	job_pid_list	1	1437209140	d=1,na=1,nl=1,eq=1
+DIFF	proc_alpc	13	21	alpc_cl_msg	0	0	c1=1,got=1,aeq=1,gl=1,c2=0
+DIFF	proc_alpc	13	22	wds_create	0	0	w=2
+DIFF	proc_alpc	13	23	wds_create	0	0	w=0
+DIFF	proc_alpc	14	0	tprof_enable	0	0	
+DIFF	proc_alpc	14	1	pss_cap	0	0	sl=2
+DIFF	proc_alpc	14	2	wds_create	0	0	w=2
+DIFF	proc_alpc	14	3	pss_cap	0	0	sl=1
+DIFF	proc_alpc	14	4	pss_dup_sl	0	0	src=2,dst=0
+DIFF	proc_alpc	14	5	ictx_enum	0	0	cnt=0
+DIFF	proc_alpc	14	6	wds_create	0	0	w=1
+DIFF	proc_alpc	14	7	tprof_read	0	0	en=1
+DIFF	proc_alpc	14	8	ictx_rem	2147500037	0	g=2
+DIFF	proc_alpc	14	9	tprof_read	0	0	en=1
+DIFF	proc_alpc	14	10	pss_wm_new	0	0	m=1
+DIFF	proc_alpc	14	11	pss_wm_new	0	0	m=0
+DIFF	proc_alpc	14	12	job_nest_assign	1	0	depth=1
+DIFF	proc_alpc	14	13	wds_create	0	0	w=2
+DIFF	proc_alpc	14	14	tp_tmr_step	0	0	ti=0,arm=1
+DIFF	proc_alpc	14	15	tprof_disable	0	0	
+DIFF	proc_alpc	14	16	ictx_get	0	0	g=3,fl=0
+DIFF	proc_alpc	14	17	tprof_enable	0	0	
+DIFF	proc_alpc	14	18	ictx_get	0	0	g=0,fl=0
+DIFF	proc_alpc	14	19	tp_tmr_step	0	0	ti=1,arm=1
+DIFF	proc_alpc	14	20	proc_noop	0	0	
+DIFF	proc_alpc	14	21	alpc_cl_reg	0	0	
+DIFF	proc_alpc	14	22	alpc_qinfo	0	0	
+DIFF	proc_alpc	14	23	job_nest_assign	1	0	depth=2
+DIFF	proc_alpc	15	0	tprof_enable	0	0	
+DIFF	proc_alpc	15	1	pss_wm_new	0	0	m=0
+DIFF	proc_alpc	15	2	tp_tmr_step	0	0	ti=0,arm=1
+DIFF	proc_alpc	15	3	tp_tmr_step	0	0	ti=1,arm=1
+DIFF	proc_alpc	15	4	pss_cap	0	0	sl=1
+DIFF	proc_alpc	15	5	pss_cap	0	0	sl=0
+DIFF	proc_alpc	15	6	tp_tmr_step	0	0	ti=0,arm=0
+DIFF	proc_alpc	15	7	proc_noop	0	0	
+DIFF	proc_alpc	15	8	tprof_read	0	0	en=1
+DIFF	proc_alpc	15	9	wds_create	0	0	w=2
+DIFF	proc_alpc	15	10	alpc_cl_reg	0	0	
+DIFF	proc_alpc	15	11	alpc_cl_unreg	0	0	
+DIFF	proc_alpc	15	12	alpc_qinfo	0	0	
+DIFF	proc_alpc	15	13	pss_cap	0	0	sl=2
+DIFF	proc_alpc	15	14	alpc_qinfo	0	0	
+DIFF	proc_alpc	15	15	job_nest_assign	1	0	depth=1
+DIFF	proc_alpc	15	16	pss_wm_del	0	0	m=0
+DIFF	proc_alpc	15	17	alpc_cl_reg	0	0	
+DIFF	proc_alpc	15	18	alpc_cl_unreg	0	0	
+DIFF	proc_alpc	15	19	pss_dup_sl	0	0	src=0,dst=1
+DIFF	proc_alpc	15	20	tprof_disable	0	0	
+DIFF	proc_alpc	15	21	ictx_set	2147500037	0	g=0
+DIFF	proc_alpc	15	22	tprof_enable	0	0	
+DIFF	proc_alpc	15	23	alpc_cl_reg	0	0	
+DIFF	proc_alpc	16	0	ictx_enum	0	0	cnt=0
+DIFF	proc_alpc	16	1	pss_wm_new	0	0	m=1
+DIFF	proc_alpc	16	2	tp_tmr_step	0	0	ti=1,arm=1
+DIFF	proc_alpc	16	3	wds_create	0	0	w=3
+DIFF	proc_alpc	16	4	tp_tmr_step	0	0	ti=1,arm=1
+DIFF	proc_alpc	16	5	pss_cap	0	0	sl=1
+DIFF	proc_alpc	16	6	pss_cap	0	0	sl=2
+DIFF	proc_alpc	16	7	wds_create	0	0	w=0
+DIFF	proc_alpc	16	8	proc_noop	0	0	
+DIFF	proc_alpc	16	9	pss_dup_sl	0	0	src=2,dst=0
+DIFF	proc_alpc	16	10	proc_noop	0	0	
+DIFF	proc_alpc	16	11	pss_free_sl	0	0	sl=0
+DIFF	proc_alpc	16	12	pss_cap	0	0	sl=0
+DIFF	proc_alpc	16	13	alpc_cl_reg	0	0	
+DIFF	proc_alpc	16	14	job_nest_assign	1	0	depth=1
+DIFF	proc_alpc	16	15	tprof_enable	0	0	
+DIFF	proc_alpc	16	16	wds_create	0	0	w=3
+DIFF	proc_alpc	16	17	tp_tmr_step	0	0	ti=1,arm=1
+DIFF	proc_alpc	16	18	tprof_disable	0	0	
+DIFF	proc_alpc	16	19	ictx_get	0	0	g=2,fl=0
+DIFF	proc_alpc	16	20	tprof_enable	0	0	
+DIFF	proc_alpc	16	21	ictx_set	2147500037	0	g=0
+DIFF	proc_alpc	16	22	tprof_read	0	0	en=1
+DIFF	proc_alpc	16	23	alpc_qinfo	0	0	
+DIFF	proc_alpc	1	8000	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	1	8100	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	1	8200	mut_alpc_msg	0	0	
+DIFF	proc_alpc	1	8001	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	1	8101	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	1	8201	mut_alpc_msg	3221225485	0	
+DIFF	proc_alpc	1	8002	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	1	8102	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	1	8202	mut_alpc_msg	3221227266	0	
+DIFF	proc_alpc	1	8003	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	1	8103	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	1	8203	mut_alpc_msg	3221225485	0	
+DIFF	proc_alpc	2	8000	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	2	8100	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	2	8200	mut_alpc_msg	3221225485	0	
+DIFF	proc_alpc	2	8001	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	2	8101	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	2	8201	mut_alpc_msg	0	0	
+DIFF	proc_alpc	2	8002	mut_perf_data	3221225713	0	seh=0x0
+DIFF	proc_alpc	2	8102	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	2	8202	mut_alpc_msg	0	0	
+DIFF	proc_alpc	2	8003	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	2	8103	mut_job_limits	0	87	
+DIFF	proc_alpc	2	8203	mut_alpc_msg	3221225485	0	
+DIFF	proc_alpc	3	8000	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	3	8100	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	3	8200	mut_alpc_msg	0	0	
+DIFF	proc_alpc	3	8001	mut_perf_data	3221225990	0	seh=0x0
+DIFF	proc_alpc	3	8101	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	3	8201	mut_alpc_msg	0	0	
+DIFF	proc_alpc	3	8002	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	3	8102	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	3	8202	mut_alpc_msg	0	0	
+DIFF	proc_alpc	3	8003	mut_perf_data	3221225990	0	seh=0x0
+DIFF	proc_alpc	3	8103	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	3	8203	mut_alpc_msg	0	0	
+DIFF	proc_alpc	4	8000	mut_perf_data	3221225990	0	seh=0x0
+DIFF	proc_alpc	4	8100	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	4	8200	mut_alpc_msg	0	0	
+DIFF	proc_alpc	4	8001	mut_perf_data	3221225990	0	seh=0x0
+DIFF	proc_alpc	4	8101	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	4	8201	mut_alpc_msg	3221226224	0	
+DIFF	proc_alpc	4	8002	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	4	8102	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	4	8202	mut_alpc_msg	3221227266	0	
+DIFF	proc_alpc	4	8003	mut_perf_data	3221225990	0	seh=0x0
+DIFF	proc_alpc	4	8103	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	4	8203	mut_alpc_msg	0	0	
+DIFF	proc_alpc	5	8000	mut_perf_data	3221225990	0	seh=0x0
+DIFF	proc_alpc	5	8100	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	5	8200	mut_alpc_msg	3221227266	0	
+DIFF	proc_alpc	5	8001	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	5	8101	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	5	8201	mut_alpc_msg	0	0	
+DIFF	proc_alpc	5	8002	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	5	8102	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	5	8202	mut_alpc_msg	0	0	
+DIFF	proc_alpc	5	8003	mut_perf_data	3221225990	0	seh=0x0
+DIFF	proc_alpc	5	8103	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	5	8203	mut_alpc_msg	0	0	
+DIFF	proc_alpc	6	8000	mut_perf_data	3221225713	0	seh=0x0
+DIFF	proc_alpc	6	8100	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	6	8200	mut_alpc_msg	3221225485	0	
+DIFF	proc_alpc	6	8001	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	6	8101	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	6	8201	mut_alpc_msg	0	0	
+DIFF	proc_alpc	6	8002	mut_perf_data	3221225990	0	seh=0x0
+DIFF	proc_alpc	6	8102	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	6	8202	mut_alpc_msg	0	0	
+DIFF	proc_alpc	6	8003	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	6	8103	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	6	8203	mut_alpc_msg	0	0	
+DIFF	proc_alpc	7	8000	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	7	8100	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	7	8200	mut_alpc_msg	0	0	
+DIFF	proc_alpc	7	8001	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	7	8101	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	7	8201	mut_alpc_msg	3221227266	0	
+DIFF	proc_alpc	7	8002	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	7	8102	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	7	8202	mut_alpc_msg	3221227266	0	
+DIFF	proc_alpc	7	8003	mut_perf_data	3221225713	0	seh=0x0
+DIFF	proc_alpc	7	8103	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	7	8203	mut_alpc_msg	0	0	
+DIFF	proc_alpc	8	8000	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	8	8100	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	8	8200	mut_alpc_msg	0	0	
+DIFF	proc_alpc	8	8001	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	8	8101	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	8	8201	mut_alpc_msg	3221227266	0	
+DIFF	proc_alpc	8	8002	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	8	8102	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	8	8202	mut_alpc_msg	3221225485	0	
+DIFF	proc_alpc	8	8003	mut_perf_data	3221225990	0	seh=0x0
+DIFF	proc_alpc	8	8103	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	8	8203	mut_alpc_msg	3221227266	0	
+DIFF	proc_alpc	9	8000	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	9	8100	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	9	8200	mut_alpc_msg	0	0	
+DIFF	proc_alpc	9	8001	mut_perf_data	3221225990	0	seh=0x0
+DIFF	proc_alpc	9	8101	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	9	8201	mut_alpc_msg	3221225485	0	
+DIFF	proc_alpc	9	8002	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	9	8102	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	9	8202	mut_alpc_msg	0	0	
+DIFF	proc_alpc	9	8003	mut_perf_data	3221225713	0	seh=0x0
+DIFF	proc_alpc	9	8103	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	9	8203	mut_alpc_msg	3221227266	0	
+DIFF	proc_alpc	10	8000	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	10	8100	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	10	8200	mut_alpc_msg	3221227266	0	
+DIFF	proc_alpc	10	8001	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	10	8101	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	10	8201	mut_alpc_msg	3221227266	0	
+DIFF	proc_alpc	10	8002	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	10	8102	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	10	8202	mut_alpc_msg	0	0	
+DIFF	proc_alpc	10	8003	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	10	8103	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	10	8203	mut_alpc_msg	3221225485	0	
+DIFF	proc_alpc	11	8000	mut_perf_data	3221225713	0	seh=0x0
+DIFF	proc_alpc	11	8100	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	11	8200	mut_alpc_msg	3221225485	0	
+DIFF	proc_alpc	11	8001	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	11	8101	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	11	8201	mut_alpc_msg	0	0	
+DIFF	proc_alpc	11	8002	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	11	8102	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	11	8202	mut_alpc_msg	3221227266	0	
+DIFF	proc_alpc	11	8003	mut_perf_data	3221225990	0	seh=0x0
+DIFF	proc_alpc	11	8103	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	11	8203	mut_alpc_msg	0	0	
+DIFF	proc_alpc	12	8000	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	12	8100	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	12	8200	mut_alpc_msg	0	0	
+DIFF	proc_alpc	12	8001	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	12	8101	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	12	8201	mut_alpc_msg	3221227266	0	
+DIFF	proc_alpc	12	8002	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	12	8102	mut_job_limits	0	87	
+DIFF	proc_alpc	12	8202	mut_alpc_msg	3221226224	0	
+DIFF	proc_alpc	12	8003	mut_perf_data	3221225990	0	seh=0x0
+DIFF	proc_alpc	12	8103	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	12	8203	mut_alpc_msg	3221227266	0	
+DIFF	proc_alpc	13	8000	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	13	8100	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	13	8200	mut_alpc_msg	3221227266	0	
+DIFF	proc_alpc	13	8001	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	13	8101	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	13	8201	mut_alpc_msg	3221227266	0	
+DIFF	proc_alpc	13	8002	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	13	8102	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	13	8202	mut_alpc_msg	3221227266	0	
+DIFF	proc_alpc	13	8003	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	13	8103	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	13	8203	mut_alpc_msg	0	0	
+DIFF	proc_alpc	14	8000	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	14	8100	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	14	8200	mut_alpc_msg	0	0	
+DIFF	proc_alpc	14	8001	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	14	8101	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	14	8201	mut_alpc_msg	0	0	
+DIFF	proc_alpc	14	8002	mut_perf_data	3221225990	0	seh=0x0
+DIFF	proc_alpc	14	8102	mut_job_limits	0	87	
+DIFF	proc_alpc	14	8202	mut_alpc_msg	3221227266	0	
+DIFF	proc_alpc	14	8003	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	14	8103	mut_job_limits	0	87	
+DIFF	proc_alpc	14	8203	mut_alpc_msg	3221225485	0	
+DIFF	proc_alpc	15	8000	mut_perf_data	3221225990	0	seh=0x0
+DIFF	proc_alpc	15	8100	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	15	8200	mut_alpc_msg	0	0	
+DIFF	proc_alpc	15	8001	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	15	8101	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	15	8201	mut_alpc_msg	3221225485	0	
+DIFF	proc_alpc	15	8002	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	15	8102	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	15	8202	mut_alpc_msg	0	0	
+DIFF	proc_alpc	15	8003	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	15	8103	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	15	8203	mut_alpc_msg	0	0	
+DIFF	proc_alpc	16	8000	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	16	8100	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	16	8200	mut_alpc_msg	3221227266	0	
+DIFF	proc_alpc	16	8001	mut_perf_data	3221225990	0	seh=0x0
+DIFF	proc_alpc	16	8101	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	16	8201	mut_alpc_msg	3221225485	0	
+DIFF	proc_alpc	16	8002	mut_perf_data	0	0	seh=0x0
+DIFF	proc_alpc	16	8102	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	16	8202	mut_alpc_msg	0	0	
+DIFF	proc_alpc	16	8003	mut_perf_data	3221225713	0	seh=0x0
+DIFF	proc_alpc	16	8103	mut_job_limits	1	1437209140	
+DIFF	proc_alpc	16	8203	mut_alpc_msg	0	0	
+DIFF	proc_alpc	0	9999	mt_stress	0	0	ok=1

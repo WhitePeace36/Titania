@@ -1,0 +1,1574 @@
+DIFF	cng_pq	0	0	rsa_full_null	2148073477	1437209140	n=0
+DIFF	cng_pq	0	1	rsa_full_bad_nullres	2148073477	1437209140	
+DIFF	cng_pq	0	2	rsa_full_valid_nullres	3221225477	1437209140	
+DIFF	cng_pq	0	3	rsa_full_size	0	1437209140	n=603
+DIFF	cng_pq	0	4	rsa_full_short	3221225507	1437209140	n=603
+DIFF	cng_pq	0	5	rsa_full_conv	0	1437209140	n=603,h=6d7a20dd132567bf
+DIFF	cng_pq	0	6	rsa_full_reimport	0	1437209140	sv=1
+DIFF	cng_pq	0	7	mlkem_bc_open	0	1437209140	ok=1
+DIFF	cng_pq	0	8	mlkem_fin_nops	3221225480	1437209140	i=0
+DIFF	cng_pq	0	9	mlkem_set_badfl	3221225485	1437209140	i=0
+DIFF	cng_pq	0	10	mlkem_fin	0	1437209140	i=0
+DIFF	cng_pq	0	11	mlkem_sign_unsup	3221225659	1437209140	i=0
+DIFF	cng_pq	0	12	mlkem_encap_sz	0	1437209140	i=0,ss=32,ct=768
+DIFF	cng_pq	0	13	mlkem_encap_small	3221225507	1437209140	i=0
+DIFF	cng_pq	0	14	mlkem_bc_rt	0	0	i=0,dp=c000000d,do=0,dt=0,m=1,td=1
+DIFF	cng_pq	0	15	mlkem_fin_nops	3221225480	1437209140	i=1
+DIFF	cng_pq	0	16	mlkem_set_badfl	3221225485	1437209140	i=1
+DIFF	cng_pq	0	17	mlkem_fin	0	1437209140	i=1
+DIFF	cng_pq	0	18	mlkem_sign_unsup	3221225659	1437209140	i=1
+DIFF	cng_pq	0	19	mlkem_encap_sz	0	1437209140	i=1,ss=32,ct=1088
+DIFF	cng_pq	0	20	mlkem_encap_small	3221225507	1437209140	i=1
+DIFF	cng_pq	0	21	mlkem_bc_rt	0	0	i=1,dp=c000000d,do=0,dt=0,m=1,td=1
+DIFF	cng_pq	0	22	mlkem_fin_nops	3221225480	1437209140	i=2
+DIFF	cng_pq	0	23	mlkem_set_badfl	3221225485	1437209140	i=2
+DIFF	cng_pq	0	24	mlkem_fin	0	1437209140	i=2
+DIFF	cng_pq	0	25	mlkem_sign_unsup	3221225659	1437209140	i=2
+DIFF	cng_pq	0	26	mlkem_encap_sz	0	1437209140	i=2,ss=32,ct=1568
+DIFF	cng_pq	0	27	mlkem_encap_small	3221225507	1437209140	i=2
+DIFF	cng_pq	0	28	mlkem_bc_rt	0	0	i=2,dp=c000000d,do=0,dt=0,m=1,td=1
+DIFF	cng_pq	0	29	mlkem_nc_isalg	0	1437209140	
+DIFF	cng_pq	0	30	mlkem_nc_enum	0	1437209140	c=2
+DIFF	cng_pq	0	31	mlkem_nc_rt	0	0	ct=1088,m=1
+DIFF	cng_pq	0	32	nc_notify_fl0	2148073511	1437209140	
+DIFF	cng_pq	0	33	nc_notify_fl3	2148073489	1437209140	
+DIFF	cng_pq	0	34	nc_notify_nullev	2148073489	1437209140	
+DIFF	cng_pq	0	35	nc_get_ksp_iface	2147942527	1437209140	ok=0
+DIFF	cng_pq	0	36	nc_get_ssl_iface	2147942527	1437209140	ok=0
+DIFF	cng_pq	0	37	ecc_explicit_ecdsa	0	1437209140	h=780fda264e2a9d3b,sv=1,tb=1
+DIFF	cng_pq	0	38	ecc_explicit_bad	3221225659	1437209140	
+DIFF	cng_pq	0	39	ecc_explicit_ecdh	0	0	m=0,h=0000000000000000
+DIFF	cng_pq	0	40	spki_bc_null	0	3221225480	
+DIFF	cng_pq	0	41	spki_bc_enc0	0	2	
+DIFF	cng_pq	0	42	spki_bc_rsa	1	0	pk=140,h=d91238a539634dce,o=56113b126e9f51c4
+DIFF	cng_pq	0	43	spki_bc_ecdsa	1	0	pk=65,h=c11a54676d77a51b
+DIFF	cng_pq	0	44	spki_bc_c25519	1	0	
+DIFF	cng_pq	1	0	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	1	1	bc_spki_step	1	0	ok=1
+DIFF	cng_pq	1	2	nc_wrap_exp	2148073513	1437209140	blk=80090029,ok=0
+DIFF	cng_pq	1	3	bc_spki_step	1	0	ok=1
+DIFF	cng_pq	1	4	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	1	5	bc_new	0	1437209140	s=1,k=1
+DIFF	cng_pq	1	6	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	1	7	slot_close	0	0	s=3
+DIFF	cng_pq	1	8	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	1	9	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	1	10	bc_op7_skip	0	0	
+DIFF	cng_pq	1	11	slot_close	0	0	s=3
+DIFF	cng_pq	1	12	nc_wrap_exp_skip	0	0	
+DIFF	cng_pq	1	13	slot_close	0	0	s=2
+DIFF	cng_pq	1	14	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	1	15	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	1	16	bc_wrap_exp_skip	0	0	s=2
+DIFF	cng_pq	1	17	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	1	18	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	1	19	nc_new	0	0	s=0,k=2
+DIFF	cng_pq	1	20	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	1	21	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	1	22	nc_wrap_exp_skip	0	0	
+DIFF	cng_pq	1	23	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	2	0	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	2	1	nc_new	0	0	s=1,k=2
+DIFF	cng_pq	2	2	bc_op7_skip	0	0	
+DIFF	cng_pq	2	3	nc_new	0	1437209140	s=2,k=1
+DIFF	cng_pq	2	4	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	2	5	bc_spki_step	1	0	ok=1
+DIFF	cng_pq	2	6	bc_new	0	1437209140	s=3,k=3
+DIFF	cng_pq	2	7	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	2	8	bc_mlkem_step	0	0	ct=1088,m=1
+DIFF	cng_pq	2	9	nc_new	0	0	s=0,k=2
+DIFF	cng_pq	2	10	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	2	11	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	2	12	nc_new	0	1437209140	s=2,k=1
+DIFF	cng_pq	2	13	bc_new	0	1437209140	s=0,k=2
+DIFF	cng_pq	2	14	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	2	15	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	2	16	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	2	17	bc_spki_step	1	0	ok=1
+DIFF	cng_pq	2	18	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	2	19	bc_new	0	1437209140	s=1,k=3
+DIFF	cng_pq	2	20	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	2	21	bc_spki_step	1	0	ok=1
+DIFF	cng_pq	2	22	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	2	23	bc_new	0	1437209140	s=3,k=1
+DIFF	cng_pq	3	0	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	3	1	slot_close	0	0	s=2
+DIFF	cng_pq	3	2	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	3	3	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	3	4	slot_close	3	0	s=0
+DIFF	cng_pq	3	5	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	3	6	bc_new	0	1437209140	s=3,k=2
+DIFF	cng_pq	3	7	bc_new	0	1437209140	s=1,k=3
+DIFF	cng_pq	3	8	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	3	9	bc_new	0	1437209140	s=1,k=1
+DIFF	cng_pq	3	10	nc_new	0	1437209140	s=0,k=1
+DIFF	cng_pq	3	11	nc_wrap_exp_skip	0	0	
+DIFF	cng_pq	3	12	nc_new	0	0	s=0,k=2
+DIFF	cng_pq	3	13	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	3	14	slot_close	0	0	s=2
+DIFF	cng_pq	3	15	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	3	16	bc_wrap_exp_skip	0	0	s=2
+DIFF	cng_pq	3	17	bc_wrap_exp	3221225659	1437209140	k=1,ok=0
+DIFF	cng_pq	3	18	nc_new	0	0	s=0,k=2
+DIFF	cng_pq	3	19	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	3	20	bc_new	0	1437209140	s=2,k=3
+DIFF	cng_pq	3	21	nc_wrap_exp_skip	0	0	
+DIFF	cng_pq	3	22	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	3	23	bc_new	0	1437209140	s=2,k=2
+DIFF	cng_pq	4	0	nc_new	0	0	s=1,k=2
+DIFF	cng_pq	4	1	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	4	2	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	4	3	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	4	4	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	4	5	nc_wrap_exp	2148073513	1437209140	blk=80090029,ok=0
+DIFF	cng_pq	4	6	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	4	7	slot_close	0	0	s=3
+DIFF	cng_pq	4	8	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	4	9	slot_close	0	0	s=3
+DIFF	cng_pq	4	10	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	4	11	bc_op7_skip	0	0	
+DIFF	cng_pq	4	12	bc_wrap_exp_skip	0	0	s=3
+DIFF	cng_pq	4	13	bc_spki_step	1	0	ok=1
+DIFF	cng_pq	4	14	slot_close	0	0	s=3
+DIFF	cng_pq	4	15	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	4	16	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	4	17	bc_op7_skip	0	0	
+DIFF	cng_pq	4	18	slot_close	0	0	s=2
+DIFF	cng_pq	4	19	bc_new	0	1437209140	s=1,k=1
+DIFF	cng_pq	4	20	bc_new	0	1437209140	s=2,k=3
+DIFF	cng_pq	4	21	nc_new	0	0	s=1,k=2
+DIFF	cng_pq	4	22	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	4	23	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	5	0	nc_new	0	1437209140	s=0,k=1
+DIFF	cng_pq	5	1	bc_spki_step	1	0	ok=1
+DIFF	cng_pq	5	2	slot_close	0	0	s=2
+DIFF	cng_pq	5	3	bc_wrap_exp	3221225659	1437209140	k=2,ok=0
+DIFF	cng_pq	5	4	nc_wrap_exp	2148073513	1437209140	blk=80090029,ok=0
+DIFF	cng_pq	5	5	nc_wrap_exp_skip	0	0	
+DIFF	cng_pq	5	6	bc_new	0	1437209140	s=3,k=2
+DIFF	cng_pq	5	7	nc_new	0	1437209140	s=3,k=1
+DIFF	cng_pq	5	8	nc_wrap_exp_skip	0	0	
+DIFF	cng_pq	5	9	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	5	10	nc_wrap_exp_skip	0	0	
+DIFF	cng_pq	5	11	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	5	12	nc_wrap_exp	2148073513	1437209140	blk=80090029,ok=0
+DIFF	cng_pq	5	13	nc_new	0	0	s=2,k=2
+DIFF	cng_pq	5	14	bc_new	0	1437209140	s=1,k=1
+DIFF	cng_pq	5	15	nc_new	0	1437209140	s=2,k=1
+DIFF	cng_pq	5	16	bc_new	0	1437209140	s=1,k=1
+DIFF	cng_pq	5	17	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	5	18	bc_wrap_exp_skip	0	0	s=2
+DIFF	cng_pq	5	19	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	5	20	bc_wrap_exp	3221225659	1437209140	k=1,ok=0
+DIFF	cng_pq	5	21	nc_new	0	0	s=1,k=2
+DIFF	cng_pq	5	22	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	5	23	slot_close	2	0	s=2
+DIFF	cng_pq	6	0	bc_wrap_exp	3221225659	1437209140	k=2,ok=0
+DIFF	cng_pq	6	1	bc_spki_step	1	0	ok=1
+DIFF	cng_pq	6	2	bc_spki_step	1	0	ok=1
+DIFF	cng_pq	6	3	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	6	4	nc_wrap_exp_skip	0	0	
+DIFF	cng_pq	6	5	slot_close	3	0	s=0
+DIFF	cng_pq	6	6	bc_wrap_exp_skip	0	0	s=3
+DIFF	cng_pq	6	7	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	6	8	nc_new	0	0	s=0,k=2
+DIFF	cng_pq	6	9	bc_wrap_exp_skip	0	0	s=0
+DIFF	cng_pq	6	10	nc_new	0	0	s=2,k=2
+DIFF	cng_pq	6	11	bc_new	0	1437209140	s=1,k=2
+DIFF	cng_pq	6	12	bc_wrap_exp_skip	0	0	s=0
+DIFF	cng_pq	6	13	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	6	14	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	6	15	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	6	16	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	6	17	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	6	18	nc_new	0	0	s=1,k=2
+DIFF	cng_pq	6	19	nc_wrap_exp_skip	0	0	
+DIFF	cng_pq	6	20	slot_close	3	0	s=1
+DIFF	cng_pq	6	21	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	6	22	slot_close	0	0	s=1
+DIFF	cng_pq	6	23	nc_wrap_exp	2148073513	1437209140	blk=80090029,ok=0
+DIFF	cng_pq	7	0	nc_wrap_exp_skip	0	0	
+DIFF	cng_pq	7	1	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	7	2	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	7	3	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	7	4	bc_wrap_exp	3221225659	1437209140	k=2,ok=0
+DIFF	cng_pq	7	5	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	7	6	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	7	7	slot_close	0	0	s=3
+DIFF	cng_pq	7	8	nc_new	0	1437209140	s=2,k=1
+DIFF	cng_pq	7	9	bc_wrap_exp	3221225659	1437209140	k=2,ok=0
+DIFF	cng_pq	7	10	nc_new	0	0	s=3,k=2
+DIFF	cng_pq	7	11	nc_new	0	0	s=2,k=2
+DIFF	cng_pq	7	12	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	7	13	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	7	14	nc_wrap_exp	2148073513	1437209140	blk=80090029,ok=0
+DIFF	cng_pq	7	15	bc_op7_skip	0	0	
+DIFF	cng_pq	7	16	bc_new	0	1437209140	s=1,k=3
+DIFF	cng_pq	7	17	nc_new	0	0	s=3,k=2
+DIFF	cng_pq	7	18	nc_wrap_exp_skip	0	0	
+DIFF	cng_pq	7	19	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	7	20	nc_new	0	0	s=0,k=2
+DIFF	cng_pq	7	21	nc_wrap_exp	2148073513	1437209140	blk=80090029,ok=0
+DIFF	cng_pq	7	22	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	7	23	nc_new	0	1437209140	s=1,k=1
+DIFF	cng_pq	8	0	nc_wrap_exp_skip	0	0	
+DIFF	cng_pq	8	1	bc_op7_skip	0	0	
+DIFF	cng_pq	8	2	nc_new	0	1437209140	s=3,k=1
+DIFF	cng_pq	8	3	bc_new	0	1437209140	s=1,k=3
+DIFF	cng_pq	8	4	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	8	5	bc_wrap_exp_skip	0	0	s=1
+DIFF	cng_pq	8	6	bc_op7_skip	0	0	
+DIFF	cng_pq	8	7	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	8	8	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	8	9	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	8	10	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	8	11	nc_wrap_exp	2148073513	1437209140	blk=80090029,ok=0
+DIFF	cng_pq	8	12	slot_close	3	0	s=0
+DIFF	cng_pq	8	13	slot_close	2	0	s=3
+DIFF	cng_pq	8	14	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	8	15	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	8	16	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	8	17	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	8	18	nc_new	0	0	s=0,k=2
+DIFF	cng_pq	8	19	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	8	20	slot_close	0	0	s=2
+DIFF	cng_pq	8	21	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	8	22	slot_close	1	0	s=1
+DIFF	cng_pq	8	23	nc_new	0	0	s=3,k=2
+DIFF	cng_pq	9	0	nc_wrap_exp	2148073513	1437209140	blk=80090029,ok=0
+DIFF	cng_pq	9	1	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	9	2	bc_wrap_exp	3221225659	1437209140	k=2,ok=0
+DIFF	cng_pq	9	3	bc_new	0	1437209140	s=1,k=2
+DIFF	cng_pq	9	4	nc_new	0	0	s=3,k=2
+DIFF	cng_pq	9	5	bc_wrap_exp	3221225659	1437209140	k=1,ok=0
+DIFF	cng_pq	9	6	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	9	7	bc_new	0	1437209140	s=2,k=1
+DIFF	cng_pq	9	8	bc_spki_step	1	0	ok=1
+DIFF	cng_pq	9	9	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	9	10	bc_op7_skip	0	0	
+DIFF	cng_pq	9	11	bc_new	0	1437209140	s=2,k=1
+DIFF	cng_pq	9	12	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	9	13	bc_op7_skip	0	0	
+DIFF	cng_pq	9	14	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	9	15	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	9	16	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	9	17	bc_spki_step	1	0	ok=1
+DIFF	cng_pq	9	18	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	9	19	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	9	20	nc_new	0	1437209140	s=1,k=1
+DIFF	cng_pq	9	21	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	9	22	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	9	23	bc_new	0	1437209140	s=0,k=2
+DIFF	cng_pq	10	0	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	10	1	bc_new	0	1437209140	s=3,k=3
+DIFF	cng_pq	10	2	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	10	3	bc_wrap_exp_skip	0	0	s=3
+DIFF	cng_pq	10	4	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	10	5	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	10	6	bc_new	0	1437209140	s=0,k=3
+DIFF	cng_pq	10	7	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	10	8	bc_op7_skip	0	0	
+DIFF	cng_pq	10	9	nc_new	0	1437209140	s=2,k=1
+DIFF	cng_pq	10	10	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	10	11	slot_close	3	0	s=0
+DIFF	cng_pq	10	12	nc_wrap_exp	2148073513	1437209140	blk=80090029,ok=0
+DIFF	cng_pq	10	13	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	10	14	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	10	15	slot_close	1	0	s=1
+DIFF	cng_pq	10	16	nc_new	0	0	s=3,k=2
+DIFF	cng_pq	10	17	bc_new	0	1437209140	s=0,k=2
+DIFF	cng_pq	10	18	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	10	19	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	10	20	nc_new	0	1437209140	s=2,k=1
+DIFF	cng_pq	10	21	bc_wrap_exp_skip	0	0	s=1
+DIFF	cng_pq	10	22	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	10	23	bc_new	0	1437209140	s=3,k=2
+DIFF	cng_pq	11	0	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	11	1	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	11	2	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	11	3	nc_new	0	0	s=3,k=2
+DIFF	cng_pq	11	4	bc_wrap_exp_skip	0	0	s=2
+DIFF	cng_pq	11	5	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	11	6	bc_new	0	1437209140	s=0,k=3
+DIFF	cng_pq	11	7	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	11	8	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	11	9	nc_new	0	1437209140	s=3,k=1
+DIFF	cng_pq	11	10	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	11	11	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	11	12	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	11	13	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	11	14	bc_new	0	1437209140	s=0,k=3
+DIFF	cng_pq	11	15	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	11	16	slot_close	1	0	s=1
+DIFF	cng_pq	11	17	nc_new	0	0	s=2,k=2
+DIFF	cng_pq	11	18	bc_new	0	1437209140	s=2,k=2
+DIFF	cng_pq	11	19	slot_close	3	0	s=0
+DIFF	cng_pq	11	20	bc_op7_skip	0	0	
+DIFF	cng_pq	11	21	nc_wrap_exp	2148073513	1437209140	blk=80090029,ok=0
+DIFF	cng_pq	11	22	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	11	23	nc_wrap_exp_skip	0	0	
+DIFF	cng_pq	12	0	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	12	1	nc_wrap_exp	2148073513	1437209140	blk=80090029,ok=0
+DIFF	cng_pq	12	2	nc_wrap_exp_skip	0	0	
+DIFF	cng_pq	12	3	bc_new	0	1437209140	s=1,k=2
+DIFF	cng_pq	12	4	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	12	5	nc_new	0	0	s=3,k=2
+DIFF	cng_pq	12	6	bc_new	0	1437209140	s=2,k=3
+DIFF	cng_pq	12	7	nc_new	0	1437209140	s=0,k=1
+DIFF	cng_pq	12	8	bc_spki_step	1	0	ok=1
+DIFF	cng_pq	12	9	bc_mlkem_step	0	0	ct=1568,m=1
+DIFF	cng_pq	12	10	bc_op7_skip	0	0	
+DIFF	cng_pq	12	11	slot_close	1	0	s=1
+DIFF	cng_pq	12	12	nc_wrap_exp_skip	0	0	
+DIFF	cng_pq	12	13	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	12	14	nc_wrap_exp_skip	0	0	
+DIFF	cng_pq	12	15	bc_op7_skip	0	0	
+DIFF	cng_pq	12	16	nc_wrap_exp_skip	0	0	
+DIFF	cng_pq	12	17	bc_wrap_exp_skip	0	0	s=3
+DIFF	cng_pq	12	18	slot_close	2	0	s=3
+DIFF	cng_pq	12	19	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	12	20	bc_new	0	1437209140	s=3,k=3
+DIFF	cng_pq	12	21	bc_mlkem_step	0	0	ct=1568,m=1
+DIFF	cng_pq	12	22	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	12	23	bc_mlkem_step	0	0	ct=1568,m=1
+DIFF	cng_pq	13	0	bc_new	0	1437209140	s=2,k=1
+DIFF	cng_pq	13	1	nc_new	0	0	s=0,k=2
+DIFF	cng_pq	13	2	bc_spki_step	1	0	ok=1
+DIFF	cng_pq	13	3	bc_new	0	1437209140	s=3,k=3
+DIFF	cng_pq	13	4	bc_wrap_exp	3221225659	1437209140	k=2,ok=0
+DIFF	cng_pq	13	5	nc_new	0	1437209140	s=3,k=1
+DIFF	cng_pq	13	6	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	13	7	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	13	8	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	13	9	slot_close	3	0	s=0
+DIFF	cng_pq	13	10	nc_new	0	0	s=3,k=2
+DIFF	cng_pq	13	11	bc_wrap_exp	3221225659	1437209140	k=1,ok=0
+DIFF	cng_pq	13	12	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	13	13	bc_spki_step	1	0	ok=1
+DIFF	cng_pq	13	14	slot_close	3	0	s=3
+DIFF	cng_pq	13	15	bc_new	0	1437209140	s=0,k=2
+DIFF	cng_pq	13	16	bc_wrap_exp	3221225659	1437209140	k=1,ok=0
+DIFF	cng_pq	13	17	nc_new	0	1437209140	s=2,k=1
+DIFF	cng_pq	13	18	bc_op7_skip	0	0	
+DIFF	cng_pq	13	19	slot_close	1	0	s=0
+DIFF	cng_pq	13	20	nc_new	0	1437209140	s=1,k=1
+DIFF	cng_pq	13	21	bc_wrap_exp_skip	0	0	s=3
+DIFF	cng_pq	13	22	bc_spki_step	1	0	ok=1
+DIFF	cng_pq	13	23	bc_new	0	1437209140	s=0,k=3
+DIFF	cng_pq	14	0	nc_new	0	0	s=0,k=2
+DIFF	cng_pq	14	1	bc_wrap_exp	3221225659	1437209140	k=1,ok=0
+DIFF	cng_pq	14	2	bc_new	0	1437209140	s=2,k=3
+DIFF	cng_pq	14	3	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	14	4	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	14	5	nc_wrap_exp_skip	0	0	
+DIFF	cng_pq	14	6	nc_new	0	0	s=3,k=2
+DIFF	cng_pq	14	7	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	14	8	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	14	9	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	14	10	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	14	11	slot_close	1	0	s=1
+DIFF	cng_pq	14	12	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	14	13	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	14	14	nc_new	0	1437209140	s=1,k=1
+DIFF	cng_pq	14	15	slot_close	3	0	s=0
+DIFF	cng_pq	14	16	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	14	17	nc_wrap_exp	2148073513	1437209140	blk=80090029,ok=0
+DIFF	cng_pq	14	18	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	14	19	nc_new	0	1437209140	s=1,k=1
+DIFF	cng_pq	14	20	bc_op7_skip	0	0	
+DIFF	cng_pq	14	21	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	14	22	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	14	23	nc_wrap_exp	2148073513	1437209140	blk=80090029,ok=0
+DIFF	cng_pq	15	0	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	15	1	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	15	2	nc_new	0	0	s=2,k=2
+DIFF	cng_pq	15	3	slot_close	2	0	s=2
+DIFF	cng_pq	15	4	nc_new	0	1437209140	s=1,k=1
+DIFF	cng_pq	15	5	nc_wrap_exp_skip	0	0	
+DIFF	cng_pq	15	6	nc_wrap_exp	2148073513	1437209140	blk=80090029,ok=0
+DIFF	cng_pq	15	7	bc_spki_step	1	0	ok=1
+DIFF	cng_pq	15	8	slot_close	3	0	s=0
+DIFF	cng_pq	15	9	bc_wrap_exp_skip	0	0	s=0
+DIFF	cng_pq	15	10	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	15	11	bc_new	0	1437209140	s=0,k=2
+DIFF	cng_pq	15	12	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	15	13	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	15	14	nc_new	0	1437209140	s=2,k=1
+DIFF	cng_pq	15	15	bc_wrap_exp	3221225659	1437209140	k=2,ok=0
+DIFF	cng_pq	15	16	nc_wrap_exp	2148073513	1437209140	blk=80090029,ok=0
+DIFF	cng_pq	15	17	bc_wrap_exp_skip	0	0	s=2
+DIFF	cng_pq	15	18	bc_op7_skip	0	0	
+DIFF	cng_pq	15	19	slot_close	2	0	s=2
+DIFF	cng_pq	15	20	nc_new	0	0	s=2,k=2
+DIFF	cng_pq	15	21	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	15	22	bc_spki_step	1	0	ok=1
+DIFF	cng_pq	15	23	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	16	0	bc_wrap_exp	3221225659	1437209140	k=1,ok=0
+DIFF	cng_pq	16	1	nc_pkcs8_skip	0	0	
+DIFF	cng_pq	16	2	nc_new	0	0	s=1,k=2
+DIFF	cng_pq	16	3	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	16	4	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	16	5	bc_spki_step	1	0	ok=1
+DIFF	cng_pq	16	6	nc_new	0	1437209140	s=2,k=1
+DIFF	cng_pq	16	7	slot_close	0	0	s=3
+DIFF	cng_pq	16	8	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	16	9	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	16	10	bc_new	0	1437209140	s=3,k=2
+DIFF	cng_pq	16	11	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	16	12	bc_wrap_exp	3221225659	1437209140	k=2,ok=0
+DIFF	cng_pq	16	13	nc_pkcs8_rt	0	1437209140	ok=1,br=1,nr=1
+DIFF	cng_pq	16	14	nc_new	0	0	s=2,k=2
+DIFF	cng_pq	16	15	nc_wrap_exp	2148073513	1437209140	blk=80090029,ok=0
+DIFF	cng_pq	16	16	nc_new	0	0	s=3,k=2
+DIFF	cng_pq	16	17	nc_wrap_imp_skip	0	0	
+DIFF	cng_pq	16	18	bc_new	0	1437209140	s=1,k=2
+DIFF	cng_pq	16	19	bc_wrap_exp	3221225659	1437209140	k=1,ok=0
+DIFF	cng_pq	16	20	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	16	21	bc_wrap_imp_skip	0	0	
+DIFF	cng_pq	16	22	bc_new	0	1437209140	s=3,k=3
+DIFF	cng_pq	16	23	bc_mlkem_step	0	0	ct=1088,m=1
+DIFF	cng_pq	1	5000	mut_rsa2	2148073477	1437209140	l=23
+DIFF	cng_pq	1	5001	mut_ecc_full	3221225485	1437209140	l=351
+DIFF	cng_pq	1	5002	mut_mlkem_seed	3221225485	1437209140	l=84
+DIFF	cng_pq	1	5003	mut_pkcs8	2148086027	1437209140	l=39
+DIFF	cng_pq	1	5004	mut_spki	0	2148086018	l=11
+DIFF	cng_pq	2	5000	mut_rsa2	3221225485	1437209140	l=307
+DIFF	cng_pq	2	5001	mut_ecc_full	3221225485	1437209140	l=334
+DIFF	cng_pq	2	5002	mut_mlkem_seed	0	1437209140	l=84
+DIFF	cng_pq	2	5003	mut_pkcs8	2148086018	1437209140	l=67
+DIFF	cng_pq	2	5004	mut_spki	1	0	l=36
+DIFF	cng_pq	3	5000	mut_rsa2	2148073477	1437209140	l=148
+DIFF	cng_pq	3	5001	mut_ecc_full	3221225507	1437209140	l=178
+DIFF	cng_pq	3	5002	mut_mlkem_seed	3221225485	1437209140	l=20
+DIFF	cng_pq	3	5003	mut_pkcs8	2148086027	1437209140	l=40
+DIFF	cng_pq	3	5004	mut_spki	1	0	l=97
+DIFF	cng_pq	4	5000	mut_rsa2	2148073477	1437209140	l=120
+DIFF	cng_pq	4	5001	mut_ecc_full	3221225485	1437209140	l=321
+DIFF	cng_pq	4	5002	mut_mlkem_seed	3221225485	1437209140	l=84
+DIFF	cng_pq	4	5003	mut_pkcs8	2148086019	1437209140	l=42
+DIFF	cng_pq	4	5004	mut_spki	0	2148086018	l=21
+DIFF	cng_pq	5	5000	mut_rsa2	3221225485	1437209140	l=283
+DIFF	cng_pq	5	5001	mut_ecc_full	0	1437209140	l=330
+DIFF	cng_pq	5	5002	mut_mlkem_seed	0	1437209140	l=131
+DIFF	cng_pq	5	5003	mut_pkcs8	2148081666	1437209140	l=39
+DIFF	cng_pq	5	5004	mut_spki	0	2148086027	l=36
+DIFF	cng_pq	6	5000	mut_rsa2	2148073477	1437209140	l=283
+DIFF	cng_pq	6	5001	mut_ecc_full	3221225485	1437209140	l=321
+DIFF	cng_pq	6	5002	mut_mlkem_seed	3221225485	1437209140	l=59
+DIFF	cng_pq	6	5003	mut_pkcs8	2148081666	1437209140	l=39
+DIFF	cng_pq	6	5004	mut_spki	1	0	l=36
+DIFF	cng_pq	7	5000	mut_rsa2	3221225485	1437209140	l=283
+DIFF	cng_pq	7	5001	mut_ecc_full	3221225485	1437209140	l=321
+DIFF	cng_pq	7	5002	mut_mlkem_seed	3221225485	1437209140	l=84
+DIFF	cng_pq	7	5003	mut_pkcs8	2148086018	1437209140	l=39
+DIFF	cng_pq	7	5004	mut_spki	0	2148086018	l=16
+DIFF	cng_pq	8	5000	mut_rsa2	2148073477	1437209140	l=205
+DIFF	cng_pq	8	5001	mut_ecc_full	3221225485	1437209140	l=321
+DIFF	cng_pq	8	5002	mut_mlkem_seed	0	1437209140	l=84
+DIFF	cng_pq	8	5003	mut_pkcs8	2148081666	1437209140	l=25
+DIFF	cng_pq	8	5004	mut_spki	1	0	l=86
+DIFF	cng_pq	9	5000	mut_rsa2	3221225485	1437209140	l=283
+DIFF	cng_pq	9	5001	mut_ecc_full	0	1437209140	l=403
+DIFF	cng_pq	9	5002	mut_mlkem_seed	3221225485	1437209140	l=39
+DIFF	cng_pq	9	5003	mut_pkcs8	2148086027	1437209140	l=92
+DIFF	cng_pq	9	5004	mut_spki	1	0	l=36
+DIFF	cng_pq	10	5000	mut_rsa2	3221225485	1437209140	l=283
+DIFF	cng_pq	10	5001	mut_ecc_full	3221225485	1437209140	l=372
+DIFF	cng_pq	10	5002	mut_mlkem_seed	3221225485	1437209140	l=84
+DIFF	cng_pq	10	5003	mut_pkcs8	2148086019	1437209140	l=39
+DIFF	cng_pq	10	5004	mut_spki	1	0	l=36
+DIFF	cng_pq	11	5000	mut_rsa2	3221225485	1437209140	l=345
+DIFF	cng_pq	11	5001	mut_ecc_full	3221225659	1437209140	l=321
+DIFF	cng_pq	11	5002	mut_mlkem_seed	3221225485	1437209140	l=84
+DIFF	cng_pq	11	5003	mut_pkcs8	2148081666	1437209140	l=30
+DIFF	cng_pq	11	5004	mut_spki	0	2148086018	l=35
+DIFF	cng_pq	12	5000	mut_rsa2	3221225485	1437209140	l=287
+DIFF	cng_pq	12	5001	mut_ecc_full	3221225485	1437209140	l=321
+DIFF	cng_pq	12	5002	mut_mlkem_seed	3221225485	1437209140	l=84
+DIFF	cng_pq	12	5003	mut_pkcs8	2148073480	1437209140	l=39
+DIFF	cng_pq	12	5004	mut_spki	0	2148086027	l=66
+DIFF	cng_pq	13	5000	mut_rsa2	2148073477	1437209140	l=88
+DIFF	cng_pq	13	5001	mut_ecc_full	3221225485	1437209140	l=321
+DIFF	cng_pq	13	5002	mut_mlkem_seed	0	1437209140	l=84
+DIFF	cng_pq	13	5003	mut_pkcs8	2148086018	1437209140	l=54
+DIFF	cng_pq	13	5004	mut_spki	1	0	l=36
+DIFF	cng_pq	14	5000	mut_rsa2	3221225485	1437209140	l=302
+DIFF	cng_pq	14	5001	mut_ecc_full	3221225507	1437209140	l=88
+DIFF	cng_pq	14	5002	mut_mlkem_seed	3221225485	1437209140	l=84
+DIFF	cng_pq	14	5003	mut_pkcs8	2148081666	1437209140	l=6
+DIFF	cng_pq	14	5004	mut_spki	1	0	l=36
+DIFF	cng_pq	15	5000	mut_rsa2	3221225485	1437209140	l=301
+DIFF	cng_pq	15	5001	mut_ecc_full	3221225485	1437209140	l=321
+DIFF	cng_pq	15	5002	mut_mlkem_seed	0	1437209140	l=84
+DIFF	cng_pq	15	5003	mut_pkcs8	2148081666	1437209140	l=78
+DIFF	cng_pq	15	5004	mut_spki	0	2148086027	l=36
+DIFF	cng_pq	16	5000	mut_rsa2	2148073477	1437209140	l=291
+DIFF	cng_pq	16	5001	mut_ecc_full	0	1437209140	l=321
+DIFF	cng_pq	16	5002	mut_mlkem_seed	0	1437209140	l=148
+DIFF	cng_pq	16	5003	mut_pkcs8	2148081666	1437209140	l=39
+DIFF	cng_pq	16	5004	mut_spki	1	0	l=36
+DIFF	cng_pq	0	9999	mt_stress	0	0	ok=1
+DIFF	cert_trust	0	0	store_reloc_null	0	2147942487	
+DIFF	cert_trust	0	1	store_reloc_ok	1	1008	a=1,f=1
+DIFF	cert_trust	0	2	vcert_null	3221225477	1437209140	
+DIFF	cert_trust	0	3	vcert_chain_ok	1	0	
+DIFF	cert_trust	0	4	vcert_chain_tamp	0	2148073478	
+DIFF	cert_trust	0	5	sip_sealed_null	3221225477	1437209140	
+DIFF	cert_trust	0	6	sip_sealed_sz	0	632	cb=0
+DIFF	cert_trust	0	7	sip_sealed_small	0	632	cb=16
+DIFF	cert_trust	0	8	sip_sealed_fill	0	632	cb=64,h=0000000000000000
+DIFF	cert_trust	0	9	iri_fl0_sz	0	2148073512	cch=22
+DIFF	cert_trust	0	10	iri_fl0_cp	1	1437209140	cch=128,h=e6cccd878ad95265
+DIFF	cert_trust	0	11	iri_nonascii	0	123	cch=128
+DIFF	cert_trust	0	12	iri_punycode	1	1437209140	cch=121,h=9063f30839dee479
+DIFF	cert_trust	0	13	iri_empty	1	1437209140	cch=121
+DIFF	cert_trust	0	14	iri_null_in	0	0	seh=c0000005
+DIFF	cert_trust	0	15	wt_ms_null	0	87	
+DIFF	cert_trust	0	16	wt_ms_self	0	87	
+DIFF	cert_trust	0	17	wt_mssd_null	0	87	
+DIFF	cert_trust	0	18	trust_open_stores	1	234	gt0=1,op=1
+DIFF	cert_trust	0	19	trust_decode_bc2	3221225477	0	ca=0
+DIFF	cert_trust	0	20	fph_sz	32	1437209140	cb=0
+DIFF	cert_trust	0	21	fph_sha256	32	1437209140	cb=32,h=0c8210784d8af5a5
+DIFF	cert_trust	0	22	fph_missing	32	1437209140	
+DIFF	cert_trust	0	23	agency_null	0	87	
+DIFF	cert_trust	0	24	agency_none	0	1437209140	cb=0
+DIFF	cert_trust	0	25	agency_ext_sz	0	122	gt0=1
+DIFF	cert_trust	0	26	msisip_empty_si	0	87	
+DIFF	cert_trust	0	27	cryptui_imp_null	0	2147942487	
+DIFF	cert_trust	1	0	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	1	1	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	1	2	store_close	1	0	s=0
+DIFF	cert_trust	1	3	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	1	4	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	1	5	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	1	6	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	1	7	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	1	8	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	1	9	store_close	0	0	s=0
+DIFF	cert_trust	1	10	store_close	0	0	s=1
+DIFF	cert_trust	1	11	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	1	12	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	1	13	store_close	0	0	s=2
+DIFF	cert_trust	1	14	pfx_rt_skip	0	0	
+DIFF	cert_trust	1	15	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	1	16	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	1	17	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	1	18	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	1	19	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	1	20	store_open_add	1	1437209140	s=2,a=1
+DIFF	cert_trust	1	21	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	1	22	store_close	1	0	s=2
+DIFF	cert_trust	1	23	pfx_rt_skip	0	0	
+DIFF	cert_trust	2	0	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	2	1	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	2	2	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	2	3	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	2	4	store_close	0	0	s=2
+DIFF	cert_trust	2	5	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	2	6	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	2	7	pfx_rt_skip	0	0	
+DIFF	cert_trust	2	8	pfx_rt_skip	0	0	
+DIFF	cert_trust	2	9	store_open_add	1	1437209140	s=0,a=1
+DIFF	cert_trust	2	10	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	2	11	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	2	12	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	2	13	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	2	14	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	2	15	store_open_add	1	1437209140	s=2,a=1
+DIFF	cert_trust	2	16	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	2	17	store_close	1	0	s=2
+DIFF	cert_trust	2	18	store_close	1	0	s=0
+DIFF	cert_trust	2	19	store_close	0	0	s=1
+DIFF	cert_trust	2	20	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	2	21	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	2	22	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	2	23	pfx_rt_skip	0	0	
+DIFF	cert_trust	3	0	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	3	1	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	3	2	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	3	3	store_close	0	0	s=1
+DIFF	cert_trust	3	4	pfx_rt	1	0	vo=1,vb=0,vnb=0,im=1
+DIFF	cert_trust	3	5	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	3	6	pfx_rt	1	0	vo=1,vb=0,vnb=0,im=1
+DIFF	cert_trust	3	7	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	3	8	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	3	9	store_close	0	0	s=2
+DIFF	cert_trust	3	10	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	3	11	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	3	12	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	3	13	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	3	14	pfx_rt_skip	0	0	
+DIFF	cert_trust	3	15	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	3	16	store_close	1	0	s=0
+DIFF	cert_trust	3	17	pfx_rt_skip	0	0	
+DIFF	cert_trust	3	18	pfx_rt_skip	0	0	
+DIFF	cert_trust	3	19	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	3	20	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	3	21	store_open_add	1	1437209140	s=0,a=1
+DIFF	cert_trust	3	22	store_open_add	1	1437209140	s=1,a=1
+DIFF	cert_trust	3	23	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	4	0	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	4	1	store_open_add	1	1437209140	s=0,a=1
+DIFF	cert_trust	4	2	pfx_rt	1	0	vo=1,vb=0,vnb=0,im=1
+DIFF	cert_trust	4	3	pfx_rt	1	0	vo=1,vb=0,vnb=0,im=1
+DIFF	cert_trust	4	4	pfx_rt_skip	0	0	
+DIFF	cert_trust	4	5	store_open_add	1	1437209140	s=2,a=1
+DIFF	cert_trust	4	6	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	4	7	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	4	8	store_open_add	1	1437209140	s=0,a=1
+DIFF	cert_trust	4	9	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	4	10	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	4	11	pfx_rt_skip	0	0	
+DIFF	cert_trust	4	12	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	4	13	store_close	1	0	s=2
+DIFF	cert_trust	4	14	pfx_rt_skip	0	0	
+DIFF	cert_trust	4	15	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	4	16	pfx_rt_skip	0	0	
+DIFF	cert_trust	4	17	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	4	18	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	4	19	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	4	20	pfx_rt_skip	0	0	
+DIFF	cert_trust	4	21	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	4	22	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	4	23	pfx_rt_skip	0	0	
+DIFF	cert_trust	5	0	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	5	1	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	5	2	store_close	1	0	s=0
+DIFF	cert_trust	5	3	store_open_add	1	1437209140	s=1,a=1
+DIFF	cert_trust	5	4	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	5	5	store_open_add	1	1437209140	s=0,a=1
+DIFF	cert_trust	5	6	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	5	7	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	5	8	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	5	9	store_open_add	1	1437209140	s=2,a=1
+DIFF	cert_trust	5	10	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	5	11	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	5	12	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	5	13	store_close	1	0	s=1
+DIFF	cert_trust	5	14	pfx_rt_skip	0	0	
+DIFF	cert_trust	5	15	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	5	16	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	5	17	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	5	18	store_open_add	1	1437209140	s=1,a=1
+DIFF	cert_trust	5	19	store_open_add	1	1437209140	s=2,a=1
+DIFF	cert_trust	5	20	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	5	21	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	5	22	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	5	23	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	6	0	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	6	1	store_close	1	0	s=0
+DIFF	cert_trust	6	2	store_close	0	0	s=0
+DIFF	cert_trust	6	3	pfx_rt_skip	0	0	
+DIFF	cert_trust	6	4	pfx_rt_skip	0	0	
+DIFF	cert_trust	6	5	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	6	6	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	6	7	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	6	8	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	6	9	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	6	10	pfx_rt_skip	0	0	
+DIFF	cert_trust	6	11	pfx_rt_skip	0	0	
+DIFF	cert_trust	6	12	pfx_rt_skip	0	0	
+DIFF	cert_trust	6	13	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	6	14	store_open_add	1	1437209140	s=2,a=1
+DIFF	cert_trust	6	15	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	6	16	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	6	17	pfx_rt_skip	0	0	
+DIFF	cert_trust	6	18	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	6	19	store_close	0	0	s=0
+DIFF	cert_trust	6	20	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	6	21	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	6	22	store_open_add	1	1437209140	s=2,a=1
+DIFF	cert_trust	6	23	store_close	1	0	s=2
+DIFF	cert_trust	7	0	store_open_add	1	1437209140	s=1,a=1
+DIFF	cert_trust	7	1	store_open_add	1	1437209140	s=0,a=1
+DIFF	cert_trust	7	2	store_close	0	0	s=2
+DIFF	cert_trust	7	3	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	7	4	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	7	5	store_open_add	1	1437209140	s=2,a=1
+DIFF	cert_trust	7	6	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	7	7	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	7	8	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	7	9	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	7	10	pfx_rt	1	0	vo=1,vb=0,vnb=0,im=1
+DIFF	cert_trust	7	11	store_open_add	1	1437209140	s=0,a=1
+DIFF	cert_trust	7	12	store_close	1	0	s=2
+DIFF	cert_trust	7	13	pfx_rt_skip	0	0	
+DIFF	cert_trust	7	14	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	7	15	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	7	16	store_close	1	0	s=0
+DIFF	cert_trust	7	17	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	7	18	store_open_add	1	1437209140	s=0,a=1
+DIFF	cert_trust	7	19	store_close	0	0	s=2
+DIFF	cert_trust	7	20	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	7	21	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	7	22	pfx_rt_skip	0	0	
+DIFF	cert_trust	7	23	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	8	0	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	8	1	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	8	2	store_close	1	0	s=0
+DIFF	cert_trust	8	3	store_open_add	1	1437209140	s=2,a=1
+DIFF	cert_trust	8	4	pfx_rt_skip	0	0	
+DIFF	cert_trust	8	5	pfx_rt	1	0	vo=1,vb=0,vnb=0,im=1
+DIFF	cert_trust	8	6	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	8	7	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	8	8	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	8	9	pfx_rt_skip	0	0	
+DIFF	cert_trust	8	10	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	8	11	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	8	12	store_open_add	1	1437209140	s=0,a=1
+DIFF	cert_trust	8	13	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	8	14	store_close	1	0	s=0
+DIFF	cert_trust	8	15	store_open_add	1	1437209140	s=1,a=1
+DIFF	cert_trust	8	16	store_open_add	1	1437209140	s=2,a=1
+DIFF	cert_trust	8	17	store_close	1	0	s=1
+DIFF	cert_trust	8	18	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	8	19	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	8	20	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	8	21	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	8	22	store_close	0	0	s=1
+DIFF	cert_trust	8	23	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	9	0	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	9	1	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	9	2	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	9	3	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	9	4	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	9	5	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	9	6	pfx_rt	1	0	vo=1,vb=0,vnb=0,im=1
+DIFF	cert_trust	9	7	store_open_add	1	1437209140	s=0,a=1
+DIFF	cert_trust	9	8	store_close	0	0	s=2
+DIFF	cert_trust	9	9	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	9	10	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	9	11	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	9	12	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	9	13	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	9	14	pfx_rt	1	0	vo=1,vb=0,vnb=0,im=1
+DIFF	cert_trust	9	15	pfx_rt_skip	0	0	
+DIFF	cert_trust	9	16	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	9	17	pfx_rt	1	0	vo=1,vb=0,vnb=0,im=1
+DIFF	cert_trust	9	18	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	9	19	store_close	0	0	s=2
+DIFF	cert_trust	9	20	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	9	21	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	9	22	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	9	23	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	10	0	store_open_add	1	1437209140	s=2,a=1
+DIFF	cert_trust	10	1	pfx_rt	1	0	vo=1,vb=0,vnb=0,im=1
+DIFF	cert_trust	10	2	store_close	1	0	s=0
+DIFF	cert_trust	10	3	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	10	4	pfx_rt	1	0	vo=1,vb=0,vnb=0,im=1
+DIFF	cert_trust	10	5	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	10	6	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	10	7	store_close	0	0	s=1
+DIFF	cert_trust	10	8	store_close	0	0	s=0
+DIFF	cert_trust	10	9	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	10	10	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	10	11	pfx_rt_skip	0	0	
+DIFF	cert_trust	10	12	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	10	13	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	10	14	store_open_add	1	1437209140	s=1,a=1
+DIFF	cert_trust	10	15	store_open_add	1	1437209140	s=0,a=1
+DIFF	cert_trust	10	16	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	10	17	pfx_rt	1	0	vo=1,vb=0,vnb=0,im=1
+DIFF	cert_trust	10	18	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	10	19	store_open_add	1	1437209140	s=1,a=1
+DIFF	cert_trust	10	20	pfx_rt	1	0	vo=1,vb=0,vnb=0,im=1
+DIFF	cert_trust	10	21	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	10	22	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	10	23	store_close	1	0	s=0
+DIFF	cert_trust	11	0	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	11	1	store_open_add	1	1437209140	s=1,a=1
+DIFF	cert_trust	11	2	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	11	3	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	11	4	store_close	1	0	s=0
+DIFF	cert_trust	11	5	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	11	6	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	11	7	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	11	8	store_close	0	0	s=0
+DIFF	cert_trust	11	9	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	11	10	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	11	11	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	11	12	pfx_rt_skip	0	0	
+DIFF	cert_trust	11	13	store_open_add	1	1437209140	s=0,a=1
+DIFF	cert_trust	11	14	pfx_rt_skip	0	0	
+DIFF	cert_trust	11	15	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	11	16	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	11	17	store_open_add	1	1437209140	s=1,a=1
+DIFF	cert_trust	11	18	store_open_add	1	1437209140	s=0,a=1
+DIFF	cert_trust	11	19	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	11	20	pfx_rt	1	0	vo=1,vb=0,vnb=0,im=1
+DIFF	cert_trust	11	21	store_close	1	0	s=0
+DIFF	cert_trust	11	22	store_close	0	0	s=2
+DIFF	cert_trust	11	23	pfx_rt_skip	0	0	
+DIFF	cert_trust	12	0	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	12	1	store_open_add	1	1437209140	s=0,a=1
+DIFF	cert_trust	12	2	store_open_add	1	1437209140	s=0,a=1
+DIFF	cert_trust	12	3	pfx_rt	1	0	vo=1,vb=0,vnb=0,im=1
+DIFF	cert_trust	12	4	store_close	0	0	s=2
+DIFF	cert_trust	12	5	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	12	6	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	12	7	store_close	0	0	s=1
+DIFF	cert_trust	12	8	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	12	9	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	12	10	store_open_add	1	1437209140	s=1,a=1
+DIFF	cert_trust	12	11	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	12	12	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	12	13	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	12	14	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	12	15	pfx_rt	1	0	vo=1,vb=0,vnb=0,im=1
+DIFF	cert_trust	12	16	store_open_add	1	1437209140	s=1,a=1
+DIFF	cert_trust	12	17	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	12	18	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	12	19	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	12	20	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	12	21	pfx_rt	1	0	vo=1,vb=0,vnb=0,im=1
+DIFF	cert_trust	12	22	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	12	23	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	13	0	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	13	1	store_open_add	1	1437209140	s=0,a=1
+DIFF	cert_trust	13	2	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	13	3	pfx_rt_skip	0	0	
+DIFF	cert_trust	13	4	store_open_add	1	1437209140	s=0,a=1
+DIFF	cert_trust	13	5	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	13	6	pfx_rt_skip	0	0	
+DIFF	cert_trust	13	7	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	13	8	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	13	9	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	13	10	store_open_add	1	1437209140	s=1,a=1
+DIFF	cert_trust	13	11	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	13	12	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	13	13	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	13	14	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	13	15	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	13	16	pfx_rt	1	0	vo=1,vb=0,vnb=0,im=1
+DIFF	cert_trust	13	17	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	13	18	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	13	19	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	13	20	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	13	21	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	13	22	store_close	1	0	s=1
+DIFF	cert_trust	13	23	store_open_add	1	1437209140	s=0,a=1
+DIFF	cert_trust	14	0	pfx_rt_skip	0	0	
+DIFF	cert_trust	14	1	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	14	2	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	14	3	store_close	0	0	s=1
+DIFF	cert_trust	14	4	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	14	5	store_open_add	1	1437209140	s=2,a=1
+DIFF	cert_trust	14	6	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	14	7	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	14	8	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	14	9	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	14	10	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	14	11	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	14	12	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	14	13	store_open_add	1	1437209140	s=2,a=1
+DIFF	cert_trust	14	14	pfx_rt_skip	0	0	
+DIFF	cert_trust	14	15	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	14	16	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	14	17	store_open_add	1	1437209140	s=1,a=1
+DIFF	cert_trust	14	18	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	14	19	pfx_rt	1	0	vo=1,vb=0,vnb=0,im=1
+DIFF	cert_trust	14	20	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	14	21	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	14	22	store_close	1	0	s=0
+DIFF	cert_trust	14	23	pfx_rt_skip	0	0	
+DIFF	cert_trust	15	0	store_close	0	0	s=1
+DIFF	cert_trust	15	1	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	15	2	store_close	0	0	s=2
+DIFF	cert_trust	15	3	pfx_rt	1	0	vo=1,vb=0,vnb=0,im=1
+DIFF	cert_trust	15	4	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	15	5	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	15	6	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	15	7	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	15	8	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	15	9	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	15	10	pfx_rt_skip	0	0	
+DIFF	cert_trust	15	11	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	15	12	pfx_rt_skip	0	0	
+DIFF	cert_trust	15	13	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	15	14	store_open_add	1	1437209140	s=0,a=1
+DIFF	cert_trust	15	15	store_close	0	0	s=2
+DIFF	cert_trust	15	16	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	15	17	store_close	0	0	s=1
+DIFF	cert_trust	15	18	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	15	19	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	15	20	i_pfx_dec	0	0	m=0,seh=00000000
+DIFF	cert_trust	15	21	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	15	22	store_close	0	0	s=2
+DIFF	cert_trust	15	23	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	16	0	store_open_add	1	1437209140	s=0,a=1
+DIFF	cert_trust	16	1	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	16	2	store_open_add	1	1437209140	s=2,a=1
+DIFF	cert_trust	16	3	store_open_add	1	1437209140	s=2,a=1
+DIFF	cert_trust	16	4	store_close	1	0	s=0
+DIFF	cert_trust	16	5	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	16	6	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	16	7	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	16	8	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	16	9	store_close	0	0	s=1
+DIFF	cert_trust	16	10	store_close	1	0	s=2
+DIFF	cert_trust	16	11	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	16	12	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	16	13	store_close	0	0	s=1
+DIFF	cert_trust	16	14	store_open_add	1	1437209140	s=2,a=1
+DIFF	cert_trust	16	15	fph_step	32	1437209140	h=0c8210784d8af5a5
+DIFF	cert_trust	16	16	store_close	0	0	s=0
+DIFF	cert_trust	16	17	store_open_add	1	1437209140	s=2,a=1
+DIFF	cert_trust	16	18	store_open_add	1	1437209140	s=2,a=1
+DIFF	cert_trust	16	19	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	16	20	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	16	21	msisip_rt	0	0	my=1,v1=0,p=0,g=0,v2=0,r=0,h=0000000000000000
+DIFF	cert_trust	16	22	cryptui_imp	1	2148081668	ex=1,c=1
+DIFF	cert_trust	16	23	ctl_verify	1	0	e1=0,ok2=0,e2=1
+DIFF	cert_trust	1	5000	mut_cert_der	0	2148086027	l=57
+DIFF	cert_trust	1	5001	mut_trust_dec	3221225477	0	l=57
+DIFF	cert_trust	1	5002	mut_pfx	0	0	v=0,l=26
+DIFF	cert_trust	1	5003	mut_ctl	0	13	l=14
+DIFF	cert_trust	1	5004	mut_ocsp	0	2148086027	l=14
+DIFF	cert_trust	1	5005	mut_iri	0	123	fl=2000000,l=27
+DIFF	cert_trust	1	5006	mut_pe_fph	32	1437209140	l=512
+DIFF	cert_trust	1	5007	mut_msi_sip	1	0	cr=0,l=1568
+DIFF	cert_trust	2	5000	mut_cert_der	0	2148086018	l=37
+DIFF	cert_trust	2	5001	mut_trust_dec	3221225477	0	l=37
+DIFF	cert_trust	2	5002	mut_pfx	0	0	v=0,l=52
+DIFF	cert_trust	2	5003	mut_ctl	0	13	l=78
+DIFF	cert_trust	2	5004	mut_ocsp	0	2148086027	l=78
+DIFF	cert_trust	2	5005	mut_iri	1	1437209140	fl=20000,l=2
+DIFF	cert_trust	2	5006	mut_pe_fph	32	1437209140	l=512
+DIFF	cert_trust	2	5007	mut_msi_sip	1	0	cr=0,l=1536
+DIFF	cert_trust	3	5000	mut_cert_der	0	2148086018	l=39
+DIFF	cert_trust	3	5001	mut_trust_dec	3221225477	0	l=39
+DIFF	cert_trust	3	5002	mut_pfx	0	0	v=0,l=28
+DIFF	cert_trust	3	5003	mut_ctl	0	13	l=14
+DIFF	cert_trust	3	5004	mut_ocsp	0	2148086027	l=14
+DIFF	cert_trust	3	5005	mut_iri	1	1437209140	fl=2000000,l=27
+DIFF	cert_trust	3	5006	mut_pe_fph	32	1437209140	l=69
+DIFF	cert_trust	3	5007	mut_msi_sip	0	0	cr=0,l=809
+DIFF	cert_trust	4	5000	mut_cert_der	0	2148086018	l=39
+DIFF	cert_trust	4	5001	mut_trust_dec	3221225477	0	l=39
+DIFF	cert_trust	4	5002	mut_pfx	1	0	v=0,l=59
+DIFF	cert_trust	4	5003	mut_ctl	0	13	l=14
+DIFF	cert_trust	4	5004	mut_ocsp	0	2148086027	l=14
+DIFF	cert_trust	4	5005	mut_iri	0	123	fl=2000000,l=34
+DIFF	cert_trust	4	5006	mut_pe_fph	32	1437209140	l=185
+DIFF	cert_trust	4	5007	mut_msi_sip	0	0	cr=0,l=715
+DIFF	cert_trust	5	5000	mut_cert_der	0	2148086018	l=39
+DIFF	cert_trust	5	5001	mut_trust_dec	3221225477	0	l=39
+DIFF	cert_trust	5	5002	mut_pfx	0	0	v=0,l=11
+DIFF	cert_trust	5	5003	mut_ctl	0	13	l=13
+DIFF	cert_trust	5	5004	mut_ocsp	0	2148086018	l=13
+DIFF	cert_trust	5	5005	mut_iri	0	123	fl=2000000,l=39
+DIFF	cert_trust	5	5006	mut_pe_fph	32	1437209140	l=21
+DIFF	cert_trust	5	5007	mut_msi_sip	0	0	cr=0,l=1536
+DIFF	cert_trust	6	5000	mut_cert_der	0	2148086018	l=8
+DIFF	cert_trust	6	5001	mut_trust_dec	3221225477	0	l=8
+DIFF	cert_trust	6	5002	mut_pfx	0	0	v=0,l=28
+DIFF	cert_trust	6	5003	mut_ctl	0	13	l=14
+DIFF	cert_trust	6	5004	mut_ocsp	0	2148086027	l=14
+DIFF	cert_trust	6	5005	mut_iri	0	123	fl=2000000,l=27
+DIFF	cert_trust	6	5006	mut_pe_fph	32	1437209140	l=512
+DIFF	cert_trust	6	5007	mut_msi_sip	0	0	cr=0,l=1386
+DIFF	cert_trust	7	5000	mut_cert_der	0	2148086018	l=20
+DIFF	cert_trust	7	5001	mut_trust_dec	3221225477	0	l=20
+DIFF	cert_trust	7	5002	mut_pfx	1	0	v=0,l=29
+DIFF	cert_trust	7	5003	mut_ctl	0	13	l=52
+DIFF	cert_trust	7	5004	mut_ocsp	0	2148086027	l=52
+DIFF	cert_trust	7	5005	mut_iri	1	1437209140	fl=2000000,l=35
+DIFF	cert_trust	7	5006	mut_pe_fph	32	1437209140	l=512
+DIFF	cert_trust	7	5007	mut_msi_sip	0	0	cr=0,l=1536
+DIFF	cert_trust	8	5000	mut_cert_der	0	2148086018	l=25
+DIFF	cert_trust	8	5001	mut_trust_dec	3221225477	0	l=25
+DIFF	cert_trust	8	5002	mut_pfx	1	0	v=0,l=48
+DIFF	cert_trust	8	5003	mut_ctl	0	13	l=38
+DIFF	cert_trust	8	5004	mut_ocsp	0	2148086027	l=38
+DIFF	cert_trust	8	5005	mut_iri	0	123	fl=2000000,l=27
+DIFF	cert_trust	8	5006	mut_pe_fph	32	1437209140	l=512
+DIFF	cert_trust	8	5007	mut_msi_sip	1	0	cr=0,l=1536
+DIFF	cert_trust	9	5000	mut_cert_der	0	2148086018	l=39
+DIFF	cert_trust	9	5001	mut_trust_dec	3221225477	0	l=39
+DIFF	cert_trust	9	5002	mut_pfx	0	0	v=0,l=28
+DIFF	cert_trust	9	5003	mut_ctl	0	13	l=8
+DIFF	cert_trust	9	5004	mut_ocsp	0	2148086018	l=8
+DIFF	cert_trust	9	5005	mut_iri	1	1437209140	fl=2000000,l=27
+DIFF	cert_trust	9	5006	mut_pe_fph	32	1437209140	l=512
+DIFF	cert_trust	9	5007	mut_msi_sip	0	0	cr=0,l=388
+DIFF	cert_trust	10	5000	mut_cert_der	0	2148086018	l=39
+DIFF	cert_trust	10	5001	mut_trust_dec	3221225477	0	l=39
+DIFF	cert_trust	10	5002	mut_pfx	1	0	v=0,l=91
+DIFF	cert_trust	10	5003	mut_ctl	0	13	l=14
+DIFF	cert_trust	10	5004	mut_ocsp	0	2148086027	l=14
+DIFF	cert_trust	10	5005	mut_iri	1	1437209140	fl=2000000,l=27
+DIFF	cert_trust	10	5006	mut_pe_fph	32	1437209140	l=8
+DIFF	cert_trust	10	5007	mut_msi_sip	1	0	cr=0,l=1536
+DIFF	cert_trust	11	5000	mut_cert_der	0	2148086018	l=21
+DIFF	cert_trust	11	5001	mut_trust_dec	3221225477	0	l=21
+DIFF	cert_trust	11	5002	mut_pfx	0	0	v=0,l=28
+DIFF	cert_trust	11	5003	mut_ctl	0	13	l=14
+DIFF	cert_trust	11	5004	mut_ocsp	0	2148086027	l=14
+DIFF	cert_trust	11	5005	mut_iri	0	123	fl=2000000,l=48
+DIFF	cert_trust	11	5006	mut_pe_fph	32	1437209140	l=512
+DIFF	cert_trust	11	5007	mut_msi_sip	0	0	cr=0,l=690
+DIFF	cert_trust	12	5000	mut_cert_der	0	2148086018	l=39
+DIFF	cert_trust	12	5001	mut_trust_dec	3221225477	0	l=39
+DIFF	cert_trust	12	5002	mut_pfx	0	0	v=0,l=21
+DIFF	cert_trust	12	5003	mut_ctl	0	13	l=27
+DIFF	cert_trust	12	5004	mut_ocsp	0	2148086027	l=27
+DIFF	cert_trust	12	5005	mut_iri	0	123	fl=20000,l=27
+DIFF	cert_trust	12	5006	mut_pe_fph	32	1437209140	l=512
+DIFF	cert_trust	12	5007	mut_msi_sip	0	0	cr=0,l=1536
+DIFF	cert_trust	13	5000	mut_cert_der	0	2148086018	l=39
+DIFF	cert_trust	13	5001	mut_trust_dec	3221225477	0	l=39
+DIFF	cert_trust	13	5002	mut_pfx	1	0	v=0,l=83
+DIFF	cert_trust	13	5003	mut_ctl	0	13	l=14
+DIFF	cert_trust	13	5004	mut_ocsp	0	2148086027	l=14
+DIFF	cert_trust	13	5005	mut_iri	1	1437209140	fl=20000,l=15
+DIFF	cert_trust	13	5006	mut_pe_fph	32	1437209140	l=212
+DIFF	cert_trust	13	5007	mut_msi_sip	0	0	cr=0,l=841
+DIFF	cert_trust	14	5000	mut_cert_der	0	2148086018	l=39
+DIFF	cert_trust	14	5001	mut_trust_dec	3221225477	0	l=39
+DIFF	cert_trust	14	5002	mut_pfx	0	0	v=0,l=25
+DIFF	cert_trust	14	5003	mut_ctl	0	13	l=67
+DIFF	cert_trust	14	5004	mut_ocsp	0	2148086027	l=67
+DIFF	cert_trust	14	5005	mut_iri	0	2147500037	fl=2000000,l=27
+DIFF	cert_trust	14	5006	mut_pe_fph	32	1437209140	l=512
+DIFF	cert_trust	14	5007	mut_msi_sip	1	0	cr=0,l=1536
+DIFF	cert_trust	15	5000	mut_cert_der	0	2148086027	l=55
+DIFF	cert_trust	15	5001	mut_trust_dec	3221225477	0	l=55
+DIFF	cert_trust	15	5002	mut_pfx	1	0	v=0,l=28
+DIFF	cert_trust	15	5003	mut_ctl	0	13	l=14
+DIFF	cert_trust	15	5004	mut_ocsp	0	2148086027	l=14
+DIFF	cert_trust	15	5005	mut_iri	0	123	fl=20000,l=27
+DIFF	cert_trust	15	5006	mut_pe_fph	32	1437209140	l=517
+DIFF	cert_trust	15	5007	mut_msi_sip	1	0	cr=0,l=1536
+DIFF	cert_trust	16	5000	mut_cert_der	0	2148086018	l=38
+DIFF	cert_trust	16	5001	mut_trust_dec	3221225477	0	l=38
+DIFF	cert_trust	16	5002	mut_pfx	1	0	v=0,l=28
+DIFF	cert_trust	16	5003	mut_ctl	0	13	l=7
+DIFF	cert_trust	16	5004	mut_ocsp	0	2148086018	l=7
+DIFF	cert_trust	16	5005	mut_iri	0	123	fl=2000000,l=27
+DIFF	cert_trust	16	5006	mut_pe_fph	32	1437209140	l=139
+DIFF	cert_trust	16	5007	mut_msi_sip	0	0	cr=0,l=1536
+DIFF	cert_trust	0	9999	mt_stress	0	0	ok=1
+DIFF	sspi_cred	0	0	cui_unm_null	2148074248	1437209140	
+DIFF	sspi_cred	0	1	cui_unm_ok	2148074248	1437209140	ok=0
+DIFF	sspi_cred	0	2	cui_update	0	0	skip=1
+DIFF	sspi_cred	0	3	cui_get	0	0	skip=1
+DIFF	sspi_cred	0	4	cui_get_unk	0	0	skip=1
+DIFF	sspi_cred	0	5	cui_upd_null	2148074337	1437209140	
+DIFF	sspi_cred	0	6	cui_need_prompt	0	1437209140	i=0
+DIFF	sspi_cred	0	7	cui_need_prompt	1	1437209140	i=1
+DIFF	sspi_cred	0	8	cui_need_prompt	1	1437209140	i=2
+DIFF	sspi_cred	0	9	cui_need_prompt	1	1437209140	i=3
+DIFF	sspi_cred	0	10	cond_rt	87	1437209140	i=0,r2=87,bh=0000000000000000,sh=0000000000000000,s1=00000000,s2=00000000
+DIFF	sspi_cred	0	11	cond_rt	87	1437209140	i=1,r2=87,bh=0000000000000000,sh=0000000000000000,s1=00000000,s2=00000000
+DIFF	sspi_cred	0	12	cond_rt	87	1437209140	i=2,r2=87,bh=0000000000000000,sh=0000000000000000,s1=00000000,s2=00000000
+DIFF	sspi_cred	0	13	cond_empty	87	1437209140	seh=00000000
+DIFF	sspi_cred	0	14	cond_ovf	87	1437209140	seh=00000000
+DIFF	sspi_cred	0	15	setcred_w_badh	2148074241	1437209140	seh=00000000
+DIFF	sspi_cred	0	16	setcred_a_badh	2148074241	1437209140	seh=00000000
+DIFF	sspi_cred	0	17	setctx_w_badh	2148074241	1437209140	seh=00000000
+DIFF	sspi_cred	0	18	setctx_a_badh	2148074241	1437209140	seh=00000000
+DIFF	sspi_cred	0	19	credbak_nulltok	0	5	
+DIFF	sspi_cred	0	20	credbak_nullpath	0	87	
+DIFF	sspi_cred	0	21	credbak_emptypath	0	5	
+DIFF	sspi_cred	0	22	credres_missing	0	2	
+DIFF	sspi_cred	0	23	wa_ver	1	0	
+DIFF	sspi_cred	0	24	wa_uvpa_null	0	1437209140	
+DIFF	sspi_cred	0	25	wa_err_map	2154823706	0	i=0,h=16100917f680c1c8
+DIFF	sspi_cred	0	26	wa_err_map	2154823715	0	i=1,h=94e9feb2ef85fd70
+DIFF	sspi_cred	0	27	wa_err_map	2154823680	0	i=2,h=a9190f963c06e355
+DIFF	sspi_cred	0	28	wa_cose_val	2148073511	0	alg=-7
+DIFF	sspi_cred	0	29	wa_cose_val	2148073511	0	alg=-35
+DIFF	sspi_cred	0	30	wa_cose_val	2148073511	0	alg=-36
+DIFF	sspi_cred	0	31	wa_cose_val	2148073511	0	alg=-257
+DIFF	sspi_cred	0	32	wa_cose_val	2148073511	0	alg=-8
+DIFF	sspi_cred	0	33	wa_cose_val	2148073511	0	alg=-999
+DIFF	sspi_cred	0	34	wa_make_null	3221225477	0	
+DIFF	sspi_cred	0	35	sc_est_null	3221225477	1437209140	
+DIFF	sspi_cred	0	36	sc_est	2148532253	0	ok=0
+DIFF	sspi_cred	0	37	sc_devid_w	0	0	skip=1
+DIFF	sspi_cred	0	38	sc_devid_a	0	0	skip=1
+DIFF	sspi_cred	0	39	sc_ctrl_feat	0	0	skip=1
+DIFF	sspi_cred	0	40	sc_ctrl_attr	0	0	skip=1
+DIFF	sspi_cred	0	41	sc_ctrl_unk	0	0	skip=1
+DIFF	sspi_cred	1	0	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	1	1	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	1	2	sch_close	3	0	
+DIFF	sspi_cred	1	3	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	1	4	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	1	5	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	1	6	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	1	7	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	1	8	sch_close	3	0	
+DIFF	sspi_cred	1	9	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	1	10	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	1	11	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	1	12	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	1	13	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	1	14	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	1	15	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	1	16	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	1	17	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	1	18	sch_close	3	0	
+DIFF	sspi_cred	1	19	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	1	20	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	1	21	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	1	22	sch_close	0	0	
+DIFF	sspi_cred	1	23	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	2	0	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	2	1	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	2	2	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	2	3	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	2	4	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	2	5	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	2	6	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	2	7	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	2	8	sch_close	3	0	
+DIFF	sspi_cred	2	9	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	2	10	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	2	11	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	2	12	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	2	13	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	2	14	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	2	15	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	2	16	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	2	17	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	2	18	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	2	19	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	2	20	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	2	21	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	2	22	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	2	23	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	3	0	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	3	1	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	3	2	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	3	3	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	3	4	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	3	5	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	3	6	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	3	7	sch_close	0	0	
+DIFF	sspi_cred	3	8	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	3	9	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	3	10	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	3	11	sch_close	0	0	
+DIFF	sspi_cred	3	12	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	3	13	sch_close	3	0	
+DIFF	sspi_cred	3	14	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	3	15	sch_close	0	0	
+DIFF	sspi_cred	3	16	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	3	17	sch_close	0	0	
+DIFF	sspi_cred	3	18	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	3	19	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	3	20	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	3	21	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	3	22	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	3	23	sch_close	3	0	
+DIFF	sspi_cred	4	0	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	4	1	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	4	2	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	4	3	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	4	4	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	4	5	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	4	6	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	4	7	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	4	8	sch_close	3	0	
+DIFF	sspi_cred	4	9	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	4	10	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	4	11	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	4	12	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	4	13	sch_close	3	0	
+DIFF	sspi_cred	4	14	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	4	15	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	4	16	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	4	17	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	4	18	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	4	19	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	4	20	sch_close	3	0	
+DIFF	sspi_cred	4	21	sch_close	0	0	
+DIFF	sspi_cred	4	22	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	4	23	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	5	0	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	5	1	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	5	2	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	5	3	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	5	4	sch_close	3	0	
+DIFF	sspi_cred	5	5	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	5	6	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	5	7	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	5	8	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	5	9	sch_close	3	0	
+DIFF	sspi_cred	5	10	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	5	11	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	5	12	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	5	13	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	5	14	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	5	15	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	5	16	sch_close	3	0	
+DIFF	sspi_cred	5	17	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	5	18	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	5	19	sch_close	0	0	
+DIFF	sspi_cred	5	20	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	5	21	sch_close	0	0	
+DIFF	sspi_cred	5	22	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	5	23	sch_close	0	0	
+DIFF	sspi_cred	6	0	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	6	1	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	6	2	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	6	3	sch_close	0	0	
+DIFF	sspi_cred	6	4	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	6	5	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	6	6	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	6	7	sch_close	3	0	
+DIFF	sspi_cred	6	8	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	6	9	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	6	10	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	6	11	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	6	12	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	6	13	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	6	14	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	6	15	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	6	16	sch_close	3	0	
+DIFF	sspi_cred	6	17	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	6	18	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	6	19	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	6	20	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	6	21	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	6	22	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	6	23	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	7	0	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	7	1	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	7	2	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	7	3	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	7	4	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	7	5	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	7	6	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	7	7	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	7	8	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	7	9	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	7	10	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	7	11	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	7	12	sch_close	3	0	
+DIFF	sspi_cred	7	13	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	7	14	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	7	15	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	7	16	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	7	17	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	7	18	sch_close	0	0	
+DIFF	sspi_cred	7	19	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	7	20	sch_close	3	0	
+DIFF	sspi_cred	7	21	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	7	22	sch_close	0	0	
+DIFF	sspi_cred	7	23	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	8	0	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	8	1	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	8	2	sch_close	0	0	
+DIFF	sspi_cred	8	3	sch_close	0	0	
+DIFF	sspi_cred	8	4	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	8	5	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	8	6	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	8	7	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	8	8	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	8	9	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	8	10	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	8	11	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	8	12	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	8	13	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	8	14	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	8	15	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	8	16	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	8	17	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	8	18	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	8	19	sch_close	3	0	
+DIFF	sspi_cred	8	20	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	8	21	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	8	22	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	8	23	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	9	0	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	9	1	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	9	2	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	9	3	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	9	4	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	9	5	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	9	6	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	9	7	sch_close	0	0	
+DIFF	sspi_cred	9	8	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	9	9	sch_close	0	0	
+DIFF	sspi_cred	9	10	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	9	11	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	9	12	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	9	13	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	9	14	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	9	15	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	9	16	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	9	17	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	9	18	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	9	19	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	9	20	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	9	21	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	9	22	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	9	23	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	10	0	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	10	1	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	10	2	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	10	3	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	10	4	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	10	5	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	10	6	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	10	7	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	10	8	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	10	9	sch_close	3	0	
+DIFF	sspi_cred	10	10	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	10	11	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	10	12	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	10	13	sch_close	0	0	
+DIFF	sspi_cred	10	14	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	10	15	sch_close	3	0	
+DIFF	sspi_cred	10	16	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	10	17	sch_close	0	0	
+DIFF	sspi_cred	10	18	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	10	19	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	10	20	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	10	21	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	10	22	sch_close	3	0	
+DIFF	sspi_cred	10	23	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	11	0	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	11	1	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	11	2	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	11	3	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	11	4	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	11	5	sch_close	3	0	
+DIFF	sspi_cred	11	6	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	11	7	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	11	8	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	11	9	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	11	10	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	11	11	sch_close	3	0	
+DIFF	sspi_cred	11	12	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	11	13	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	11	14	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	11	15	sch_close	3	0	
+DIFF	sspi_cred	11	16	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	11	17	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	11	18	sch_close	0	0	
+DIFF	sspi_cred	11	19	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	11	20	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	11	21	sch_close	0	0	
+DIFF	sspi_cred	11	22	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	11	23	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	12	0	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	12	1	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	12	2	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	12	3	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	12	4	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	12	5	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	12	6	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	12	7	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	12	8	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	12	9	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	12	10	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	12	11	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	12	12	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	12	13	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	12	14	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	12	15	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	12	16	sch_close	3	0	
+DIFF	sspi_cred	12	17	sch_close	0	0	
+DIFF	sspi_cred	12	18	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	12	19	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	12	20	sch_close	3	0	
+DIFF	sspi_cred	12	21	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	12	22	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	12	23	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	13	0	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	13	1	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	13	2	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	13	3	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	13	4	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	13	5	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	13	6	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	13	7	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	13	8	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	13	9	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	13	10	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	13	11	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	13	12	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	13	13	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	13	14	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	13	15	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	13	16	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	13	17	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	13	18	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	13	19	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	13	20	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	13	21	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	13	22	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	13	23	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	14	0	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	14	1	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	14	2	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	14	3	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	14	4	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	14	5	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	14	6	sch_close	3	0	
+DIFF	sspi_cred	14	7	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	14	8	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	14	9	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	14	10	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	14	11	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	14	12	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	14	13	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	14	14	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	14	15	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	14	16	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	14	17	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	14	18	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	14	19	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	14	20	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	14	21	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	14	22	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	14	23	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	15	0	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	15	1	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	15	2	sch_close	0	0	
+DIFF	sspi_cred	15	3	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	15	4	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	15	5	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	15	6	sch_close	0	0	
+DIFF	sspi_cred	15	7	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	15	8	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	15	9	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	15	10	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	15	11	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	15	12	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	15	13	sch_close	3	0	
+DIFF	sspi_cred	15	14	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	15	15	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	15	16	sch_close	0	0	
+DIFF	sspi_cred	15	17	sch_cred5	0	0	nt=1,h2=0,h1=0
+DIFF	sspi_cred	15	18	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	15	19	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	15	20	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	15	21	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	15	22	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	15	23	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	16	0	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	16	1	sch_close	3	0	
+DIFF	sspi_cred	16	2	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	16	3	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	16	4	sch_close	0	0	
+DIFF	sspi_cred	16	5	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	16	6	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	16	7	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	16	8	set_ctx_cred_attr_skip	0	0	
+DIFF	sspi_cred	16	9	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	16	10	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	16	11	cred_bak_rt	0	5	wr=1,rs=0,m=0
+DIFF	sspi_cred	16	12	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	16	13	ntlm_loopback	1	0	ess=1,sg=1,ex=1,sl=1
+DIFF	sspi_cred	16	14	sch_close	3	0	
+DIFF	sspi_cred	16	15	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	16	16	ntlm_loopback	1	0	ess=0,sg=1,ex=1,sl=1
+DIFF	sspi_cred	16	17	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	16	18	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	16	19	credui_step	2148074248	0	eq=0
+DIFF	sspi_cred	16	20	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	16	21	sspi_marshal_ai	0	0	u=0,pw=0,pr=0,en=80090308,dc=ffffffff
+DIFF	sspi_cred	16	22	sch_cred5	0	0	nt=2,h2=0,h1=0
+DIFF	sspi_cred	16	23	set_ctx_cred_attr	2148074242	0	q=80090301,eq=0,sa=80090302,sc=80090302
+DIFF	sspi_cred	1	5000	mut_ntlm_t1	2148074248	0	l=35
+DIFF	sspi_cred	1	5001	mut_imp_ctx	2148074248	0	l=64
+DIFF	sspi_cred	1	5002	mut_credui	2148074248	0	l=60
+DIFF	sspi_cred	1	5003	mut_cond_str	87	0	l=8,seh=00000000
+DIFF	sspi_cred	1	5004	mut_cond_bin	87	0	l=14,seh=00000000
+DIFF	sspi_cred	1	5005	mut_wa_cose	2148073511	0	l=43
+DIFF	sspi_cred	2	5000	mut_ntlm_t1	590610	0	l=40
+DIFF	sspi_cred	2	5001	mut_imp_ctx	2148074248	0	l=64
+DIFF	sspi_cred	2	5002	mut_credui	2148074248	0	l=91
+DIFF	sspi_cred	2	5003	mut_cond_str	87	0	l=23,seh=00000000
+DIFF	sspi_cred	2	5004	mut_cond_bin	87	0	l=51,seh=00000000
+DIFF	sspi_cred	2	5005	mut_wa_cose	2148073511	0	l=22
+DIFF	sspi_cred	3	5000	mut_ntlm_t1	2148074248	0	l=40
+DIFF	sspi_cred	3	5001	mut_imp_ctx	2148074248	0	l=64
+DIFF	sspi_cred	3	5002	mut_credui	2148074248	0	l=60
+DIFF	sspi_cred	3	5003	mut_cond_str	87	0	l=23,seh=00000000
+DIFF	sspi_cred	3	5004	mut_cond_bin	87	0	l=14,seh=00000000
+DIFF	sspi_cred	3	5005	mut_wa_cose	2148073511	0	l=43
+DIFF	sspi_cred	4	5000	mut_ntlm_t1	590610	0	l=43
+DIFF	sspi_cred	4	5001	mut_imp_ctx	2148074248	0	l=31
+DIFF	sspi_cred	4	5002	mut_credui	2148074248	0	l=60
+DIFF	sspi_cred	4	5003	mut_cond_str	87	0	l=23,seh=00000000
+DIFF	sspi_cred	4	5004	mut_cond_bin	87	0	l=14,seh=00000000
+DIFF	sspi_cred	4	5005	mut_wa_cose	2148073511	0	l=8
+DIFF	sspi_cred	5	5000	mut_ntlm_t1	2148074248	0	l=40
+DIFF	sspi_cred	5	5001	mut_imp_ctx	2148074248	0	l=64
+DIFF	sspi_cred	5	5002	mut_credui	2148074248	0	l=60
+DIFF	sspi_cred	5	5003	mut_cond_str	87	0	l=39,seh=00000000
+DIFF	sspi_cred	5	5004	mut_cond_bin	87	0	l=14,seh=00000000
+DIFF	sspi_cred	5	5005	mut_wa_cose	2148073511	0	l=43
+DIFF	sspi_cred	6	5000	mut_ntlm_t1	590610	0	l=62
+DIFF	sspi_cred	6	5001	mut_imp_ctx	2148074248	0	l=64
+DIFF	sspi_cred	6	5002	mut_credui	2148074248	0	l=60
+DIFF	sspi_cred	6	5003	mut_cond_str	87	0	l=45,seh=00000000
+DIFF	sspi_cred	6	5004	mut_cond_bin	87	0	l=52,seh=00000000
+DIFF	sspi_cred	6	5005	mut_wa_cose	2148073511	0	l=43
+DIFF	sspi_cred	7	5000	mut_ntlm_t1	590610	0	l=69
+DIFF	sspi_cred	7	5001	mut_imp_ctx	2148074248	0	l=78
+DIFF	sspi_cred	7	5002	mut_credui	2148074248	0	l=60
+DIFF	sspi_cred	7	5003	mut_cond_str	87	0	l=45,seh=00000000
+DIFF	sspi_cred	7	5004	mut_cond_bin	87	0	l=14,seh=00000000
+DIFF	sspi_cred	7	5005	mut_wa_cose	2148073511	0	l=76
+DIFF	sspi_cred	8	5000	mut_ntlm_t1	590610	0	l=74
+DIFF	sspi_cred	8	5001	mut_imp_ctx	2148074248	0	l=64
+DIFF	sspi_cred	8	5002	mut_credui	2148074248	0	l=35
+DIFF	sspi_cred	8	5003	mut_cond_str	87	0	l=23,seh=00000000
+DIFF	sspi_cred	8	5004	mut_cond_bin	87	0	l=42,seh=00000000
+DIFF	sspi_cred	8	5005	mut_wa_cose	2148073511	0	l=43
+DIFF	sspi_cred	9	5000	mut_ntlm_t1	2148074248	0	l=8
+DIFF	sspi_cred	9	5001	mut_imp_ctx	2148074248	0	l=76
+DIFF	sspi_cred	9	5002	mut_credui	2148074248	0	l=42
+DIFF	sspi_cred	9	5003	mut_cond_str	87	0	l=23,seh=00000000
+DIFF	sspi_cred	9	5004	mut_cond_bin	87	0	l=14,seh=00000000
+DIFF	sspi_cred	9	5005	mut_wa_cose	2148073511	0	l=85
+DIFF	sspi_cred	10	5000	mut_ntlm_t1	590610	0	l=40
+DIFF	sspi_cred	10	5001	mut_imp_ctx	2148074248	0	l=48
+DIFF	sspi_cred	10	5002	mut_credui	2148074248	0	l=108
+DIFF	sspi_cred	10	5003	mut_cond_str	87	0	l=39,seh=00000000
+DIFF	sspi_cred	10	5004	mut_cond_bin	87	0	l=14,seh=00000000
+DIFF	sspi_cred	10	5005	mut_wa_cose	2148073511	0	l=43
+DIFF	sspi_cred	11	5000	mut_ntlm_t1	590610	0	l=40
+DIFF	sspi_cred	11	5001	mut_imp_ctx	2148074248	0	l=64
+DIFF	sspi_cred	11	5002	mut_credui	2148074248	0	l=18
+DIFF	sspi_cred	11	5003	mut_cond_str	87	0	l=9,seh=00000000
+DIFF	sspi_cred	11	5004	mut_cond_bin	87	0	l=14,seh=00000000
+DIFF	sspi_cred	11	5005	mut_wa_cose	2148073511	0	l=18
+DIFF	sspi_cred	12	5000	mut_ntlm_t1	590610	0	l=40
+DIFF	sspi_cred	12	5001	mut_imp_ctx	2148074248	0	l=64
+DIFF	sspi_cred	12	5002	mut_credui	2148074248	0	l=35
+DIFF	sspi_cred	12	5003	mut_cond_str	87	0	l=23,seh=00000000
+DIFF	sspi_cred	12	5004	mut_cond_bin	87	0	l=14,seh=00000000
+DIFF	sspi_cred	12	5005	mut_wa_cose	2148073511	0	l=43
+DIFF	sspi_cred	13	5000	mut_ntlm_t1	2148074248	0	l=40
+DIFF	sspi_cred	13	5001	mut_imp_ctx	2148074248	0	l=25
+DIFF	sspi_cred	13	5002	mut_credui	2148074248	0	l=60
+DIFF	sspi_cred	13	5003	mut_cond_str	87	0	l=23,seh=00000000
+DIFF	sspi_cred	13	5004	mut_cond_bin	87	0	l=47,seh=00000000
+DIFF	sspi_cred	13	5005	mut_wa_cose	2148073511	0	l=43
+DIFF	sspi_cred	14	5000	mut_ntlm_t1	590610	0	l=40
+DIFF	sspi_cred	14	5001	mut_imp_ctx	2148074248	0	l=64
+DIFF	sspi_cred	14	5002	mut_credui	2148074248	0	l=60
+DIFF	sspi_cred	14	5003	mut_cond_str	87	0	l=2,seh=00000000
+DIFF	sspi_cred	14	5004	mut_cond_bin	87	0	l=14,seh=00000000
+DIFF	sspi_cred	14	5005	mut_wa_cose	2148073511	0	l=43
+DIFF	sspi_cred	15	5000	mut_ntlm_t1	2148074248	0	l=40
+DIFF	sspi_cred	15	5001	mut_imp_ctx	2148074248	0	l=95
+DIFF	sspi_cred	15	5002	mut_credui	2148074248	0	l=60
+DIFF	sspi_cred	15	5003	mut_cond_str	87	0	l=23,seh=00000000
+DIFF	sspi_cred	15	5004	mut_cond_bin	87	0	l=22,seh=00000000
+DIFF	sspi_cred	15	5005	mut_wa_cose	2148073511	0	l=43
+DIFF	sspi_cred	16	5000	mut_ntlm_t1	2148074248	0	l=40
+DIFF	sspi_cred	16	5001	mut_imp_ctx	2148074248	0	l=64
+DIFF	sspi_cred	16	5002	mut_credui	2148074248	0	l=60
+DIFF	sspi_cred	16	5003	mut_cond_str	87	0	l=23,seh=00000000
+DIFF	sspi_cred	16	5004	mut_cond_bin	87	0	l=48,seh=00000000
+DIFF	sspi_cred	16	5005	mut_wa_cose	2148073511	0	l=21
+DIFF	sspi_cred	0	9999	mt_stress	0	0	ok=1

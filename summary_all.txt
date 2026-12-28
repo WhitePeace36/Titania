@@ -1,0 +1,176 @@
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=32 stage=all
+core_x64 rc=0 elapsed=24s lines=5121 err_lines=0
+core_x64_run2 rc=0 elapsed=24s lines=5121 err_lines=0
+core_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=32 stage=all
+core_x86 rc=0 elapsed=25s lines=5121 err_lines=0
+core_x86_run2 rc=0 elapsed=23s lines=5121 err_lines=0
+core_x86 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=32 stage=all
+gaps_x64 rc=0 elapsed=5s lines=2613 err_lines=0
+gaps_x64_run2 rc=0 elapsed=3s lines=2613 err_lines=0
+gaps_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=32 stage=all
+gaps_x86 rc=0 elapsed=9s lines=2613 err_lines=0
+gaps_x86_run2 rc=0 elapsed=4s lines=2613 err_lines=0
+gaps_x86 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=32 stage=all
+kern_data_x64 rc=1 elapsed=5s lines=2262 err_lines=88
+kern_data_x64_run2 rc=1 elapsed=4s lines=2262 err_lines=88
+kern_data_x64 FAIL_RC rc1=1 rc2=1 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=32 stage=all
+kern_data_x86 rc=1 elapsed=5s lines=2262 err_lines=88
+kern_data_x86_run2 rc=1 elapsed=2s lines=2262 err_lines=88
+kern_data_x86 FAIL_RC rc1=1 rc2=1 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8r1_x64 rc=0 elapsed=8s lines=1771 err_lines=0
+p8r1_x64_run2 rc=0 elapsed=8s lines=1771 err_lines=0
+p8r1_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8r1_x86 rc=0 elapsed=16s lines=1771 err_lines=0
+p8r1_x86_run2 rc=0 elapsed=17s lines=1771 err_lines=0
+p8r1_x86 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8r2_x64 rc=0 elapsed=9s lines=1443 err_lines=0
+p8r2_x64_run2 rc=0 elapsed=9s lines=1443 err_lines=0
+p8r2_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8r2_x86 rc=0 elapsed=19s lines=1443 err_lines=0
+p8r2_x86_run2 rc=0 elapsed=18s lines=1443 err_lines=0
+p8r2_x86 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8r3_x64 rc=0 elapsed=12s lines=1981 err_lines=0
+p8r3_x64_run2 rc=0 elapsed=12s lines=1981 err_lines=0
+p8r3_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8r3_x86 rc=0 elapsed=10s lines=1981 err_lines=0
+p8r3_x86_run2 rc=0 elapsed=10s lines=1981 err_lines=0
+p8r3_x86 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8r4_x64 rc=0 elapsed=12s lines=1401 err_lines=0
+p8r4_x64_run2 rc=0 elapsed=12s lines=1401 err_lines=0
+p8r4_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8r4_x86 rc=0 elapsed=12s lines=1401 err_lines=0
+p8r4_x86_run2 rc=0 elapsed=9s lines=1401 err_lines=0
+p8r4_x86 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8r5_x64 rc=0 elapsed=9s lines=1318 err_lines=0
+p8r5_x64_run2 rc=0 elapsed=8s lines=1318 err_lines=0
+p8r5_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8r5_x86 rc=0 elapsed=5s lines=1318 err_lines=0
+p8r5_x86_run2 rc=0 elapsed=4s lines=1318 err_lines=0
+p8r5_x86 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8r6_x64 rc=0 elapsed=18s lines=1327 err_lines=0
+p8r6_x64_run2 rc=0 elapsed=19s lines=1327 err_lines=0
+p8r6_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8r6_x86 rc=0 elapsed=19s lines=1327 err_lines=0
+p8r6_x86_run2 rc=0 elapsed=17s lines=1327 err_lines=0
+p8r6_x86 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8r7_x64 rc=0 elapsed=49s lines=1415 err_lines=0
+p8r7_x64_run2 rc=0 elapsed=42s lines=1415 err_lines=0
+p8r7_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8r7_x86 rc=0 elapsed=57s lines=1415 err_lines=0
+p8r7_x86_run2 rc=0 elapsed=52s lines=1415 err_lines=0
+p8r7_x86 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8r8_x64 rc=0 elapsed=9s lines=1376 err_lines=0
+p8r8_x64_run2 rc=0 elapsed=6s lines=1376 err_lines=0
+p8r8_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8r8_x86 rc=0 elapsed=12s lines=1376 err_lines=0
+p8r8_x86_run2 rc=0 elapsed=9s lines=1376 err_lines=0
+p8r8_x86 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8r9_x64 rc=0 elapsed=19s lines=1301 err_lines=0
+p8r9_x64_run2 rc=0 elapsed=18s lines=1301 err_lines=0
+p8r9_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8r9_x86 rc=0 elapsed=22s lines=1301 err_lines=0
+p8r9_x86_run2 rc=0 elapsed=17s lines=1301 err_lines=0
+p8r9_x86 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8s1_x64 rc=0 elapsed=8s lines=1929 err_lines=0
+p8s1_x64_run2 rc=0 elapsed=9s lines=1929 err_lines=0
+p8s1_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8s1_x86 rc=0 elapsed=22s lines=1952 err_lines=0
+p8s1_x86_run2 rc=0 elapsed=22s lines=1952 err_lines=0
+p8s1_x86 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8s2_x64 rc=0 elapsed=16s lines=1574 err_lines=0
+p8s2_x64_run2 rc=0 elapsed=17s lines=1574 err_lines=0
+p8s2_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8s2_x86 rc=0 elapsed=9s lines=1574 err_lines=0
+p8s2_x86_run2 rc=0 elapsed=8s lines=1574 err_lines=0
+p8s2_x86 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8s3_x64 rc=0 elapsed=29s lines=1392 err_lines=0
+p8s3_x64_run2 rc=0 elapsed=29s lines=1392 err_lines=0
+p8s3_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8s3_x86 rc=0 elapsed=32s lines=1392 err_lines=0
+p8s3_x86_run2 rc=0 elapsed=30s lines=1392 err_lines=0
+p8s3_x86 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8s4_x64 rc=0 elapsed=23s lines=1375 err_lines=0
+p8s4_x64_run2 rc=0 elapsed=21s lines=1375 err_lines=0
+p8s4_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8s4_x86 rc=0 elapsed=18s lines=1375 err_lines=0
+p8s4_x86_run2 rc=0 elapsed=15s lines=1375 err_lines=0
+p8s4_x86 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8s5_x64 rc=0 elapsed=24s lines=1499 err_lines=0
+p8s5_x64_run2 rc=0 elapsed=18s lines=1499 err_lines=0
+p8s5_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8s5_x86 rc=0 elapsed=24s lines=1499 err_lines=0
+p8s5_x86_run2 rc=0 elapsed=13s lines=1499 err_lines=0
+p8s5_x86 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8s6_x64 rc=0 elapsed=46s lines=1786 err_lines=0
+p8s6_x64_run2 rc=0 elapsed=38s lines=1786 err_lines=0
+p8s6_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8s6_x86 rc=0 elapsed=59s lines=1786 err_lines=0
+p8s6_x86_run2 rc=0 elapsed=49s lines=1786 err_lines=0
+p8s6_x86 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8s7_x64 rc=0 elapsed=27s lines=1375 err_lines=0
+p8s7_x64_run2 rc=0 elapsed=19s lines=1375 err_lines=0
+p8s7_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8s7_x86 rc=0 elapsed=18s lines=1375 err_lines=0
+p8s7_x86_run2 rc=0 elapsed=13s lines=1375 err_lines=0
+p8s7_x86 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=32 stage=all
+sec_x64 rc=0 elapsed=1s lines=4106 err_lines=0
+sec_x64_run2 rc=0 elapsed=1s lines=4106 err_lines=0
+sec_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=32 stage=all
+sec_x86 rc=0 elapsed=5s lines=4106 err_lines=0
+sec_x86_run2 rc=0 elapsed=2s lines=4106 err_lines=0
+sec_x86 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=32 stage=all
+tail_x64 rc=0 elapsed=8s lines=3116 err_lines=0
+tail_x64_run2 rc=0 elapsed=6s lines=3116 err_lines=0
+tail_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=32 stage=all
+tail_x86 rc=0 elapsed=12s lines=3116 err_lines=0
+tail_x86_run2 rc=0 elapsed=5s lines=3116 err_lines=0
+tail_x86 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=32 stage=all
+ui_img_x64 rc=0 elapsed=2s lines=3436 err_lines=0
+ui_img_x64_run2 rc=0 elapsed=2s lines=3436 err_lines=0
+ui_img_x64 flaky=0
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=32 stage=all
+ui_img_x86 rc=0 elapsed=5s lines=3436 err_lines=0
+ui_img_x86_run2 rc=0 elapsed=2s lines=3436 err_lines=0
+ui_img_x86 flaky=0

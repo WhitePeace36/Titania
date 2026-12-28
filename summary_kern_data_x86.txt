@@ -1,0 +1,4 @@
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=32 stage=all
+kern_data_x86 rc=1 elapsed=5s lines=2262 err_lines=88
+kern_data_x86_run2 rc=1 elapsed=2s lines=2262 err_lines=88
+kern_data_x86 FAIL_RC rc1=1 rc2=1 flaky=0

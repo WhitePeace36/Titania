@@ -1,0 +1,1318 @@
+DIFF	u32_ext	0	0	band_create_desk	1	0	gb=1,b=1,seh=0
+DIFF	u32_ext	0	1	band_create_bad	0	87	seh=0
+DIFF	u32_ext	0	2	band_get_null	0	1400	seh=0
+DIFF	u32_ext	0	3	band_toplevel	1	0	ch=0,n=0,same=1,idb=1,des=0
+DIFF	u32_ext	0	4	wnd_rgn_ex	0	1437209140	
+DIFF	u32_ext	0	5	accel_roundtrip	2	1437209140	dest=1,a0=9:65:101,a1=17:66:102
+DIFF	u32_ext	0	6	accel_null_zero	0	87	
+DIFF	u32_ext	0	7	loadstr_miss	0	1812	
+DIFF	u32_ext	0	8	lock_wnd_null	0	87	
+DIFF	u32_ext	0	9	input_mapvk	65	0	sc=30,ch=90,vks=65
+DIFF	u32_ext	0	10	input_kbdstate	1	1437209140	
+DIFF	u32_ext	0	11	input_copyimg	1	1437209140	
+DIFF	u32_ext	0	12	more_setlasterrex	4660	0	
+DIFF	u32_ext	0	13	more_shutdown_reason	1	1437209140	cch=10,h=3c1960f9d68b0017
+DIFF	u32_ext	0	14	more_opendesk_bad	0	2	
+DIFF	u32_ext	0	15	more_enumdesk_bad	0	6	
+DIFF	u32_ext	0	16	ptr_feedback	1	1400	got=0,sz=4,sbad=0
+DIFF	u32_ext	0	17	ptr_queries	0	87	r1=0,g1=87,r2=0,r3=0,mip=0
+DIFF	u32_ext	0	18	ptr_target_null	0	1400	un=0
+DIFF	u32_ext	0	19	raw_data_null	-1	6	
+DIFF	u32_ext	0	20	raw_devinfo_null	-1	6	
+DIFF	u32_ext	0	21	raw_tme	0	87	q=1
+DIFF	u32_ext	0	22	rim_sibling_null	-1	0	seh=0
+DIFF	u32_ext	0	23	rim_preparsed_null	-1	0	seh=0
+DIFF	u32_ext	0	24	rim_props_null	-1	0	seh=0
+DIFF	u32_ext	0	25	rim_path_null	-1	0	seh=0
+DIFF	u32_ext	0	26	rim_unreg_null	-1	0	seh=0
+DIFF	u32_ext	0	27	rim_inject_misc	0	6	loc=0,s1=0,s2=0
+DIFF	u32_ext	0	28	mag_desk_queries	0	0	m2=0,s1=0,s2=0
+DIFF	u32_ext	0	29	desk_id_check	0	0	d1=0,cw=0/1/0,s=0/0/0
+DIFF	u32_ext	0	30	reason_code	0	0	nc=0,rt=1,has=1
+DIFF	u32_ext	0	31	shell_leg_ghost	0	0	gh1=0,hu0=0,hu1=0,cpa=0/1,al=0,s=0/0
+DIFF	u32_ext	0	32	icon_from_res_null	0	1437209140	
+DIFF	u32_ext	0	33	icon_info	1	1437209140	fi=1,hx=2,hy=2,hm=1,hc=1
+DIFF	u32_ext	0	34	ninput_basic	0	0	null=80004003,sp=0,gp=0,v=1,d=0,dn=80070006,s=0/0
+DIFF	u32_ext	0	35	sat_dciman	1	0	chg=0,dci=1
+DIFF	u32_ext	0	36	sat_compstui	0	0	match=0,sn=0,seh=0
+DIFF	u32_ext	0	37	sat_mag	1	0	mc=0,mu=1,seh=0
+DIFF	u32_ext	1	0	wnd_band_new	1	0	s=2,b=0
+DIFF	u32_ext	1	1	raw_reg_empty	0	0	s=0
+DIFF	u32_ext	1	2	ninput_new	0	0	s=2,ok=1
+DIFF	u32_ext	1	3	mapvk_step	46	0	vk=67
+DIFF	u32_ext	1	4	raw_reg_empty	0	0	s=1
+DIFF	u32_ext	1	5	raw_reg_empty	0	0	s=3
+DIFF	u32_ext	1	6	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	1	7	ninput_new	0	0	s=1,ok=1
+DIFF	u32_ext	1	8	mapvk_step	18	0	vk=69
+DIFF	u32_ext	1	9	mapvk_step	16	0	vk=81
+DIFF	u32_ext	1	10	icon_new	1	0	s=3
+DIFF	u32_ext	1	11	raw_reg	1	1437209140	cnt=1,r2=1
+DIFF	u32_ext	1	12	mapvk_step	35	0	vk=72
+DIFF	u32_ext	1	13	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	1	14	wnd_ops_empty	0	0	s=3
+DIFF	u32_ext	1	15	wnd_ops_empty	0	0	s=3
+DIFF	u32_ext	1	16	accel_new	1	0	s=1
+DIFF	u32_ext	1	17	wnd_ops	1	0	s=2,b=1,fb=1,sr=1
+DIFF	u32_ext	1	18	wnd_ops	1	0	s=2,b=1,fb=1,sr=1
+DIFF	u32_ext	1	19	icon_new	1	0	s=0
+DIFF	u32_ext	1	20	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	1	21	cpsui_data	0	0	eq=0
+DIFF	u32_ext	1	22	ninput_prop	0	0	hr2=0,v=1
+DIFF	u32_ext	1	23	wnd_band_new	1	0	s=1,b=0
+DIFF	u32_ext	2	0	wnd_band_new	1	0	s=1,b=0
+DIFF	u32_ext	2	1	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	2	2	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	2	3	mapvk_step	33	0	vk=70
+DIFF	u32_ext	2	4	accel_new	1	0	s=1
+DIFF	u32_ext	2	5	mapvk_step	25	0	vk=80
+DIFF	u32_ext	2	6	wnd_band_new	1	0	s=3,b=1
+DIFF	u32_ext	2	7	wnd_band_new	1	0	s=2,b=1
+DIFF	u32_ext	2	8	cpsui_data	0	0	eq=0
+DIFF	u32_ext	2	9	wnd_destroy	1	0	s=2
+DIFF	u32_ext	2	10	raw_reg_empty	0	0	s=2
+DIFF	u32_ext	2	11	wnd_destroy	1	0	s=1
+DIFF	u32_ext	2	12	raw_reg_empty	0	0	s=2
+DIFF	u32_ext	2	13	mapvk_step	44	0	vk=90
+DIFF	u32_ext	2	14	wnd_destroy	1	0	s=3
+DIFF	u32_ext	2	15	wnd_band_new	1	0	s=3,b=0
+DIFF	u32_ext	2	16	raw_reg	1	1437209140	cnt=1,r2=1
+DIFF	u32_ext	2	17	cpsui_data	0	0	eq=0
+DIFF	u32_ext	2	18	accel_new	1	0	s=0
+DIFF	u32_ext	2	19	raw_reg_empty	0	0	s=2
+DIFF	u32_ext	2	20	raw_reg	1	1437209140	cnt=1,r2=1
+DIFF	u32_ext	2	21	raw_reg	1	1437209140	cnt=1,r2=1
+DIFF	u32_ext	2	22	mapvk_step	49	0	vk=78
+DIFF	u32_ext	2	23	ninput_new	0	0	s=3,ok=1
+DIFF	u32_ext	3	0	icon_new	1	0	s=3
+DIFF	u32_ext	3	1	icon_new	1	0	s=2
+DIFF	u32_ext	3	2	accel_new	1	0	s=3
+DIFF	u32_ext	3	3	ninput_new	0	0	s=1,ok=1
+DIFF	u32_ext	3	4	wnd_band_new	1	0	s=3,b=0
+DIFF	u32_ext	3	5	raw_reg_empty	0	0	s=0
+DIFF	u32_ext	3	6	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	3	7	ninput_del	0	0	r=0
+DIFF	u32_ext	3	8	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	3	9	icon_new	1	0	s=0
+DIFF	u32_ext	3	10	ninput_new	0	0	s=3,ok=1
+DIFF	u32_ext	3	11	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	3	12	accel_del	1	0	s=3,d=1
+DIFF	u32_ext	3	13	icon_new	1	0	s=1
+DIFF	u32_ext	3	14	mapvk_step	50	0	vk=77
+DIFF	u32_ext	3	15	cpsui_data	0	0	eq=0
+DIFF	u32_ext	3	16	accel_new	1	0	s=0
+DIFF	u32_ext	3	17	wnd_band_new	1	0	s=0,b=1
+DIFF	u32_ext	3	18	raw_reg	1	1437209140	cnt=1,r2=1
+DIFF	u32_ext	3	19	accel_new	1	0	s=2
+DIFF	u32_ext	3	20	ninput_new	0	0	s=0,ok=1
+DIFF	u32_ext	3	21	icon_dup_del	1	0	s=2
+DIFF	u32_ext	3	22	icon_dup_del	1	0	s=1
+DIFF	u32_ext	3	23	ninput_new	0	0	s=1,ok=1
+DIFF	u32_ext	4	0	wnd_ops_empty	0	0	s=3
+DIFF	u32_ext	4	1	icon_new	1	0	s=2
+DIFF	u32_ext	4	2	icon_dup_del	1	0	s=2
+DIFF	u32_ext	4	3	raw_reg_empty	0	0	s=0
+DIFF	u32_ext	4	4	accel_new	1	0	s=1
+DIFF	u32_ext	4	5	ninput_new	0	0	s=0,ok=1
+DIFF	u32_ext	4	6	wnd_band_new	1	0	s=0,b=1
+DIFF	u32_ext	4	7	icon_new	1	0	s=0
+DIFF	u32_ext	4	8	icon_new	1	0	s=3
+DIFF	u32_ext	4	9	accel_new	1	0	s=2
+DIFF	u32_ext	4	10	wnd_band_new	1	0	s=2,b=0
+DIFF	u32_ext	4	11	accel_del	1	0	s=2,d=1
+DIFF	u32_ext	4	12	wnd_ops	1	0	s=0,b=1,fb=1,sr=0
+DIFF	u32_ext	4	13	ninput_del	0	0	r=0
+DIFF	u32_ext	4	14	ninput_new	0	0	s=2,ok=1
+DIFF	u32_ext	4	15	icon_new	1	0	s=1
+DIFF	u32_ext	4	16	wnd_destroy	1	0	s=2
+DIFF	u32_ext	4	17	accel_new	1	0	s=2
+DIFF	u32_ext	4	18	accel_del	1	0	s=1,d=1
+DIFF	u32_ext	4	19	ninput_new	0	0	s=0,ok=1
+DIFF	u32_ext	4	20	icon_new	1	0	s=2
+DIFF	u32_ext	4	21	wnd_ops_empty	0	0	s=1
+DIFF	u32_ext	4	22	wnd_ops	1	0	s=0,b=1,fb=1,sr=0
+DIFF	u32_ext	4	23	wnd_ops	1	0	s=0,b=1,fb=1,sr=1
+DIFF	u32_ext	5	0	raw_reg_empty	0	0	s=3
+DIFF	u32_ext	5	1	icon_new	1	0	s=0
+DIFF	u32_ext	5	2	mapvk_step	24	0	vk=79
+DIFF	u32_ext	5	3	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	5	4	accel_new	1	0	s=0
+DIFF	u32_ext	5	5	ninput_new	0	0	s=3,ok=1
+DIFF	u32_ext	5	6	wnd_ops_empty	0	0	s=1
+DIFF	u32_ext	5	7	wnd_band_new	1	0	s=1,b=0
+DIFF	u32_ext	5	8	wnd_ops	1	0	s=1,b=1,fb=1,sr=0
+DIFF	u32_ext	5	9	wnd_ops_empty	0	0	s=2
+DIFF	u32_ext	5	10	mapvk_step	38	0	vk=76
+DIFF	u32_ext	5	11	raw_reg_empty	0	0	s=3
+DIFF	u32_ext	5	12	raw_reg_empty	0	0	s=0
+DIFF	u32_ext	5	13	icon_new	1	0	s=2
+DIFF	u32_ext	5	14	wnd_band_new	1	0	s=3,b=1
+DIFF	u32_ext	5	15	icon_dup_del	1	0	s=0
+DIFF	u32_ext	5	16	wnd_destroy	1	0	s=3
+DIFF	u32_ext	5	17	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	5	18	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	5	19	wnd_band_new	1	0	s=3,b=0
+DIFF	u32_ext	5	20	wnd_ops	1	0	s=1,b=1,fb=1,sr=1
+DIFF	u32_ext	5	21	ninput_new	0	0	s=1,ok=1
+DIFF	u32_ext	5	22	mapvk_step	16	0	vk=81
+DIFF	u32_ext	5	23	accel_del	1	0	s=0,d=1
+DIFF	u32_ext	6	0	wnd_band_new	1	0	s=2,b=0
+DIFF	u32_ext	6	1	accel_new	1	0	s=2
+DIFF	u32_ext	6	2	icon_new	1	0	s=0
+DIFF	u32_ext	6	3	raw_reg_empty	0	0	s=1
+DIFF	u32_ext	6	4	ninput_new	0	0	s=1,ok=1
+DIFF	u32_ext	6	5	accel_del	1	0	s=2,d=1
+DIFF	u32_ext	6	6	accel_new	1	0	s=1
+DIFF	u32_ext	6	7	wnd_band_new	1	0	s=1,b=1
+DIFF	u32_ext	6	8	mapvk_step	16	0	vk=81
+DIFF	u32_ext	6	9	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	6	10	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	6	11	wnd_band_new	1	0	s=3,b=0
+DIFF	u32_ext	6	12	raw_reg	1	1437209140	cnt=1,r2=1
+DIFF	u32_ext	6	13	ninput_prop	0	0	hr2=0,v=1
+DIFF	u32_ext	6	14	raw_reg	1	1437209140	cnt=1,r2=1
+DIFF	u32_ext	6	15	wnd_destroy	1	0	s=3
+DIFF	u32_ext	6	16	wnd_destroy	1	0	s=1
+DIFF	u32_ext	6	17	wnd_band_new	1	0	s=1,b=0
+DIFF	u32_ext	6	18	icon_new	1	0	s=1
+DIFF	u32_ext	6	19	raw_reg	1	1437209140	cnt=1,r2=1
+DIFF	u32_ext	6	20	accel_new	1	0	s=3
+DIFF	u32_ext	6	21	wnd_ops_empty	0	0	s=0
+DIFF	u32_ext	6	22	ninput_new	0	0	s=2,ok=1
+DIFF	u32_ext	6	23	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	7	0	mapvk_step	48	0	vk=66
+DIFF	u32_ext	7	1	mapvk_step	37	0	vk=75
+DIFF	u32_ext	7	2	raw_reg_empty	0	0	s=1
+DIFF	u32_ext	7	3	wnd_ops_empty	0	0	s=1
+DIFF	u32_ext	7	4	accel_new	1	0	s=1
+DIFF	u32_ext	7	5	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	7	6	wnd_ops_empty	0	0	s=0
+DIFF	u32_ext	7	7	wnd_ops_empty	0	0	s=0
+DIFF	u32_ext	7	8	icon_new	1	0	s=3
+DIFF	u32_ext	7	9	mapvk_step	30	0	vk=65
+DIFF	u32_ext	7	10	mapvk_step	19	0	vk=82
+DIFF	u32_ext	7	11	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	7	12	ninput_new	0	0	s=2,ok=1
+DIFF	u32_ext	7	13	icon_new	1	0	s=2
+DIFF	u32_ext	7	14	ninput_new	0	0	s=3,ok=1
+DIFF	u32_ext	7	15	accel_new	1	0	s=3
+DIFF	u32_ext	7	16	wnd_ops_empty	0	0	s=3
+DIFF	u32_ext	7	17	mapvk_step	34	0	vk=71
+DIFF	u32_ext	7	18	mapvk_step	31	0	vk=83
+DIFF	u32_ext	7	19	icon_new	1	0	s=0
+DIFF	u32_ext	7	20	raw_reg_empty	0	0	s=1
+DIFF	u32_ext	7	21	raw_reg_empty	0	0	s=0
+DIFF	u32_ext	7	22	raw_reg_empty	0	0	s=3
+DIFF	u32_ext	7	23	icon_dup_del	1	0	s=0
+DIFF	u32_ext	8	0	ninput_new	0	0	s=3,ok=1
+DIFF	u32_ext	8	1	mapvk_step	17	0	vk=87
+DIFF	u32_ext	8	2	icon_new	1	0	s=0
+DIFF	u32_ext	8	3	ninput_prop	0	0	hr2=0,v=1
+DIFF	u32_ext	8	4	mapvk_step	45	0	vk=88
+DIFF	u32_ext	8	5	ninput_prop	0	0	hr2=0,v=1
+DIFF	u32_ext	8	6	accel_new	1	0	s=0
+DIFF	u32_ext	8	7	wnd_band_new	1	0	s=0,b=0
+DIFF	u32_ext	8	8	wnd_band_new	1	0	s=1,b=0
+DIFF	u32_ext	8	9	wnd_band_new	1	0	s=3,b=0
+DIFF	u32_ext	8	10	accel_new	1	0	s=1
+DIFF	u32_ext	8	11	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	8	12	wnd_band_new	1	0	s=2,b=0
+DIFF	u32_ext	8	13	accel_new	1	0	s=3
+DIFF	u32_ext	8	14	raw_reg	1	1437209140	cnt=1,r2=1
+DIFF	u32_ext	8	15	cpsui_data	0	0	eq=0
+DIFF	u32_ext	8	16	wnd_ops	1	0	s=0,b=1,fb=1,sr=1
+DIFF	u32_ext	8	17	icon_new	1	0	s=1
+DIFF	u32_ext	8	18	wnd_destroy	1	0	s=2
+DIFF	u32_ext	8	19	wnd_destroy	1	0	s=1
+DIFF	u32_ext	8	20	wnd_destroy	1	0	s=0
+DIFF	u32_ext	8	21	ninput_new	0	0	s=1,ok=1
+DIFF	u32_ext	8	22	accel_new	1	0	s=2
+DIFF	u32_ext	8	23	icon_dup_del	1	0	s=1
+DIFF	u32_ext	9	0	raw_reg_empty	0	0	s=1
+DIFF	u32_ext	9	1	mapvk_step	49	0	vk=78
+DIFF	u32_ext	9	2	accel_new	1	0	s=0
+DIFF	u32_ext	9	3	wnd_band_new	1	0	s=0,b=1
+DIFF	u32_ext	9	4	ninput_new	0	0	s=0,ok=1
+DIFF	u32_ext	9	5	accel_new	1	0	s=2
+DIFF	u32_ext	9	6	accel_del	1	0	s=2,d=1
+DIFF	u32_ext	9	7	accel_new	1	0	s=1
+DIFF	u32_ext	9	8	wnd_ops	1	0	s=0,b=1,fb=1,sr=1
+DIFF	u32_ext	9	9	mapvk_step	37	0	vk=75
+DIFF	u32_ext	9	10	icon_new	1	0	s=1
+DIFF	u32_ext	9	11	wnd_destroy	1	0	s=0
+DIFF	u32_ext	9	12	accel_new	1	0	s=2
+DIFF	u32_ext	9	13	ninput_new	0	0	s=3,ok=1
+DIFF	u32_ext	9	14	wnd_band_new	1	0	s=3,b=0
+DIFF	u32_ext	9	15	wnd_ops_empty	0	0	s=1
+DIFF	u32_ext	9	16	icon_new	1	0	s=2
+DIFF	u32_ext	9	17	wnd_ops_empty	0	0	s=2
+DIFF	u32_ext	9	18	icon_new	1	0	s=3
+DIFF	u32_ext	9	19	raw_reg_empty	0	0	s=1
+DIFF	u32_ext	9	20	wnd_ops	1	0	s=3,b=1,fb=1,sr=0
+DIFF	u32_ext	9	21	raw_reg_empty	0	0	s=0
+DIFF	u32_ext	9	22	raw_reg_empty	0	0	s=0
+DIFF	u32_ext	9	23	ninput_cfg	0	0	hr2=0,en=3
+DIFF	u32_ext	10	0	icon_new	1	0	s=1
+DIFF	u32_ext	10	1	raw_reg_empty	0	0	s=3
+DIFF	u32_ext	10	2	icon_dup_del	1	0	s=1
+DIFF	u32_ext	10	3	icon_new	1	0	s=0
+DIFF	u32_ext	10	4	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	10	5	accel_new	1	0	s=1
+DIFF	u32_ext	10	6	ninput_new	0	0	s=2,ok=1
+DIFF	u32_ext	10	7	ninput_new	0	0	s=3,ok=1
+DIFF	u32_ext	10	8	mapvk_step	50	0	vk=77
+DIFF	u32_ext	10	9	accel_new	1	0	s=2
+DIFF	u32_ext	10	10	wnd_band_new	1	0	s=3,b=1
+DIFF	u32_ext	10	11	ninput_cfg	0	0	hr2=0,en=1
+DIFF	u32_ext	10	12	icon_new	1	0	s=1
+DIFF	u32_ext	10	13	icon_dup_del	1	0	s=1
+DIFF	u32_ext	10	14	wnd_ops_empty	0	0	s=2
+DIFF	u32_ext	10	15	mapvk_step	50	0	vk=77
+DIFF	u32_ext	10	16	wnd_ops	1	0	s=3,b=1,fb=1,sr=1
+DIFF	u32_ext	10	17	ninput_prop	0	0	hr2=0,v=1
+DIFF	u32_ext	10	18	ninput_del	0	0	r=0
+DIFF	u32_ext	10	19	raw_reg_empty	0	0	s=2
+DIFF	u32_ext	10	20	ninput_new	0	0	s=1,ok=1
+DIFF	u32_ext	10	21	accel_del	1	0	s=1,d=1
+DIFF	u32_ext	10	22	icon_new	1	0	s=2
+DIFF	u32_ext	10	23	icon_dup_del	1	0	s=2
+DIFF	u32_ext	11	0	mapvk_step	49	0	vk=78
+DIFF	u32_ext	11	1	icon_new	1	0	s=2
+DIFF	u32_ext	11	2	raw_reg_empty	0	0	s=2
+DIFF	u32_ext	11	3	raw_reg_empty	0	0	s=3
+DIFF	u32_ext	11	4	accel_new	1	0	s=1
+DIFF	u32_ext	11	5	raw_reg_empty	0	0	s=3
+DIFF	u32_ext	11	6	icon_dup_del	1	0	s=2
+DIFF	u32_ext	11	7	wnd_ops_empty	0	0	s=0
+DIFF	u32_ext	11	8	wnd_band_new	1	0	s=1,b=0
+DIFF	u32_ext	11	9	icon_new	1	0	s=0
+DIFF	u32_ext	11	10	ninput_new	0	0	s=0,ok=1
+DIFF	u32_ext	11	11	ninput_new	0	0	s=1,ok=1
+DIFF	u32_ext	11	12	wnd_band_new	1	0	s=0,b=1
+DIFF	u32_ext	11	13	wnd_ops	1	0	s=1,b=1,fb=1,sr=1
+DIFF	u32_ext	11	14	accel_new	1	0	s=0
+DIFF	u32_ext	11	15	cpsui_data	0	0	eq=0
+DIFF	u32_ext	11	16	ninput_cfg	0	0	hr2=0,en=1
+DIFF	u32_ext	11	17	accel_new	1	0	s=2
+DIFF	u32_ext	11	18	wnd_ops	1	0	s=0,b=1,fb=1,sr=1
+DIFF	u32_ext	11	19	icon_dup_del	1	0	s=0
+DIFF	u32_ext	11	20	wnd_ops_empty	0	0	s=2
+DIFF	u32_ext	11	21	ninput_new	0	0	s=2,ok=1
+DIFF	u32_ext	11	22	cpsui_data	0	0	eq=0
+DIFF	u32_ext	11	23	wnd_destroy	1	0	s=1
+DIFF	u32_ext	12	0	accel_new	1	0	s=0
+DIFF	u32_ext	12	1	accel_del	1	0	s=0,d=1
+DIFF	u32_ext	12	2	accel_new	1	0	s=3
+DIFF	u32_ext	12	3	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	12	4	icon_new	1	0	s=2
+DIFF	u32_ext	12	5	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	12	6	icon_new	1	0	s=1
+DIFF	u32_ext	12	7	ninput_new	0	0	s=0,ok=1
+DIFF	u32_ext	12	8	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	12	9	wnd_band_new	1	0	s=1,b=1
+DIFF	u32_ext	12	10	ninput_new	0	0	s=3,ok=1
+DIFF	u32_ext	12	11	wnd_destroy	1	0	s=1
+DIFF	u32_ext	12	12	accel_new	1	0	s=0
+DIFF	u32_ext	12	13	wnd_ops_empty	0	0	s=1
+DIFF	u32_ext	12	14	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	12	15	icon_new	1	0	s=3
+DIFF	u32_ext	12	16	ninput_prop	0	0	hr2=0,v=1
+DIFF	u32_ext	12	17	accel_del	1	0	s=0,d=1
+DIFF	u32_ext	12	18	wnd_ops_empty	0	0	s=3
+DIFF	u32_ext	12	19	ninput_prop	0	0	hr2=0,v=1
+DIFF	u32_ext	12	20	ninput_cfg	0	0	hr2=0,en=3
+DIFF	u32_ext	12	21	ninput_new	0	0	s=1,ok=1
+DIFF	u32_ext	12	22	accel_new	1	0	s=0
+DIFF	u32_ext	12	23	icon_dup_del	1	0	s=3
+DIFF	u32_ext	13	0	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	13	1	wnd_band_new	1	0	s=2,b=1
+DIFF	u32_ext	13	2	wnd_band_new	1	0	s=0,b=0
+DIFF	u32_ext	13	3	cpsui_data	0	0	eq=0
+DIFF	u32_ext	13	4	raw_reg	1	1437209140	cnt=1,r2=1
+DIFF	u32_ext	13	5	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	13	6	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	13	7	raw_reg	1	1437209140	cnt=1,r2=1
+DIFF	u32_ext	13	8	wnd_ops	1	0	s=0,b=1,fb=1,sr=0
+DIFF	u32_ext	13	9	accel_new	1	0	s=0
+DIFF	u32_ext	13	10	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	13	11	wnd_band_new	1	0	s=1,b=1
+DIFF	u32_ext	13	12	raw_reg_empty	0	0	s=3
+DIFF	u32_ext	13	13	icon_new	1	0	s=2
+DIFF	u32_ext	13	14	raw_reg	1	1437209140	cnt=1,r2=1
+DIFF	u32_ext	13	15	mapvk_step	47	0	vk=86
+DIFF	u32_ext	13	16	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	13	17	wnd_destroy	1	0	s=2
+DIFF	u32_ext	13	18	ninput_new	0	0	s=3,ok=1
+DIFF	u32_ext	13	19	ninput_new	0	0	s=1,ok=1
+DIFF	u32_ext	13	20	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	13	21	cpsui_data	0	0	eq=0
+DIFF	u32_ext	13	22	cpsui_data	0	0	eq=0
+DIFF	u32_ext	13	23	ninput_cfg	0	0	hr2=0,en=3
+DIFF	u32_ext	14	0	ninput_new	0	0	s=3,ok=1
+DIFF	u32_ext	14	1	raw_reg_empty	0	0	s=2
+DIFF	u32_ext	14	2	raw_reg_empty	0	0	s=3
+DIFF	u32_ext	14	3	mapvk_step	32	0	vk=68
+DIFF	u32_ext	14	4	mapvk_step	46	0	vk=67
+DIFF	u32_ext	14	5	wnd_ops_empty	0	0	s=2
+DIFF	u32_ext	14	6	raw_reg_empty	0	0	s=3
+DIFF	u32_ext	14	7	wnd_band_new	1	0	s=2,b=0
+DIFF	u32_ext	14	8	wnd_band_new	1	0	s=0,b=1
+DIFF	u32_ext	14	9	cpsui_data	0	0	eq=0
+DIFF	u32_ext	14	10	ninput_prop	0	0	hr2=0,v=1
+DIFF	u32_ext	14	11	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	14	12	ninput_del	0	0	r=0
+DIFF	u32_ext	14	13	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	14	14	icon_new	1	0	s=0
+DIFF	u32_ext	14	15	wnd_destroy	1	0	s=2
+DIFF	u32_ext	14	16	wnd_ops_empty	0	0	s=3
+DIFF	u32_ext	14	17	mapvk_step	50	0	vk=77
+DIFF	u32_ext	14	18	wnd_ops_empty	0	0	s=3
+DIFF	u32_ext	14	19	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	14	20	wnd_ops_empty	0	0	s=1
+DIFF	u32_ext	14	21	icon_new	1	0	s=2
+DIFF	u32_ext	14	22	wnd_ops	1	0	s=0,b=1,fb=1,sr=1
+DIFF	u32_ext	14	23	wnd_ops	1	0	s=0,b=1,fb=1,sr=1
+DIFF	u32_ext	15	0	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	15	1	ninput_new	0	0	s=1,ok=1
+DIFF	u32_ext	15	2	ninput_prop	0	0	hr2=0,v=1
+DIFF	u32_ext	15	3	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	15	4	accel_new	1	0	s=1
+DIFF	u32_ext	15	5	mapvk_step	38	0	vk=76
+DIFF	u32_ext	15	6	ninput_del	0	0	r=0
+DIFF	u32_ext	15	7	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	15	8	mapvk_step	24	0	vk=79
+DIFF	u32_ext	15	9	ninput_new	0	0	s=2,ok=1
+DIFF	u32_ext	15	10	ninput_new	0	0	s=3,ok=1
+DIFF	u32_ext	15	11	ninput_del	0	0	r=0
+DIFF	u32_ext	15	12	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	15	13	mapvk_step	32	0	vk=68
+DIFF	u32_ext	15	14	wnd_ops_empty	0	0	s=1
+DIFF	u32_ext	15	15	wnd_band_new	1	0	s=1,b=0
+DIFF	u32_ext	15	16	icon_new	1	0	s=2
+DIFF	u32_ext	15	17	ninput_new	0	0	s=1,ok=1
+DIFF	u32_ext	15	18	icon_dup_del	1	0	s=2
+DIFF	u32_ext	15	19	ninput_new	0	0	s=0,ok=1
+DIFF	u32_ext	15	20	ninput_cfg	0	0	hr2=0,en=1
+DIFF	u32_ext	15	21	icon_new	1	0	s=1
+DIFF	u32_ext	15	22	wnd_ops_empty	0	0	s=2
+DIFF	u32_ext	15	23	ninput_new	0	0	s=3,ok=1
+DIFF	u32_ext	16	0	wnd_band_new	1	0	s=1,b=0
+DIFF	u32_ext	16	1	ninput_new	0	0	s=1,ok=1
+DIFF	u32_ext	16	2	accel_new	1	0	s=0
+DIFF	u32_ext	16	3	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	16	4	raw_reg	1	1437209140	cnt=1,r2=1
+DIFF	u32_ext	16	5	wnd_ops_empty	0	0	s=2
+DIFF	u32_ext	16	6	ninput_prop	0	0	hr2=0,v=1
+DIFF	u32_ext	16	7	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	16	8	raw_reg_empty	0	0	s=3
+DIFF	u32_ext	16	9	accel_del	1	0	s=0,d=1
+DIFF	u32_ext	16	10	ninput_cfg	0	0	hr2=0,en=3
+DIFF	u32_ext	16	11	icon_new	1	0	s=3
+DIFF	u32_ext	16	12	wnd_ops_empty	0	0	s=2
+DIFF	u32_ext	16	13	raw_reg_empty	0	0	s=3
+DIFF	u32_ext	16	14	cpsui_data	0	0	eq=0
+DIFF	u32_ext	16	15	raw_reg	1	1437209140	cnt=1,r2=1
+DIFF	u32_ext	16	16	icon_new	1	0	s=2
+DIFF	u32_ext	16	17	accel_new	1	0	s=2
+DIFF	u32_ext	16	18	wnd_band_new	1	0	s=2,b=1
+DIFF	u32_ext	16	19	wnd_band_new	1	0	s=0,b=0
+DIFF	u32_ext	16	20	accel_new	1	0	s=1
+DIFF	u32_ext	16	21	ninput_cfg	0	0	skip=0
+DIFF	u32_ext	16	22	mapvk_step	45	0	vk=88
+DIFF	u32_ext	16	23	accel_del	1	0	s=1,d=1
+DIFF	u32_ext	1	1000	mut_ico_dir	1	1437209140	ml=20,seh=0
+DIFF	u32_ext	1	1001	mut_ico_dib	1	1437209140	il=120,inf=1,seh=0
+DIFF	u32_ext	2	1002	mut_ico_dir	36904	1437209140	ml=48,seh=0
+DIFF	u32_ext	2	1003	mut_ico_dib	1	1437209140	il=124,inf=1,seh=0
+DIFF	u32_ext	3	1004	mut_ico_dir	1	1437209140	ml=20,seh=0
+DIFF	u32_ext	3	1005	mut_ico_dib	1	1437209140	il=145,inf=1,seh=0
+DIFF	u32_ext	4	1006	mut_ico_dir	1	1437209140	ml=20,seh=0
+DIFF	u32_ext	4	1007	mut_ico_dib	1	1437209140	il=124,inf=1,seh=0
+DIFF	u32_ext	5	1008	mut_ico_dir	1	1437209140	ml=19,seh=0
+DIFF	u32_ext	5	1009	mut_ico_dib	0	1437209140	il=23,inf=0,seh=0
+DIFF	u32_ext	6	1010	mut_ico_dir	1	1437209140	ml=28,seh=0
+DIFF	u32_ext	6	1011	mut_ico_dib	0	1437209140	il=14,inf=0,seh=0
+DIFF	u32_ext	7	1012	mut_ico_dir	30720	1437209140	ml=20,seh=0
+DIFF	u32_ext	7	1013	mut_ico_dib	1	1437209140	il=161,inf=1,seh=0
+DIFF	u32_ext	8	1014	mut_ico_dir	255	1437209140	ml=20,seh=0
+DIFF	u32_ext	8	1015	mut_ico_dib	1	1437209140	il=124,inf=1,seh=0
+DIFF	u32_ext	9	1016	mut_ico_dir	0	1437209140	ml=12,seh=0
+DIFF	u32_ext	9	1017	mut_ico_dib	1	1437209140	il=120,inf=1,seh=0
+DIFF	u32_ext	10	1018	mut_ico_dir	1	1437209140	ml=20,seh=0
+DIFF	u32_ext	10	1019	mut_ico_dib	0	1437209140	il=124,inf=0,seh=0
+DIFF	u32_ext	11	1020	mut_ico_dir	0	1437209140	ml=20,seh=0
+DIFF	u32_ext	11	1021	mut_ico_dib	0	1437209140	il=63,inf=0,seh=0
+DIFF	u32_ext	12	1022	mut_ico_dir	0	1437209140	ml=12,seh=0
+DIFF	u32_ext	12	1023	mut_ico_dib	0	1437209140	il=167,inf=0,seh=0
+DIFF	u32_ext	13	1024	mut_ico_dir	18920	1437209140	ml=64,seh=0
+DIFF	u32_ext	13	1025	mut_ico_dib	0	1437209140	il=120,inf=0,seh=0
+DIFF	u32_ext	14	1026	mut_ico_dir	1	1437209140	ml=20,seh=0
+DIFF	u32_ext	14	1027	mut_ico_dib	1	1437209140	il=124,inf=1,seh=0
+DIFF	u32_ext	15	1028	mut_ico_dir	32768	1437209140	ml=45,seh=0
+DIFF	u32_ext	15	1029	mut_ico_dib	0	1437209140	il=120,inf=0,seh=0
+DIFF	u32_ext	16	1030	mut_ico_dir	0	1437209140	ml=1,seh=0
+DIFF	u32_ext	16	1031	mut_ico_dib	1	1437209140	il=124,inf=1,seh=0
+DIFF	u32_ext	0	9999	mt_stress	0	0	ok=1
+DIFF	w32u_gdi	0	0	w32u_gdi_objs	1	0	sv=1,rs=1
+DIFF	w32u_gdi	0	1	w32u_rgn	0	0	gbx=0,bx=0:0:0:0,p=0/0,ri=0,eq=0
+DIFF	w32u_gdi	0	2	w32u_pixel	1	0	gp=332211,bad=1
+DIFF	w32u_gdi	0	3	w32u_user	1	0	vr=1,dct=1,cbt=1
+DIFF	w32u_gdi	0	4	gdi_ext_cs	1	0	cur=1,cst=1934772034
+DIFF	w32u_gdi	0	5	gdi_ext_misc	1	0	cp=1,fl=0,mr=1,s=0
+DIFF	w32u_gdi	0	6	gdi_misc_dc	1	0	sb=9,gb=3,gca=1,icm=1,fbo=0
+DIFF	w32u_gdi	0	7	gdi_opm_dpi	1	0	ba=0,br=1,o1=1,o2=1,s=0/0/0
+DIFF	w32u_gdi	0	8	gdi_text_metrics	1	0	abc=1,cw=1,ggo=1,gfd=1,bad=1,ur=1
+DIFF	w32u_gdi	0	9	gdi_font_emf_ext	1	0	fas=0,al=1,any=1,iv0=-1,sb=1,s=0/c0000005/0
+DIFF	w32u_gdi	0	10	gp_brushes	1	0	wm=1,gc=1,pc=3,cc=ff112233,fx=50,bad=3
+DIFF	w32u_gdi	0	11	gp_text	1	0	ifc=1,pfc=0,em=1,av=1,tc=2,rc=1,fit=5,ln=1
+DIFF	w32u_gdi	0	12	wing32_basic	0	0	skip=1
+DIFF	w32u_gdi	0	13	msls31_basic	15	0	xy=0:130:190,uv=0:-10,hih=0,rev=0,cn=-99,dn=0,s=c0000005/0
+DIFF	w32u_gdi	0	14	t2embed_basic	0	0	en=1/1,r2=0,r3=10,r4=8,r5=8,s=0/0
+DIFF	w32u_gdi	0	15	wic_proxy_cc	0	0	n=80070057,m=80070057,a=80070057,s=0/0/0/0
+DIFF	w32u_gdi	0	16	wic_proxy_ext	0	0	bog=80040111,fac=80040111
+DIFF	w32u_gdi	1	0	gdi_pix_rw	1	0	c=783c00
+DIFF	w32u_gdi	1	1	gdi_pix_rw	1	0	c=783c00
+DIFF	w32u_gdi	1	2	w32u_rgn_new	1	0	s=3
+DIFF	w32u_gdi	1	3	msls_math	60	0	
+DIFF	w32u_gdi	1	4	gp_line_new	0	0	s=2
+DIFF	w32u_gdi	1	5	gdi_pix_rw	1	0	c=280096
+DIFF	w32u_gdi	1	6	msls_math	54	0	
+DIFF	w32u_gdi	1	7	msls_math	-44	0	
+DIFF	w32u_gdi	1	8	emf_new	1	0	s=3
+DIFF	w32u_gdi	1	9	msls_math	0	0	
+DIFF	w32u_gdi	1	10	gdi_pix_rw	1	0	c=50b432
+DIFF	w32u_gdi	1	11	cs_new	1	0	s=1
+DIFF	w32u_gdi	1	12	font_new	1	0	s=0
+DIFF	w32u_gdi	1	13	gdi_pix_rw	1	0	c=78b400
+DIFF	w32u_gdi	1	14	msls_math	-13	0	
+DIFF	w32u_gdi	1	15	w32u_rgn_del	0	0	d=0
+DIFF	w32u_gdi	1	16	w32u_rgn_new	1	0	s=3
+DIFF	w32u_gdi	1	17	emf_new	1	0	s=2
+DIFF	w32u_gdi	1	18	w32u_rgn_del	0	0	d=0
+DIFF	w32u_gdi	1	19	cs_new	1	0	s=0
+DIFF	w32u_gdi	1	20	emf_new	1	0	s=0
+DIFF	w32u_gdi	1	21	gp_line_new	0	0	s=1
+DIFF	w32u_gdi	1	22	w32u_rgn_new	1	0	s=2
+DIFF	w32u_gdi	1	23	w32u_rgn_new	1	0	s=0
+DIFF	w32u_gdi	2	0	w32u_rgn_new	1	0	s=3
+DIFF	w32u_gdi	2	1	emf_new	1	0	s=3
+DIFF	w32u_gdi	2	2	cs_new	1	0	s=1
+DIFF	w32u_gdi	2	3	gdi_pix_rw	1	0	c=280064
+DIFF	w32u_gdi	2	4	gp_pg_new	0	0	s=3
+DIFF	w32u_gdi	2	5	w32u_rgn_del	0	0	d=0
+DIFF	w32u_gdi	2	6	font_new	1	0	s=3
+DIFF	w32u_gdi	2	7	cs_del	1	0	s=1
+DIFF	w32u_gdi	2	8	cs_new	1	0	s=1
+DIFF	w32u_gdi	2	9	emf_new	1	0	s=1
+DIFF	w32u_gdi	2	10	emf_new	1	0	s=0
+DIFF	w32u_gdi	2	11	font_new	1	0	s=2
+DIFF	w32u_gdi	2	12	gdi_pix_rw	1	0	c=287800
+DIFF	w32u_gdi	2	13	cs_new	0	0	s=0
+DIFF	w32u_gdi	2	14	emf_enum_del	1	0	cnt=3
+DIFF	w32u_gdi	2	15	msls_math	-109	0	
+DIFF	w32u_gdi	2	16	w32u_rgn_new	1	0	s=3
+DIFF	w32u_gdi	2	17	w32u_rgn_new	1	0	s=1
+DIFF	w32u_gdi	2	18	cs_new	1	0	s=0
+DIFF	w32u_gdi	2	19	w32u_rgn_del	0	0	d=0
+DIFF	w32u_gdi	2	20	cs_new	1	0	s=2
+DIFF	w32u_gdi	2	21	w32u_rgn_new	1	0	s=2
+DIFF	w32u_gdi	2	22	emf_enum_del	1	0	cnt=3
+DIFF	w32u_gdi	2	23	gdi_pix_rw	1	0	c=00b464
+DIFF	w32u_gdi	3	0	msls_math	-9	0	
+DIFF	w32u_gdi	3	1	font_new	1	0	s=2
+DIFF	w32u_gdi	3	2	cs_new	1	0	s=3
+DIFF	w32u_gdi	3	3	gdi_pix_rw	1	0	c=78b464
+DIFF	w32u_gdi	3	4	gp_line_new	0	0	s=2
+DIFF	w32u_gdi	3	5	msls_math	10	0	
+DIFF	w32u_gdi	3	6	gdi_pix_rw	1	0	c=780032
+DIFF	w32u_gdi	3	7	gdi_pix_rw	1	0	c=28b400
+DIFF	w32u_gdi	3	8	w32u_rgn_new	1	0	s=3
+DIFF	w32u_gdi	3	9	cs_del	1	0	s=3
+DIFF	w32u_gdi	3	10	font_new	1	0	s=0
+DIFF	w32u_gdi	3	11	gp_brush_del	0	0	s=2
+DIFF	w32u_gdi	3	12	cs_new	1	0	s=2
+DIFF	w32u_gdi	3	13	gp_pg_new	0	0	s=2
+DIFF	w32u_gdi	3	14	cs_new	1	0	s=0
+DIFF	w32u_gdi	3	15	font_del	1	0	w=1
+DIFF	w32u_gdi	3	16	emf_new	1	0	s=3
+DIFF	w32u_gdi	3	17	cs_del	1	0	s=0
+DIFF	w32u_gdi	3	18	cs_new	1	0	s=1
+DIFF	w32u_gdi	3	19	gp_pg_new	0	0	s=1
+DIFF	w32u_gdi	3	20	emf_enum_del	1	0	cnt=3
+DIFF	w32u_gdi	3	21	cs_new	1	0	s=3
+DIFF	w32u_gdi	3	22	gdi_pix_rw	1	0	c=780096
+DIFF	w32u_gdi	3	23	w32u_rgn_del	0	0	d=0
+DIFF	w32u_gdi	4	0	gp_line_new	0	0	s=1
+DIFF	w32u_gdi	4	1	gp_brush_del	0	0	s=1
+DIFF	w32u_gdi	4	2	cs_new	1	0	s=1
+DIFF	w32u_gdi	4	3	cs_del	1	0	s=1
+DIFF	w32u_gdi	4	4	w32u_rgn_new	1	0	s=3
+DIFF	w32u_gdi	4	5	gdi_pix_rw	1	0	c=50b432
+DIFF	w32u_gdi	4	6	gp_line_new	0	0	s=2
+DIFF	w32u_gdi	4	7	msls_math	-48	0	
+DIFF	w32u_gdi	4	8	emf_new	1	0	s=2
+DIFF	w32u_gdi	4	9	gp_pg_new	0	0	s=1
+DIFF	w32u_gdi	4	10	msls_math	71	0	
+DIFF	w32u_gdi	4	11	gdi_pix_rw	1	0	c=283c32
+DIFF	w32u_gdi	4	12	msls_math	-81	0	
+DIFF	w32u_gdi	4	13	w32u_rgn_new	1	0	s=2
+DIFF	w32u_gdi	4	14	w32u_rgn_new	1	0	s=1
+DIFF	w32u_gdi	4	15	cs_new	1	0	s=2
+DIFF	w32u_gdi	4	16	cs_del	1	0	s=2
+DIFF	w32u_gdi	4	17	cs_new	1	0	s=2
+DIFF	w32u_gdi	4	18	gdi_pix_rw	1	0	c=500000
+DIFF	w32u_gdi	4	19	gdi_pix_rw	1	0	c=78b400
+DIFF	w32u_gdi	4	20	gdi_pix_rw	1	0	c=503c32
+DIFF	w32u_gdi	4	21	emf_new	1	0	s=0
+DIFF	w32u_gdi	4	22	gp_pg_new	0	0	s=3
+DIFF	w32u_gdi	4	23	cs_new	1	0	s=1
+DIFF	w32u_gdi	5	0	w32u_rgn_new	1	0	s=1
+DIFF	w32u_gdi	5	1	cs_new	1	0	s=3
+DIFF	w32u_gdi	5	2	gp_line_new	0	0	s=2
+DIFF	w32u_gdi	5	3	gdi_pix_rw	1	0	c=500096
+DIFF	w32u_gdi	5	4	w32u_rgn_new	1	0	s=0
+DIFF	w32u_gdi	5	5	msls_math	45	0	
+DIFF	w32u_gdi	5	6	font_new	1	0	s=0
+DIFF	w32u_gdi	5	7	emf_new	1	0	s=2
+DIFF	w32u_gdi	5	8	gp_pg_new	0	0	s=1
+DIFF	w32u_gdi	5	9	emf_new	1	0	s=3
+DIFF	w32u_gdi	5	10	msls_math	-627	0	
+DIFF	w32u_gdi	5	11	emf_enum_del	1	0	cnt=3
+DIFF	w32u_gdi	5	12	msls_math	-98	0	
+DIFF	w32u_gdi	5	13	gdi_pix_rw	1	0	c=007896
+DIFF	w32u_gdi	5	14	emf_new	1	0	s=1
+DIFF	w32u_gdi	5	15	emf_enum_del	1	0	cnt=3
+DIFF	w32u_gdi	5	16	gdi_pix_rw	1	0	c=00b464
+DIFF	w32u_gdi	5	17	emf_new	1	0	s=3
+DIFF	w32u_gdi	5	18	emf_new	1	0	s=0
+DIFF	w32u_gdi	5	19	w32u_rgn_del	0	0	d=0
+DIFF	w32u_gdi	5	20	emf_enum_del	1	0	cnt=3
+DIFF	w32u_gdi	5	21	emf_new	1	0	s=1
+DIFF	w32u_gdi	5	22	emf_enum_del	1	0	cnt=3
+DIFF	w32u_gdi	5	23	msls_math	35	0	
+DIFF	w32u_gdi	6	0	emf_new	1	0	s=2
+DIFF	w32u_gdi	6	1	msls_math	6	0	
+DIFF	w32u_gdi	6	2	cs_new	1	0	s=2
+DIFF	w32u_gdi	6	3	gp_pg_new	0	0	s=0
+DIFF	w32u_gdi	6	4	w32u_rgn_new	1	0	s=3
+DIFF	w32u_gdi	6	5	gp_line_new	0	0	s=1
+DIFF	w32u_gdi	6	6	w32u_rgn_new	1	0	s=2
+DIFF	w32u_gdi	6	7	gdi_pix_rw	1	0	c=287896
+DIFF	w32u_gdi	6	8	font_new	1	0	s=1
+DIFF	w32u_gdi	6	9	gp_brush_del	0	0	s=0
+DIFF	w32u_gdi	6	10	gdi_pix_rw	1	0	c=503c32
+DIFF	w32u_gdi	6	11	emf_enum_del	1	0	cnt=3
+DIFF	w32u_gdi	6	12	emf_new	1	0	s=2
+DIFF	w32u_gdi	6	13	cs_del	1	0	s=2
+DIFF	w32u_gdi	6	14	cs_new	1	0	s=2
+DIFF	w32u_gdi	6	15	msls_math	65	0	
+DIFF	w32u_gdi	6	16	w32u_rgn_new	1	0	s=0
+DIFF	w32u_gdi	6	17	msls_math	-51	0	
+DIFF	w32u_gdi	6	18	gp_line_new	0	0	s=3
+DIFF	w32u_gdi	6	19	gdi_pix_rw	1	0	c=287800
+DIFF	w32u_gdi	6	20	font_new	1	0	s=0
+DIFF	w32u_gdi	6	21	msls_math	-87	0	
+DIFF	w32u_gdi	6	22	cs_new	1	0	s=1
+DIFF	w32u_gdi	6	23	gp_pg_new	0	0	s=2
+DIFF	w32u_gdi	7	0	gdi_pix_rw	1	0	c=283c64
+DIFF	w32u_gdi	7	1	cs_new	1	0	s=2
+DIFF	w32u_gdi	7	2	gp_line_new	0	0	s=3
+DIFF	w32u_gdi	7	3	font_new	1	0	s=2
+DIFF	w32u_gdi	7	4	gp_line_new	0	0	s=0
+DIFF	w32u_gdi	7	5	font_new	1	0	s=3
+DIFF	w32u_gdi	7	6	w32u_rgn_new	1	0	s=1
+DIFF	w32u_gdi	7	7	msls_math	74	0	
+DIFF	w32u_gdi	7	8	w32u_rgn_new	1	0	s=0
+DIFF	w32u_gdi	7	9	msls_math	-50	0	
+DIFF	w32u_gdi	7	10	gdi_pix_rw	1	0	c=283c32
+DIFF	w32u_gdi	7	11	gdi_pix_rw	1	0	c=787864
+DIFF	w32u_gdi	7	12	font_del	1	0	w=1
+DIFF	w32u_gdi	7	13	cs_new	1	0	s=1
+DIFF	w32u_gdi	7	14	cs_del	1	0	s=2
+DIFF	w32u_gdi	7	15	gdi_pix_rw	1	0	c=78b400
+DIFF	w32u_gdi	7	16	cs_new	1	0	s=2
+DIFF	w32u_gdi	7	17	msls_math	-39	0	
+DIFF	w32u_gdi	7	18	gdi_pix_rw	1	0	c=28b432
+DIFF	w32u_gdi	7	19	w32u_rgn_new	1	0	s=3
+DIFF	w32u_gdi	7	20	w32u_rgn_del	0	0	d=0
+DIFF	w32u_gdi	7	21	emf_new	1	0	s=1
+DIFF	w32u_gdi	7	22	cs_del	1	0	s=1
+DIFF	w32u_gdi	7	23	cs_new	0	0	s=0
+DIFF	w32u_gdi	8	0	gp_pg_new	0	0	s=2
+DIFF	w32u_gdi	8	1	msls_math	3	0	
+DIFF	w32u_gdi	8	2	font_new	1	0	s=1
+DIFF	w32u_gdi	8	3	w32u_rgn_new	1	0	s=0
+DIFF	w32u_gdi	8	4	gdi_pix_rw	1	0	c=507864
+DIFF	w32u_gdi	8	5	emf_new	1	0	s=0
+DIFF	w32u_gdi	8	6	font_new	1	0	s=0
+DIFF	w32u_gdi	8	7	w32u_rgn_new	1	0	s=2
+DIFF	w32u_gdi	8	8	gp_line_new	0	0	s=1
+DIFF	w32u_gdi	8	9	msls_math	84	0	
+DIFF	w32u_gdi	8	10	gp_brush_del	0	0	s=2
+DIFF	w32u_gdi	8	11	msls_math	-12	0	
+DIFF	w32u_gdi	8	12	msls_math	-112	0	
+DIFF	w32u_gdi	8	13	w32u_rgn_new	1	0	s=3
+DIFF	w32u_gdi	8	14	font_del	1	0	w=1
+DIFF	w32u_gdi	8	15	font_new	1	0	s=2
+DIFF	w32u_gdi	8	16	gp_pg_new	0	0	s=2
+DIFF	w32u_gdi	8	17	msls_math	-35	0	
+DIFF	w32u_gdi	8	18	msls_math	73	0	
+DIFF	w32u_gdi	8	19	w32u_rgn_del	0	0	d=0
+DIFF	w32u_gdi	8	20	emf_new	1	0	s=3
+DIFF	w32u_gdi	8	21	emf_enum_del	1	0	cnt=3
+DIFF	w32u_gdi	8	22	gdi_pix_rw	1	0	c=783c32
+DIFF	w32u_gdi	8	23	msls_math	-5	0	
+DIFF	w32u_gdi	9	0	font_new	1	0	s=3
+DIFF	w32u_gdi	9	1	gp_pg_new	0	0	s=1
+DIFF	w32u_gdi	9	2	gp_line_new	0	0	s=2
+DIFF	w32u_gdi	9	3	cs_new	1	0	s=1
+DIFF	w32u_gdi	9	4	gp_brush_del	0	0	s=2
+DIFF	w32u_gdi	9	5	w32u_rgn_new	1	0	s=0
+DIFF	w32u_gdi	9	6	msls_math	-156	0	
+DIFF	w32u_gdi	9	7	w32u_rgn_new	1	0	s=2
+DIFF	w32u_gdi	9	8	font_new	1	0	s=2
+DIFF	w32u_gdi	9	9	w32u_rgn_new	1	0	s=3
+DIFF	w32u_gdi	9	10	msls_math	17	0	
+DIFF	w32u_gdi	9	11	msls_math	103	0	
+DIFF	w32u_gdi	9	12	gdi_pix_rw	1	0	c=507896
+DIFF	w32u_gdi	9	13	cs_new	0	0	s=2
+DIFF	w32u_gdi	9	14	font_new	1	0	s=0
+DIFF	w32u_gdi	9	15	emf_new	1	0	s=0
+DIFF	w32u_gdi	9	16	msls_math	-112	0	
+DIFF	w32u_gdi	9	17	emf_enum_del	1	0	cnt=3
+DIFF	w32u_gdi	9	18	cs_new	1	0	s=0
+DIFF	w32u_gdi	9	19	gp_pg_new	0	0	s=0
+DIFF	w32u_gdi	9	20	emf_new	1	0	s=1
+DIFF	w32u_gdi	9	21	emf_enum_del	1	0	cnt=3
+DIFF	w32u_gdi	9	22	emf_new	1	0	s=0
+DIFF	w32u_gdi	9	23	emf_enum_del	1	0	cnt=3
+DIFF	w32u_gdi	10	0	gp_line_new	0	0	s=0
+DIFF	w32u_gdi	10	1	emf_new	1	0	s=0
+DIFF	w32u_gdi	10	2	cs_new	1	0	s=0
+DIFF	w32u_gdi	10	3	w32u_rgn_new	1	0	s=1
+DIFF	w32u_gdi	10	4	gdi_pix_rw	1	0	c=787864
+DIFF	w32u_gdi	10	5	w32u_rgn_new	1	0	s=2
+DIFF	w32u_gdi	10	6	cs_new	0	0	s=1
+DIFF	w32u_gdi	10	7	gp_line_new	0	0	s=1
+DIFF	w32u_gdi	10	8	gdi_pix_rw	1	0	c=283c64
+DIFF	w32u_gdi	10	9	emf_new	1	0	s=1
+DIFF	w32u_gdi	10	10	gp_line_new	0	0	s=2
+DIFF	w32u_gdi	10	11	gp_brush_del	0	0	s=1
+DIFF	w32u_gdi	10	12	cs_new	0	0	s=3
+DIFF	w32u_gdi	10	13	font_new	1	0	s=1
+DIFF	w32u_gdi	10	14	emf_new	1	0	s=2
+DIFF	w32u_gdi	10	15	gdi_pix_rw	1	0	c=783c00
+DIFF	w32u_gdi	10	16	gdi_pix_rw	1	0	c=283c00
+DIFF	w32u_gdi	10	17	msls_math	-16	0	
+DIFF	w32u_gdi	10	18	w32u_rgn_new	1	0	s=0
+DIFF	w32u_gdi	10	19	font_new	1	0	s=3
+DIFF	w32u_gdi	10	20	font_del	1	0	w=1
+DIFF	w32u_gdi	10	21	emf_enum_del	1	0	cnt=3
+DIFF	w32u_gdi	10	22	w32u_rgn_new	1	0	s=3
+DIFF	w32u_gdi	10	23	gdi_pix_rw	1	0	c=500032
+DIFF	w32u_gdi	11	0	gdi_pix_rw	1	0	c=003c96
+DIFF	w32u_gdi	11	1	cs_new	1	0	s=3
+DIFF	w32u_gdi	11	2	font_new	1	0	s=3
+DIFF	w32u_gdi	11	3	w32u_rgn_new	1	0	s=1
+DIFF	w32u_gdi	11	4	w32u_rgn_del	0	0	d=0
+DIFF	w32u_gdi	11	5	font_new	1	0	s=0
+DIFF	w32u_gdi	11	6	w32u_rgn_new	1	0	s=3
+DIFF	w32u_gdi	11	7	msls_math	23	0	
+DIFF	w32u_gdi	11	8	msls_math	-3	0	
+DIFF	w32u_gdi	11	9	emf_new	1	0	s=2
+DIFF	w32u_gdi	11	10	msls_math	-184	0	
+DIFF	w32u_gdi	11	11	gdi_pix_rw	1	0	c=283c00
+DIFF	w32u_gdi	11	12	gdi_pix_rw	1	0	c=287832
+DIFF	w32u_gdi	11	13	msls_math	-52	0	
+DIFF	w32u_gdi	11	14	font_new	1	0	s=1
+DIFF	w32u_gdi	11	15	gdi_pix_rw	1	0	c=500032
+DIFF	w32u_gdi	11	16	cs_new	1	0	s=1
+DIFF	w32u_gdi	11	17	gdi_pix_rw	1	0	c=287896
+DIFF	w32u_gdi	11	18	cs_new	1	0	s=2
+DIFF	w32u_gdi	11	19	emf_new	1	0	s=0
+DIFF	w32u_gdi	11	20	font_new	1	0	s=2
+DIFF	w32u_gdi	11	21	gdi_pix_rw	1	0	c=00b432
+DIFF	w32u_gdi	11	22	gp_pg_new	0	0	s=1
+DIFF	w32u_gdi	11	23	emf_enum_del	1	0	cnt=3
+DIFF	w32u_gdi	12	0	gdi_pix_rw	1	0	c=283c00
+DIFF	w32u_gdi	12	1	w32u_rgn_new	1	0	s=0
+DIFF	w32u_gdi	12	2	cs_new	1	0	s=3
+DIFF	w32u_gdi	12	3	gdi_pix_rw	1	0	c=00b400
+DIFF	w32u_gdi	12	4	emf_new	1	0	s=3
+DIFF	w32u_gdi	12	5	gp_line_new	0	0	s=3
+DIFF	w32u_gdi	12	6	emf_new	1	0	s=1
+DIFF	w32u_gdi	12	7	font_new	1	0	s=3
+DIFF	w32u_gdi	12	8	gdi_pix_rw	1	0	c=000064
+DIFF	w32u_gdi	12	9	font_new	1	0	s=0
+DIFF	w32u_gdi	12	10	gp_line_new	0	0	s=1
+DIFF	w32u_gdi	12	11	font_new	1	0	s=2
+DIFF	w32u_gdi	12	12	w32u_rgn_new	1	0	s=3
+DIFF	w32u_gdi	12	13	gp_line_new	0	0	s=0
+DIFF	w32u_gdi	12	14	msls_math	7	0	
+DIFF	w32u_gdi	12	15	emf_new	1	0	s=2
+DIFF	w32u_gdi	12	16	gdi_pix_rw	1	0	c=783c64
+DIFF	w32u_gdi	12	17	gdi_pix_rw	1	0	c=503c64
+DIFF	w32u_gdi	12	18	emf_enum_del	1	0	cnt=3
+DIFF	w32u_gdi	12	19	gdi_pix_rw	1	0	c=00b464
+DIFF	w32u_gdi	12	20	emf_new	1	0	s=0
+DIFF	w32u_gdi	12	21	font_del	1	0	w=1
+DIFF	w32u_gdi	12	22	gdi_pix_rw	1	0	c=003c96
+DIFF	w32u_gdi	12	23	font_new	1	0	s=3
+DIFF	w32u_gdi	13	0	w32u_rgn_new	1	0	s=1
+DIFF	w32u_gdi	13	1	gdi_pix_rw	1	0	c=28b432
+DIFF	w32u_gdi	13	2	gp_pg_new	0	0	s=3
+DIFF	w32u_gdi	13	3	emf_new	1	0	s=3
+DIFF	w32u_gdi	13	4	cs_new	1	0	s=3
+DIFF	w32u_gdi	13	5	font_new	1	0	s=2
+DIFF	w32u_gdi	13	6	msls_math	-2	0	
+DIFF	w32u_gdi	13	7	gdi_pix_rw	1	0	c=787800
+DIFF	w32u_gdi	13	8	font_new	1	0	s=3
+DIFF	w32u_gdi	13	9	font_new	1	0	s=0
+DIFF	w32u_gdi	13	10	emf_new	1	0	s=1
+DIFF	w32u_gdi	13	11	msls_math	15	0	
+DIFF	w32u_gdi	13	12	cs_new	1	0	s=2
+DIFF	w32u_gdi	13	13	gp_line_new	0	0	s=0
+DIFF	w32u_gdi	13	14	cs_new	0	0	s=0
+DIFF	w32u_gdi	13	15	emf_new	1	0	s=0
+DIFF	w32u_gdi	13	16	emf_new	1	0	s=2
+DIFF	w32u_gdi	13	17	gdi_pix_rw	1	0	c=50b432
+DIFF	w32u_gdi	13	18	w32u_rgn_new	1	0	s=0
+DIFF	w32u_gdi	13	19	font_del	1	0	w=1
+DIFF	w32u_gdi	13	20	gp_pg_new	0	0	s=2
+DIFF	w32u_gdi	13	21	font_del	1	0	w=1
+DIFF	w32u_gdi	13	22	w32u_rgn_del	0	0	d=0
+DIFF	w32u_gdi	13	23	cs_del	1	0	s=3
+DIFF	w32u_gdi	14	0	msls_math	-180	0	
+DIFF	w32u_gdi	14	1	w32u_rgn_new	1	0	s=1
+DIFF	w32u_gdi	14	2	cs_new	0	0	s=2
+DIFF	w32u_gdi	14	3	font_new	1	0	s=1
+DIFF	w32u_gdi	14	4	msls_math	572	0	
+DIFF	w32u_gdi	14	5	msls_math	-160	0	
+DIFF	w32u_gdi	14	6	gdi_pix_rw	1	0	c=287896
+DIFF	w32u_gdi	14	7	cs_new	1	0	s=1
+DIFF	w32u_gdi	14	8	emf_new	1	0	s=1
+DIFF	w32u_gdi	14	9	msls_math	66	0	
+DIFF	w32u_gdi	14	10	gp_pg_new	0	0	s=1
+DIFF	w32u_gdi	14	11	w32u_rgn_new	1	0	s=2
+DIFF	w32u_gdi	14	12	gp_line_new	0	0	s=2
+DIFF	w32u_gdi	14	13	font_new	1	0	s=2
+DIFF	w32u_gdi	14	14	cs_new	1	0	s=3
+DIFF	w32u_gdi	14	15	gdi_pix_rw	1	0	c=780032
+DIFF	w32u_gdi	14	16	gp_pg_new	0	0	s=3
+DIFF	w32u_gdi	14	17	font_new	1	0	s=3
+DIFF	w32u_gdi	14	18	msls_math	-24	0	
+DIFF	w32u_gdi	14	19	gdi_pix_rw	1	0	c=50b400
+DIFF	w32u_gdi	14	20	emf_new	1	0	s=0
+DIFF	w32u_gdi	14	21	gp_brush_del	0	0	s=2
+DIFF	w32u_gdi	14	22	gp_pg_new	0	0	s=2
+DIFF	w32u_gdi	14	23	emf_enum_del	1	0	cnt=3
+DIFF	w32u_gdi	15	0	font_new	1	0	s=2
+DIFF	w32u_gdi	15	1	font_del	1	0	w=1
+DIFF	w32u_gdi	15	2	msls_math	14	0	
+DIFF	w32u_gdi	15	3	w32u_rgn_new	1	0	s=3
+DIFF	w32u_gdi	15	4	cs_new	0	0	s=3
+DIFF	w32u_gdi	15	5	font_new	1	0	s=0
+DIFF	w32u_gdi	15	6	emf_new	1	0	s=3
+DIFF	w32u_gdi	15	7	cs_new	1	0	s=0
+DIFF	w32u_gdi	15	8	cs_del	1	0	s=0
+DIFF	w32u_gdi	15	9	msls_math	63	0	
+DIFF	w32u_gdi	15	10	cs_new	1	0	s=3
+DIFF	w32u_gdi	15	11	msls_math	78	0	
+DIFF	w32u_gdi	15	12	font_new	1	0	s=3
+DIFF	w32u_gdi	15	13	gdi_pix_rw	1	0	c=003c96
+DIFF	w32u_gdi	15	14	cs_new	1	0	s=2
+DIFF	w32u_gdi	15	15	w32u_rgn_new	1	0	s=0
+DIFF	w32u_gdi	15	16	gdi_pix_rw	1	0	c=783c32
+DIFF	w32u_gdi	15	17	gdi_pix_rw	1	0	c=787800
+DIFF	w32u_gdi	15	18	gp_pg_new	0	0	s=1
+DIFF	w32u_gdi	15	19	cs_del	1	0	s=3
+DIFF	w32u_gdi	15	20	font_del	1	0	w=1
+DIFF	w32u_gdi	15	21	gp_brush_del	0	0	s=1
+DIFF	w32u_gdi	15	22	gdi_pix_rw	1	0	c=28b400
+DIFF	w32u_gdi	15	23	cs_new	0	0	s=3
+DIFF	w32u_gdi	16	0	msls_math	-21	0	
+DIFF	w32u_gdi	16	1	cs_new	1	0	s=0
+DIFF	w32u_gdi	16	2	font_new	1	0	s=0
+DIFF	w32u_gdi	16	3	w32u_rgn_new	1	0	s=1
+DIFF	w32u_gdi	16	4	cs_del	1	0	s=0
+DIFF	w32u_gdi	16	5	gp_line_new	0	0	s=1
+DIFF	w32u_gdi	16	6	w32u_rgn_new	1	0	s=3
+DIFF	w32u_gdi	16	7	msls_math	-32	0	
+DIFF	w32u_gdi	16	8	emf_new	1	0	s=3
+DIFF	w32u_gdi	16	9	gdi_pix_rw	1	0	c=78b400
+DIFF	w32u_gdi	16	10	font_new	1	0	s=1
+DIFF	w32u_gdi	16	11	msls_math	-203	0	
+DIFF	w32u_gdi	16	12	cs_new	1	0	s=2
+DIFF	w32u_gdi	16	13	font_new	1	0	s=2
+DIFF	w32u_gdi	16	14	gdi_pix_rw	1	0	c=783c64
+DIFF	w32u_gdi	16	15	gp_pg_new	0	0	s=3
+DIFF	w32u_gdi	16	16	gdi_pix_rw	1	0	c=287864
+DIFF	w32u_gdi	16	17	w32u_rgn_del	0	0	d=0
+DIFF	w32u_gdi	16	18	w32u_rgn_new	1	0	s=2
+DIFF	w32u_gdi	16	19	msls_math	-3	0	
+DIFF	w32u_gdi	16	20	gdi_pix_rw	1	0	c=003c32
+DIFF	w32u_gdi	16	21	cs_new	0	0	s=1
+DIFF	w32u_gdi	16	22	gp_brush_del	0	0	s=1
+DIFF	w32u_gdi	16	23	w32u_rgn_del	0	0	d=0
+DIFF	w32u_gdi	1	1000	mut_emf	1	1	el=132,c=3,seh=0
+DIFF	w32u_gdi	1	1001	mut_wmf	1	1437209140	wl=24,c=0,seh=0
+DIFF	w32u_gdi	1	1002	mut_eot	1	0	tl=128,tr=259,seh=0
+DIFF	w32u_gdi	2	1003	mut_emf	0	1437209140	el=105,c=0,seh=0
+DIFF	w32u_gdi	2	1004	mut_wmf	1	1437209140	wl=24,c=0,seh=0
+DIFF	w32u_gdi	2	1005	mut_eot	1	0	tl=177,tr=259,seh=0
+DIFF	w32u_gdi	3	1006	mut_emf	1	1	el=157,c=3,seh=0
+DIFF	w32u_gdi	3	1007	mut_wmf	0	13	wl=24,c=0,seh=0
+DIFF	w32u_gdi	3	1008	mut_eot	1	0	tl=128,tr=258,seh=0
+DIFF	w32u_gdi	4	1009	mut_emf	1	1	el=132,c=1,seh=0
+DIFF	w32u_gdi	4	1010	mut_wmf	0	13	wl=75,c=0,seh=0
+DIFF	w32u_gdi	4	1011	mut_eot	1	0	tl=5,tr=263,seh=0
+DIFF	w32u_gdi	5	1012	mut_emf	0	1437209140	el=132,c=0,seh=0
+DIFF	w32u_gdi	5	1013	mut_wmf	1	1437209140	wl=24,c=0,seh=0
+DIFF	w32u_gdi	5	1014	mut_eot	1	0	tl=128,tr=258,seh=0
+DIFF	w32u_gdi	6	1015	mut_emf	1	13	el=132,c=0,seh=0
+DIFF	w32u_gdi	6	1016	mut_wmf	1	1437209140	wl=78,c=0,seh=0
+DIFF	w32u_gdi	6	1017	mut_eot	1	0	tl=189,tr=259,seh=0
+DIFF	w32u_gdi	7	1018	mut_emf	1	1	el=149,c=3,seh=0
+DIFF	w32u_gdi	7	1019	mut_wmf	0	1437209140	wl=24,c=0,seh=0
+DIFF	w32u_gdi	7	1020	mut_eot	1	0	tl=128,tr=258,seh=0
+DIFF	w32u_gdi	8	1021	mut_emf	1	1	el=132,c=3,seh=0
+DIFF	w32u_gdi	8	1022	mut_wmf	0	13	wl=0,c=0,seh=0
+DIFF	w32u_gdi	8	1023	mut_eot	1	0	tl=128,tr=259,seh=0
+DIFF	w32u_gdi	9	1024	mut_emf	1	1	el=132,c=0,seh=0
+DIFF	w32u_gdi	9	1025	mut_wmf	1	1437209140	wl=24,c=0,seh=0
+DIFF	w32u_gdi	9	1026	mut_eot	1	0	tl=144,tr=259,seh=0
+DIFF	w32u_gdi	10	1027	mut_emf	0	13	el=132,c=0,seh=0
+DIFF	w32u_gdi	10	1028	mut_wmf	0	13	wl=24,c=0,seh=0
+DIFF	w32u_gdi	10	1029	mut_eot	1	0	tl=128,tr=259,seh=0
+DIFF	w32u_gdi	11	1030	mut_emf	1	1	el=132,c=3,seh=0
+DIFF	w32u_gdi	11	1031	mut_wmf	1	1437209140	wl=24,c=0,seh=0
+DIFF	w32u_gdi	11	1032	mut_eot	1	0	tl=26,tr=258,seh=0
+DIFF	w32u_gdi	12	1033	mut_emf	0	13	el=71,c=0,seh=0
+DIFF	w32u_gdi	12	1034	mut_wmf	1	1437209140	wl=61,c=0,seh=0
+DIFF	w32u_gdi	12	1035	mut_eot	1	0	tl=11,tr=263,seh=0
+DIFF	w32u_gdi	13	1036	mut_emf	1	1	el=132,c=3,seh=0
+DIFF	w32u_gdi	13	1037	mut_wmf	1	1437209140	wl=24,c=0,seh=0
+DIFF	w32u_gdi	13	1038	mut_eot	1	0	tl=133,tr=258,seh=0
+DIFF	w32u_gdi	14	1039	mut_emf	1	1	el=132,c=3,seh=0
+DIFF	w32u_gdi	14	1040	mut_wmf	0	13	wl=24,c=0,seh=0
+DIFF	w32u_gdi	14	1041	mut_eot	1	0	tl=128,tr=258,seh=0
+DIFF	w32u_gdi	15	1042	mut_emf	0	13	el=77,c=0,seh=0
+DIFF	w32u_gdi	15	1043	mut_wmf	0	1437209140	wl=24,c=0,seh=0
+DIFF	w32u_gdi	15	1044	mut_eot	1	0	tl=128,tr=258,seh=0
+DIFF	w32u_gdi	16	1045	mut_emf	1	1	el=132,c=3,seh=0
+DIFF	w32u_gdi	16	1046	mut_wmf	0	13	wl=24,c=0,seh=0
+DIFF	w32u_gdi	16	1047	mut_eot	1	0	tl=128,tr=259,seh=0
+DIFF	w32u_gdi	0	9999	mt_stress	0	0	ok=1
+DIFF	ctl_ui	0	0	dpa_basic	1	0	i=0/1/2,gp=25,f=1,idx=2,acc=11181,mg=1,dp=25,dn=1
+DIFF	ctl_ui	0	1	dsa_basic	1	0	a=0/1,g=3333/2222,dn=1
+DIFF	ctl_ui	0	2	dpa_strset	1	0	null=1,h=32964f71b2764b97
+DIFF	ctl_ui	0	3	msgbox_invalid	0	1438	g=1438/1438/1400/1437209140/1438,m5=-2,s=c0000005
+DIFF	ctl_ui	0	4	dlg_modeless	1	0	stx=1,iv=42,ok=1,chk=1/1,mdr=1,idm=1
+DIFF	ctl_ui	0	5	combo_basic	1	0	a=0/0,c=2,s=0,l=5,h=ed86f99bf5e404b9
+DIFF	ctl_ui	0	6	stdctrls_basic	6	0	sel=6:6,mod=1,lb=2,b=1,car=1/1/1/1:7,9,h=d6c363d9a5f90276
+DIFF	ctl_ui	0	7	scrollbar_basic	1	0	min=0,max=100,pg=10,pos=25,fsb=1
+DIFF	ctl_ui	0	8	statusbar_basic	1	0	len=5,simp=1,h=e30250cb27d33463
+DIFF	ctl_ui	0	9	toolbar_basic	1	0	cnt=2,idx=1,chk=1,en=0
+DIFF	ctl_ui	0	10	updown_basic	1	0	p0=42,p1=123,b=16,r=-50:500
+DIFF	ctl_ui	0	11	propsheet_page	1	0	bad=0,psn=-2,s=c0000005/c0000005
+DIFF	ctl_ui	1	0	ud_pos	56	0	
+DIFF	ctl_ui	1	1	dsa_pop	0	0	v=0
+DIFF	ctl_ui	1	2	sb_pos	65	0	
+DIFF	ctl_ui	1	3	dsa_ins	0	0	
+DIFF	ctl_ui	1	4	cb_add	0	0	
+DIFF	ctl_ui	1	5	dsa_pop	1	0	v=49295
+DIFF	ctl_ui	1	6	ed_op	5	0	lc=1
+DIFF	ctl_ui	1	7	ud_pos	94	0	
+DIFF	ctl_ui	1	8	psp_new	1	0	s=1
+DIFF	ctl_ui	1	9	dpa_del	0	0	
+DIFF	ctl_ui	1	10	ud_pos	63	0	
+DIFF	ctl_ui	1	11	stb_set	5	0	
+DIFF	ctl_ui	1	12	lb_add	0	0	
+DIFF	ctl_ui	1	13	dsa_pop	0	0	v=0
+DIFF	ctl_ui	1	14	tb_op	1	0	
+DIFF	ctl_ui	1	15	psp_new	1	0	s=0
+DIFF	ctl_ui	1	16	ed_op	0	0	lc=1
+DIFF	ctl_ui	1	17	lb_add	1	0	
+DIFF	ctl_ui	1	18	lb_add	2	0	
+DIFF	ctl_ui	1	19	cb_add	1	0	
+DIFF	ctl_ui	1	20	dsa_pop	0	0	v=0
+DIFF	ctl_ui	1	21	psp_del	1	0	s=0
+DIFF	ctl_ui	1	22	ud_pos	22	0	
+DIFF	ctl_ui	1	23	ed_op	4	0	lc=1
+DIFF	ctl_ui	2	0	ed_op	0	0	lc=1
+DIFF	ctl_ui	2	1	sb_pos	94	0	
+DIFF	ctl_ui	2	2	sb_pos	5	0	
+DIFF	ctl_ui	2	3	psp_new	1	0	s=1
+DIFF	ctl_ui	2	4	psp_del	1	0	s=1
+DIFF	ctl_ui	2	5	tb_op	1	0	
+DIFF	ctl_ui	2	6	dpa_del	0	0	
+DIFF	ctl_ui	2	7	lb_add	0	0	
+DIFF	ctl_ui	2	8	ud_pos	85	0	
+DIFF	ctl_ui	2	9	psp_new	1	0	s=1
+DIFF	ctl_ui	2	10	ud_pos	41	0	
+DIFF	ctl_ui	2	11	stb_set	5	0	
+DIFF	ctl_ui	2	12	dpa_sort	1	0	
+DIFF	ctl_ui	2	13	dpa_sort	1	0	
+DIFF	ctl_ui	2	14	sb_pos	73	0	
+DIFF	ctl_ui	2	15	lb_del	0	0	
+DIFF	ctl_ui	2	16	tb_op	2	0	
+DIFF	ctl_ui	2	17	tb_op	3	0	
+DIFF	ctl_ui	2	18	sb_pos	48	0	
+DIFF	ctl_ui	2	19	sb_pos	45	0	
+DIFF	ctl_ui	2	20	tb_op	4	0	
+DIFF	ctl_ui	2	21	lb_add	0	0	
+DIFF	ctl_ui	2	22	dsa_pop	0	0	v=0
+DIFF	ctl_ui	2	23	dpa_ins	0	0	
+DIFF	ctl_ui	3	0	dsa_ins	0	0	
+DIFF	ctl_ui	3	1	cb_add	0	0	
+DIFF	ctl_ui	3	2	dpa_sort	1	0	
+DIFF	ctl_ui	3	3	sb_pos	94	0	
+DIFF	ctl_ui	3	4	stb_set	4	0	
+DIFF	ctl_ui	3	5	tb_op	1	0	
+DIFF	ctl_ui	3	6	ud_pos	22	0	
+DIFF	ctl_ui	3	7	tb_op	2	0	
+DIFF	ctl_ui	3	8	stb_set	4	0	
+DIFF	ctl_ui	3	9	tb_op	3	0	
+DIFF	ctl_ui	3	10	sb_pos	6	0	
+DIFF	ctl_ui	3	11	tb_op	4	0	
+DIFF	ctl_ui	3	12	dpa_del	0	0	
+DIFF	ctl_ui	3	13	ud_pos	74	0	
+DIFF	ctl_ui	3	14	cb_del	0	0	d=36
+DIFF	ctl_ui	3	15	ud_pos	23	0	
+DIFF	ctl_ui	3	16	ud_pos	92	0	
+DIFF	ctl_ui	3	17	cb_add	0	0	
+DIFF	ctl_ui	3	18	ed_op	0	0	lc=1
+DIFF	ctl_ui	3	19	sb_pos	1	0	
+DIFF	ctl_ui	3	20	ed_op	0	0	lc=1
+DIFF	ctl_ui	3	21	cb_del	0	0	d=135
+DIFF	ctl_ui	3	22	dsa_ins	1	0	
+DIFF	ctl_ui	3	23	cb_add	0	0	
+DIFF	ctl_ui	4	0	dsa_pop	0	0	v=0
+DIFF	ctl_ui	4	1	psp_new	1	0	s=0
+DIFF	ctl_ui	4	2	lb_add	0	0	
+DIFF	ctl_ui	4	3	ed_op	5	0	lc=1
+DIFF	ctl_ui	4	4	stb_set	5	0	
+DIFF	ctl_ui	4	5	psp_del	1	0	s=0
+DIFF	ctl_ui	4	6	sb_pos	28	0	
+DIFF	ctl_ui	4	7	cb_add	0	0	
+DIFF	ctl_ui	4	8	cb_add	1	0	
+DIFF	ctl_ui	4	9	stb_set	4	0	
+DIFF	ctl_ui	4	10	dsa_pop	0	0	v=0
+DIFF	ctl_ui	4	11	ed_op	0	0	lc=1
+DIFF	ctl_ui	4	12	dpa_del	0	0	
+DIFF	ctl_ui	4	13	ed_op	4	0	lc=1
+DIFF	ctl_ui	4	14	stb_set	5	0	
+DIFF	ctl_ui	4	15	dsa_ins	0	0	
+DIFF	ctl_ui	4	16	ud_pos	0	0	
+DIFF	ctl_ui	4	17	cb_del	1	0	d=136
+DIFF	ctl_ui	4	18	dsa_pop	1	0	v=55309
+DIFF	ctl_ui	4	19	lb_del	0	0	
+DIFF	ctl_ui	4	20	sb_pos	19	0	
+DIFF	ctl_ui	4	21	sb_pos	36	0	
+DIFF	ctl_ui	4	22	lb_add	0	0	
+DIFF	ctl_ui	4	23	cb_add	1	0	
+DIFF	ctl_ui	5	0	dpa_sort	1	0	
+DIFF	ctl_ui	5	1	tb_op	1	0	
+DIFF	ctl_ui	5	2	dsa_ins	0	0	
+DIFF	ctl_ui	5	3	lb_add	0	0	
+DIFF	ctl_ui	5	4	cb_add	0	0	
+DIFF	ctl_ui	5	5	psp_new	1	0	s=0
+DIFF	ctl_ui	5	6	ed_op	0	0	lc=1
+DIFF	ctl_ui	5	7	sb_pos	69	0	
+DIFF	ctl_ui	5	8	lb_del	0	0	
+DIFF	ctl_ui	5	9	psp_del	1	0	s=0
+DIFF	ctl_ui	5	10	lb_add	0	0	
+DIFF	ctl_ui	5	11	dpa_del	0	0	
+DIFF	ctl_ui	5	12	dsa_pop	1	0	v=25295
+DIFF	ctl_ui	5	13	ed_op	0	0	lc=1
+DIFF	ctl_ui	5	14	cb_del	0	0	d=149
+DIFF	ctl_ui	5	15	sb_pos	23	0	
+DIFF	ctl_ui	5	16	tb_op	2	0	
+DIFF	ctl_ui	5	17	stb_set	4	0	
+DIFF	ctl_ui	5	18	stb_set	5	0	
+DIFF	ctl_ui	5	19	psp_new	1	0	s=0
+DIFF	ctl_ui	5	20	dsa_ins	0	0	
+DIFF	ctl_ui	5	21	dsa_pop	1	0	v=17357
+DIFF	ctl_ui	5	22	ud_pos	3	0	
+DIFF	ctl_ui	5	23	ed_op	5	0	lc=1
+DIFF	ctl_ui	6	0	tb_op	1	0	
+DIFF	ctl_ui	6	1	dsa_ins	0	0	
+DIFF	ctl_ui	6	2	ud_pos	4	0	
+DIFF	ctl_ui	6	3	psp_new	1	0	s=0
+DIFF	ctl_ui	6	4	psp_del	1	0	s=0
+DIFF	ctl_ui	6	5	ed_op	5	0	lc=1
+DIFF	ctl_ui	6	6	ud_pos	71	0	
+DIFF	ctl_ui	6	7	dsa_pop	1	0	v=3587
+DIFF	ctl_ui	6	8	lb_add	0	0	
+DIFF	ctl_ui	6	9	sb_pos	68	0	
+DIFF	ctl_ui	6	10	lb_del	0	0	
+DIFF	ctl_ui	6	11	dsa_ins	0	0	
+DIFF	ctl_ui	6	12	stb_set	5	0	
+DIFF	ctl_ui	6	13	lb_add	0	0	
+DIFF	ctl_ui	6	14	lb_add	1	0	
+DIFF	ctl_ui	6	15	lb_add	2	0	
+DIFF	ctl_ui	6	16	dsa_pop	1	0	v=49381
+DIFF	ctl_ui	6	17	ud_pos	43	0	
+DIFF	ctl_ui	6	18	ud_pos	24	0	
+DIFF	ctl_ui	6	19	ed_op	0	0	lc=1
+DIFF	ctl_ui	6	20	sb_pos	57	0	
+DIFF	ctl_ui	6	21	cb_add	0	0	
+DIFF	ctl_ui	6	22	ed_op	4	0	lc=1
+DIFF	ctl_ui	6	23	psp_new	1	0	s=0
+DIFF	ctl_ui	7	0	lb_add	0	0	
+DIFF	ctl_ui	7	1	lb_add	1	0	
+DIFF	ctl_ui	7	2	dsa_ins	0	0	
+DIFF	ctl_ui	7	3	lb_del	1	0	
+DIFF	ctl_ui	7	4	lb_del	0	0	
+DIFF	ctl_ui	7	5	ud_pos	32	0	
+DIFF	ctl_ui	7	6	tb_op	1	0	
+DIFF	ctl_ui	7	7	dpa_ins	0	0	
+DIFF	ctl_ui	7	8	sb_pos	29	0	
+DIFF	ctl_ui	7	9	sb_pos	99	0	
+DIFF	ctl_ui	7	10	dsa_ins	1	0	
+DIFF	ctl_ui	7	11	dsa_pop	1	0	v=1893
+DIFF	ctl_ui	7	12	psp_new	1	0	s=1
+DIFF	ctl_ui	7	13	ud_pos	23	0	
+DIFF	ctl_ui	7	14	dsa_ins	1	0	
+DIFF	ctl_ui	7	15	dsa_ins	2	0	
+DIFF	ctl_ui	7	16	cb_add	0	0	
+DIFF	ctl_ui	7	17	lb_add	0	0	
+DIFF	ctl_ui	7	18	sb_pos	7	0	
+DIFF	ctl_ui	7	19	tb_op	2	0	
+DIFF	ctl_ui	7	20	lb_del	0	0	
+DIFF	ctl_ui	7	21	cb_add	1	0	
+DIFF	ctl_ui	7	22	ud_pos	16	0	
+DIFF	ctl_ui	7	23	ud_pos	10	0	
+DIFF	ctl_ui	8	0	ed_op	4	0	lc=1
+DIFF	ctl_ui	8	1	ed_op	0	0	lc=1
+DIFF	ctl_ui	8	2	dpa_sort	1	0	
+DIFF	ctl_ui	8	3	psp_new	1	0	s=0
+DIFF	ctl_ui	8	4	psp_del	1	0	s=0
+DIFF	ctl_ui	8	5	dpa_ins	0	0	
+DIFF	ctl_ui	8	6	dpa_del	1	0	
+DIFF	ctl_ui	8	7	dsa_ins	0	0	
+DIFF	ctl_ui	8	8	stb_set	5	0	
+DIFF	ctl_ui	8	9	dpa_sort	1	0	
+DIFF	ctl_ui	8	10	ud_pos	28	0	
+DIFF	ctl_ui	8	11	stb_set	4	0	
+DIFF	ctl_ui	8	12	lb_add	0	0	
+DIFF	ctl_ui	8	13	ud_pos	33	0	
+DIFF	ctl_ui	8	14	cb_add	0	0	
+DIFF	ctl_ui	8	15	stb_set	5	0	
+DIFF	ctl_ui	8	16	sb_pos	68	0	
+DIFF	ctl_ui	8	17	stb_set	5	0	
+DIFF	ctl_ui	8	18	ud_pos	58	0	
+DIFF	ctl_ui	8	19	ed_op	4	0	lc=1
+DIFF	ctl_ui	8	20	ed_op	0	0	lc=1
+DIFF	ctl_ui	8	21	ud_pos	92	0	
+DIFF	ctl_ui	8	22	stb_set	5	0	
+DIFF	ctl_ui	8	23	ud_pos	31	0	
+DIFF	ctl_ui	9	0	tb_op	1	0	
+DIFF	ctl_ui	9	1	stb_set	5	0	
+DIFF	ctl_ui	9	2	cb_add	0	0	
+DIFF	ctl_ui	9	3	tb_op	2	0	
+DIFF	ctl_ui	9	4	dpa_sort	1	0	
+DIFF	ctl_ui	9	5	ed_op	0	0	lc=1
+DIFF	ctl_ui	9	6	tb_op	3	0	
+DIFF	ctl_ui	9	7	sb_pos	26	0	
+DIFF	ctl_ui	9	8	cb_add	1	0	
+DIFF	ctl_ui	9	9	dsa_ins	0	0	
+DIFF	ctl_ui	9	10	tb_op	4	0	
+DIFF	ctl_ui	9	11	cb_del	1	0	d=212
+DIFF	ctl_ui	9	12	cb_add	1	0	
+DIFF	ctl_ui	9	13	ed_op	4	0	lc=1
+DIFF	ctl_ui	9	14	lb_add	0	0	
+DIFF	ctl_ui	9	15	ud_pos	11	0	
+DIFF	ctl_ui	9	16	cb_add	2	0	
+DIFF	ctl_ui	9	17	dsa_ins	1	0	
+DIFF	ctl_ui	9	18	psp_new	1	0	s=1
+DIFF	ctl_ui	9	19	ud_pos	99	0	
+DIFF	ctl_ui	9	20	cb_add	3	0	
+DIFF	ctl_ui	9	21	cb_add	4	0	
+DIFF	ctl_ui	9	22	cb_add	5	0	
+DIFF	ctl_ui	9	23	psp_del	1	0	s=1
+DIFF	ctl_ui	10	0	dsa_ins	0	0	
+DIFF	ctl_ui	10	1	lb_add	0	0	
+DIFF	ctl_ui	10	2	cb_add	0	0	
+DIFF	ctl_ui	10	3	ud_pos	43	0	
+DIFF	ctl_ui	10	4	ed_op	0	0	lc=1
+DIFF	ctl_ui	10	5	psp_new	1	0	s=1
+DIFF	ctl_ui	10	6	ed_op	0	0	lc=1
+DIFF	ctl_ui	10	7	ed_op	0	0	lc=1
+DIFF	ctl_ui	10	8	dpa_ins	0	0	
+DIFF	ctl_ui	10	9	cb_add	1	0	
+DIFF	ctl_ui	10	10	cb_add	2	0	
+DIFF	ctl_ui	10	11	psp_del	1	0	s=1
+DIFF	ctl_ui	10	12	lb_add	1	0	
+DIFF	ctl_ui	10	13	dpa_ins	1	0	
+DIFF	ctl_ui	10	14	dsa_pop	1	0	v=65145
+DIFF	ctl_ui	10	15	dpa_ins	2	0	
+DIFF	ctl_ui	10	16	psp_new	1	0	s=1
+DIFF	ctl_ui	10	17	psp_del	1	0	s=1
+DIFF	ctl_ui	10	18	sb_pos	73	0	
+DIFF	ctl_ui	10	19	sb_pos	38	0	
+DIFF	ctl_ui	10	20	ud_pos	32	0	
+DIFF	ctl_ui	10	21	ed_op	0	0	lc=1
+DIFF	ctl_ui	10	22	dpa_ins	3	0	
+DIFF	ctl_ui	10	23	ud_pos	2	0	
+DIFF	ctl_ui	11	0	psp_new	1	0	s=1
+DIFF	ctl_ui	11	1	dsa_pop	0	0	v=0
+DIFF	ctl_ui	11	2	psp_new	1	0	s=0
+DIFF	ctl_ui	11	3	stb_set	5	0	
+DIFF	ctl_ui	11	4	dpa_del	0	0	
+DIFF	ctl_ui	11	5	ud_pos	56	0	
+DIFF	ctl_ui	11	6	ed_op	0	0	lc=1
+DIFF	ctl_ui	11	7	psp_del	1	0	s=0
+DIFF	ctl_ui	11	8	dpa_del	0	0	
+DIFF	ctl_ui	11	9	ed_op	4	0	lc=1
+DIFF	ctl_ui	11	10	psp_del	1	0	s=1
+DIFF	ctl_ui	11	11	ud_pos	61	0	
+DIFF	ctl_ui	11	12	sb_pos	75	0	
+DIFF	ctl_ui	11	13	lb_add	0	0	
+DIFF	ctl_ui	11	14	sb_pos	24	0	
+DIFF	ctl_ui	11	15	dpa_sort	1	0	
+DIFF	ctl_ui	11	16	tb_op	1	0	
+DIFF	ctl_ui	11	17	dpa_del	0	0	
+DIFF	ctl_ui	11	18	psp_new	1	0	s=1
+DIFF	ctl_ui	11	19	dsa_pop	0	0	v=0
+DIFF	ctl_ui	11	20	stb_set	5	0	
+DIFF	ctl_ui	11	21	sb_pos	38	0	
+DIFF	ctl_ui	11	22	sb_pos	86	0	
+DIFF	ctl_ui	11	23	dsa_pop	0	0	v=0
+DIFF	ctl_ui	12	0	dsa_pop	0	0	v=0
+DIFF	ctl_ui	12	1	dsa_pop	0	0	v=0
+DIFF	ctl_ui	12	2	dsa_ins	0	0	
+DIFF	ctl_ui	12	3	ud_pos	71	0	
+DIFF	ctl_ui	12	4	ud_pos	53	0	
+DIFF	ctl_ui	12	5	cb_add	0	0	
+DIFF	ctl_ui	12	6	ed_op	5	0	lc=1
+DIFF	ctl_ui	12	7	dsa_pop	1	0	v=15709
+DIFF	ctl_ui	12	8	sb_pos	32	0	
+DIFF	ctl_ui	12	9	lb_add	0	0	
+DIFF	ctl_ui	12	10	sb_pos	55	0	
+DIFF	ctl_ui	12	11	dsa_pop	0	0	v=0
+DIFF	ctl_ui	12	12	tb_op	1	0	
+DIFF	ctl_ui	12	13	lb_add	1	0	
+DIFF	ctl_ui	12	14	ed_op	5	0	lc=1
+DIFF	ctl_ui	12	15	stb_set	4	0	
+DIFF	ctl_ui	12	16	dpa_del	0	0	
+DIFF	ctl_ui	12	17	lb_del	1	0	
+DIFF	ctl_ui	12	18	ed_op	5	0	lc=1
+DIFF	ctl_ui	12	19	ud_pos	32	0	
+DIFF	ctl_ui	12	20	ed_op	4	0	lc=1
+DIFF	ctl_ui	12	21	stb_set	5	0	
+DIFF	ctl_ui	12	22	tb_op	2	0	
+DIFF	ctl_ui	12	23	dsa_ins	0	0	
+DIFF	ctl_ui	13	0	sb_pos	7	0	
+DIFF	ctl_ui	13	1	psp_new	1	0	s=1
+DIFF	ctl_ui	13	2	ud_pos	95	0	
+DIFF	ctl_ui	13	3	sb_pos	12	0	
+DIFF	ctl_ui	13	4	ed_op	5	0	lc=1
+DIFF	ctl_ui	13	5	stb_set	4	0	
+DIFF	ctl_ui	13	6	lb_add	0	0	
+DIFF	ctl_ui	13	7	lb_add	1	0	
+DIFF	ctl_ui	13	8	ud_pos	84	0	
+DIFF	ctl_ui	13	9	psp_del	1	0	s=1
+DIFF	ctl_ui	13	10	tb_op	1	0	
+DIFF	ctl_ui	13	11	dpa_sort	1	0	
+DIFF	ctl_ui	13	12	lb_del	1	0	
+DIFF	ctl_ui	13	13	ed_op	0	0	lc=1
+DIFF	ctl_ui	13	14	ud_pos	19	0	
+DIFF	ctl_ui	13	15	ud_pos	57	0	
+DIFF	ctl_ui	13	16	psp_new	1	0	s=1
+DIFF	ctl_ui	13	17	sb_pos	96	0	
+DIFF	ctl_ui	13	18	psp_new	1	0	s=0
+DIFF	ctl_ui	13	19	psp_del	1	0	s=1
+DIFF	ctl_ui	13	20	dsa_pop	0	0	v=0
+DIFF	ctl_ui	13	21	psp_new	1	0	s=1
+DIFF	ctl_ui	13	22	stb_set	5	0	
+DIFF	ctl_ui	13	23	ud_pos	32	0	
+DIFF	ctl_ui	14	0	sb_pos	94	0	
+DIFF	ctl_ui	14	1	psp_new	1	0	s=0
+DIFF	ctl_ui	14	2	psp_new	1	0	s=1
+DIFF	ctl_ui	14	3	dsa_ins	0	0	
+DIFF	ctl_ui	14	4	ed_op	4	0	lc=1
+DIFF	ctl_ui	14	5	cb_add	0	0	
+DIFF	ctl_ui	14	6	psp_del	1	0	s=1
+DIFF	ctl_ui	14	7	tb_op	1	0	
+DIFF	ctl_ui	14	8	cb_del	0	0	d=53
+DIFF	ctl_ui	14	9	psp_del	1	0	s=0
+DIFF	ctl_ui	14	10	psp_new	1	0	s=1
+DIFF	ctl_ui	14	11	dpa_del	0	0	
+DIFF	ctl_ui	14	12	psp_new	1	0	s=0
+DIFF	ctl_ui	14	13	ed_op	4	0	lc=1
+DIFF	ctl_ui	14	14	tb_op	2	0	
+DIFF	ctl_ui	14	15	tb_op	3	0	
+DIFF	ctl_ui	14	16	cb_add	0	0	
+DIFF	ctl_ui	14	17	dsa_pop	1	0	v=17821
+DIFF	ctl_ui	14	18	dsa_ins	0	0	
+DIFF	ctl_ui	14	19	ed_op	4	0	lc=1
+DIFF	ctl_ui	14	20	dsa_ins	1	0	
+DIFF	ctl_ui	14	21	ed_op	0	0	lc=1
+DIFF	ctl_ui	14	22	dsa_pop	1	0	v=43743
+DIFF	ctl_ui	14	23	lb_add	0	0	
+DIFF	ctl_ui	15	0	dsa_pop	0	0	v=0
+DIFF	ctl_ui	15	1	dsa_ins	0	0	
+DIFF	ctl_ui	15	2	sb_pos	51	0	
+DIFF	ctl_ui	15	3	dsa_pop	1	0	v=50863
+DIFF	ctl_ui	15	4	stb_set	5	0	
+DIFF	ctl_ui	15	5	dsa_ins	0	0	
+DIFF	ctl_ui	15	6	dsa_ins	1	0	
+DIFF	ctl_ui	15	7	ed_op	0	0	lc=1
+DIFF	ctl_ui	15	8	dpa_sort	1	0	
+DIFF	ctl_ui	15	9	dsa_ins	2	0	
+DIFF	ctl_ui	15	10	dpa_del	0	0	
+DIFF	ctl_ui	15	11	sb_pos	33	0	
+DIFF	ctl_ui	15	12	dsa_pop	1	0	v=38041
+DIFF	ctl_ui	15	13	lb_add	0	0	
+DIFF	ctl_ui	15	14	cb_add	0	0	
+DIFF	ctl_ui	15	15	dpa_del	0	0	
+DIFF	ctl_ui	15	16	cb_add	1	0	
+DIFF	ctl_ui	15	17	ud_pos	19	0	
+DIFF	ctl_ui	15	18	lb_add	1	0	
+DIFF	ctl_ui	15	19	psp_new	1	0	s=0
+DIFF	ctl_ui	15	20	ed_op	0	0	lc=1
+DIFF	ctl_ui	15	21	psp_new	1	0	s=1
+DIFF	ctl_ui	15	22	ud_pos	79	0	
+DIFF	ctl_ui	15	23	lb_del	1	0	
+DIFF	ctl_ui	16	0	dsa_pop	0	0	v=0
+DIFF	ctl_ui	16	1	psp_new	1	0	s=0
+DIFF	ctl_ui	16	2	psp_del	1	0	s=0
+DIFF	ctl_ui	16	3	cb_add	0	0	
+DIFF	ctl_ui	16	4	ed_op	5	0	lc=1
+DIFF	ctl_ui	16	5	cb_add	1	0	
+DIFF	ctl_ui	16	6	ud_pos	62	0	
+DIFF	ctl_ui	16	7	dsa_ins	0	0	
+DIFF	ctl_ui	16	8	tb_op	1	0	
+DIFF	ctl_ui	16	9	psp_new	1	0	s=0
+DIFF	ctl_ui	16	10	dpa_del	0	0	
+DIFF	ctl_ui	16	11	lb_add	0	0	
+DIFF	ctl_ui	16	12	stb_set	5	0	
+DIFF	ctl_ui	16	13	ed_op	0	0	lc=1
+DIFF	ctl_ui	16	14	psp_new	1	0	s=1
+DIFF	ctl_ui	16	15	cb_add	2	0	
+DIFF	ctl_ui	16	16	dsa_pop	1	0	v=42875
+DIFF	ctl_ui	16	17	dpa_ins	0	0	
+DIFF	ctl_ui	16	18	ud_pos	30	0	
+DIFF	ctl_ui	16	19	sb_pos	87	0	
+DIFF	ctl_ui	16	20	dsa_pop	0	0	v=0
+DIFF	ctl_ui	16	21	ud_pos	67	0	
+DIFF	ctl_ui	16	22	sb_pos	100	0	
+DIFF	ctl_ui	16	23	sb_pos	42	0	
+DIFF	ctl_ui	1	1000	mut_dlgtpl	1	0	ml=78,seh=0
+DIFF	ctl_ui	2	1001	mut_dlgtpl	0	0	ml=74,seh=0
+DIFF	ctl_ui	3	1002	mut_dlgtpl	0	1812	ml=78,seh=0
+DIFF	ctl_ui	4	1003	mut_dlgtpl	0	0	ml=26,seh=0
+DIFF	ctl_ui	5	1004	mut_dlgtpl	1	0	ml=78,seh=0
+DIFF	ctl_ui	6	1005	mut_dlgtpl	0	0	ml=99,seh=0
+DIFF	ctl_ui	7	1006	mut_dlgtpl	0	0	ml=69,seh=0
+DIFF	ctl_ui	8	1007	mut_dlgtpl	0	0	ml=38,seh=0
+DIFF	ctl_ui	9	1008	mut_dlgtpl	0	0	ml=78,seh=0
+DIFF	ctl_ui	10	1009	mut_dlgtpl	1	0	ml=78,seh=0
+DIFF	ctl_ui	11	1010	mut_dlgtpl	1	0	ml=84,seh=0
+DIFF	ctl_ui	12	1011	mut_dlgtpl	0	1407	ml=64,seh=0
+DIFF	ctl_ui	13	1012	mut_dlgtpl	0	0	ml=49,seh=0
+DIFF	ctl_ui	14	1013	mut_dlgtpl	1	0	ml=78,seh=0
+DIFF	ctl_ui	15	1014	mut_dlgtpl	0	1812	ml=38,seh=0
+DIFF	ctl_ui	16	1015	mut_dlgtpl	1	0	ml=78,seh=0
+DIFF	ctl_ui	0	9999	mt_stress	0	0	ok=1

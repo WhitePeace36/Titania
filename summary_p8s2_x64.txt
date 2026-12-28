@@ -1,0 +1,4 @@
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=16 stage=all
+p8s2_x64 rc=0 elapsed=16s lines=1574 err_lines=0
+p8s2_x64_run2 rc=0 elapsed=17s lines=1574 err_lines=0
+p8s2_x64 flaky=0

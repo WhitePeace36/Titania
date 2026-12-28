@@ -1,0 +1,1401 @@
+DIFF	adv_audit	0	0	op_start_null	0	1437209140	seh=c0000005
+DIFF	adv_audit	0	1	op_start_ok	1	1437209140	seh=00000000
+DIFF	adv_audit	0	2	op_end_ok	1	1437209140	seh=00000000
+DIFF	adv_audit	0	3	op_start_badver	0	1306	seh=00000000
+DIFF	adv_audit	0	4	a_sha_vec	1	0	h=50f60389944111ef
+DIFF	adv_audit	0	5	md4_vec	1	0	h=b21c62b5b609972b
+DIFF	adv_audit	0	6	safer_create_badscope	0	87	seh=00000000
+DIFF	adv_audit	0	7	safer_create_norm	1	1437209140	seh=00000000
+DIFF	adv_audit	0	8	safer_getinfo_lid	1	1437209140	id=20000,n=4,seh=00000000
+DIFF	adv_audit	0	9	safer_close_ok	1	1437209140	seh=00000000
+DIFF	adv_audit	0	10	safer_close_null	0	6	seh=00000000
+DIFF	adv_audit	0	11	safer_ident_zero	0	1437209140	seh=c0000005
+DIFF	adv_audit	0	12	safer_getpol_list	1	1437209140	n=1,seh=00000000
+DIFF	adv_audit	0	13	lsa_open_nullout	3221225477	0	seh=c0000005
+DIFF	adv_audit	0	14	lsa_open_ro	0	0	h=1,seh=00000000
+DIFF	adv_audit	0	15	lsa_query_pdom	0	0	seh=00000000
+DIFF	adv_audit	0	16	lsa_lookup_priv	0	0	lo=8,seh=00000000
+DIFF	adv_audit	0	17	lsa_to_winerr	5	0	
+DIFF	adv_audit	0	18	lsa_close_ok	0	0	
+DIFF	adv_audit	0	19	lsa_open_sce	3221225569	0	seh=00000000
+DIFF	adv_audit	0	20	efs_status_null	0	87	seh=00000000
+DIFF	adv_audit	0	21	efs_status_plain	1	234	st=0,seh=00000000
+DIFF	adv_audit	0	22	efs_users_null	87	0	seh=00000000
+DIFF	adv_audit	0	23	efs_recov_plain	6007	0	seh=00000000
+DIFF	adv_audit	0	24	audit_cat_null	0	87	seh=00000000
+DIFF	adv_audit	0	25	audit_cat_ok	1	0	has=1,seh=00000000
+DIFF	adv_audit	0	26	audit_sub_all	1	0	has=1,seh=00000000
+DIFF	adv_audit	0	27	audit_qry_sys	1	0	seh=00000000
+DIFF	adv_audit	0	28	audit_lookup_rt	1	0	nm=1
+DIFF	adv_audit	0	29	cve_write_null	87	0	seh=00000000
+DIFF	adv_audit	0	30	evlog_open_null	0	87	
+DIFF	adv_audit	0	31	evlog_close_null	0	6	
+DIFF	adv_audit	0	32	evlog_nrec_null	0	6	
+DIFF	adv_audit	0	33	evlog_oldest_null	0	6	
+DIFF	adv_audit	0	34	evlog_read_null	0	6	
+DIFF	adv_audit	0	35	evlog_regsrc_null	0	87	
+DIFF	adv_audit	0	36	evlog_dereg_null	0	6	
+DIFF	adv_audit	0	37	evlog_report_null	0	6	
+DIFF	adv_audit	0	38	evlog_app_ro	1	87	
+DIFF	adv_audit	0	39	elf_close_skip	0	0	skip=1
+DIFF	adv_audit	0	40	sam_conn_null	3221225477	0	seh=c0000005
+DIFF	adv_audit	0	41	sam_close_null	3221225480	0	
+DIFF	adv_audit	0	42	sam_free_null	0	0	
+DIFF	adv_audit	0	43	sam_ro_probe	0	0	cm=0,en=0,cl=0,has=1
+DIFF	adv_audit	0	44	sl_open_close	0	0	n=80070057,cn=0,c=0
+DIFF	adv_audit	0	45	sl_get_info	3221549074	0	n=80070057,gi=c004f012
+DIFF	adv_audit	0	46	amsi_flow	0	0	n=80070057,o=0,b=80070015,s=80070015,bn=80070057,cl=1
+DIFF	adv_audit	0	47	wldp_probes	2147942487	0	m=d0000003,l=0,d=0
+DIFF	adv_audit	0	48	wsc_skip	0	0	skip=1
+DIFF	adv_audit	1	0	amsi_init	0	0	
+DIFF	adv_audit	1	1	amsi_close	1	0	
+DIFF	adv_audit	1	2	sl_open	0	0	
+DIFF	adv_audit	1	3	sl_close	0	0	
+DIFF	adv_audit	1	4	safer_open	1	0	gi=1,id=0
+DIFF	adv_audit	1	5	amsi_init	0	0	
+DIFF	adv_audit	1	6	sl_open	0	0	
+DIFF	adv_audit	1	7	evlog_open	1	0	q=1
+DIFF	adv_audit	1	8	safer_open	1	0	gi=1,id=20000
+DIFF	adv_audit	1	9	sl_open	0	0	
+DIFF	adv_audit	1	10	sha_md4_step	1	0	s=1733134a4ccaf0e9,m=8ac3195beca49137
+DIFF	adv_audit	1	11	evlog_close	1	0	
+DIFF	adv_audit	1	12	sl_close	0	0	
+DIFF	adv_audit	1	13	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	1	14	evlog_open	1	0	q=1
+DIFF	adv_audit	1	15	lsa_open	0	0	q=0
+DIFF	adv_audit	1	16	amsi_init	0	0	
+DIFF	adv_audit	1	17	amsi_close	1	0	
+DIFF	adv_audit	1	18	sl_close	0	0	
+DIFF	adv_audit	1	19	sha_md4_step	1	0	s=b82915b52dbca18e,m=22204f53740c1fb3
+DIFF	adv_audit	1	20	evlog_close	1	0	
+DIFF	adv_audit	1	21	evlog_open	1	0	q=1
+DIFF	adv_audit	1	22	sl_open	0	0	
+DIFF	adv_audit	1	23	sha_md4_step	1	0	s=b8165e93f7512c5a,m=0675dd09d0b1df8b
+DIFF	adv_audit	2	0	evlog_open	1	0	q=1
+DIFF	adv_audit	2	1	lsa_open	0	0	q=0
+DIFF	adv_audit	2	2	safer_open	1	0	gi=1,id=20000
+DIFF	adv_audit	2	3	lsa_open	0	0	q=0
+DIFF	adv_audit	2	4	safer_open	1	0	gi=1,id=0
+DIFF	adv_audit	2	5	efs_step	1	0	st=0
+DIFF	adv_audit	2	6	lsa_close	0	0	
+DIFF	adv_audit	2	7	amsi_init	0	0	
+DIFF	adv_audit	2	8	sl_open	0	0	
+DIFF	adv_audit	2	9	amsi_init	0	0	
+DIFF	adv_audit	2	10	amsi_close	1	0	
+DIFF	adv_audit	2	11	lsa_close	0	0	
+DIFF	adv_audit	2	12	safer_open	1	0	gi=1,id=1000
+DIFF	adv_audit	2	13	sl_close	0	0	
+DIFF	adv_audit	2	14	sl_open	0	0	
+DIFF	adv_audit	2	15	efs_step	1	0	st=0
+DIFF	adv_audit	2	16	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	2	17	amsi_close	1	0	
+DIFF	adv_audit	2	18	evlog_open	1	0	q=1
+DIFF	adv_audit	2	19	evlog_close	1	0	
+DIFF	adv_audit	2	20	evlog_open	1	0	q=1
+DIFF	adv_audit	2	21	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	2	22	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	2	23	efs_step	1	0	st=0
+DIFF	adv_audit	3	0	efs_step	1	0	st=0
+DIFF	adv_audit	3	1	evlog_open	1	0	q=1
+DIFF	adv_audit	3	2	sl_open	0	0	
+DIFF	adv_audit	3	3	efs_step	1	0	st=0
+DIFF	adv_audit	3	4	amsi_init	0	0	
+DIFF	adv_audit	3	5	amsi_close	1	0	
+DIFF	adv_audit	3	6	lsa_open	0	0	q=0
+DIFF	adv_audit	3	7	audit_cat_id	0	0	rt=0,eq=0
+DIFF	adv_audit	3	8	amsi_init	0	0	
+DIFF	adv_audit	3	9	sha_md4_step	1	0	s=6dcf8ad3ce0ddae9,m=c5e4717857a17ba8
+DIFF	adv_audit	3	10	evlog_open	1	0	q=1
+DIFF	adv_audit	3	11	efs_step	1	0	st=0
+DIFF	adv_audit	3	12	safer_open	1	0	gi=1,id=1000
+DIFF	adv_audit	3	13	sl_close	0	0	
+DIFF	adv_audit	3	14	amsi_init	0	0	
+DIFF	adv_audit	3	15	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	3	16	safer_open	1	0	gi=1,id=1000
+DIFF	adv_audit	3	17	safer_open	1	0	gi=1,id=10000
+DIFF	adv_audit	3	18	efs_step	1	0	st=0
+DIFF	adv_audit	3	19	lsa_close	0	0	
+DIFF	adv_audit	3	20	amsi_close	1	0	
+DIFF	adv_audit	3	21	evlog_close	1	0	
+DIFF	adv_audit	3	22	sl_open	0	0	
+DIFF	adv_audit	3	23	sha_md4_step	1	0	s=37d45c25fd16ff35,m=fd40ca848051d008
+DIFF	adv_audit	4	0	lsa_open	0	0	q=0
+DIFF	adv_audit	4	1	evlog_open	1	0	q=1
+DIFF	adv_audit	4	2	lsa_open	0	0	q=0
+DIFF	adv_audit	4	3	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	4	4	safer_open	1	0	gi=1,id=1000
+DIFF	adv_audit	4	5	evlog_open	1	0	q=1
+DIFF	adv_audit	4	6	amsi_init	0	0	
+DIFF	adv_audit	4	7	sha_md4_step	1	0	s=fbc06453558e0c2d,m=3bed182a70ee9703
+DIFF	adv_audit	4	8	sha_md4_step	1	0	s=9647128a71940b36,m=997127f6744d984a
+DIFF	adv_audit	4	9	sl_open	0	0	
+DIFF	adv_audit	4	10	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	4	11	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	4	12	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	4	13	lsa_close	0	0	
+DIFF	adv_audit	4	14	lsa_open	0	0	q=0
+DIFF	adv_audit	4	15	sl_open	0	0	
+DIFF	adv_audit	4	16	efs_step	1	0	st=0
+DIFF	adv_audit	4	17	safer_close	1	0	
+DIFF	adv_audit	4	18	amsi_init	0	0	
+DIFF	adv_audit	4	19	audit_cat_id	0	0	rt=0,eq=0
+DIFF	adv_audit	4	20	sl_close	0	0	
+DIFF	adv_audit	4	21	efs_step	1	0	st=0
+DIFF	adv_audit	4	22	evlog_close	1	0	
+DIFF	adv_audit	4	23	amsi_close	1	0	
+DIFF	adv_audit	5	0	sl_open	0	0	
+DIFF	adv_audit	5	1	efs_step	1	0	st=0
+DIFF	adv_audit	5	2	amsi_init	0	0	
+DIFF	adv_audit	5	3	audit_cat_id	0	0	rt=0,eq=0
+DIFF	adv_audit	5	4	sha_md4_step	1	0	s=76ac7dc435309c45,m=fd3d61ffcaffa9d8
+DIFF	adv_audit	5	5	amsi_init	0	0	
+DIFF	adv_audit	5	6	lsa_open	0	0	q=0
+DIFF	adv_audit	5	7	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	5	8	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	5	9	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	5	10	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	5	11	lsa_close	0	0	
+DIFF	adv_audit	5	12	evlog_open	1	0	q=1
+DIFF	adv_audit	5	13	sl_open	0	0	
+DIFF	adv_audit	5	14	evlog_close	1	0	
+DIFF	adv_audit	5	15	evlog_open	1	0	q=1
+DIFF	adv_audit	5	16	lsa_open	0	0	q=0
+DIFF	adv_audit	5	17	safer_open	1	0	gi=1,id=0
+DIFF	adv_audit	5	18	lsa_open	0	0	q=0
+DIFF	adv_audit	5	19	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	5	20	safer_close	1	0	
+DIFF	adv_audit	5	21	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	5	22	evlog_open	1	0	q=1
+DIFF	adv_audit	5	23	evlog_close	1	0	
+DIFF	adv_audit	6	0	audit_cat_id	0	0	rt=0,eq=0
+DIFF	adv_audit	6	1	lsa_open	0	0	q=0
+DIFF	adv_audit	6	2	efs_step	1	0	st=0
+DIFF	adv_audit	6	3	amsi_init	0	0	
+DIFF	adv_audit	6	4	lsa_open	0	0	q=0
+DIFF	adv_audit	6	5	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	6	6	evlog_open	1	0	q=1
+DIFF	adv_audit	6	7	sha_md4_step	1	0	s=a7742603469cf875,m=0f80d4d1a060fbf9
+DIFF	adv_audit	6	8	efs_step	1	0	st=0
+DIFF	adv_audit	6	9	safer_open	1	0	gi=1,id=20000
+DIFF	adv_audit	6	10	evlog_close	1	0	
+DIFF	adv_audit	6	11	audit_cat_id	0	0	rt=0,eq=0
+DIFF	adv_audit	6	12	efs_step	1	0	st=0
+DIFF	adv_audit	6	13	efs_step	1	0	st=0
+DIFF	adv_audit	6	14	amsi_init	0	0	
+DIFF	adv_audit	6	15	amsi_open	0	0	
+DIFF	adv_audit	6	16	sl_open	0	0	
+DIFF	adv_audit	6	17	sl_close	0	0	
+DIFF	adv_audit	6	18	sl_open	0	0	
+DIFF	adv_audit	6	19	efs_step	1	0	st=0
+DIFF	adv_audit	6	20	efs_step	1	0	st=0
+DIFF	adv_audit	6	21	efs_step	1	0	st=0
+DIFF	adv_audit	6	22	safer_open	1	0	gi=1,id=0
+DIFF	adv_audit	6	23	amsi_scan	2147942421	0	cl=1
+DIFF	adv_audit	7	0	amsi_init	0	0	
+DIFF	adv_audit	7	1	amsi_close	1	0	
+DIFF	adv_audit	7	2	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	7	3	safer_open	1	0	gi=1,id=1000
+DIFF	adv_audit	7	4	safer_close	1	0	
+DIFF	adv_audit	7	5	lsa_open	0	0	q=0
+DIFF	adv_audit	7	6	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	7	7	amsi_init	0	0	
+DIFF	adv_audit	7	8	amsi_init	0	0	
+DIFF	adv_audit	7	9	sha_md4_step	1	0	s=75be625d34c3bf5a,m=9411453fd195c5c0
+DIFF	adv_audit	7	10	sl_open	0	0	
+DIFF	adv_audit	7	11	efs_step	1	0	st=0
+DIFF	adv_audit	7	12	amsi_open	0	0	
+DIFF	adv_audit	7	13	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	7	14	evlog_open	1	0	q=1
+DIFF	adv_audit	7	15	sha_md4_step	1	0	s=dccf3690b9dba64c,m=df3407a7de79a39b
+DIFF	adv_audit	7	16	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	7	17	amsi_scan	2147942421	0	cl=1
+DIFF	adv_audit	7	18	sha_md4_step	1	0	s=16dbc5f05b83114a,m=2fc22c21fa0e0cd9
+DIFF	adv_audit	7	19	efs_step	1	0	st=0
+DIFF	adv_audit	7	20	safer_open	1	0	gi=1,id=1000
+DIFF	adv_audit	7	21	amsi_close	1	0	
+DIFF	adv_audit	7	22	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	7	23	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	8	0	safer_open	1	0	gi=1,id=10000
+DIFF	adv_audit	8	1	safer_open	1	0	gi=1,id=10000
+DIFF	adv_audit	8	2	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	8	3	amsi_init	0	0	
+DIFF	adv_audit	8	4	sl_open	0	0	
+DIFF	adv_audit	8	5	safer_open	1	0	gi=1,id=1000
+DIFF	adv_audit	8	6	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	8	7	lsa_open	0	0	q=0
+DIFF	adv_audit	8	8	sl_close	0	0	
+DIFF	adv_audit	8	9	evlog_open	1	0	q=1
+DIFF	adv_audit	8	10	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	8	11	safer_close	1	0	
+DIFF	adv_audit	8	12	evlog_close	1	0	
+DIFF	adv_audit	8	13	amsi_open	0	0	
+DIFF	adv_audit	8	14	safer_close	1	0	
+DIFF	adv_audit	8	15	sha_md4_step	1	0	s=256ee2c8622ef982,m=a29b2cdf0c81b1e3
+DIFF	adv_audit	8	16	sl_open	0	0	
+DIFF	adv_audit	8	17	lsa_open	0	0	q=0
+DIFF	adv_audit	8	18	lsa_close	0	0	
+DIFF	adv_audit	8	19	lsa_close	0	0	
+DIFF	adv_audit	8	20	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	8	21	sha_md4_step	1	0	s=38300a10719fb2db,m=55b5d2393673784c
+DIFF	adv_audit	8	22	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	8	23	sha_md4_step	1	0	s=5d2f73eae0fbff3f,m=0579ffd52e5cb748
+DIFF	adv_audit	9	0	sha_md4_step	1	0	s=5dd9d4c3231b908f,m=8751ac0862bc2e84
+DIFF	adv_audit	9	1	lsa_open	0	0	q=0
+DIFF	adv_audit	9	2	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	9	3	evlog_open	1	0	q=1
+DIFF	adv_audit	9	4	sha_md4_step	1	0	s=3d950d75050abee0,m=0a9ac537319073bd
+DIFF	adv_audit	9	5	lsa_close	0	0	
+DIFF	adv_audit	9	6	sl_open	0	0	
+DIFF	adv_audit	9	7	sl_open	0	0	
+DIFF	adv_audit	9	8	sl_close	0	0	
+DIFF	adv_audit	9	9	lsa_open	0	0	q=0
+DIFF	adv_audit	9	10	evlog_open	1	0	q=1
+DIFF	adv_audit	9	11	amsi_init	0	0	
+DIFF	adv_audit	9	12	sha_md4_step	1	0	s=9752ad5d5a09ddba,m=8b2566099b93098f
+DIFF	adv_audit	9	13	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	9	14	sl_close	0	0	
+DIFF	adv_audit	9	15	efs_step	1	0	st=0
+DIFF	adv_audit	9	16	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	9	17	safer_open	1	0	gi=1,id=1000
+DIFF	adv_audit	9	18	efs_step	1	0	st=0
+DIFF	adv_audit	9	19	evlog_close	1	0	
+DIFF	adv_audit	9	20	safer_open	1	0	gi=1,id=0
+DIFF	adv_audit	9	21	lsa_close	0	0	
+DIFF	adv_audit	9	22	evlog_close	1	0	
+DIFF	adv_audit	9	23	evlog_open	1	0	q=1
+DIFF	adv_audit	10	0	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	10	1	amsi_init	0	0	
+DIFF	adv_audit	10	2	amsi_init	0	0	
+DIFF	adv_audit	10	3	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	10	4	sha_md4_step	1	0	s=001a4156dc2b7c42,m=2589bb6e83fd25f9
+DIFF	adv_audit	10	5	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	10	6	sha_md4_step	1	0	s=48e0b052669fe570,m=a553d08eaf205ffb
+DIFF	adv_audit	10	7	amsi_close	1	0	
+DIFF	adv_audit	10	8	lsa_open	0	0	q=0
+DIFF	adv_audit	10	9	efs_step	1	0	st=0
+DIFF	adv_audit	10	10	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	10	11	lsa_close	0	0	
+DIFF	adv_audit	10	12	lsa_open	0	0	q=0
+DIFF	adv_audit	10	13	sl_open	0	0	
+DIFF	adv_audit	10	14	evlog_open	1	0	q=1
+DIFF	adv_audit	10	15	safer_open	1	0	gi=1,id=1000
+DIFF	adv_audit	10	16	amsi_init	0	0	
+DIFF	adv_audit	10	17	lsa_open	0	0	q=0
+DIFF	adv_audit	10	18	evlog_open	1	0	q=1
+DIFF	adv_audit	10	19	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	10	20	lsa_close	0	0	
+DIFF	adv_audit	10	21	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	10	22	sha_md4_step	1	0	s=9c35f434dda360ff,m=2990603e6c5e8926
+DIFF	adv_audit	10	23	efs_step	1	0	st=0
+DIFF	adv_audit	11	0	efs_step	1	0	st=0
+DIFF	adv_audit	11	1	amsi_init	0	0	
+DIFF	adv_audit	11	2	sl_open	0	0	
+DIFF	adv_audit	11	3	sha_md4_step	1	0	s=b6cd3795f75ee595,m=4f469cd24bd1ffaa
+DIFF	adv_audit	11	4	efs_step	1	0	st=0
+DIFF	adv_audit	11	5	sl_close	0	0	
+DIFF	adv_audit	11	6	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	11	7	sl_open	0	0	
+DIFF	adv_audit	11	8	sha_md4_step	1	0	s=c9efd8912125a6a2,m=d80177227074d6d2
+DIFF	adv_audit	11	9	evlog_open	1	0	q=1
+DIFF	adv_audit	11	10	sl_open	0	0	
+DIFF	adv_audit	11	11	amsi_init	0	0	
+DIFF	adv_audit	11	12	efs_step	1	0	st=0
+DIFF	adv_audit	11	13	amsi_open	0	0	
+DIFF	adv_audit	11	14	safer_open	1	0	gi=1,id=10000
+DIFF	adv_audit	11	15	safer_close	1	0	
+DIFF	adv_audit	11	16	sha_md4_step	1	0	s=7ba86fe0045301b4,m=e901154face50333
+DIFF	adv_audit	11	17	lsa_open	0	0	q=0
+DIFF	adv_audit	11	18	efs_step	1	0	st=0
+DIFF	adv_audit	11	19	evlog_open	1	0	q=1
+DIFF	adv_audit	11	20	efs_step	1	0	st=0
+DIFF	adv_audit	11	21	amsi_close	1	0	
+DIFF	adv_audit	11	22	safer_open	1	0	gi=1,id=1000
+DIFF	adv_audit	11	23	sha_md4_step	1	0	s=a41e3162a9d8990f,m=2075eed583033699
+DIFF	adv_audit	12	0	sl_open	0	0	
+DIFF	adv_audit	12	1	audit_cat_id	0	0	rt=0,eq=0
+DIFF	adv_audit	12	2	efs_step	1	0	st=0
+DIFF	adv_audit	12	3	sl_close	0	0	
+DIFF	adv_audit	12	4	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	12	5	amsi_init	0	0	
+DIFF	adv_audit	12	6	safer_open	1	0	gi=1,id=1000
+DIFF	adv_audit	12	7	sl_open	0	0	
+DIFF	adv_audit	12	8	lsa_open	0	0	q=0
+DIFF	adv_audit	12	9	lsa_open	0	0	q=0
+DIFF	adv_audit	12	10	sha_md4_step	1	0	s=68792bca812a4f03,m=8c60758c06b0b608
+DIFF	adv_audit	12	11	sha_md4_step	1	0	s=0b3e3e0df1e7e37d,m=9e0cd6c25a3d9212
+DIFF	adv_audit	12	12	efs_step	1	0	st=0
+DIFF	adv_audit	12	13	amsi_open	0	0	
+DIFF	adv_audit	12	14	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	12	15	efs_step	1	0	st=0
+DIFF	adv_audit	12	16	amsi_init	0	0	
+DIFF	adv_audit	12	17	sl_close	0	0	
+DIFF	adv_audit	12	18	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	12	19	safer_open	1	0	gi=1,id=1000
+DIFF	adv_audit	12	20	sha_md4_step	1	0	s=3a69e6ecdf95b7be,m=8a82023b023f26eb
+DIFF	adv_audit	12	21	efs_step	1	0	st=0
+DIFF	adv_audit	12	22	sl_open	0	0	
+DIFF	adv_audit	12	23	efs_step	1	0	st=0
+DIFF	adv_audit	13	0	lsa_open	0	0	q=0
+DIFF	adv_audit	13	1	evlog_open	1	0	q=1
+DIFF	adv_audit	13	2	efs_step	1	0	st=0
+DIFF	adv_audit	13	3	lsa_open	0	0	q=0
+DIFF	adv_audit	13	4	evlog_close	1	0	
+DIFF	adv_audit	13	5	efs_step	1	0	st=0
+DIFF	adv_audit	13	6	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	13	7	sl_open	0	0	
+DIFF	adv_audit	13	8	efs_step	1	0	st=0
+DIFF	adv_audit	13	9	evlog_open	1	0	q=1
+DIFF	adv_audit	13	10	sl_close	0	0	
+DIFF	adv_audit	13	11	safer_open	1	0	gi=1,id=10000
+DIFF	adv_audit	13	12	efs_step	1	0	st=0
+DIFF	adv_audit	13	13	lsa_close	0	0	
+DIFF	adv_audit	13	14	amsi_init	0	0	
+DIFF	adv_audit	13	15	sl_open	0	0	
+DIFF	adv_audit	13	16	sha_md4_step	1	0	s=5d448df2f8553c34,m=a4a7b95f83c683ad
+DIFF	adv_audit	13	17	evlog_close	1	0	
+DIFF	adv_audit	13	18	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	13	19	safer_open	1	0	gi=1,id=20000
+DIFF	adv_audit	13	20	safer_open	1	0	gi=1,id=10000
+DIFF	adv_audit	13	21	sha_md4_step	1	0	s=d9cfe0e16082c521,m=3484e879d1764bde
+DIFF	adv_audit	13	22	efs_step	1	0	st=0
+DIFF	adv_audit	13	23	lsa_open	0	0	q=0
+DIFF	adv_audit	14	0	safer_open	1	0	gi=1,id=1000
+DIFF	adv_audit	14	1	safer_open	1	0	gi=1,id=0
+DIFF	adv_audit	14	2	lsa_open	0	0	q=0
+DIFF	adv_audit	14	3	amsi_init	0	0	
+DIFF	adv_audit	14	4	evlog_open	1	0	q=1
+DIFF	adv_audit	14	5	sl_open	0	0	
+DIFF	adv_audit	14	6	sl_close	0	0	
+DIFF	adv_audit	14	7	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	14	8	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	14	9	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	14	10	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	14	11	sha_md4_step	1	0	s=e94ca5a66e409028,m=6fe238eb9a4a65c2
+DIFF	adv_audit	14	12	evlog_close	1	0	
+DIFF	adv_audit	14	13	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	14	14	sha_md4_step	1	0	s=3bee760c0902f024,m=3cc804b831c460aa
+DIFF	adv_audit	14	15	sl_open	0	0	
+DIFF	adv_audit	14	16	sha_md4_step	1	0	s=c18cce2152a389c2,m=8dfe7ff026bfbf97
+DIFF	adv_audit	14	17	sha_md4_step	1	0	s=dcde3895a7e68ac3,m=a3258135ff8613ef
+DIFF	adv_audit	14	18	lsa_close	0	0	
+DIFF	adv_audit	14	19	amsi_close	1	0	
+DIFF	adv_audit	14	20	efs_step	1	0	st=0
+DIFF	adv_audit	14	21	sha_md4_step	1	0	s=60f985cc628e295b,m=30e175cb40a8223f
+DIFF	adv_audit	14	22	sha_md4_step	1	0	s=761a9797ddf90f1d,m=0d94b714bf909823
+DIFF	adv_audit	14	23	lsa_open	0	0	q=0
+DIFF	adv_audit	15	0	sha_md4_step	1	0	s=2020ccb58bc9cf47,m=85f22f440a6c6e30
+DIFF	adv_audit	15	1	amsi_init	0	0	
+DIFF	adv_audit	15	2	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	15	3	safer_open	1	0	gi=1,id=1000
+DIFF	adv_audit	15	4	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	15	5	sha_md4_step	1	0	s=c56e1a6eab7db5a2,m=f1c44acae05b06eb
+DIFF	adv_audit	15	6	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	15	7	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	15	8	lsa_open	0	0	q=0
+DIFF	adv_audit	15	9	amsi_open	0	0	
+DIFF	adv_audit	15	10	lsa_open	0	0	q=0
+DIFF	adv_audit	15	11	sha_md4_step	1	0	s=c728e4f006a31b6d,m=e2786be513e76be2
+DIFF	adv_audit	15	12	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	15	13	sl_open	0	0	
+DIFF	adv_audit	15	14	sha_md4_step	1	0	s=2f05f5e2b46dfd2b,m=5930648938d8b5ed
+DIFF	adv_audit	15	15	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	15	16	efs_step	1	0	st=0
+DIFF	adv_audit	15	17	sl_close	0	0	
+DIFF	adv_audit	15	18	safer_open	1	0	gi=1,id=20000
+DIFF	adv_audit	15	19	efs_step	1	0	st=0
+DIFF	adv_audit	15	20	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	15	21	safer_close	1	0	
+DIFF	adv_audit	15	22	efs_step	1	0	st=0
+DIFF	adv_audit	15	23	safer_open	1	0	gi=1,id=10000
+DIFF	adv_audit	16	0	efs_step	1	0	st=0
+DIFF	adv_audit	16	1	evlog_open	1	0	q=1
+DIFF	adv_audit	16	2	sha_md4_step	1	0	s=bee1c3839af89b35,m=6d4642d1b4de4c42
+DIFF	adv_audit	16	3	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	16	4	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	16	5	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	16	6	safer_open	1	0	gi=1,id=20000
+DIFF	adv_audit	16	7	evlog_close	1	0	
+DIFF	adv_audit	16	8	evlog_open	1	0	q=1
+DIFF	adv_audit	16	9	sl_open	0	0	
+DIFF	adv_audit	16	10	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	16	11	amsi_init	0	0	
+DIFF	adv_audit	16	12	efs_step	1	0	st=0
+DIFF	adv_audit	16	13	sha_md4_step	1	0	s=7f34438e2d0f297b,m=8b1a2a1498cba649
+DIFF	adv_audit	16	14	sha_md4_step	1	0	s=374e00dcd6675989,m=cb80d13f9d9f4986
+DIFF	adv_audit	16	15	evlog_close	1	0	
+DIFF	adv_audit	16	16	amsi_open	0	0	
+DIFF	adv_audit	16	17	amsi_scan	2147942421	0	cl=1
+DIFF	adv_audit	16	18	amsi_scan	2147942421	0	cl=1
+DIFF	adv_audit	16	19	lsa_open	0	0	q=0
+DIFF	adv_audit	16	20	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	16	21	audit_cat_id	1	0	rt=1,eq=1
+DIFF	adv_audit	16	22	efs_step	1	0	st=0
+DIFF	adv_audit	16	23	sha_md4_step	1	0	s=a1fe1f28806dec36,m=6fc60d7a4ed8f675
+DIFF	adv_audit	1	5000	mut_sha	1	0	l=32,h=fd158e95a62d9e41
+DIFF	adv_audit	1	5001	mut_safer_props	0	0	seh=00000000
+DIFF	adv_audit	1	5002	mut_sl_name	3221549074	0	l=20
+DIFF	adv_audit	2	5000	mut_sha	1	0	l=21,h=9ab9609afa53ee2b
+DIFF	adv_audit	2	5001	mut_safer_props	0	0	seh=00000000
+DIFF	adv_audit	2	5002	mut_sl_name	3221549074	0	l=13
+DIFF	adv_audit	3	5000	mut_sha	1	0	l=16,h=2245269766f6e813
+DIFF	adv_audit	3	5001	mut_safer_props	0	0	seh=00000000
+DIFF	adv_audit	3	5002	mut_sl_name	3221549074	0	l=23
+DIFF	adv_audit	4	5000	mut_sha	1	0	l=32,h=ebeded0c92ec46d5
+DIFF	adv_audit	4	5001	mut_safer_props	0	0	seh=00000000
+DIFF	adv_audit	4	5002	mut_sl_name	3221549074	0	l=18
+DIFF	adv_audit	5	5000	mut_sha	1	0	l=32,h=998ec43af818e475
+DIFF	adv_audit	5	5001	mut_safer_props	0	0	seh=00000000
+DIFF	adv_audit	5	5002	mut_sl_name	3221549074	0	l=32
+DIFF	adv_audit	6	5000	mut_sha	1	0	l=32,h=e861b4f664b74f69
+DIFF	adv_audit	6	5001	mut_safer_props	0	0	seh=00000000
+DIFF	adv_audit	6	5002	mut_sl_name	3221549074	0	l=23
+DIFF	adv_audit	7	5000	mut_sha	1	0	l=32,h=afb0ead81b83d188
+DIFF	adv_audit	7	5001	mut_safer_props	0	0	seh=00000000
+DIFF	adv_audit	7	5002	mut_sl_name	3221549074	0	l=23
+DIFF	adv_audit	8	5000	mut_sha	1	0	l=32,h=b69e2f3675299e84
+DIFF	adv_audit	8	5001	mut_safer_props	1	0	seh=00000000
+DIFF	adv_audit	8	5002	mut_sl_name	3221549074	0	l=20
+DIFF	adv_audit	9	5000	mut_sha	1	0	l=31,h=395c8e143c2af4c1
+DIFF	adv_audit	9	5001	mut_safer_props	0	0	seh=00000000
+DIFF	adv_audit	9	5002	mut_sl_name	3221549074	0	l=21
+DIFF	adv_audit	10	5000	mut_sha	1	0	l=32,h=5efe3251fee70607
+DIFF	adv_audit	10	5001	mut_safer_props	1	0	seh=00000000
+DIFF	adv_audit	10	5002	mut_sl_name	3221549074	0	l=23
+DIFF	adv_audit	11	5000	mut_sha	1	0	l=32,h=dd639cc9d511f963
+DIFF	adv_audit	11	5001	mut_safer_props	0	0	seh=00000000
+DIFF	adv_audit	11	5002	mut_sl_name	3221549074	0	l=23
+DIFF	adv_audit	12	5000	mut_sha	1	0	l=14,h=3cfca9f3b328816f
+DIFF	adv_audit	12	5001	mut_safer_props	0	0	seh=00000000
+DIFF	adv_audit	12	5002	mut_sl_name	3221549074	0	l=23
+DIFF	adv_audit	13	5000	mut_sha	1	0	l=17,h=10121bb10cd0a140
+DIFF	adv_audit	13	5001	mut_safer_props	0	0	seh=00000000
+DIFF	adv_audit	13	5002	mut_sl_name	3221549074	0	l=2
+DIFF	adv_audit	14	5000	mut_sha	1	0	l=32,h=3e7ba71faa70d5f1
+DIFF	adv_audit	14	5001	mut_safer_props	0	0	seh=00000000
+DIFF	adv_audit	14	5002	mut_sl_name	3221549074	0	l=23
+DIFF	adv_audit	15	5000	mut_sha	1	0	l=23,h=b53c2d806d85a85f
+DIFF	adv_audit	15	5001	mut_safer_props	1	0	seh=00000000
+DIFF	adv_audit	15	5002	mut_sl_name	3221549074	0	l=23
+DIFF	adv_audit	16	5000	mut_sha	1	0	l=32,h=c032181ce33df769
+DIFF	adv_audit	16	5001	mut_safer_props	0	0	seh=00000000
+DIFF	adv_audit	16	5002	mut_sl_name	3221549074	0	l=23
+DIFF	adv_audit	0	9999	mt_stress	0	0	ok=1
+DIFF	sec_acl	0	0	sec_masks	1180063	0	a=1010
+DIFF	sec_acl	0	1	sec_access_mask	16908288	0	s=10c0000
+DIFF	sec_acl	0	2	sddl_to_sd_null	0	87	seh=00000000
+DIFF	sec_acl	0	3	sddl_to_sd_ok	1	0	l=92,h=462c9f7986427ca2
+DIFF	sec_acl	0	4	sd_to_sddl_rt	1	0	h=d5c4f49c9a0649e9
+DIFF	sec_acl	0	5	valid_rel_sd	1	0	sh=0
+DIFF	sec_acl	0	6	abs_rel_rt	1	1437209140	eq=0
+DIFF	sec_acl	0	7	sd_rm_ctrl	0	0	g=0,v=5a
+DIFF	sec_acl	0	8	make_abs_sd2	1	0	v=1
+DIFF	sec_acl	0	9	ac_allow	1	1437209140	st=1,g=1
+DIFF	sec_acl	0	10	ac_deny	1	5	st=0,g=0
+DIFF	sec_acl	0	11	ac_bytype	1	1437209140	st=1,g=1
+DIFF	sec_acl	0	12	ac_bytype_rl	1	1437209140	st=0,g=1
+DIFF	sec_acl	0	13	priv_check	1	1437209140	r=0
+DIFF	sec_acl	0	14	aclapi_flow	0	0	ge=0,n=1,ef=0,au=1336
+DIFF	sec_acl	0	15	secinfo_event	1350	0	g=0,aces=0
+DIFF	sec_acl	0	16	secinfo_file	0	0	g=0,has=1
+DIFF	sec_acl	0	17	priv_obj_sec	1	1437209140	g=1,d=1
+DIFF	sec_acl	1	0	sd_sddl_empty	0	0	
+DIFF	sec_acl	1	1	sd_make_rel	1	0	l=44
+DIFF	sec_acl	1	2	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	1	3	acl_set_entry	0	0	aces=2
+DIFF	sec_acl	1	4	sd_sddl_rt	1	0	l=44
+DIFF	sec_acl	1	5	sd_access_empty	0	0	
+DIFF	sec_acl	1	6	sd_make_rel	1	0	l=92
+DIFF	sec_acl	1	7	sd_access_empty	0	0	
+DIFF	sec_acl	1	8	ev_secinfo	1350	0	g=0
+DIFF	sec_acl	1	9	acl_get_entries	0	0	n=2
+DIFF	sec_acl	1	10	sd_access_chk	1	0	st=0,g=0
+DIFF	sec_acl	1	11	acl_get_empty	0	0	
+DIFF	sec_acl	1	12	sd_sddl_empty	0	0	
+DIFF	sec_acl	1	13	ev_sec_close	1	0	
+DIFF	sec_acl	1	14	sd_access_empty	0	0	
+DIFF	sec_acl	1	15	sd_access_empty	0	0	
+DIFF	sec_acl	1	16	sd_sddl_rt	1	0	l=92
+DIFF	sec_acl	1	17	ev_sec_close	1	0	
+DIFF	sec_acl	1	18	ev_sec_close	1	0	
+DIFF	sec_acl	1	19	ev_secinfo	1350	0	g=0
+DIFF	sec_acl	1	20	sd_make_rel	1	0	l=44
+DIFF	sec_acl	1	21	sd_access_empty	0	0	
+DIFF	sec_acl	1	22	acl_get_empty	0	0	
+DIFF	sec_acl	1	23	acl_get_empty	0	0	
+DIFF	sec_acl	2	0	sd_sddl_empty	0	0	
+DIFF	sec_acl	2	1	sd_sddl_empty	0	0	
+DIFF	sec_acl	2	2	sd_access_empty	0	0	
+DIFF	sec_acl	2	3	sd_access_empty	0	0	
+DIFF	sec_acl	2	4	sd_make_rel	1	0	l=44
+DIFF	sec_acl	2	5	sd_access_empty	0	0	
+DIFF	sec_acl	2	6	acl_get_empty	0	0	
+DIFF	sec_acl	2	7	acl_get_empty	0	0	
+DIFF	sec_acl	2	8	sd_sddl_empty	0	0	
+DIFF	sec_acl	2	9	sd_access_empty	0	0	
+DIFF	sec_acl	2	10	sd_sddl_empty	0	0	
+DIFF	sec_acl	2	11	ev_sec_close	1	0	
+DIFF	sec_acl	2	12	sd_make_rel	1	0	l=44
+DIFF	sec_acl	2	13	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	2	14	sd_make_rel	1	0	l=44
+DIFF	sec_acl	2	15	ev_sec_close	1	0	
+DIFF	sec_acl	2	16	sd_access_empty	0	0	
+DIFF	sec_acl	2	17	ev_sec_close	1	0	
+DIFF	sec_acl	2	18	ev_sec_close	1	0	
+DIFF	sec_acl	2	19	acl_get_empty	0	0	
+DIFF	sec_acl	2	20	acl_get_empty	0	0	
+DIFF	sec_acl	2	21	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	2	22	sd_make_rel	1	0	l=72
+DIFF	sec_acl	2	23	sd_sddl_rt	1	0	l=72
+DIFF	sec_acl	3	0	sd_sddl_empty	0	0	
+DIFF	sec_acl	3	1	sd_access_empty	0	0	
+DIFF	sec_acl	3	2	ev_sec_close	1	0	
+DIFF	sec_acl	3	3	ev_sec_close	1	0	
+DIFF	sec_acl	3	4	sd_make_rel	1	0	l=44
+DIFF	sec_acl	3	5	sd_make_rel	1	0	l=44
+DIFF	sec_acl	3	6	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	3	7	sd_make_rel	1	0	l=44
+DIFF	sec_acl	3	8	acl_get_entries	0	0	n=1
+DIFF	sec_acl	3	9	acl_get_empty	0	0	
+DIFF	sec_acl	3	10	sd_sddl_rt	1	0	l=44
+DIFF	sec_acl	3	11	sd_sddl_rt	1	0	l=44
+DIFF	sec_acl	3	12	sd_make_rel	1	0	l=44
+DIFF	sec_acl	3	13	sd_make_rel	1	0	l=44
+DIFF	sec_acl	3	14	acl_get_empty	0	0	
+DIFF	sec_acl	3	15	ev_sec_close	1	0	
+DIFF	sec_acl	3	16	acl_get_empty	0	0	
+DIFF	sec_acl	3	17	sd_sddl_empty	0	0	
+DIFF	sec_acl	3	18	sd_sddl_rt	1	0	l=44
+DIFF	sec_acl	3	19	acl_get_empty	0	0	
+DIFF	sec_acl	3	20	sd_make_rel	1	0	l=44
+DIFF	sec_acl	3	21	sd_sddl_empty	0	0	
+DIFF	sec_acl	3	22	acl_get_empty	0	0	
+DIFF	sec_acl	3	23	sd_sddl_rt	1	0	l=44
+DIFF	sec_acl	4	0	sd_sddl_empty	0	0	
+DIFF	sec_acl	4	1	sd_access_empty	0	0	
+DIFF	sec_acl	4	2	sd_access_empty	0	0	
+DIFF	sec_acl	4	3	sd_make_rel	1	0	l=44
+DIFF	sec_acl	4	4	ev_sec_close	1	0	
+DIFF	sec_acl	4	5	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	4	6	sd_make_rel	1	0	l=44
+DIFF	sec_acl	4	7	sd_access_chk	1	0	st=1,g=1
+DIFF	sec_acl	4	8	sd_sddl_rt	1	0	l=44
+DIFF	sec_acl	4	9	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	4	10	sd_access_chk	1	0	st=1,g=1
+DIFF	sec_acl	4	11	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	4	12	acl_get_entries	0	0	n=1
+DIFF	sec_acl	4	13	sd_access_empty	0	0	
+DIFF	sec_acl	4	14	acl_get_empty	0	0	
+DIFF	sec_acl	4	15	sd_sddl_rt	1	0	l=44
+DIFF	sec_acl	4	16	sd_make_rel	1	0	l=72
+DIFF	sec_acl	4	17	sd_sddl_rt	1	0	l=72
+DIFF	sec_acl	4	18	sd_make_rel	1	0	l=72
+DIFF	sec_acl	4	19	acl_get_empty	0	0	
+DIFF	sec_acl	4	20	sd_sddl_rt	1	0	l=72
+DIFF	sec_acl	4	21	sd_sddl_rt	1	0	l=72
+DIFF	sec_acl	4	22	sd_sddl_empty	0	0	
+DIFF	sec_acl	4	23	acl_get_entries	0	0	n=1
+DIFF	sec_acl	5	0	sd_make_rel	1	0	l=44
+DIFF	sec_acl	5	1	sd_access_chk	1	0	st=1,g=8
+DIFF	sec_acl	5	2	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	5	3	acl_get_empty	0	0	
+DIFF	sec_acl	5	4	sd_access_empty	0	0	
+DIFF	sec_acl	5	5	sd_make_rel	1	0	l=44
+DIFF	sec_acl	5	6	ev_secinfo	1350	0	g=0
+DIFF	sec_acl	5	7	sd_sddl_empty	0	0	
+DIFF	sec_acl	5	8	acl_get_empty	0	0	
+DIFF	sec_acl	5	9	ev_sec_close	1	0	
+DIFF	sec_acl	5	10	ev_sec_close	1	0	
+DIFF	sec_acl	5	11	acl_set_entry	0	0	aces=2
+DIFF	sec_acl	5	12	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	5	13	acl_get_entries	0	0	n=1
+DIFF	sec_acl	5	14	ev_sec_close	1	0	
+DIFF	sec_acl	5	15	sd_sddl_rt	1	0	l=44
+DIFF	sec_acl	5	16	ev_secinfo	1350	0	g=0
+DIFF	sec_acl	5	17	acl_get_entries	0	0	n=2
+DIFF	sec_acl	5	18	sd_access_chk	1	0	st=1,g=1
+DIFF	sec_acl	5	19	sd_make_rel	1	0	l=96
+DIFF	sec_acl	5	20	sd_make_rel	1	0	l=96
+DIFF	sec_acl	5	21	sd_sddl_rt	1	0	l=96
+DIFF	sec_acl	5	22	sd_make_rel	1	0	l=44
+DIFF	sec_acl	5	23	ev_secinfo	1350	0	g=0
+DIFF	sec_acl	6	0	ev_sec_close	1	0	
+DIFF	sec_acl	6	1	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	6	2	sd_access_empty	0	0	
+DIFF	sec_acl	6	3	acl_get_empty	0	0	
+DIFF	sec_acl	6	4	sd_make_rel	1	0	l=72
+DIFF	sec_acl	6	5	ev_secinfo	1350	0	g=0
+DIFF	sec_acl	6	6	sd_access_empty	0	0	
+DIFF	sec_acl	6	7	sd_sddl_empty	0	0	
+DIFF	sec_acl	6	8	ev_sec_close	1	0	
+DIFF	sec_acl	6	9	sd_make_rel	1	0	l=72
+DIFF	sec_acl	6	10	sd_sddl_rt	1	0	l=72
+DIFF	sec_acl	6	11	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	6	12	sd_access_chk	1	0	st=0,g=0
+DIFF	sec_acl	6	13	sd_access_chk	1	0	st=0,g=0
+DIFF	sec_acl	6	14	acl_get_empty	0	0	
+DIFF	sec_acl	6	15	acl_get_empty	0	0	
+DIFF	sec_acl	6	16	sd_sddl_empty	0	0	
+DIFF	sec_acl	6	17	acl_get_entries	0	0	n=1
+DIFF	sec_acl	6	18	acl_get_entries	0	0	n=1
+DIFF	sec_acl	6	19	sd_access_empty	0	0	
+DIFF	sec_acl	6	20	sd_access_empty	0	0	
+DIFF	sec_acl	6	21	sd_make_rel	1	0	l=44
+DIFF	sec_acl	6	22	acl_get_empty	0	0	
+DIFF	sec_acl	6	23	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	7	0	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	7	1	acl_get_entries	0	0	n=1
+DIFF	sec_acl	7	2	acl_get_empty	0	0	
+DIFF	sec_acl	7	3	sd_sddl_empty	0	0	
+DIFF	sec_acl	7	4	acl_get_empty	0	0	
+DIFF	sec_acl	7	5	acl_get_entries	0	0	n=1
+DIFF	sec_acl	7	6	sd_make_rel	1	0	l=44
+DIFF	sec_acl	7	7	sd_make_rel	1	0	l=44
+DIFF	sec_acl	7	8	acl_get_empty	0	0	
+DIFF	sec_acl	7	9	sd_access_empty	0	0	
+DIFF	sec_acl	7	10	acl_get_empty	0	0	
+DIFF	sec_acl	7	11	ev_secinfo	1350	0	g=0
+DIFF	sec_acl	7	12	sd_make_rel	1	0	l=44
+DIFF	sec_acl	7	13	ev_sec_close	1	0	
+DIFF	sec_acl	7	14	sd_sddl_rt	1	0	l=44
+DIFF	sec_acl	7	15	sd_make_rel	1	0	l=44
+DIFF	sec_acl	7	16	sd_make_rel	1	0	l=72
+DIFF	sec_acl	7	17	ev_sec_close	1	0	
+DIFF	sec_acl	7	18	ev_sec_close	1	0	
+DIFF	sec_acl	7	19	acl_get_entries	0	0	n=1
+DIFF	sec_acl	7	20	acl_get_empty	0	0	
+DIFF	sec_acl	7	21	sd_sddl_rt	1	0	l=44
+DIFF	sec_acl	7	22	sd_make_rel	1	0	l=72
+DIFF	sec_acl	7	23	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	8	0	ev_sec_close	1	0	
+DIFF	sec_acl	8	1	acl_get_empty	0	0	
+DIFF	sec_acl	8	2	acl_get_empty	0	0	
+DIFF	sec_acl	8	3	sd_sddl_empty	0	0	
+DIFF	sec_acl	8	4	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	8	5	sd_make_rel	1	0	l=44
+DIFF	sec_acl	8	6	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	8	7	ev_sec_close	1	0	
+DIFF	sec_acl	8	8	sd_access_empty	0	0	
+DIFF	sec_acl	8	9	ev_secinfo	1350	0	g=0
+DIFF	sec_acl	8	10	sd_make_rel	1	0	l=44
+DIFF	sec_acl	8	11	acl_get_empty	0	0	
+DIFF	sec_acl	8	12	ev_sec_close	1	0	
+DIFF	sec_acl	8	13	sd_sddl_empty	0	0	
+DIFF	sec_acl	8	14	sd_sddl_empty	0	0	
+DIFF	sec_acl	8	15	sd_access_chk	1	0	st=1,g=8
+DIFF	sec_acl	8	16	sd_access_chk	1	0	st=1,g=4
+DIFF	sec_acl	8	17	sd_sddl_empty	0	0	
+DIFF	sec_acl	8	18	sd_sddl_empty	0	0	
+DIFF	sec_acl	8	19	sd_make_rel	1	0	l=44
+DIFF	sec_acl	8	20	sd_make_rel	1	0	l=44
+DIFF	sec_acl	8	21	sd_access_chk	1	0	st=1,g=1
+DIFF	sec_acl	8	22	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	8	23	acl_get_entries	0	0	n=1
+DIFF	sec_acl	9	0	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	9	1	sd_access_empty	0	0	
+DIFF	sec_acl	9	2	sd_access_empty	0	0	
+DIFF	sec_acl	9	3	acl_get_empty	0	0	
+DIFF	sec_acl	9	4	sd_access_empty	0	0	
+DIFF	sec_acl	9	5	sd_sddl_empty	0	0	
+DIFF	sec_acl	9	6	acl_get_empty	0	0	
+DIFF	sec_acl	9	7	sd_sddl_empty	0	0	
+DIFF	sec_acl	9	8	sd_access_empty	0	0	
+DIFF	sec_acl	9	9	sd_access_empty	0	0	
+DIFF	sec_acl	9	10	sd_sddl_empty	0	0	
+DIFF	sec_acl	9	11	ev_sec_close	1	0	
+DIFF	sec_acl	9	12	sd_make_rel	1	0	l=44
+DIFF	sec_acl	9	13	sd_access_chk	1	0	st=1,g=2
+DIFF	sec_acl	9	14	acl_get_empty	0	0	
+DIFF	sec_acl	9	15	sd_sddl_empty	0	0	
+DIFF	sec_acl	9	16	ev_sec_close	1	0	
+DIFF	sec_acl	9	17	sd_sddl_empty	0	0	
+DIFF	sec_acl	9	18	sd_sddl_empty	0	0	
+DIFF	sec_acl	9	19	ev_sec_close	1	0	
+DIFF	sec_acl	9	20	sd_make_rel	1	0	l=44
+DIFF	sec_acl	9	21	acl_set_entry	0	0	aces=2
+DIFF	sec_acl	9	22	sd_make_rel	1	0	l=44
+DIFF	sec_acl	9	23	acl_get_empty	0	0	
+DIFF	sec_acl	10	0	sd_access_empty	0	0	
+DIFF	sec_acl	10	1	ev_sec_close	1	0	
+DIFF	sec_acl	10	2	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	10	3	sd_access_empty	0	0	
+DIFF	sec_acl	10	4	sd_sddl_empty	0	0	
+DIFF	sec_acl	10	5	sd_access_empty	0	0	
+DIFF	sec_acl	10	6	acl_get_entries	0	0	n=1
+DIFF	sec_acl	10	7	acl_get_entries	0	0	n=1
+DIFF	sec_acl	10	8	acl_get_empty	0	0	
+DIFF	sec_acl	10	9	sd_sddl_empty	0	0	
+DIFF	sec_acl	10	10	sd_access_empty	0	0	
+DIFF	sec_acl	10	11	acl_get_empty	0	0	
+DIFF	sec_acl	10	12	ev_secinfo	1350	0	g=0
+DIFF	sec_acl	10	13	sd_access_empty	0	0	
+DIFF	sec_acl	10	14	sd_make_rel	1	0	l=72
+DIFF	sec_acl	10	15	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	10	16	sd_sddl_rt	1	0	l=72
+DIFF	sec_acl	10	17	sd_make_rel	1	0	l=72
+DIFF	sec_acl	10	18	ev_sec_close	1	0	
+DIFF	sec_acl	10	19	sd_sddl_empty	0	0	
+DIFF	sec_acl	10	20	ev_sec_close	1	0	
+DIFF	sec_acl	10	21	ev_sec_close	1	0	
+DIFF	sec_acl	10	22	sd_access_empty	0	0	
+DIFF	sec_acl	10	23	ev_secinfo	1350	0	g=0
+DIFF	sec_acl	11	0	sd_sddl_empty	0	0	
+DIFF	sec_acl	11	1	acl_get_empty	0	0	
+DIFF	sec_acl	11	2	sd_make_rel	1	0	l=44
+DIFF	sec_acl	11	3	sd_access_chk	1	0	st=1,g=4
+DIFF	sec_acl	11	4	sd_sddl_rt	1	0	l=44
+DIFF	sec_acl	11	5	sd_sddl_empty	0	0	
+DIFF	sec_acl	11	6	sd_sddl_empty	0	0	
+DIFF	sec_acl	11	7	ev_sec_close	1	0	
+DIFF	sec_acl	11	8	sd_access_chk	1	0	st=1,g=2
+DIFF	sec_acl	11	9	sd_sddl_empty	0	0	
+DIFF	sec_acl	11	10	sd_access_empty	0	0	
+DIFF	sec_acl	11	11	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	11	12	ev_secinfo	1350	0	g=0
+DIFF	sec_acl	11	13	ev_sec_close	1	0	
+DIFF	sec_acl	11	14	sd_sddl_rt	1	0	l=44
+DIFF	sec_acl	11	15	sd_make_rel	1	0	l=44
+DIFF	sec_acl	11	16	sd_make_rel	1	0	l=72
+DIFF	sec_acl	11	17	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	11	18	sd_access_empty	0	0	
+DIFF	sec_acl	11	19	sd_make_rel	1	0	l=44
+DIFF	sec_acl	11	20	acl_get_empty	0	0	
+DIFF	sec_acl	11	21	acl_get_entries	0	0	n=1
+DIFF	sec_acl	11	22	ev_sec_close	1	0	
+DIFF	sec_acl	11	23	ev_sec_close	1	0	
+DIFF	sec_acl	12	0	sd_sddl_empty	0	0	
+DIFF	sec_acl	12	1	ev_sec_close	1	0	
+DIFF	sec_acl	12	2	sd_sddl_empty	0	0	
+DIFF	sec_acl	12	3	sd_sddl_empty	0	0	
+DIFF	sec_acl	12	4	sd_access_empty	0	0	
+DIFF	sec_acl	12	5	sd_make_rel	1	0	l=44
+DIFF	sec_acl	12	6	acl_get_empty	0	0	
+DIFF	sec_acl	12	7	ev_sec_close	1	0	
+DIFF	sec_acl	12	8	acl_get_empty	0	0	
+DIFF	sec_acl	12	9	sd_make_rel	1	0	l=44
+DIFF	sec_acl	12	10	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	12	11	ev_secinfo	1350	0	g=0
+DIFF	sec_acl	12	12	sd_access_empty	0	0	
+DIFF	sec_acl	12	13	acl_get_entries	0	0	n=1
+DIFF	sec_acl	12	14	sd_make_rel	1	0	l=44
+DIFF	sec_acl	12	15	ev_sec_close	1	0	
+DIFF	sec_acl	12	16	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	12	17	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	12	18	sd_make_rel	1	0	l=72
+DIFF	sec_acl	12	19	sd_make_rel	1	0	l=72
+DIFF	sec_acl	12	20	acl_get_entries	0	0	n=1
+DIFF	sec_acl	12	21	acl_set_entry	0	0	aces=2
+DIFF	sec_acl	12	22	ev_secinfo	1350	0	g=0
+DIFF	sec_acl	12	23	acl_set_entry	0	0	aces=2
+DIFF	sec_acl	13	0	ev_sec_close	1	0	
+DIFF	sec_acl	13	1	sd_sddl_empty	0	0	
+DIFF	sec_acl	13	2	sd_make_rel	1	0	l=44
+DIFF	sec_acl	13	3	sd_make_rel	1	0	l=44
+DIFF	sec_acl	13	4	sd_make_rel	1	0	l=44
+DIFF	sec_acl	13	5	acl_get_empty	0	0	
+DIFF	sec_acl	13	6	sd_sddl_rt	1	0	l=44
+DIFF	sec_acl	13	7	sd_make_rel	1	0	l=44
+DIFF	sec_acl	13	8	sd_access_empty	0	0	
+DIFF	sec_acl	13	9	sd_access_chk	1	0	st=1,g=8
+DIFF	sec_acl	13	10	sd_make_rel	1	0	l=44
+DIFF	sec_acl	13	11	sd_sddl_empty	0	0	
+DIFF	sec_acl	13	12	acl_get_empty	0	0	
+DIFF	sec_acl	13	13	ev_sec_close	1	0	
+DIFF	sec_acl	13	14	sd_access_chk	1	0	st=1,g=8
+DIFF	sec_acl	13	15	sd_sddl_rt	1	0	l=44
+DIFF	sec_acl	13	16	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	13	17	acl_get_empty	0	0	
+DIFF	sec_acl	13	18	sd_sddl_rt	1	0	l=44
+DIFF	sec_acl	13	19	acl_get_entries	0	0	n=1
+DIFF	sec_acl	13	20	ev_sec_close	1	0	
+DIFF	sec_acl	13	21	ev_sec_close	1	0	
+DIFF	sec_acl	13	22	acl_get_empty	0	0	
+DIFF	sec_acl	13	23	sd_make_rel	1	0	l=44
+DIFF	sec_acl	14	0	sd_access_empty	0	0	
+DIFF	sec_acl	14	1	sd_make_rel	1	0	l=44
+DIFF	sec_acl	14	2	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	14	3	sd_access_empty	0	0	
+DIFF	sec_acl	14	4	ev_sec_close	1	0	
+DIFF	sec_acl	14	5	acl_get_entries	0	0	n=1
+DIFF	sec_acl	14	6	acl_get_empty	0	0	
+DIFF	sec_acl	14	7	acl_set_entry	0	0	aces=2
+DIFF	sec_acl	14	8	ev_secinfo	1350	0	g=0
+DIFF	sec_acl	14	9	sd_make_rel	1	0	l=44
+DIFF	sec_acl	14	10	sd_sddl_rt	1	0	l=44
+DIFF	sec_acl	14	11	acl_get_empty	0	0	
+DIFF	sec_acl	14	12	ev_sec_close	1	0	
+DIFF	sec_acl	14	13	sd_sddl_rt	1	0	l=44
+DIFF	sec_acl	14	14	sd_sddl_empty	0	0	
+DIFF	sec_acl	14	15	acl_get_empty	0	0	
+DIFF	sec_acl	14	16	sd_sddl_rt	1	0	l=44
+DIFF	sec_acl	14	17	sd_access_chk	1	0	st=1,g=4
+DIFF	sec_acl	14	18	acl_get_empty	0	0	
+DIFF	sec_acl	14	19	sd_access_chk	1	0	st=1,g=1
+DIFF	sec_acl	14	20	sd_make_rel	1	0	l=44
+DIFF	sec_acl	14	21	acl_get_entries	0	0	n=2
+DIFF	sec_acl	14	22	ev_sec_close	1	0	
+DIFF	sec_acl	14	23	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	15	0	acl_get_empty	0	0	
+DIFF	sec_acl	15	1	sd_sddl_empty	0	0	
+DIFF	sec_acl	15	2	sd_make_rel	1	0	l=44
+DIFF	sec_acl	15	3	sd_sddl_rt	1	0	l=44
+DIFF	sec_acl	15	4	sd_sddl_rt	1	0	l=44
+DIFF	sec_acl	15	5	sd_make_rel	1	0	l=44
+DIFF	sec_acl	15	6	acl_get_empty	0	0	
+DIFF	sec_acl	15	7	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	15	8	ev_sec_close	1	0	
+DIFF	sec_acl	15	9	sd_access_chk	1	0	st=1,g=4
+DIFF	sec_acl	15	10	sd_access_empty	0	0	
+DIFF	sec_acl	15	11	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	15	12	acl_set_entry	0	0	aces=2
+DIFF	sec_acl	15	13	sd_make_rel	1	0	l=76
+DIFF	sec_acl	15	14	sd_make_rel	1	0	l=44
+DIFF	sec_acl	15	15	acl_set_entry	0	0	aces=2
+DIFF	sec_acl	15	16	ev_secinfo	1350	0	g=0
+DIFF	sec_acl	15	17	sd_sddl_empty	0	0	
+DIFF	sec_acl	15	18	ev_secinfo	1350	0	g=0
+DIFF	sec_acl	15	19	acl_set_entry	0	0	aces=3
+DIFF	sec_acl	15	20	sd_make_rel	1	0	l=116
+DIFF	sec_acl	15	21	sd_sddl_rt	1	0	l=116
+DIFF	sec_acl	15	22	acl_get_entries	0	0	n=3
+DIFF	sec_acl	15	23	sd_sddl_rt	1	0	l=116
+DIFF	sec_acl	16	0	sd_access_empty	0	0	
+DIFF	sec_acl	16	1	sd_access_empty	0	0	
+DIFF	sec_acl	16	2	sd_sddl_empty	0	0	
+DIFF	sec_acl	16	3	sd_access_empty	0	0	
+DIFF	sec_acl	16	4	acl_get_empty	0	0	
+DIFF	sec_acl	16	5	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	16	6	ev_sec_close	1	0	
+DIFF	sec_acl	16	7	acl_get_entries	0	0	n=1
+DIFF	sec_acl	16	8	acl_get_empty	0	0	
+DIFF	sec_acl	16	9	sd_make_rel	1	0	l=44
+DIFF	sec_acl	16	10	sd_make_rel	1	0	l=44
+DIFF	sec_acl	16	11	ev_sec_close	1	0	
+DIFF	sec_acl	16	12	sd_make_rel	1	0	l=72
+DIFF	sec_acl	16	13	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	16	14	ev_sec_close	1	0	
+DIFF	sec_acl	16	15	acl_set_entry	0	0	aces=1
+DIFF	sec_acl	16	16	sd_make_rel	1	0	l=76
+DIFF	sec_acl	16	17	sd_make_rel	1	0	l=76
+DIFF	sec_acl	16	18	sd_sddl_rt	1	0	l=72
+DIFF	sec_acl	16	19	sd_access_chk	1	0	st=0,g=0
+DIFF	sec_acl	16	20	acl_get_empty	0	0	
+DIFF	sec_acl	16	21	acl_set_entry	0	0	aces=2
+DIFF	sec_acl	16	22	sd_make_rel	1	0	l=72
+DIFF	sec_acl	16	23	sd_sddl_rt	1	0	l=72
+DIFF	sec_acl	1	5000	mut_rel_sd	0	0	l=48,v2=0,s=0,seh=00000000
+DIFF	sec_acl	1	5001	mut_acl	0	0	l=64,seh=00000000
+DIFF	sec_acl	1	5002	mut_sddl	0	0	l=24,seh=00000000
+DIFF	sec_acl	2	5000	mut_rel_sd	1	0	l=72,v2=1,s=1,seh=00000000
+DIFF	sec_acl	2	5001	mut_acl	1	0	l=61,seh=00000000
+DIFF	sec_acl	2	5002	mut_sddl	1	0	l=24,seh=00000000
+DIFF	sec_acl	3	5000	mut_rel_sd	1	0	l=72,v2=1,s=1,seh=00000000
+DIFF	sec_acl	3	5001	mut_acl	0	0	l=64,seh=00000000
+DIFF	sec_acl	3	5002	mut_sddl	0	0	l=24,seh=00000000
+DIFF	sec_acl	4	5000	mut_rel_sd	0	0	l=72,v2=0,s=0,seh=00000000
+DIFF	sec_acl	4	5001	mut_acl	1	0	l=51,seh=00000000
+DIFF	sec_acl	4	5002	mut_sddl	0	0	l=7,seh=00000000
+DIFF	sec_acl	5	5000	mut_rel_sd	1	0	l=72,v2=1,s=1,seh=00000000
+DIFF	sec_acl	5	5001	mut_acl	1	0	l=64,seh=00000000
+DIFF	sec_acl	5	5002	mut_sddl	0	0	l=24,seh=00000000
+DIFF	sec_acl	6	5000	mut_rel_sd	1	0	l=72,v2=1,s=1,seh=00000000
+DIFF	sec_acl	6	5001	mut_acl	0	0	l=64,seh=00000000
+DIFF	sec_acl	6	5002	mut_sddl	0	0	l=39,seh=00000000
+DIFF	sec_acl	7	5000	mut_rel_sd	1	0	l=72,v2=1,s=1,seh=00000000
+DIFF	sec_acl	7	5001	mut_acl	0	0	l=64,seh=00000000
+DIFF	sec_acl	7	5002	mut_sddl	0	0	l=24,seh=00000000
+DIFF	sec_acl	8	5000	mut_rel_sd	0	0	l=72,v2=0,s=0,seh=00000000
+DIFF	sec_acl	8	5001	mut_acl	1	0	l=41,seh=00000000
+DIFF	sec_acl	8	5002	mut_sddl	0	0	l=22,seh=00000000
+DIFF	sec_acl	9	5000	mut_rel_sd	1	0	l=72,v2=1,s=1,seh=00000000
+DIFF	sec_acl	9	5001	mut_acl	1	0	l=64,seh=00000000
+DIFF	sec_acl	9	5002	mut_sddl	1	0	l=24,seh=00000000
+DIFF	sec_acl	10	5000	mut_rel_sd	1	0	l=72,v2=1,s=1,seh=00000000
+DIFF	sec_acl	10	5001	mut_acl	0	0	l=64,seh=00000000
+DIFF	sec_acl	10	5002	mut_sddl	0	0	l=24,seh=00000000
+DIFF	sec_acl	11	5000	mut_rel_sd	0	0	l=72,v2=0,s=0,seh=00000000
+DIFF	sec_acl	11	5001	mut_acl	1	0	l=69,seh=00000000
+DIFF	sec_acl	11	5002	mut_sddl	0	0	l=24,seh=00000000
+DIFF	sec_acl	12	5000	mut_rel_sd	1	0	l=72,v2=1,s=1,seh=00000000
+DIFF	sec_acl	12	5001	mut_acl	0	0	l=17,seh=00000000
+DIFF	sec_acl	12	5002	mut_sddl	0	0	l=23,seh=00000000
+DIFF	sec_acl	13	5000	mut_rel_sd	0	0	l=72,v2=0,s=0,seh=00000000
+DIFF	sec_acl	13	5001	mut_acl	1	0	l=64,seh=00000000
+DIFF	sec_acl	13	5002	mut_sddl	0	0	l=24,seh=00000000
+DIFF	sec_acl	14	5000	mut_rel_sd	1	0	l=72,v2=1,s=1,seh=00000000
+DIFF	sec_acl	14	5001	mut_acl	1	0	l=64,seh=00000000
+DIFF	sec_acl	14	5002	mut_sddl	0	0	l=20,seh=00000000
+DIFF	sec_acl	15	5000	mut_rel_sd	0	0	l=72,v2=0,s=0,seh=00000000
+DIFF	sec_acl	15	5001	mut_acl	1	0	l=93,seh=00000000
+DIFF	sec_acl	15	5002	mut_sddl	0	0	l=59,seh=00000000
+DIFF	sec_acl	16	5000	mut_rel_sd	1	0	l=101,v2=1,s=1,seh=00000000
+DIFF	sec_acl	16	5001	mut_acl	0	0	l=2,seh=00000000
+DIFF	sec_acl	16	5002	mut_sddl	1	0	l=57,seh=00000000
+DIFF	sec_acl	0	9999	mt_stress	0	0	ok=1
+DIFF	crypt_asn	0	0	asn1_enc_bc2	1	0	l=8,h=57306c8f89836e1f
+DIFF	crypt_asn	0	1	asn1_dec_bc2	1	0	eq=1
+DIFF	crypt_asn	0	2	bin_b64_rt	1	0	h=28a4d686249e4f25
+DIFF	crypt_asn	0	3	oid_dn_rt	1	0	h=7f8a3a6e608c6498
+DIFF	crypt_asn	0	4	cert_chain_self	1	2148081668	err=800b0109
+DIFF	crypt_asn	0	5	cmsg_data_rt	1	0	cl=39,ty=1,eq=1,h=d46727176c95db34
+DIFF	crypt_asn	0	6	msg_hash_rt	1	0	eq=1,h=6089da02944c12d6
+DIFF	crypt_asn	0	7	msg_sign_rt	1	0	eq=1
+DIFF	crypt_asn	0	8	msg_enc_rt	0	0	eq=0
+DIFF	crypt_asn	0	9	spki_exp_imp2	1	0	
+DIFF	crypt_asn	0	10	cdlg_sel_null	0	1437209140	seh=c0000005
+DIFF	crypt_asn	0	11	cdlg_view_bad	0	1437209140	seh=c0000005
+DIFF	crypt_asn	0	12	cdlg_friendly	1	0	ti=c0000005,hw=4a4f8fbfab7777dd,ha=136fc8de062245b3
+DIFF	crypt_asn	0	13	cxml_decode	0	0	n=80070057,d=0,s=0,st=0,cl=0,cs=1,seh=00000000
+DIFF	crypt_asn	0	14	cxml_encode	0	0	xf=0,ai=1,cr=0,dg=803d0000,hm=0,en=0
+DIFF	crypt_asn	0	15	dssenh_sign_vfy	1	0	sl=40
+DIFF	crypt_asn	0	16	msasn1_rt	1	0	eq=1,h=e0705739132a7d5b
+DIFF	crypt_asn	0	17	mssign_boundary	3221225477	0	se=80070002,sf=0,seh=c0000005
+DIFF	crypt_asn	0	18	mssign_pvk_rt	1	0	seh=c0000005
+DIFF	crypt_asn	1	0	asn1_bc2_step	1	0	h=57306e8f89837185
+DIFF	crypt_asn	1	1	cmsg_param_empty	0	0	
+DIFF	crypt_asn	1	2	cmsg_enc	1	0	h=fa2ad5fa2821be3c
+DIFF	crypt_asn	1	3	dss_step	1	0	sl=40
+DIFF	crypt_asn	1	4	cxml_open	0	0	st=0
+DIFF	crypt_asn	1	5	cmsg_param_empty	0	0	
+DIFF	crypt_asn	1	6	asn1_bc2_step	1	0	h=5730758f89837d6a
+DIFF	crypt_asn	1	7	cxml_open	0	0	st=0
+DIFF	crypt_asn	1	8	msasn1_step	1	0	eq=1,h=00eea80df7b1cc52
+DIFF	crypt_asn	1	9	msasn1_step	1	0	eq=1,h=0e043afb84c9d681
+DIFF	crypt_asn	1	10	chain_step	1	0	
+DIFF	crypt_asn	1	11	chain_step	1	0	
+DIFF	crypt_asn	1	12	asn1_bc2_step	1	0	h=5730748f89837bb7
+DIFF	crypt_asn	1	13	dss_step	1	0	sl=40
+DIFF	crypt_asn	1	14	chain_step	1	0	
+DIFF	crypt_asn	1	15	cmsg_enc	1	0	h=6e646610df2f7397
+DIFF	crypt_asn	1	16	msasn1_step	1	0	eq=1,h=f49819678209ea2d
+DIFF	crypt_asn	1	17	msasn1_step	1	0	eq=1,h=40537b5e6a2072f9
+DIFF	crypt_asn	1	18	chain_step	1	0	
+DIFF	crypt_asn	1	19	cmsg_enc	1	0	h=b50ff97dac4881ef
+DIFF	crypt_asn	1	20	dss_step	1	0	sl=40
+DIFF	crypt_asn	1	21	msasn1_step	1	0	eq=1,h=ced6cf8fad55ccb2
+DIFF	crypt_asn	1	22	dss_step	1	0	sl=40
+DIFF	crypt_asn	1	23	dss_step	1	0	sl=40
+DIFF	crypt_asn	2	0	msasn1_step	1	0	eq=1,h=e986942623c49c12
+DIFF	crypt_asn	2	1	asn1_bc2_step	1	0	h=4b3478185766f304
+DIFF	crypt_asn	2	2	chain_step	1	0	
+DIFF	crypt_asn	2	3	cmsg_param_empty	0	0	
+DIFF	crypt_asn	2	4	asn1_bc2_step	1	0	h=4b3479185766f4b7
+DIFF	crypt_asn	2	5	msasn1_step	1	0	eq=1,h=4ecd0aa57a960629
+DIFF	crypt_asn	2	6	dss_step	1	0	sl=40
+DIFF	crypt_asn	2	7	chain_step	1	0	
+DIFF	crypt_asn	2	8	dss_step	1	0	sl=40
+DIFF	crypt_asn	2	9	msasn1_step	1	0	eq=1,h=ed8d9a0add905cb8
+DIFF	crypt_asn	2	10	msasn1_step	1	0	eq=1,h=623cb3fa62c54c78
+DIFF	crypt_asn	2	11	dss_step	1	0	sl=40
+DIFF	crypt_asn	2	12	cxml_open	0	0	st=0
+DIFF	crypt_asn	2	13	asn1_bc2_step	1	0	h=5730768f89837f1d
+DIFF	crypt_asn	2	14	cxml_close	0	0	
+DIFF	crypt_asn	2	15	asn1_bc2_step	1	0	h=57306b8f89836c6c
+DIFF	crypt_asn	2	16	cmsg_enc	1	0	h=f6790519c01e37ac
+DIFF	crypt_asn	2	17	chain_step	1	0	
+DIFF	crypt_asn	2	18	cxml_open	0	0	st=0
+DIFF	crypt_asn	2	19	msasn1_step	1	0	eq=1,h=43d74dced2a37606
+DIFF	crypt_asn	2	20	cmsg_enc	1	0	h=ecf350978d37f64d
+DIFF	crypt_asn	2	21	msasn1_step	1	0	eq=1,h=c08d2630be0deb12
+DIFF	crypt_asn	2	22	msasn1_step	1	0	eq=1,h=f45b64afd2d98c6e
+DIFF	crypt_asn	2	23	cmsg_close	1	0	
+DIFF	crypt_asn	3	0	dss_step	1	0	sl=40
+DIFF	crypt_asn	3	1	cxml_open	0	0	st=0
+DIFF	crypt_asn	3	2	cmsg_param_empty	0	0	
+DIFF	crypt_asn	3	3	asn1_bc2_step	1	0	h=57306d8f89836fd2
+DIFF	crypt_asn	3	4	cmsg_enc	1	0	h=c4abc6261a4a30c5
+DIFF	crypt_asn	3	5	msasn1_step	1	0	eq=1,h=4b33a3a2c173800e
+DIFF	crypt_asn	3	6	dss_step	1	0	sl=40
+DIFF	crypt_asn	3	7	dss_step	1	0	sl=40
+DIFF	crypt_asn	3	8	cxml_open	0	0	st=0
+DIFF	crypt_asn	3	9	chain_step	1	0	
+DIFF	crypt_asn	3	10	cmsg_param_empty	0	0	
+DIFF	crypt_asn	3	11	asn1_bc2_step	1	0	h=4b3474185766ec38
+DIFF	crypt_asn	3	12	chain_step	1	0	
+DIFF	crypt_asn	3	13	dss_step	1	0	sl=40
+DIFF	crypt_asn	3	14	dss_step	1	0	sl=40
+DIFF	crypt_asn	3	15	asn1_bc2_step	1	0	h=4b346d185766e053
+DIFF	crypt_asn	3	16	chain_step	1	0	
+DIFF	crypt_asn	3	17	msasn1_step	1	0	eq=1,h=ad9582fba1c6735f
+DIFF	crypt_asn	3	18	asn1_bc2_step	1	0	h=57306a8f89836ab9
+DIFF	crypt_asn	3	19	chain_step	1	0	
+DIFF	crypt_asn	3	20	cmsg_param_empty	0	0	
+DIFF	crypt_asn	3	21	cmsg_param_empty	0	0	
+DIFF	crypt_asn	3	22	cmsg_param_empty	0	0	
+DIFF	crypt_asn	3	23	chain_step	1	0	
+DIFF	crypt_asn	4	0	cxml_open	0	0	st=0
+DIFF	crypt_asn	4	1	cmsg_enc	1	0	h=cd6433569c8312bc
+DIFF	crypt_asn	4	2	cxml_close	0	0	
+DIFF	crypt_asn	4	3	msasn1_step	1	0	eq=1,h=3df2eb0d35e11ebc
+DIFF	crypt_asn	4	4	msasn1_step	1	0	eq=1,h=e06e358c867e149f
+DIFF	crypt_asn	4	5	cmsg_enc	1	0	h=3f8ff4d4ff43c621
+DIFF	crypt_asn	4	6	chain_step	1	0	
+DIFF	crypt_asn	4	7	asn1_bc2_step	1	0	h=4b3477185766f151
+DIFF	crypt_asn	4	8	cmsg_enc	1	0	h=7ca1e2f1c9d37691
+DIFF	crypt_asn	4	9	msasn1_step	1	0	eq=1,h=abfb3e530743be69
+DIFF	crypt_asn	4	10	cmsg_close	1	0	
+DIFF	crypt_asn	4	11	cmsg_enc	1	0	h=9914e5f561565133
+DIFF	crypt_asn	4	12	asn1_bc2_step	1	0	h=4b3475185766edeb
+DIFF	crypt_asn	4	13	cxml_open	0	0	st=0
+DIFF	crypt_asn	4	14	chain_step	1	0	
+DIFF	crypt_asn	4	15	dss_step	1	0	sl=40
+DIFF	crypt_asn	4	16	msasn1_step	1	0	eq=1,h=5f4dbac733aabf4f
+DIFF	crypt_asn	4	17	cxml_open	0	0	st=0
+DIFF	crypt_asn	4	18	cxml_close	0	0	
+DIFF	crypt_asn	4	19	asn1_bc2_step	1	0	h=4b3477185766f151
+DIFF	crypt_asn	4	20	msasn1_step	1	0	eq=1,h=98859c508df848ef
+DIFF	crypt_asn	4	21	cmsg_param	0	0	ty=0,ct=0
+DIFF	crypt_asn	4	22	cmsg_param	0	0	ty=0,ct=0
+DIFF	crypt_asn	4	23	asn1_bc2_step	1	0	h=4b346c185766dea0
+DIFF	crypt_asn	5	0	dss_step	1	0	sl=40
+DIFF	crypt_asn	5	1	dss_step	1	0	sl=40
+DIFF	crypt_asn	5	2	cmsg_param_empty	0	0	
+DIFF	crypt_asn	5	3	cmsg_param_empty	0	0	
+DIFF	crypt_asn	5	4	asn1_bc2_step	1	0	h=4b3477185766f151
+DIFF	crypt_asn	5	5	cmsg_param_empty	0	0	
+DIFF	crypt_asn	5	6	dss_step	1	0	sl=40
+DIFF	crypt_asn	5	7	chain_step	1	0	
+DIFF	crypt_asn	5	8	asn1_bc2_step	1	0	h=57306b8f89836c6c
+DIFF	crypt_asn	5	9	msasn1_step	1	0	eq=1,h=51fc0d9bc5a2ac74
+DIFF	crypt_asn	5	10	cmsg_enc	1	0	h=a3e41165fa4f2946
+DIFF	crypt_asn	5	11	cmsg_enc	1	0	h=57db28be20a6073b
+DIFF	crypt_asn	5	12	asn1_bc2_step	1	0	h=5730748f89837bb7
+DIFF	crypt_asn	5	13	cmsg_param_empty	0	0	
+DIFF	crypt_asn	5	14	chain_step	1	0	
+DIFF	crypt_asn	5	15	dss_step	1	0	sl=40
+DIFF	crypt_asn	5	16	cmsg_param_empty	0	0	
+DIFF	crypt_asn	5	17	asn1_bc2_step	1	0	h=4b346c185766dea0
+DIFF	crypt_asn	5	18	dss_step	1	0	sl=40
+DIFF	crypt_asn	5	19	chain_step	1	0	
+DIFF	crypt_asn	5	20	dss_step	1	0	sl=40
+DIFF	crypt_asn	5	21	dss_step	1	0	sl=40
+DIFF	crypt_asn	5	22	cmsg_close	1	0	
+DIFF	crypt_asn	5	23	cmsg_enc	1	0	h=2aefecfd8c378dba
+DIFF	crypt_asn	6	0	msasn1_step	1	0	eq=1,h=20795d05b3403daa
+DIFF	crypt_asn	6	1	chain_step	1	0	
+DIFF	crypt_asn	6	2	dss_step	1	0	sl=40
+DIFF	crypt_asn	6	3	msasn1_step	1	0	eq=1,h=bcb0ce7001eb55b7
+DIFF	crypt_asn	6	4	cmsg_param_empty	0	0	
+DIFF	crypt_asn	6	5	cmsg_enc	1	0	h=395705b7e3507d77
+DIFF	crypt_asn	6	6	cmsg_close	1	0	
+DIFF	crypt_asn	6	7	asn1_bc2_step	1	0	h=5730678f898365a0
+DIFF	crypt_asn	6	8	cmsg_param_empty	0	0	
+DIFF	crypt_asn	6	9	asn1_bc2_step	1	0	h=4b3475185766edeb
+DIFF	crypt_asn	6	10	asn1_bc2_step	1	0	h=4b3477185766f151
+DIFF	crypt_asn	6	11	dss_step	1	0	sl=40
+DIFF	crypt_asn	6	12	msasn1_step	1	0	eq=1,h=559977c824d699a5
+DIFF	crypt_asn	6	13	msasn1_step	1	0	eq=1,h=5627585890612b5f
+DIFF	crypt_asn	6	14	cmsg_enc	1	0	h=47413132c2047d93
+DIFF	crypt_asn	6	15	dss_step	1	0	sl=40
+DIFF	crypt_asn	6	16	chain_step	1	0	
+DIFF	crypt_asn	6	17	dss_step	1	0	sl=40
+DIFF	crypt_asn	6	18	cmsg_param_empty	0	0	
+DIFF	crypt_asn	6	19	cxml_open	0	0	st=0
+DIFF	crypt_asn	6	20	cmsg_param_empty	0	0	
+DIFF	crypt_asn	6	21	chain_step	1	0	
+DIFF	crypt_asn	6	22	chain_step	1	0	
+DIFF	crypt_asn	6	23	dss_step	1	0	sl=40
+DIFF	crypt_asn	7	0	cmsg_param_empty	0	0	
+DIFF	crypt_asn	7	1	msasn1_step	1	0	eq=1,h=215942a70ecd4d02
+DIFF	crypt_asn	7	2	asn1_bc2_step	1	0	h=57306b8f89836c6c
+DIFF	crypt_asn	7	3	cxml_open	0	0	st=0
+DIFF	crypt_asn	7	4	dss_step	1	0	sl=40
+DIFF	crypt_asn	7	5	asn1_bc2_step	1	0	h=57306b8f89836c6c
+DIFF	crypt_asn	7	6	cmsg_enc	1	0	h=ec54b0545250502e
+DIFF	crypt_asn	7	7	msasn1_step	1	0	eq=1,h=26deafabffe99fae
+DIFF	crypt_asn	7	8	msasn1_step	1	0	eq=1,h=bb900f4d4e5b762a
+DIFF	crypt_asn	7	9	msasn1_step	1	0	eq=1,h=159caf783d387c0b
+DIFF	crypt_asn	7	10	cmsg_param_empty	0	0	
+DIFF	crypt_asn	7	11	cmsg_enc	1	0	h=a9e19906fcb6fa9d
+DIFF	crypt_asn	7	12	dss_step	1	0	sl=40
+DIFF	crypt_asn	7	13	dss_step	1	0	sl=40
+DIFF	crypt_asn	7	14	asn1_bc2_step	1	0	h=4b3475185766edeb
+DIFF	crypt_asn	7	15	chain_step	1	0	
+DIFF	crypt_asn	7	16	cmsg_param	0	0	ty=0,ct=0
+DIFF	crypt_asn	7	17	cmsg_close	1	0	
+DIFF	crypt_asn	7	18	cxml_open	0	0	st=0
+DIFF	crypt_asn	7	19	dss_step	1	0	sl=40
+DIFF	crypt_asn	7	20	asn1_bc2_step	1	0	h=4b3479185766f4b7
+DIFF	crypt_asn	7	21	chain_step	1	0	
+DIFF	crypt_asn	7	22	cmsg_enc	1	0	h=bf0301a6d131e5f8
+DIFF	crypt_asn	7	23	cxml_close	0	0	
+DIFF	crypt_asn	8	0	msasn1_step	1	0	eq=1,h=ada1a7bcae68b4c3
+DIFF	crypt_asn	8	1	asn1_bc2_step	1	0	h=4b346d185766e053
+DIFF	crypt_asn	8	2	msasn1_step	1	0	eq=1,h=b0503cc5d5b75ad8
+DIFF	crypt_asn	8	3	cmsg_enc	1	0	h=0c726b6772c98d72
+DIFF	crypt_asn	8	4	msasn1_step	1	0	eq=1,h=ad9c9b27d133ab0b
+DIFF	crypt_asn	8	5	cmsg_enc	1	0	h=91cb3f7a30aeb7ed
+DIFF	crypt_asn	8	6	asn1_bc2_step	1	0	h=5730698f89836906
+DIFF	crypt_asn	8	7	cmsg_close	1	0	
+DIFF	crypt_asn	8	8	cmsg_enc	1	0	h=d9cb32a5c1b466a5
+DIFF	crypt_asn	8	9	cmsg_close	1	0	
+DIFF	crypt_asn	8	10	asn1_bc2_step	1	0	h=4b3476185766ef9e
+DIFF	crypt_asn	8	11	chain_step	1	0	
+DIFF	crypt_asn	8	12	asn1_bc2_step	1	0	h=57306e8f89837185
+DIFF	crypt_asn	8	13	cmsg_param_empty	0	0	
+DIFF	crypt_asn	8	14	asn1_bc2_step	1	0	h=57306d8f89836fd2
+DIFF	crypt_asn	8	15	dss_step	1	0	sl=40
+DIFF	crypt_asn	8	16	msasn1_step	1	0	eq=1,h=c7e86c5acb5e9ac0
+DIFF	crypt_asn	8	17	chain_step	1	0	
+DIFF	crypt_asn	8	18	cmsg_enc	1	0	h=02ea4b00758cf1ee
+DIFF	crypt_asn	8	19	cxml_open	0	0	st=0
+DIFF	crypt_asn	8	20	cxml_open	0	0	st=0
+DIFF	crypt_asn	8	21	cxml_close	0	0	
+DIFF	crypt_asn	8	22	cmsg_param_empty	0	0	
+DIFF	crypt_asn	8	23	asn1_bc2_step	1	0	h=5730758f89837d6a
+DIFF	crypt_asn	9	0	dss_step	1	0	sl=40
+DIFF	crypt_asn	9	1	chain_step	1	0	
+DIFF	crypt_asn	9	2	asn1_bc2_step	1	0	h=5730698f89836906
+DIFF	crypt_asn	9	3	chain_step	1	0	
+DIFF	crypt_asn	9	4	cmsg_param_empty	0	0	
+DIFF	crypt_asn	9	5	cmsg_enc	1	0	h=8568c45ab34021b8
+DIFF	crypt_asn	9	6	asn1_bc2_step	1	0	h=4b3477185766f151
+DIFF	crypt_asn	9	7	cmsg_enc	1	0	h=0a26984d9e829a3d
+DIFF	crypt_asn	9	8	cxml_open	0	0	st=0
+DIFF	crypt_asn	9	9	cxml_open	0	0	st=0
+DIFF	crypt_asn	9	10	cxml_close	0	0	
+DIFF	crypt_asn	9	11	cmsg_param	0	0	ty=0,ct=0
+DIFF	crypt_asn	9	12	msasn1_step	1	0	eq=1,h=5a64eff25ccc9038
+DIFF	crypt_asn	9	13	chain_step	1	0	
+DIFF	crypt_asn	9	14	cmsg_param_empty	0	0	
+DIFF	crypt_asn	9	15	dss_step	1	0	sl=40
+DIFF	crypt_asn	9	16	msasn1_step	1	0	eq=1,h=605b28caf5859aee
+DIFF	crypt_asn	9	17	chain_step	1	0	
+DIFF	crypt_asn	9	18	chain_step	1	0	
+DIFF	crypt_asn	9	19	chain_step	1	0	
+DIFF	crypt_asn	9	20	dss_step	1	0	sl=40
+DIFF	crypt_asn	9	21	msasn1_step	1	0	eq=1,h=117d5d3327038777
+DIFF	crypt_asn	9	22	asn1_bc2_step	1	0	h=57306d8f89836fd2
+DIFF	crypt_asn	9	23	chain_step	1	0	
+DIFF	crypt_asn	10	0	cmsg_param_empty	0	0	
+DIFF	crypt_asn	10	1	dss_step	1	0	sl=40
+DIFF	crypt_asn	10	2	cxml_open	0	0	st=0
+DIFF	crypt_asn	10	3	dss_step	1	0	sl=40
+DIFF	crypt_asn	10	4	chain_step	1	0	
+DIFF	crypt_asn	10	5	msasn1_step	1	0	eq=1,h=c3c92f73aee5a420
+DIFF	crypt_asn	10	6	asn1_bc2_step	1	0	h=57306b8f89836c6c
+DIFF	crypt_asn	10	7	dss_step	1	0	sl=40
+DIFF	crypt_asn	10	8	cmsg_param_empty	0	0	
+DIFF	crypt_asn	10	9	msasn1_step	1	0	eq=1,h=20aed2b2cc6ec04e
+DIFF	crypt_asn	10	10	chain_step	1	0	
+DIFF	crypt_asn	10	11	chain_step	1	0	
+DIFF	crypt_asn	10	12	dss_step	1	0	sl=40
+DIFF	crypt_asn	10	13	dss_step	1	0	sl=40
+DIFF	crypt_asn	10	14	asn1_bc2_step	1	0	h=5730698f89836906
+DIFF	crypt_asn	10	15	cxml_close	0	0	
+DIFF	crypt_asn	10	16	msasn1_step	1	0	eq=1,h=e6896684bce6baac
+DIFF	crypt_asn	10	17	chain_step	1	0	
+DIFF	crypt_asn	10	18	cxml_open	0	0	st=0
+DIFF	crypt_asn	10	19	msasn1_step	1	0	eq=1,h=3ff46ac90aefa182
+DIFF	crypt_asn	10	20	chain_step	1	0	
+DIFF	crypt_asn	10	21	cxml_open	0	0	st=0
+DIFF	crypt_asn	10	22	cmsg_enc	1	0	h=890d89fef55e76c8
+DIFF	crypt_asn	10	23	cmsg_param_empty	0	0	
+DIFF	crypt_asn	11	0	chain_step	1	0	
+DIFF	crypt_asn	11	1	chain_step	1	0	
+DIFF	crypt_asn	11	2	cmsg_enc	1	0	h=382fb2974625d78c
+DIFF	crypt_asn	11	3	cmsg_param_empty	0	0	
+DIFF	crypt_asn	11	4	dss_step	1	0	sl=40
+DIFF	crypt_asn	11	5	cmsg_enc	1	0	h=36b79f9e2947b572
+DIFF	crypt_asn	11	6	asn1_bc2_step	1	0	h=57306b8f89836c6c
+DIFF	crypt_asn	11	7	cmsg_param_empty	0	0	
+DIFF	crypt_asn	11	8	msasn1_step	1	0	eq=1,h=4affe075b3a6b6ca
+DIFF	crypt_asn	11	9	cmsg_param_empty	0	0	
+DIFF	crypt_asn	11	10	cmsg_param	0	0	ty=0,ct=0
+DIFF	crypt_asn	11	11	msasn1_step	1	0	eq=1,h=71409604220fcf0c
+DIFF	crypt_asn	11	12	cxml_open	0	0	st=0
+DIFF	crypt_asn	11	13	cxml_close	0	0	
+DIFF	crypt_asn	11	14	cmsg_close	1	0	
+DIFF	crypt_asn	11	15	cmsg_enc	1	0	h=a40cce91679adc6b
+DIFF	crypt_asn	11	16	msasn1_step	1	0	eq=1,h=1876b5ce695d8c8d
+DIFF	crypt_asn	11	17	dss_step	1	0	sl=40
+DIFF	crypt_asn	11	18	cxml_open	0	0	st=0
+DIFF	crypt_asn	11	19	cxml_open	0	0	st=0
+DIFF	crypt_asn	11	20	dss_step	1	0	sl=40
+DIFF	crypt_asn	11	21	cmsg_enc	1	0	h=6d8f710ee1e77619
+DIFF	crypt_asn	11	22	asn1_bc2_step	1	0	h=4b347a185766f66a
+DIFF	crypt_asn	11	23	msasn1_step	1	0	eq=1,h=5cbe344cf287c5af
+DIFF	crypt_asn	12	0	msasn1_step	1	0	eq=1,h=d4a23e987533ab9c
+DIFF	crypt_asn	12	1	cxml_open	0	0	st=0
+DIFF	crypt_asn	12	2	dss_step	1	0	sl=40
+DIFF	crypt_asn	12	3	dss_step	1	0	sl=40
+DIFF	crypt_asn	12	4	cmsg_enc	1	0	h=5cd8683e5546f8f6
+DIFF	crypt_asn	12	5	cmsg_enc	1	0	h=b83ceb37ddb73c86
+DIFF	crypt_asn	12	6	dss_step	1	0	sl=40
+DIFF	crypt_asn	12	7	dss_step	1	0	sl=40
+DIFF	crypt_asn	12	8	dss_step	1	0	sl=40
+DIFF	crypt_asn	12	9	chain_step	1	0	
+DIFF	crypt_asn	12	10	dss_step	1	0	sl=40
+DIFF	crypt_asn	12	11	chain_step	1	0	
+DIFF	crypt_asn	12	12	dss_step	1	0	sl=40
+DIFF	crypt_asn	12	13	asn1_bc2_step	1	0	h=4b347a185766f66a
+DIFF	crypt_asn	12	14	chain_step	1	0	
+DIFF	crypt_asn	12	15	chain_step	1	0	
+DIFF	crypt_asn	12	16	cxml_close	0	0	
+DIFF	crypt_asn	12	17	cxml_open	0	0	st=0
+DIFF	crypt_asn	12	18	dss_step	1	0	sl=40
+DIFF	crypt_asn	12	19	cxml_open	0	0	st=0
+DIFF	crypt_asn	12	20	cxml_close	0	0	
+DIFF	crypt_asn	12	21	chain_step	1	0	
+DIFF	crypt_asn	12	22	dss_step	1	0	sl=40
+DIFF	crypt_asn	12	23	chain_step	1	0	
+DIFF	crypt_asn	13	0	asn1_bc2_step	1	0	h=4b3474185766ec38
+DIFF	crypt_asn	13	1	cxml_open	0	0	st=0
+DIFF	crypt_asn	13	2	cmsg_param_empty	0	0	
+DIFF	crypt_asn	13	3	asn1_bc2_step	1	0	h=4b346c185766dea0
+DIFF	crypt_asn	13	4	chain_step	1	0	
+DIFF	crypt_asn	13	5	cmsg_enc	1	0	h=d3d5f9d7a842ff0f
+DIFF	crypt_asn	13	6	cmsg_param_empty	0	0	
+DIFF	crypt_asn	13	7	cmsg_param_empty	0	0	
+DIFF	crypt_asn	13	8	chain_step	1	0	
+DIFF	crypt_asn	13	9	chain_step	1	0	
+DIFF	crypt_asn	13	10	cxml_open	0	0	st=0
+DIFF	crypt_asn	13	11	chain_step	1	0	
+DIFF	crypt_asn	13	12	asn1_bc2_step	1	0	h=4b3475185766edeb
+DIFF	crypt_asn	13	13	asn1_bc2_step	1	0	h=5730678f898365a0
+DIFF	crypt_asn	13	14	asn1_bc2_step	1	0	h=4b346c185766dea0
+DIFF	crypt_asn	13	15	msasn1_step	1	0	eq=1,h=dfb915ccdfd1d86c
+DIFF	crypt_asn	13	16	cxml_close	0	0	
+DIFF	crypt_asn	13	17	cmsg_param_empty	0	0	
+DIFF	crypt_asn	13	18	chain_step	1	0	
+DIFF	crypt_asn	13	19	dss_step	1	0	sl=40
+DIFF	crypt_asn	13	20	cmsg_param_empty	0	0	
+DIFF	crypt_asn	13	21	msasn1_step	1	0	eq=1,h=3814a8d96de8fc28
+DIFF	crypt_asn	13	22	chain_step	1	0	
+DIFF	crypt_asn	13	23	cmsg_param_empty	0	0	
+DIFF	crypt_asn	14	0	dss_step	1	0	sl=40
+DIFF	crypt_asn	14	1	cxml_open	0	0	st=0
+DIFF	crypt_asn	14	2	cxml_open	0	0	st=0
+DIFF	crypt_asn	14	3	chain_step	1	0	
+DIFF	crypt_asn	14	4	chain_step	1	0	
+DIFF	crypt_asn	14	5	cxml_close	0	0	
+DIFF	crypt_asn	14	6	chain_step	1	0	
+DIFF	crypt_asn	14	7	cmsg_param_empty	0	0	
+DIFF	crypt_asn	14	8	dss_step	1	0	sl=40
+DIFF	crypt_asn	14	9	chain_step	1	0	
+DIFF	crypt_asn	14	10	msasn1_step	1	0	eq=1,h=f33de90b00b8caaf
+DIFF	crypt_asn	14	11	cmsg_enc	1	0	h=613ae76019341f7a
+DIFF	crypt_asn	14	12	dss_step	1	0	sl=40
+DIFF	crypt_asn	14	13	chain_step	1	0	
+DIFF	crypt_asn	14	14	cmsg_enc	1	0	h=1fe83787d0ddc177
+DIFF	crypt_asn	14	15	chain_step	1	0	
+DIFF	crypt_asn	14	16	asn1_bc2_step	1	0	h=5730698f89836906
+DIFF	crypt_asn	14	17	chain_step	1	0	
+DIFF	crypt_asn	14	18	chain_step	1	0	
+DIFF	crypt_asn	14	19	cxml_close	0	0	
+DIFF	crypt_asn	14	20	cmsg_enc	1	0	h=7df764eef21b0599
+DIFF	crypt_asn	14	21	cmsg_enc	1	0	h=492840862c077331
+DIFF	crypt_asn	14	22	dss_step	1	0	sl=40
+DIFF	crypt_asn	14	23	chain_step	1	0	
+DIFF	crypt_asn	15	0	chain_step	1	0	
+DIFF	crypt_asn	15	1	cxml_open	0	0	st=0
+DIFF	crypt_asn	15	2	cmsg_enc	1	0	h=48ea36442e438389
+DIFF	crypt_asn	15	3	msasn1_step	1	0	eq=1,h=cd76a2b4813c7e3c
+DIFF	crypt_asn	15	4	cmsg_param	0	0	ty=0,ct=0
+DIFF	crypt_asn	15	5	dss_step	1	0	sl=40
+DIFF	crypt_asn	15	6	cmsg_param_empty	0	0	
+DIFF	crypt_asn	15	7	cmsg_enc	1	0	h=68121cbfff8228a7
+DIFF	crypt_asn	15	8	asn1_bc2_step	1	0	h=5730758f89837d6a
+DIFF	crypt_asn	15	9	dss_step	1	0	sl=40
+DIFF	crypt_asn	15	10	cxml_open	0	0	st=0
+DIFF	crypt_asn	15	11	cmsg_close	1	0	
+DIFF	crypt_asn	15	12	cmsg_param_empty	0	0	
+DIFF	crypt_asn	15	13	cmsg_enc	1	0	h=34bb24c3839a89cd
+DIFF	crypt_asn	15	14	chain_step	1	0	
+DIFF	crypt_asn	15	15	msasn1_step	1	0	eq=1,h=1424a06801d1a92f
+DIFF	crypt_asn	15	16	cmsg_enc	1	0	h=728cb8007143e681
+DIFF	crypt_asn	15	17	cxml_close	0	0	
+DIFF	crypt_asn	15	18	cxml_close	0	0	
+DIFF	crypt_asn	15	19	asn1_bc2_step	1	0	h=5730748f89837bb7
+DIFF	crypt_asn	15	20	chain_step	1	0	
+DIFF	crypt_asn	15	21	chain_step	1	0	
+DIFF	crypt_asn	15	22	dss_step	1	0	sl=40
+DIFF	crypt_asn	15	23	cmsg_param	0	0	ty=0,ct=0
+DIFF	crypt_asn	16	0	dss_step	1	0	sl=40
+DIFF	crypt_asn	16	1	chain_step	1	0	
+DIFF	crypt_asn	16	2	cmsg_enc	1	0	h=a50e6275c81f1585
+DIFF	crypt_asn	16	3	chain_step	1	0	
+DIFF	crypt_asn	16	4	msasn1_step	1	0	eq=1,h=83502448fce97279
+DIFF	crypt_asn	16	5	msasn1_step	1	0	eq=1,h=047dd2a614bc0f75
+DIFF	crypt_asn	16	6	cmsg_param_empty	0	0	
+DIFF	crypt_asn	16	7	chain_step	1	0	
+DIFF	crypt_asn	16	8	cmsg_param_empty	0	0	
+DIFF	crypt_asn	16	9	msasn1_step	1	0	eq=1,h=a795d6241c7681c5
+DIFF	crypt_asn	16	10	cmsg_close	1	0	
+DIFF	crypt_asn	16	11	msasn1_step	1	0	eq=1,h=bc77a41bb8b3f49c
+DIFF	crypt_asn	16	12	cxml_open	0	0	st=0
+DIFF	crypt_asn	16	13	cmsg_param_empty	0	0	
+DIFF	crypt_asn	16	14	cxml_close	0	0	
+DIFF	crypt_asn	16	15	dss_step	1	0	sl=40
+DIFF	crypt_asn	16	16	cmsg_param_empty	0	0	
+DIFF	crypt_asn	16	17	cxml_open	0	0	st=0
+DIFF	crypt_asn	16	18	cxml_close	0	0	
+DIFF	crypt_asn	16	19	cmsg_param_empty	0	0	
+DIFF	crypt_asn	16	20	dss_step	1	0	sl=40
+DIFF	crypt_asn	16	21	msasn1_step	1	0	eq=1,h=540306dffb9fce33
+DIFF	crypt_asn	16	22	cmsg_param_empty	0	0	
+DIFF	crypt_asn	16	23	asn1_bc2_step	1	0	h=4b346c185766dea0
+DIFF	crypt_asn	1	5000	mut_der_bc2	0	0	l=2,seh=00000000
+DIFF	crypt_asn	1	5001	mut_cms	0	0	l=7,seh=00000000
+DIFF	crypt_asn	1	5002	mut_xmldsig	2151481344	0	l=516,seh=00000000
+DIFF	crypt_asn	1	5003	mut_ber_asn1	-1011	0	l=11,pk=1,seh=00000000
+DIFF	crypt_asn	2	5000	mut_der_bc2	0	0	l=8,seh=00000000
+DIFF	crypt_asn	2	5001	mut_cms	0	0	l=3,seh=00000000
+DIFF	crypt_asn	2	5002	mut_xmldsig	2151481344	0	l=516,seh=00000000
+DIFF	crypt_asn	2	5003	mut_ber_asn1	1002	0	l=62,pk=1,seh=00000000
+DIFF	crypt_asn	3	5000	mut_der_bc2	0	0	l=2,seh=00000000
+DIFF	crypt_asn	3	5001	mut_cms	0	0	l=24,seh=00000000
+DIFF	crypt_asn	3	5002	mut_xmldsig	2151481344	0	l=516,seh=00000000
+DIFF	crypt_asn	3	5003	mut_ber_asn1	0	0	l=11,pk=1,seh=00000000
+DIFF	crypt_asn	4	5000	mut_der_bc2	0	0	l=8,seh=00000000
+DIFF	crypt_asn	4	5001	mut_cms	0	0	l=84,seh=00000000
+DIFF	crypt_asn	4	5002	mut_xmldsig	2151481344	0	l=516,seh=00000000
+DIFF	crypt_asn	4	5003	mut_ber_asn1	-1011	0	l=11,pk=1,seh=00000000
+DIFF	crypt_asn	5	5000	mut_der_bc2	0	0	l=8,seh=00000000
+DIFF	crypt_asn	5	5001	mut_cms	1	0	l=94,seh=00000000
+DIFF	crypt_asn	5	5002	mut_xmldsig	2151481344	0	l=347,seh=00000000
+DIFF	crypt_asn	5	5003	mut_ber_asn1	-1002	0	l=8,pk=1,seh=00000000
+DIFF	crypt_asn	6	5000	mut_der_bc2	0	0	l=1,seh=00000000
+DIFF	crypt_asn	6	5001	mut_cms	0	0	l=24,seh=00000000
+DIFF	crypt_asn	6	5002	mut_xmldsig	2151481344	0	l=549,seh=00000000
+DIFF	crypt_asn	6	5003	mut_ber_asn1	-1009	0	l=0,pk=0,seh=00000000
+DIFF	crypt_asn	7	5000	mut_der_bc2	0	0	l=45,seh=00000000
+DIFF	crypt_asn	7	5001	mut_cms	0	0	l=24,seh=00000000
+DIFF	crypt_asn	7	5002	mut_xmldsig	2151481344	0	l=516,seh=00000000
+DIFF	crypt_asn	7	5003	mut_ber_asn1	-1011	0	l=11,pk=1,seh=00000000
+DIFF	crypt_asn	8	5000	mut_der_bc2	0	0	l=8,seh=00000000
+DIFF	crypt_asn	8	5001	mut_cms	1	0	l=24,seh=00000000
+DIFF	crypt_asn	8	5002	mut_xmldsig	2151481344	0	l=538,seh=00000000
+DIFF	crypt_asn	8	5003	mut_ber_asn1	-1011	0	l=63,pk=1,seh=00000000
+DIFF	crypt_asn	9	5000	mut_der_bc2	0	0	l=8,seh=00000000
+DIFF	crypt_asn	9	5001	mut_cms	0	0	l=23,seh=00000000
+DIFF	crypt_asn	9	5002	mut_xmldsig	2151481344	0	l=570,seh=00000000
+DIFF	crypt_asn	9	5003	mut_ber_asn1	-1011	0	l=11,pk=1,seh=00000000
+DIFF	crypt_asn	10	5000	mut_der_bc2	1	0	l=14,seh=00000000
+DIFF	crypt_asn	10	5001	mut_cms	0	0	l=24,seh=00000000
+DIFF	crypt_asn	10	5002	mut_xmldsig	2151481344	0	l=516,seh=00000000
+DIFF	crypt_asn	10	5003	mut_ber_asn1	-1011	0	l=11,pk=1,seh=00000000
+DIFF	crypt_asn	11	5000	mut_der_bc2	0	0	l=8,seh=00000000
+DIFF	crypt_asn	11	5001	mut_cms	0	0	l=24,seh=00000000
+DIFF	crypt_asn	11	5002	mut_xmldsig	2151481344	0	l=550,seh=00000000
+DIFF	crypt_asn	11	5003	mut_ber_asn1	-1003	0	l=11,pk=1,seh=00000000
+DIFF	crypt_asn	12	5000	mut_der_bc2	0	0	l=8,seh=00000000
+DIFF	crypt_asn	12	5001	mut_cms	0	0	l=27,seh=00000000
+DIFF	crypt_asn	12	5002	mut_xmldsig	2151481344	0	l=516,seh=00000000
+DIFF	crypt_asn	12	5003	mut_ber_asn1	-1011	0	l=11,pk=1,seh=00000000
+DIFF	crypt_asn	13	5000	mut_der_bc2	1	0	l=22,seh=00000000
+DIFF	crypt_asn	13	5001	mut_cms	0	0	l=41,seh=00000000
+DIFF	crypt_asn	13	5002	mut_xmldsig	2151481344	0	l=541,seh=00000000
+DIFF	crypt_asn	13	5003	mut_ber_asn1	-1011	0	l=2,pk=1,seh=00000000
+DIFF	crypt_asn	14	5000	mut_der_bc2	1	0	l=8,seh=00000000
+DIFF	crypt_asn	14	5001	mut_cms	1	0	l=49,seh=00000000
+DIFF	crypt_asn	14	5002	mut_xmldsig	2151481344	0	l=580,seh=00000000
+DIFF	crypt_asn	14	5003	mut_ber_asn1	-1011	0	l=3,pk=1,seh=00000000
+DIFF	crypt_asn	15	5000	mut_der_bc2	1	0	l=50,seh=00000000
+DIFF	crypt_asn	15	5001	mut_cms	0	0	l=24,seh=00000000
+DIFF	crypt_asn	15	5002	mut_xmldsig	2151481344	0	l=516,seh=00000000
+DIFF	crypt_asn	15	5003	mut_ber_asn1	0	0	l=11,pk=1,seh=00000000
+DIFF	crypt_asn	16	5000	mut_der_bc2	0	0	l=33,seh=00000000
+DIFF	crypt_asn	16	5001	mut_cms	0	0	l=7,seh=00000000
+DIFF	crypt_asn	16	5002	mut_xmldsig	2151481344	0	l=536,seh=00000000
+DIFF	crypt_asn	16	5003	mut_ber_asn1	-1011	0	l=11,pk=1,seh=00000000
+DIFF	crypt_asn	0	9999	mt_stress	0	0	ok=1
