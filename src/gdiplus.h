@@ -97,6 +97,15 @@ struct GpPxSnap {
         return *this;
     }
 };
+/* refcounted multi-frame encoder session so gp_save_add pins e+es without calling COM AddRef under g_live_img_mu */
+struct GpEncHold {
+    LONG refs = 1;
+    IWICBitmapEncoder_ *e = nullptr;
+    IStream_ *es = nullptr;
+    GUID cont{};
+    void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void release();
+};
 
 struct GpBitmap : GpImage {
     UINT w = 0, h = 0;
@@ -121,9 +130,7 @@ struct GpBitmap : GpImage {
     IStream_ *src_stream = nullptr;
     UINT frames = 1, active = 0;
     /* active multi-frame save session (GdipSaveImageToFile/Stream with EncoderValueMultiFrame) */
-    IWICBitmapEncoder_ *enc = nullptr;
-    IStream_ *enc_stream = nullptr;
-    GUID enc_container{};
+    GpEncHold *enc_hold = nullptr;
     /* drawing source cache: the pixels as premultiplied BGRA (invalid after a write) */
     GpPxBuf *pbgra_buf = nullptr;
     bool pbgra_valid = false;

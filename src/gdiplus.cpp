@@ -161,6 +161,19 @@ GpImage::~GpImage()
     if (g_live_imgs) g_live_imgs->erase(this);
 }
 
+void GpEncHold::release()
+{
+    if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        IWICBitmapEncoder_ *enc = e; e = nullptr;
+        IStream_ *stream = es; es = nullptr;
+        delete this;
+        tt::UnwindUndo es_undo(stream, [](void *p) { if (p) tt::com_release_safe((IStream_ *)p); });
+        if (enc) enc->Release();
+        es_undo.end();
+        if (stream) tt::com_release_safe(stream);
+    }
+}
+
 GpBitmap::~GpBitmap()
 {
     if (own_buf) own_buf->release();
@@ -168,21 +181,17 @@ GpBitmap::~GpBitmap()
     if (pbgra_buf) pbgra_buf->release();
     IWICBitmapDecoder_ *d = dec; dec = nullptr;
     IStream_ *ss = src_stream; src_stream = nullptr;
-    IWICBitmapEncoder_ *e = enc; enc = nullptr;
-    IStream_ *es = enc_stream; enc_stream = nullptr;
+    GpEncHold *eh = enc_hold; enc_hold = nullptr;
     gp_meta_free(meta);
     meta = nullptr;
     pthread_mutex_destroy(&pbgra_mu);
-    tt::UnwindUndo es_undo(es, [](void *p) { if (p) tt::com_release_safe((IStream_ *)p); });
-    tt::UnwindUndo e_undo(e, [](void *p) { if (p) static_cast<IWICBitmapEncoder_ *>(p)->Release(); });
+    tt::UnwindUndo eh_undo(eh, [](void *p) { if (p) static_cast<GpEncHold *>(p)->release(); });
     tt::UnwindUndo ss_undo(ss, [](void *p) { if (p) tt::com_release_safe((IStream_ *)p); });
     if (d) d->Release();
     ss_undo.end();
     if (ss) tt::com_release_safe(ss);
-    e_undo.end();
-    if (e) e->Release();
-    es_undo.end();
-    if (es) tt::com_release_safe(es);
+    eh_undo.end();
+    if (eh) eh->release();
 }
 
 /* ================================================================== pixel access */
@@ -1442,17 +1451,12 @@ struct GpImgBusyPin {
 
 void close_enc(GpBitmap *b)
 {
-    IWICBitmapEncoder_ *e = nullptr;
-    IStream_ *es = nullptr;
+    GpEncHold *h = nullptr;
     {
         tt::ScopedLock l(g_live_img_mu);
-        e = b->enc; b->enc = nullptr;
-        es = b->enc_stream; b->enc_stream = nullptr;
+        h = b->enc_hold; b->enc_hold = nullptr;
     }
-    tt::UnwindUndo es_undo(es, [](void *p) { if (p) tt::com_release_safe((IStream_ *)p); });
-    if (e) e->Release();
-    es_undo.end();
-    if (es) tt::com_release_safe(es);
+    if (h) h->release();
 }
 HRESULT encode_one_frame(GpBitmap *b, IWICBitmapEncoder_ *e, const GUID &container, const EncoderParameters_ *params)
 {
@@ -1567,21 +1571,16 @@ GpStatus encode(GpBitmap *b, IStream_ *s, const GUID *clsid, const EncoderParame
                  (*codec->container == GUID_ContainerFormatTiff || *codec->container == GUID_ContainerFormatGif);
     if (SUCCEEDED(hr) && multi) {
         if (!tt::com_addref_safe(s)) return InvalidParameter;
-        IWICBitmapEncoder_ *old_e = nullptr;
-        IStream_ *old_es = nullptr;
+        GpEncHold *h = new (std::nothrow) GpEncHold{ 1, e, s, *codec->container };
+        if (!h) { tt::com_release_safe(s); return OutOfMemory; }
+        GpEncHold *old_h = nullptr;
         {
             tt::ScopedLock l(g_live_img_mu);
-            old_e = b->enc;
-            old_es = b->enc_stream;
-            b->enc = e;
-            b->enc_stream = s;
-            b->enc_container = *codec->container;
+            old_h = b->enc_hold;
+            b->enc_hold = h;
         }
         refs.give(e);
-        tt::UnwindUndo old_es_undo(old_es, [](void *p) { if (p) tt::com_release_safe((IStream_ *)p); });
-        if (old_e) old_e->Release();
-        old_es_undo.end();
-        if (old_es) tt::com_release_safe(old_es);
+        if (old_h) old_h->release();
         return Ok;
     }
     if (SUCCEEDED(hr)) hr = e->Commit();
@@ -1605,32 +1604,28 @@ GpStatus gp_save_add(GpBitmap *b, GpBitmap *add, const void *params)
     const EncoderParameters_ *ep = (const EncoderParameters_ *)params;
     ULONG sf = find_save_flag(ep);
     if (sf == EncValFlush) {
-        IWICBitmapEncoder_ *e = nullptr;
-        IStream_ *es = nullptr;
+        GpEncHold *h = nullptr;
         {
             tt::ScopedLock l(g_live_img_mu);
-            e = b->enc; b->enc = nullptr;
-            es = b->enc_stream; b->enc_stream = nullptr;
+            h = b->enc_hold; b->enc_hold = nullptr;
         }
-        if (!e) { if (es) tt::com_release_safe(es); return Win32Error; }
+        if (!h) return Win32Error;
         tt::CallRefs refs;
-        if (es) refs.hold(es, [](void *p) { tt::com_release_safe((IStream_ *)p); });
-        refs.hold(e);
-        HRESULT hr = e->Commit();
+        refs.hold(h, [](void *p) { static_cast<GpEncHold *>(p)->release(); });
+        HRESULT hr = h->e->Commit();
         return gp_status(hr);
     }
     if (sf == EncValFrameDimPage || sf == EncValFrameDimTime || sf == EncValFrameDimRes) {
-        IWICBitmapEncoder_ *e = nullptr;
-        GUID cont{};
+        GpEncHold *h = nullptr;
         {
             tt::ScopedLock l(g_live_img_mu);
-            e = b->enc;
-            if (e) { e->AddRef(); cont = b->enc_container; }
+            h = b->enc_hold;
+            if (h) h->addref();
         }
-        if (!e) return Win32Error;
+        if (!h) return Win32Error;
         tt::CallRefs refs;
-        refs.hold(e);
-        return gp_status(encode_one_frame(add, e, cont, ep));
+        refs.hold(h, [](void *p) { static_cast<GpEncHold *>(p)->release(); });
+        return gp_status(encode_one_frame(add, h->e, h->cont, ep));
     }
     return Win32Error;
 }

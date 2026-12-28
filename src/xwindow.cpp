@@ -8,7 +8,7 @@
  * D3D11), and it treats a window it cannot use as a fatal error.
  *
  * Titania keeps window state in the owning process (no server). What is shared:
- *   - the HWND table (/dev/shm/titania-<uid>-p<prefix>-hwnd, per prefix and pid namespace: tt_session_shm_name): index -> owner pid, thread,
+ *   - the HWND table (/dev/shm/titania-<uid>-p<prefix>-hwnd2, per prefix and pid namespace: tt_session_shm_name): index -> owner pid, thread,
  *     generation. HWND values are allocated from it, so they are unique in the session and
  *     IsWindow/GetWindowThreadProcessId on another process's window need no round trip;
  *   - queries (GetClientRect, styles, visibility, ...): asked from the owner through its handle
@@ -160,7 +160,7 @@ bool table_ready()
     char name[96]; uint64_t cookie = 0;
     void *p = MAP_FAILED;
     my_tag = tt_proc_tag(tt_proc_start((pid_t)tt_self_pid()));
-    if (tt_session_shm_name(name, sizeof name, "hwnd", &cookie) && my_tag) {
+    if (tt_session_shm_name(name, sizeof name, "hwnd2", &cookie) && my_tag) {
         int fd = tt_session_shm_open(name);
         size_t size = sizeof(xw_slot) * TT_XWIN_MAX;
         if (fd >= 0) {

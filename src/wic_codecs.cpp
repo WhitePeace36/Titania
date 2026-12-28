@@ -703,9 +703,8 @@ public:
     }
     HRESULT WINAPI GetThumbnail(IWICBitmapSource_ **s) override
     {
-        if (!s || !tt_mem_writable(s, sizeof(*s))) return E_INVALIDARG;
-        IWICBitmapSource_ *z = nullptr;
-        if (!tt_poke(s, z)) return E_INVALIDARG;
+        if (!s || !tt_mem_writable(s, sizeof(*s)) || !tt_poke(s, (IWICBitmapSource_ *)nullptr))
+            return E_INVALIDARG;
         std::shared_ptr<wic_bytes> data;
         {
             tt::ScopedLock l(lock);
@@ -837,9 +836,8 @@ HRESULT WINAPI Frame::GetColorContexts(UINT count, IWICColorContext_ **ctx, UINT
 }
 HRESULT WINAPI Frame::GetThumbnail(IWICBitmapSource_ **t)
 {
-    if (!t || !tt_mem_writable(t, sizeof(*t))) return E_INVALIDARG;
-    IWICBitmapSource_ *z = nullptr;
-    if (!tt_poke(t, z)) return E_INVALIDARG;
+    if (!t || !tt_mem_writable(t, sizeof(*t)) || !tt_poke(t, (IWICBitmapSource_ *)nullptr))
+        return E_INVALIDARG;
     if (dec->be->frame_thumbnail_is_self()) {
         IWICBitmapSource_ *self = static_cast<IWICBitmapSource_ *>(this);
         if (!tt_poke(t, self)) return E_POINTER;

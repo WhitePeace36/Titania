@@ -19038,3 +19038,11 @@ src/ole32_moniker.cpp                ^test_fuzz_f25_f29_1440\b
 src/mlang.cpp                        ^test_fuzz_f25_f29_1440\b
 src/cfb.cpp                          ^test_fuzz_f25_f29_1440\b
 src/p123_com_classes.cpp             ^test_fuzz_f25_f29_1440\b
+# test_guardrails_base_1440: Push 227 baseline guardrail fixes (gdiplus/orpc/wic_codecs/loader_api/xwindow)
+src/gdiplus.h                        ^test_guardrails_base_1440\b
+src/gdiplus.cpp                      ^test_guardrails_base_1440\b
+src/orpc.cpp                         ^test_guardrails_base_1440\b
+src/wic_codecs.cpp                   ^test_guardrails_base_1440\b
+src/loader_api.cpp                   ^test_guardrails_base_1440\b
+src/xwindow.cpp                      ^test_guardrails_base_1440\b
+tests/test_guardrails_base_1440.c    ^test_guardrails_base_1440\b

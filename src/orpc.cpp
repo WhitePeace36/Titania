@@ -1714,12 +1714,11 @@ struct ChannelBase : IRpcChannelBuffer_ {
     }
     HRESULT WINAPI GetDestCtx(DWORD *ctx, void **pv) override
     {
-        if ((ctx && !tt_mem_writable(ctx, sizeof(*ctx))) || (pv && !tt_mem_writable(pv, sizeof(*pv))))
+        if (pv && (!tt_mem_writable(pv, sizeof(*pv)) || !tt_poke_zero(pv, sizeof(*pv))))
             return E_POINTER;
         DWORD c = 0;   /* MSHCTX_LOCAL: another process */
-        void *z = nullptr;
-        if (ctx && !tt_poke_copy(ctx, &c, sizeof c)) return E_POINTER;
-        if (pv && !tt_poke_copy(pv, &z, sizeof z)) return E_POINTER;
+        if (ctx && (!tt_mem_writable(ctx, sizeof(*ctx)) || !tt_poke_copy(ctx, &c, sizeof c)))
+            return E_POINTER;
         return S_OK;
     }
 };

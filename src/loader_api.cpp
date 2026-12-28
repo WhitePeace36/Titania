@@ -2475,7 +2475,7 @@ FARPROC tt_gpa_via_hooked_ldr(HMODULE h, LPCSTR lpProcName, const void *caller, 
         sc->as.Buffer = (char *)lpProcName;
         p_as = &sc->as;
     } else {
-        ord = (ULONG)(uintptr_t)lpProcName;
+        ord = (ULONG)((uintptr_t)lpProcName & 0xFFFFu);
     }
     sc->proc = nullptr;
     NTSTATUS st = 0;

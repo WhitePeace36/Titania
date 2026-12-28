@@ -3846,7 +3846,8 @@ def _c20_zero_re(pn: str) -> re.Pattern:
     return re.compile(
         rf'(?<!\w)\*\s*{pn}\s*=(?!=)\s*(?:nullptr|NULL|0|VK_NULL_HANDLE|\{{\s*\}}|\([^;]*\)\s*(?:nullptr|NULL|0))|'
         rf'\bmemset\s*\(\s*{pn}\s*,\s*0\b|'
-        rf'\b(?:wr_ptr|tt_poke_ptr)\s*\(\s*{pn}\s*,\s*(?:nullptr|NULL|0|VK_NULL_HANDLE)\b|'
+        rf'\b(?:wr_ptr|tt_poke_ptr|tt_poke)\s*\(\s*{pn}\s*,\s*(?:nullptr|NULL|0|VK_NULL_HANDLE|\([^;()]*\)\s*(?:nullptr|NULL|0))\b|'
+        rf'\btt_poke_zero\s*\(\s*{pn}\b|'
         rf'\b(?:probe_qi_args|safe_qi_single|qi_probe|probe_out_ptr|zero_out|tt_zero_out)\s*\([^;{{}}]*\b{pn}\b'
     )
 
@@ -6033,7 +6034,7 @@ def apply_source_baseline(
 
 # Format: "what | file | number ("name", CONST=val, or -) | declarations (NAME* prefix; functions) | hash"
 SHARED_LAYOUTS: Tuple[str, ...] = (
-    'window table | src/xwindow.cpp | "hwnd" | xw_slot PENDING INITIALIZING RESERVED_DESKTOP TT_XWIN_MAX | 6aa5cfe991ae',
+    'window table | src/xwindow.cpp | "hwnd2" | xw_slot PENDING INITIALIZING RESERVED_DESKTOP TT_XWIN_MAX | 04779b528858',
     'names of the session tables | src/xwindow.cpp | - | tt_session_shm_name | 91c7566a3783',
     'WinEvent hooks | src/xwindow.cpp | "winevent2" | wev_slot WEV_SLOTS | 4a7f07aefb86',
     'window messages between processes | include/xwindow.h | - | tt_xm_hdr XM_* XC_* XMF_* XMQ_* | 1766c36c80c6',
@@ -6492,6 +6493,18 @@ def run_self_test() -> int:
                '        wr_ptr(out, nullptr);\n'
                '        if (!ok) return E_INVALIDARG;\n'
                '        wr_ptr(out, this);\n'
+               '        return S_OK;\n'
+               '    }\n'
+               '    HRESULT WINAPI GetWithPoke(int ok, void **out) {\n'
+               '        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_INVALIDARG;\n'
+               '        if (!ok) return E_FAIL;\n'
+               '        if (!tt_poke(out, (void *)this)) return E_POINTER;\n'
+               '        return S_OK;\n'
+               '    }\n'
+               '    HRESULT WINAPI GetWithPokeZero(DWORD *ctx, void **pv) {\n'
+               '        if (pv && (!tt_mem_writable(pv, sizeof(*pv)) || !tt_poke_zero(pv, sizeof(*pv)))) return E_POINTER;\n'
+               '        DWORD c = 0;\n'
+               '        if (ctx && !tt_poke_copy(ctx, &c, sizeof(c))) return E_POINTER;\n'
                '        return S_OK;\n'
                '    }\n'
                '    HRESULT WINAPI GetWithProbeOut(int ok, void **out) {\n'
@@ -6989,6 +7002,11 @@ def run_self_test() -> int:
                '        *out = new int(42);\n'
                '        return S_OK;\n'
                '    }\n'
+               '    HRESULT WINAPI GetNonZeroPoke(int ok, void **out) {\n'
+               '        if (!out) return E_POINTER;\n'
+               '        if (ok) { if (!tt_poke(out, (void *)this)) return E_POINTER; return S_OK; }\n'
+               '        return E_FAIL;\n'
+               '    }\n'
                '};\n'
                'static WINAPI VkResult tt_vkAllocateMemory(void *dev, VkDeviceMemory *mem, int ok) {\n'
                '    if (!mem) return VK_ERROR_INITIALIZATION_FAILED;\n'
@@ -7324,7 +7342,7 @@ def run_self_test() -> int:
         expect(
             c20_keys == {
                 "BadOutObj::QueryInterface:out", "BadOutObj::CreateItem:out",
-                "tt_vkAllocateMemory:mem",
+                "BadOutObj::GetNonZeroPoke:out", "tt_vkAllocateMemory:mem",
             },
             f"check 20 catches stale out-param on error return in QI/Create/vkAllocate (got {sorted(c20_keys)})",
         )

@@ -394,15 +394,15 @@ static void plant_stale_wnf_shm(char *out_path, size_t cap)
 {
     out_path[0] = 0;
     WIN32_FIND_DATAA fd;
-    HANDLE ff = FindFirstFileA("Z:\\dev\\shm\\titania-*-hwnd", &fd);
+    HANDLE ff = FindFirstFileA("Z:\\dev\\shm\\titania-*-hwnd2", &fd);
     if (ff == INVALID_HANDLE_VALUE) return;
     FindClose(ff);
     size_t n = strlen(fd.cFileName);
-    if (n <= 5 || strcmp(fd.cFileName + n - 5, "-hwnd") != 0) return;
+    if (n <= 6 || strcmp(fd.cFileName + n - 6, "-hwnd2") != 0) return;
     if (strlen("Z:\\dev\\shm\\") + n >= cap) return;
     strcpy(out_path, "Z:\\dev\\shm\\");
     strcat(out_path, fd.cFileName);
-    strcpy(out_path + strlen(out_path) - 5, "-wnf");
+    strcpy(out_path + strlen(out_path) - 6, "-wnf");
     HANDLE f = CreateFileA(out_path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f != INVALID_HANDLE_VALUE) {
         unsigned char old_page[24] = { 'T', 'w', 'n', 'f' };
