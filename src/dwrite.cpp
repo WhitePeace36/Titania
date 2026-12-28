@@ -33,6 +33,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/read_once.h"
+#include "util/reg_internal.h"
 #include "util/rwlock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -140,15 +141,6 @@ void face_lru_touch_locked(std::unordered_map<FaceKey, FaceLiveEntry, FaceKeyHas
     it->second.in_lru = true;
 }
 
-/* 3-tap ClearType weights (3/16, 10/16, 3/16): matches DirectWrite sharpness for Chromium's RGBToA8 path
- * without 5-tap outer halos or unfiltered RGB fringing. */
-void dwrite_set_lcd_filter(FT_Library lib)
-{
-    unsigned char w[5] = { 0, 48, 160, 48, 0 };
-    if (FT_Library_SetLcdFilterWeights(lib, w) != 0)
-        FT_Library_SetLcdFilter(lib, FT_LCD_FILTER_LIGHT);
-}
-
 /* Each FaceData owns its own FT_Library so distinct faces never share mutable FreeType state. */
 std::shared_ptr<FaceData> open_face_file(const std::string &path, int index)
 {
@@ -174,7 +166,7 @@ std::shared_ptr<FaceData> open_face_file(const std::string &path, int index)
         d->face = NULL;
         return nullptr;
     }
-    dwrite_set_lcd_filter(d->lib);
+    FT_Library_SetLcdFilter(d->lib, FT_LCD_FILTER_LIGHT);
     {
         tt::ScopedLock cl(face_cache_lock);
         auto it = face_live->find(k);
@@ -303,7 +295,7 @@ std::shared_ptr<FaceData> open_face_memory(const void *p, size_t n, int index, H
         d->face = NULL;
         return nullptr;
     }
-    dwrite_set_lcd_filter(d->lib);
+    FT_Library_SetLcdFilter(d->lib, FT_LCD_FILTER_LIGHT);
     return d;
 }
 UINT16 face_glyph_index(FaceData *d, UINT32 cp)
@@ -1158,6 +1150,23 @@ IDWriteFontFile *local_file(const std::string &unix_path)
     { tt::ScopedWrLock l(local_stream_cache_lock); local_paths()[wp] = unix_path; }
     f->publish();
     return f;
+}
+
+int host_fc_rgba_val = -1;
+pthread_once_t host_fc_rgba_once = PTHREAD_ONCE_INIT;
+void init_host_fc_rgba()
+{
+    gdi_text_init();
+    int rgba = FC_RGBA_UNKNOWN;
+    if (FcPattern *pat = FcPatternCreate()) {
+        FcConfigSubstitute(NULL, pat, FcMatchPattern);
+        FcDefaultSubstitute(pat);
+        FcConfigSubstitute(NULL, pat, FcMatchFont);
+        int v = FC_RGBA_UNKNOWN;
+        if (FcPatternGetInteger(pat, FC_RGBA, 0, &v) == FcResultMatch) rgba = v;
+        FcPatternDestroy(pat);
+    }
+    host_fc_rgba_val = rgba;
 }
 
 struct RenderingParams final : tt::Com<RenderingParams, IDWriteRenderingParams3> {
@@ -4128,11 +4137,59 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
     }
     HRESULT WINAPI CreateRenderingParams(IDWriteRenderingParams **p) override
     {
-        if (!p) return E_INVALIDARG;
-        *p = new (std::nothrow) RenderingParams();
-        return *p ? S_OK : E_OUTOFMEMORY;
+        if (!p || !tt_mem_writable(p, sizeof *p)) return E_INVALIDARG;
+        auto *r = new (std::nothrow) RenderingParams();
+        if (!r) { tt_poke(p, (IDWriteRenderingParams *)NULL); return E_OUTOFMEMORY; }
+        if (!tt_poke(p, static_cast<IDWriteRenderingParams *>(r))) { r->Release(); return E_INVALIDARG; }
+        return S_OK;
     }
-    HRESULT WINAPI CreateMonitorRenderingParams(void *monitor, IDWriteRenderingParams **p) override { (void)monitor; return CreateRenderingParams(p); }
+    HRESULT WINAPI CreateMonitorRenderingParams(void *monitor, IDWriteRenderingParams **p) override
+    {
+        (void)monitor;
+        if (!p || !tt_mem_writable(p, sizeof *p)) return E_INVALIDARG;
+        auto *r = new (std::nothrow) RenderingParams();
+        if (!r) { tt_poke(p, (IDWriteRenderingParams *)NULL); return E_OUTOFMEMORY; }
+        pthread_once(&host_fc_rgba_once, init_host_fc_rgba);
+        int geo = host_fc_rgba_val == FC_RGBA_RGB ? 1 : host_fc_rgba_val == FC_RGBA_BGR ? 2 : 0;
+        static const char16_t kAvalonKey[] = u"SOFTWARE\\Microsoft\\Avalon.Graphics\\DISPLAY1";
+        const HANDLE roots[2] = { (HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, (HANDLE)(ULONG_PTR)0x80000001 /* HKCU */ };
+        const DWORD key_sam[2] = { 0x100u /* KEY_WOW64_64KEY */, 0u };
+        const DWORD val_flags[2] = { 0x10u | 0x10000u /* RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY */, 0x10u };
+        bool has_key[2] = {
+            tt_reg_internal_key_exists(roots[0], kAvalonKey, key_sam[0]),
+            tt_reg_internal_key_exists(roots[1], kAvalonKey, key_sam[1]),
+        };
+        for (int i = 0; i < 2; i++) {
+            if (!has_key[i]) continue;
+            DWORD v = 0, cb = sizeof(v);
+            if (tt_reg_internal_get_value(roots[i], kAvalonKey, u"PixelStructure", val_flags[i], nullptr, &v, &cb) == 0 && cb == sizeof(v) && v <= 2)
+                geo = (int)v;
+        }
+        r->geometry = geo;
+        if (geo == 0 /* FLAT */) {
+            /* Match host grayscale rendering when Fontconfig/registry selects FLAT. */
+            r->cleartype = 0.0f;
+            r->gamma = 1.2f;
+            r->contrast = 0.2f;
+        }
+        for (int i = 0; i < 2; i++) {
+            if (!has_key[i]) continue;
+            DWORD v = 0, cb = sizeof(v);
+            if (tt_reg_internal_get_value(roots[i], kAvalonKey, u"GammaLevel", val_flags[i], nullptr, &v, &cb) == 0 && cb == sizeof(v))
+                r->gamma = std::clamp((FLOAT)v / 1000.0f, 1.0f, 2.2f);
+            cb = sizeof(v);
+            if (tt_reg_internal_get_value(roots[i], kAvalonKey, u"EnhancedContrastLevel", val_flags[i], nullptr, &v, &cb) == 0 && cb == sizeof(v))
+                r->contrast = std::clamp((FLOAT)v / 100.0f, 0.0f, 10.0f);
+            cb = sizeof(v);
+            if (tt_reg_internal_get_value(roots[i], kAvalonKey, u"GrayscaleEnhancedContrastLevel", val_flags[i], nullptr, &v, &cb) == 0 && cb == sizeof(v))
+                r->gray_contrast = std::clamp((FLOAT)v / 100.0f, 0.0f, 10.0f);
+            cb = sizeof(v);
+            if (tt_reg_internal_get_value(roots[i], kAvalonKey, u"ClearTypeLevel", val_flags[i], nullptr, &v, &cb) == 0 && cb == sizeof(v))
+                r->cleartype = std::clamp((FLOAT)v / 100.0f, 0.0f, 1.0f);
+        }
+        if (!tt_poke(p, static_cast<IDWriteRenderingParams *>(r))) { r->Release(); return E_INVALIDARG; }
+        return S_OK;
+    }
     HRESULT WINAPI CreateCustomRenderingParams(FLOAT gamma, FLOAT contrast, FLOAT cleartype, int geometry, int mode, IDWriteRenderingParams **p) override
     { return custom_params(gamma, contrast, 1.0f, cleartype, geometry, mode, 0, 6, p); }
     HRESULT WINAPI CreateCustomRenderingParams(FLOAT gamma, FLOAT contrast, FLOAT gray_contrast, FLOAT cleartype, int geometry, int mode, IDWriteRenderingParams1 **p) override

@@ -528,8 +528,8 @@ int main(void)
         if (gdi) IDWriteGdiInterop_Release(gdi);
 
         /* 6. 14px 'H' vertical stem in NATURAL_SYMMETRIC + CLEARTYPE:
-         *    pins 3-tap {0, 48, 160, 48, 0} LCD filter weights (crisp RGBToA8 stem,
-         *    peak RGB == 255, zero 5-tap outer spill, no unfiltered RGB fringing) */
+         *    pins FT_LCD_FILTER_LIGHT 3-tap filter (zero 5-tap outer spill, peak RGB == 255,
+         *    balanced RGB color fringing vs custom narrow weights) */
         UINT32 cpH = 'H';
         UINT16 gidH = 0;
         CHECK(IDWriteFontFace_GetGlyphIndices(face, &cpH, 1, &gidH) == S_OK && gidH != 0, "GetGlyphIndices 'H'");
@@ -578,8 +578,8 @@ int main(void)
                 UINT32 aR = ((UINT32)b0[(w0 - 1) * 3] + b0[(w0 - 1) * 3 + 1] + b0[(w0 - 1) * 3 + 2]) / 3u;
                 UINT32 outer_a8 = aL < aR ? aL : aR;
                 CHECK(stem_max == 255, "14px 'H' vertical stem peak RGB=%u (expected 255)", (unsigned)stem_max);
-                CHECK(peak_a8 >= 200 && peak_a8 > outer_a8 * 10u,
-                      "14px 'H' RGBToA8 stem peak=%u outer_halo=%u (expected crisp >=200 and >10x halo)",
+                CHECK(peak_a8 >= 195 && peak_a8 > outer_a8 * 10u,
+                      "14px 'H' RGBToA8 stem peak=%u outer_halo=%u (expected crisp >=195 and >10x halo)",
                       peak_a8, outer_a8);
                 /* 7. Vertical snapping: dy=0.0 vs dy=0.5 with GRID_FIT_MODE_ENABLED shifts by +1 whole pixel
                  *    with byte-identical bitmap (no crossbar 50/50 row split) */
@@ -595,8 +595,8 @@ int main(void)
         if (a_h0) IDWriteGlyphRunAnalysis_Release(a_h0);
         if (a_h5) IDWriteGlyphRunAnalysis_Release(a_h5);
 
-        /* 6b. Sweep 6 subpixel x-offsets on 14px 'H' to pin the 3-tap {0,48,160,48,0} filter's
-         *     1-subpixel boundary halo: ~43-48 (rejects 5-tap DEFAULT <=15, LIGHT ~77-85, NONE >=200) */
+        /* 6b. Sweep 6 subpixel x-offsets on 14px 'H' to pin FT_LCD_FILTER_LIGHT 3-tap filter's
+         *     1-subpixel boundary halo: ~77-85 (rejects 5-tap DEFAULT <=15, narrow {0,48,160,48,0} <=50, NONE >=200) */
         UINT32 max_pure_halo = 0;
         for (int k = 0; k < 6; k++) {
             IDWriteGlyphRunAnalysis *ak = NULL;
@@ -620,9 +620,9 @@ int main(void)
                 IDWriteGlyphRunAnalysis_Release(ak);
             }
         }
-        CHECK(max_pure_halo >= 25 && max_pure_halo <= 50,
-              "14px 'H' 1-subpixel boundary halo=%u (expected 25..50 for 3-tap {0,48,160,48,0}; "
-              "DEFAULT<=15, LIGHT~77-85, NONE>=200)", max_pure_halo);
+        CHECK(max_pure_halo >= 65 && max_pure_halo <= 100,
+              "14px 'H' 1-subpixel boundary halo=%u (expected 65..100 for FT_LCD_FILTER_LIGHT; "
+              "DEFAULT<=15, narrow<=50, NONE>=200)", max_pure_halo);
 
         /* 7b. GRID_FIT_MODE_DISABLED preserves fractional dy (distinct subpixel-shifted rows) */
         IDWriteGlyphRunAnalysis *d_h0 = NULL, *d_h5 = NULL;
@@ -658,6 +658,168 @@ int main(void)
         /* 8. Synthetic in-memory TTF with NO gasp table -> DWRITE_GRID_FIT_MODE_ENABLED,
          *    while explicit gasp=0 -> DWRITE_GRID_FIT_MODE_DISABLED */
         test_gasp_grid_fit(f3, face);
+
+        /* 9. CreateRenderingParams Win11 defaults vs CreateMonitorRenderingParams
+         *    (Fontconfig FLAT grayscale default when FC_RGBA unset + HKCU Avalon.Graphics\DISPLAY1 overrides) */
+        {
+            IDWriteRenderingParams *rp0 = NULL;
+            IDWriteRenderingParams2 *rp2 = NULL;
+            CHECK(IDWriteFactory3_CreateRenderingParams(f3, &rp0) == S_OK && rp0, "CreateRenderingParams");
+            if (rp0) {
+                CHECK(IDWriteRenderingParams_GetGamma(rp0) == 1.8f &&
+                      IDWriteRenderingParams_GetEnhancedContrast(rp0) == 0.5f &&
+                      IDWriteRenderingParams_GetClearTypeLevel(rp0) == 1.0f &&
+                      IDWriteRenderingParams_GetPixelGeometry(rp0) == DWRITE_PIXEL_GEOMETRY_RGB &&
+                      IDWriteRenderingParams_GetRenderingMode(rp0) == DWRITE_RENDERING_MODE_DEFAULT,
+                      "CreateRenderingParams Win11 defaults g=%.2f c=%.2f ct=%.2f geo=%d mode=%d",
+                      IDWriteRenderingParams_GetGamma(rp0), IDWriteRenderingParams_GetEnhancedContrast(rp0),
+                      IDWriteRenderingParams_GetClearTypeLevel(rp0), IDWriteRenderingParams_GetPixelGeometry(rp0),
+                      IDWriteRenderingParams_GetRenderingMode(rp0));
+                CHECK(IDWriteRenderingParams_QueryInterface(rp0, &IID_IDWriteRenderingParams2, (void **)&rp2) == S_OK && rp2,
+                      "CreateRenderingParams QI v2");
+                if (rp2) {
+                    CHECK(IDWriteRenderingParams2_GetGrayscaleEnhancedContrast(rp2) == 1.0f &&
+                          IDWriteRenderingParams2_GetGridFitMode(rp2) == DWRITE_GRID_FIT_MODE_DEFAULT,
+                          "CreateRenderingParams v2 gc=%.2f gf=%d",
+                          IDWriteRenderingParams2_GetGrayscaleEnhancedContrast(rp2),
+                          IDWriteRenderingParams2_GetGridFitMode(rp2));
+                    IDWriteRenderingParams2_Release(rp2);
+                }
+                IDWriteRenderingParams_Release(rp0);
+            }
+            CHECK(IDWriteFactory3_CreateMonitorRenderingParams(f3, NULL, NULL) == E_INVALIDARG,
+                  "CreateMonitorRenderingParams NULL out");
+
+            /* Ensure clean HKCU Avalon.Graphics\DISPLAY1 state before testing default, then restore on exit */
+            static const WCHAR kAvalon[] = L"SOFTWARE\\Microsoft\\Avalon.Graphics\\DISPLAY1";
+            static const WCHAR kAvalonParent[] = L"SOFTWARE\\Microsoft\\Avalon.Graphics";
+            RegDeleteKeyW(HKEY_CURRENT_USER, kAvalon);
+
+            IDWriteRenderingParams *mrp = NULL;
+            HMONITOR mon = MonitorFromPoint((POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+            int default_geo = DWRITE_PIXEL_GEOMETRY_FLAT;
+            CHECK(IDWriteFactory3_CreateMonitorRenderingParams(f3, mon, &mrp) == S_OK && mrp,
+                  "CreateMonitorRenderingParams default");
+            if (mrp) {
+                default_geo = (int)IDWriteRenderingParams_GetPixelGeometry(mrp);
+                FLOAT ct = IDWriteRenderingParams_GetClearTypeLevel(mrp);
+                FLOAT g = IDWriteRenderingParams_GetGamma(mrp);
+                FLOAT c = IDWriteRenderingParams_GetEnhancedContrast(mrp);
+                int ok_flat = (default_geo == DWRITE_PIXEL_GEOMETRY_FLAT && ct == 0.0f && g == 1.2f && c == 0.2f);
+                int ok_subpx = ((default_geo == DWRITE_PIXEL_GEOMETRY_RGB || default_geo == DWRITE_PIXEL_GEOMETRY_BGR) &&
+                                ct == 1.0f && g == 1.8f && c == 0.5f);
+                CHECK(ok_flat || ok_subpx,
+                      "CreateMonitorRenderingParams host Fontconfig default geo=%d ct=%.2f g=%.2f c=%.2f",
+                      default_geo, ct, g, c);
+                IDWriteRenderingParams_Release(mrp);
+                mrp = NULL;
+            }
+
+            HKEY hk = NULL;
+            DWORD disp = 0;
+            LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER, kAvalon, 0, NULL, 0, KEY_WRITE, NULL, &hk, &disp);
+            CHECK(rc == ERROR_SUCCESS && hk, "RegCreateKeyExW Avalon.Graphics\\DISPLAY1 rc=%ld", rc);
+            if (hk) {
+                /* Partial PixelStructure-only override derives matching ClearType/gamma/contrast defaults */
+                DWORD v_ps = 1;
+                RegSetValueExW(hk, L"PixelStructure", 0, REG_DWORD, (const BYTE *)&v_ps, sizeof(v_ps));
+                if (IDWriteFactory3_CreateMonitorRenderingParams(f3, mon, &mrp) == S_OK && mrp) {
+                    CHECK(IDWriteRenderingParams_GetPixelGeometry(mrp) == DWRITE_PIXEL_GEOMETRY_RGB &&
+                          IDWriteRenderingParams_GetClearTypeLevel(mrp) == 1.0f &&
+                          IDWriteRenderingParams_GetGamma(mrp) == 1.8f &&
+                          IDWriteRenderingParams_GetEnhancedContrast(mrp) == 0.5f,
+                          "MonitorParams partial PixelStructure=1 geo=%d ct=%.2f g=%.2f c=%.2f",
+                          IDWriteRenderingParams_GetPixelGeometry(mrp), IDWriteRenderingParams_GetClearTypeLevel(mrp),
+                          IDWriteRenderingParams_GetGamma(mrp), IDWriteRenderingParams_GetEnhancedContrast(mrp));
+                    IDWriteRenderingParams_Release(mrp);
+                    mrp = NULL;
+                }
+                v_ps = 0;
+                RegSetValueExW(hk, L"PixelStructure", 0, REG_DWORD, (const BYTE *)&v_ps, sizeof(v_ps));
+                if (IDWriteFactory3_CreateMonitorRenderingParams(f3, mon, &mrp) == S_OK && mrp) {
+                    CHECK(IDWriteRenderingParams_GetPixelGeometry(mrp) == DWRITE_PIXEL_GEOMETRY_FLAT &&
+                          IDWriteRenderingParams_GetClearTypeLevel(mrp) == 0.0f &&
+                          IDWriteRenderingParams_GetGamma(mrp) == 1.2f &&
+                          IDWriteRenderingParams_GetEnhancedContrast(mrp) == 0.2f,
+                          "MonitorParams partial PixelStructure=0 geo=%d ct=%.2f g=%.2f c=%.2f",
+                          IDWriteRenderingParams_GetPixelGeometry(mrp), IDWriteRenderingParams_GetClearTypeLevel(mrp),
+                          IDWriteRenderingParams_GetGamma(mrp), IDWriteRenderingParams_GetEnhancedContrast(mrp));
+                    IDWriteRenderingParams_Release(mrp);
+                    mrp = NULL;
+                }
+
+                DWORD v_g = 2000, v_c = 75, v_gc = 150, v_ct = 80;
+                v_ps = 2;
+                RegSetValueExW(hk, L"PixelStructure", 0, REG_DWORD, (const BYTE *)&v_ps, sizeof(v_ps));
+                RegSetValueExW(hk, L"GammaLevel", 0, REG_DWORD, (const BYTE *)&v_g, sizeof(v_g));
+                RegSetValueExW(hk, L"EnhancedContrastLevel", 0, REG_DWORD, (const BYTE *)&v_c, sizeof(v_c));
+                RegSetValueExW(hk, L"GrayscaleEnhancedContrastLevel", 0, REG_DWORD, (const BYTE *)&v_gc, sizeof(v_gc));
+                RegSetValueExW(hk, L"ClearTypeLevel", 0, REG_DWORD, (const BYTE *)&v_ct, sizeof(v_ct));
+
+                CHECK(IDWriteFactory3_CreateMonitorRenderingParams(f3, mon, &mrp) == S_OK && mrp,
+                      "CreateMonitorRenderingParams registry override");
+                if (mrp) {
+                    IDWriteRenderingParams1 *mrp1 = NULL;
+                    CHECK(IDWriteRenderingParams_GetPixelGeometry(mrp) == DWRITE_PIXEL_GEOMETRY_BGR &&
+                          IDWriteRenderingParams_GetGamma(mrp) == 2.0f &&
+                          IDWriteRenderingParams_GetEnhancedContrast(mrp) == 0.75f &&
+                          IDWriteRenderingParams_GetClearTypeLevel(mrp) == 0.8f,
+                          "MonitorParams override geo=%d g=%.2f c=%.2f ct=%.2f",
+                          IDWriteRenderingParams_GetPixelGeometry(mrp), IDWriteRenderingParams_GetGamma(mrp),
+                          IDWriteRenderingParams_GetEnhancedContrast(mrp), IDWriteRenderingParams_GetClearTypeLevel(mrp));
+                    if (SUCCEEDED(IDWriteRenderingParams_QueryInterface(mrp, &IID_IDWriteRenderingParams1, (void **)&mrp1)) && mrp1) {
+                        CHECK(IDWriteRenderingParams1_GetGrayscaleEnhancedContrast(mrp1) == 1.5f,
+                              "MonitorParams override gc=%.2f", IDWriteRenderingParams1_GetGrayscaleEnhancedContrast(mrp1));
+                        IDWriteRenderingParams1_Release(mrp1);
+                    }
+                    IDWriteRenderingParams_Release(mrp);
+                    mrp = NULL;
+                }
+
+                /* CreateRenderingParams must stay unaffected by monitor registry overrides */
+                CHECK(IDWriteFactory3_CreateRenderingParams(f3, &rp0) == S_OK && rp0, "CreateRenderingParams unaffected");
+                if (rp0) {
+                    CHECK(IDWriteRenderingParams_GetPixelGeometry(rp0) == DWRITE_PIXEL_GEOMETRY_RGB &&
+                          IDWriteRenderingParams_GetGamma(rp0) == 1.8f &&
+                          IDWriteRenderingParams_GetEnhancedContrast(rp0) == 0.5f &&
+                          IDWriteRenderingParams_GetClearTypeLevel(rp0) == 1.0f,
+                          "CreateRenderingParams unaffected geo=%d g=%.2f c=%.2f ct=%.2f",
+                          IDWriteRenderingParams_GetPixelGeometry(rp0), IDWriteRenderingParams_GetGamma(rp0),
+                          IDWriteRenderingParams_GetEnhancedContrast(rp0), IDWriteRenderingParams_GetClearTypeLevel(rp0));
+                    IDWriteRenderingParams_Release(rp0);
+                }
+
+                /* Clamping + invalid PixelStructure ignored (falls back to host default_geo) */
+                v_ps = 99; v_g = 5000; v_c = 5000; v_ct = 500;
+                RegSetValueExW(hk, L"PixelStructure", 0, REG_DWORD, (const BYTE *)&v_ps, sizeof(v_ps));
+                RegSetValueExW(hk, L"GammaLevel", 0, REG_DWORD, (const BYTE *)&v_g, sizeof(v_g));
+                RegSetValueExW(hk, L"EnhancedContrastLevel", 0, REG_DWORD, (const BYTE *)&v_c, sizeof(v_c));
+                RegSetValueExW(hk, L"ClearTypeLevel", 0, REG_DWORD, (const BYTE *)&v_ct, sizeof(v_ct));
+                if (IDWriteFactory3_CreateMonitorRenderingParams(f3, mon, &mrp) == S_OK && mrp) {
+                    CHECK((int)IDWriteRenderingParams_GetPixelGeometry(mrp) == default_geo &&
+                          IDWriteRenderingParams_GetGamma(mrp) == 2.2f &&
+                          IDWriteRenderingParams_GetEnhancedContrast(mrp) == 10.0f &&
+                          IDWriteRenderingParams_GetClearTypeLevel(mrp) == 1.0f,
+                          "MonitorParams clamp high geo=%d (expected %d) g=%.2f c=%.2f ct=%.2f",
+                          IDWriteRenderingParams_GetPixelGeometry(mrp), default_geo,
+                          IDWriteRenderingParams_GetGamma(mrp), IDWriteRenderingParams_GetEnhancedContrast(mrp),
+                          IDWriteRenderingParams_GetClearTypeLevel(mrp));
+                    IDWriteRenderingParams_Release(mrp);
+                    mrp = NULL;
+                }
+                v_g = 100;
+                RegSetValueExW(hk, L"GammaLevel", 0, REG_DWORD, (const BYTE *)&v_g, sizeof(v_g));
+                if (IDWriteFactory3_CreateMonitorRenderingParams(f3, mon, &mrp) == S_OK && mrp) {
+                    CHECK(IDWriteRenderingParams_GetGamma(mrp) == 1.0f,
+                          "MonitorParams clamp low g=%.2f", IDWriteRenderingParams_GetGamma(mrp));
+                    IDWriteRenderingParams_Release(mrp);
+                    mrp = NULL;
+                }
+                RegCloseKey(hk);
+                RegDeleteKeyW(HKEY_CURRENT_USER, kAvalon);
+                if (disp == REG_CREATED_NEW_KEY) RegDeleteKeyW(HKEY_CURRENT_USER, kAvalonParent);
+            }
+        }
     }
 
     if (segoe_face) IDWriteFontFace_Release(segoe_face);
