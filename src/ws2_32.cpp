@@ -26,6 +26,7 @@
 #include "util/try_alloc.h"
 #include <unordered_map>
 bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
+bool tt_stop_due(void);                                /* process_suspend.cpp */
 extern "C" { int tt_vm_program_prot(const void *addr); } /* kernel32_vm.cpp */
 extern size_t tt_write_watch_count;                    /* writewatch.cpp */
 extern uintptr_t tt_write_watch_min, tt_write_watch_max;
@@ -1106,6 +1107,11 @@ static void wait_finish_slot(uint32_t *n, uint32_t self)
     while (((v = __atomic_load_n(n, __ATOMIC_SEQ_CST)) & ~FINISHING_WAIT) > self) {
         if (!(v & FINISHING_WAIT) && !__atomic_compare_exchange_n(n, &v, v | FINISHING_WAIT, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+            tt_ns_blocked--;
+            tt_nosuspend_leave(); tt_nosuspend_enter();
+            continue;
+        }
         syscall(SYS_futex, n, FUTEX_WAIT_PRIVATE, v | FINISHING_WAIT, nullptr, nullptr, 0);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
     }

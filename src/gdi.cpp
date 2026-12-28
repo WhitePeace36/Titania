@@ -90,6 +90,7 @@ static void gdi_late_leave(void)
 }
 /* Holds nothing yet, and the late ones wait only for the current holder: no cycle. One wake-up is enough: with late ones
  * coming all the time this thread goes on to the lock and becomes a late one itself. */
+bool tt_stop_due(void);   /* process_suspend.cpp */
 static WINAPI __attribute__((noinline, cold)) void gdi_let_late_first(void)
 {
     uint32_t v;
@@ -99,7 +100,15 @@ static WINAPI __attribute__((noinline, cold)) void gdi_let_late_first(void)
     }
     tt_ns_blocked++;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    while ((v = __atomic_load_n(&g_gdi_late, __ATOMIC_ACQUIRE)) != 0u && tt_futex_wait(&g_gdi_late, v, nullptr) != 0) {}
+    while ((v = __atomic_load_n(&g_gdi_late, __ATOMIC_ACQUIRE)) != 0u) {
+        if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+            tt_ns_blocked--;
+            tt_nosuspend_leave(); tt_nosuspend_enter();
+            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            continue;
+        }
+        if (tt_futex_wait(&g_gdi_late, v, nullptr) == 0) break;
+    }
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_ns_blocked--;
 }
@@ -119,6 +128,11 @@ static WINAPI __attribute__((noinline, cold)) void gdi_lock_slow(void)
         else if (!late && gdi_is_late(since)) { gdi_late_enter(); late = true; }
         tt_ns_blocked++;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (!late && __builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+            tt_ns_blocked--;
+            tt_nosuspend_leave(); tt_nosuspend_enter();
+            continue;
+        }
         tt_futex_wait(&g_gdi_mu, 2u, nullptr);
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_ns_blocked--;
@@ -129,7 +143,7 @@ static WINAPI __attribute__((noinline, cold)) void gdi_lock_slow(void)
  * g_gdi_mu: next to 60 threads that measure text four that draw got 70 calls through in 0.35 s, one waited for 120 ms */
 static WINAPI __attribute__((noinline, cold)) void gdi_wake(uint32_t readers, uint32_t writers)
 {
-    if (writers == 2u) tt_futex_wake(&g_gdi_mu, 1);
+    if (writers == 2u) tt_futex_wake(&g_gdi_mu, INT_MAX);
     if (readers == 2u) tt_futex_wake(&g_gdi_excl, INT_MAX);
 }
 static inline __attribute__((always_inline)) void gdi_release(void)

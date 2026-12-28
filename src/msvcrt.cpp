@@ -144,7 +144,7 @@ static CDECL __attribute__((noinline, cold)) void crt_lock_slow(int idx)
 }
 static CDECL __attribute__((noinline, cold)) void crt_unlock_wake(int idx)
 {
-    tt_futex_wake(&crt_locks[idx].state, 1);
+    tt_futex_wake(&crt_locks[idx].state, INT_MAX);
 }
 static CDECL __attribute__((no_stack_protector)) void tt__lock(int n)
 {

@@ -1647,6 +1647,11 @@ struct KmtFastRwLock {
                 continue;
             }
             tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+                tt_ns_blocked--;
+                tt_nosuspend_leave(); tt_nosuspend_enter();
+                continue;
+            }
             tt_futex_wait(&w, cur, NULL);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
         }

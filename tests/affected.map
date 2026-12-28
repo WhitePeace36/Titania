@@ -19523,3 +19523,15 @@ src/shell32_pidl.cpp                  ^test_h24_com_p14_1440\b
 src/p4_satellites.cpp                 ^test_h24_com_p14_1440\b
 src/comctl32.cpp                      ^test_h24_com_p14_1440\b
 tests/test_h24_com_p14_1440.c         ^test_h24_com_p14_1440\b
+# test_h24_futex_a_1440: SUSP-FUTEX-1 Wave A (6 P0 stranded FUTEX_WAKE(1) locks + 4 P1 pre-wait tt_stop_due drains)
+src/user32.cpp                        ^test_h24_futex_a_1440\b
+src/amd_ags.cpp                       ^test_h24_futex_a_1440\b
+src/gdi.cpp                           ^test_h24_futex_a_1440\b
+src/msvcrt.cpp                        ^test_h24_futex_a_1440\b
+src/debugapi.cpp                      ^test_h24_futex_a_1440\b
+src/ntdll_proc_rtl.cpp                ^test_h24_futex_a_1440\b
+src/d3dkmt.cpp                        ^test_h24_futex_a_1440\b
+src/cxa_guard.cpp                     ^test_h24_futex_a_1440\b
+src/ws2_32.cpp                        ^test_h24_futex_a_1440\b
+src/registry.cpp                      ^test_h24_futex_a_1440\b
+tests/test_h24_futex_a_1440.c         ^test_h24_futex_a_1440\b

@@ -26,6 +26,7 @@
 #include <linux/futex.h>
 #include "titania.h"
 namespace tt_process { int tt_log_fd(void); }
+bool tt_stop_due(void);   /* process_suspend.cpp */
 /* a fatal message: into TITANIA_LOG when set (Steam's logs hold no stderr), else stderr. tt_log_fd only does getenv
  * and open the first time: no locks, no statics with guards (this runs inside static initialisation) */
 static void guard_fatal_log(const char *msg, size_t n)
@@ -74,6 +75,11 @@ __attribute__((visibility("hidden"))) int __cxa_guard_acquire(int64_t *guard)
          * holds nothing else is stopped in the kernel and one that holds a region (a mutex, an outer static it
          * initialises) stops only when it leaves that */
         tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+            tt_ns_blocked--;
+            tt_nosuspend_leave();
+            continue;
+        }
         futex_wait(word(g), cur | WAITERS);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
         if (__atomic_load_n(done_byte(g), __ATOMIC_ACQUIRE)) return 0;
@@ -116,6 +122,11 @@ int tt_pthread_once_slow(pthread_once_t *o, void (*fn)(void))
             st = 3;
         }
         tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+            tt_ns_blocked--;
+            tt_nosuspend_leave();
+            continue;
+        }
         futex_wait((uint32_t *)o, (uint32_t)st);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
     }

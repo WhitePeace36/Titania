@@ -72,6 +72,7 @@ WINAPI __attribute__((noinline, cold)) bool tt_user32::msgq_grow(struct tt_msgq 
     q->mask = 2 * cap - 1;
     return true;
 }
+bool tt_stop_due(void);   /* process_suspend.cpp */
 WINAPI __attribute__((noinline, cold)) void tt_user32::msgq_lock_slow(uint32_t *lk)
 {
     for (int spin = 0; spin < 40; spin++) {
@@ -83,13 +84,19 @@ WINAPI __attribute__((noinline, cold)) void tt_user32::msgq_lock_slow(uint32_t *
     for (;;) {
         if (__atomic_exchange_n(lk, 2u, __ATOMIC_ACQUIRE) == 0u) return;
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+            tt_ns_blocked--;
+            tt_nosuspend_leave(); tt_nosuspend_enter();
+            continue;
+        }
         tt_futex_wait(lk, 2u, NULL);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
     }
 }
 WINAPI __attribute__((noinline, cold)) void tt_user32::msgq_unlock_wake(uint32_t *lk)
 {
-    tt_futex_wake(lk, 1);
+    /* Wake all so a woken waiter stopped/terminated before re-acquiring cannot strand other waiters (SUSP-FUTEX-1). */
+    tt_futex_wake(lk, INT32_MAX);
 }
 WINAPI __attribute__((noinline, cold)) void tt_user32::msgq_nosuspend_leave_slow(void)
 {

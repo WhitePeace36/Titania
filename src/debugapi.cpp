@@ -282,7 +282,7 @@ void ev_lock(void)
 }
 void ev_unlock(void)
 {
-    if (__atomic_fetch_sub(&ev_lock_word, 1, __ATOMIC_RELEASE) != 1) { __atomic_store_n(&ev_lock_word, 0, __ATOMIC_RELEASE); tt_futex_wake(&ev_lock_word, 1); }
+    if (__atomic_fetch_sub(&ev_lock_word, 1, __ATOMIC_RELEASE) != 1) { __atomic_store_n(&ev_lock_word, 0, __ATOMIC_RELEASE); tt_futex_wake(&ev_lock_word, INT_MAX); }
 }
 /* the event in flight (event lock): what its thread waits for */
 struct ev_wait { uint32_t done, status; bool frozen, exc, locked; };   /* locked: its thread holds the event lock (send_event) */

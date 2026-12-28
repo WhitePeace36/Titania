@@ -1330,7 +1330,7 @@ static void rcu_sync_unlock(void *p)
     __atomic_store_n(&d->waiting[0], 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&d->waiting[1], 0u, __ATOMIC_RELAXED);
     if (__atomic_exchange_n(&d->sync_lock, 0u, __ATOMIC_RELEASE) == 2u)
-        tt_wake_syscall(SYS_futex, &d->sync_lock, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+        tt_wake_syscall(SYS_futex, &d->sync_lock, FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr, nullptr, 0);
 }
 
 static WINAPI void *tt_RtlRcuAllocate(SIZE_T size)

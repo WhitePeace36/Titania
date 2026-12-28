@@ -43,6 +43,7 @@
 #include "util/filetime.h"
 #include "util/flock_ns.h"
 #include "util/fnv1a.h"
+bool tt_stop_due(void);   /* process_suspend.cpp */
 #include "util/guid.h"
 #include "util/host_move.h"
 #include "util/regf.h"
@@ -383,6 +384,11 @@ struct RegRwLock {
         while ((v = __atomic_load_n(&late_readers, __ATOMIC_ACQUIRE)) != 0u) {
             tt_nosuspend_enter();
             tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+                tt_ns_blocked--;
+                tt_nosuspend_leave();
+                continue;
+            }
             long r = syscall(SYS_futex, &late_readers, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
             tt_nosuspend_leave();

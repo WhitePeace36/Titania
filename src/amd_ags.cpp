@@ -48,6 +48,7 @@
 
 bool tt_pe_file_version(const char *unix_path, uint32_t *ms, uint32_t *ls);   /* version.cpp */
 bool tt_loader_replaced_native(const char *lname, char *out, size_t n);       /* loader.cpp */
+bool tt_stop_due(void);                                                       /* process_suspend.cpp */
 using namespace amd_ifaces;
 
 namespace {
@@ -361,6 +362,11 @@ TT_COLD_FN static uintptr_t ags_lock_slow(uintptr_t, uintptr_t)
 {
     while (__atomic_exchange_n(&ags_lock_word, 2u, __ATOMIC_ACQUIRE) != 0u) {
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+            tt_ns_blocked--;
+            tt_nosuspend_leave(); tt_nosuspend_enter();
+            continue;
+        }
         tt_futex_wait(&ags_lock_word, 2u, nullptr);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
     }
@@ -368,7 +374,7 @@ TT_COLD_FN static uintptr_t ags_lock_slow(uintptr_t, uintptr_t)
 }
 TT_COLD_FN static uintptr_t ags_unlock_slow(uintptr_t, uintptr_t)
 {
-    tt_futex_wake(&ags_lock_word, 1);
+    tt_futex_wake(&ags_lock_word, INT32_MAX);
     return 0;
 }
 TT_COLD_FN static uintptr_t ags_ns_leave_slow(uintptr_t, uintptr_t)
