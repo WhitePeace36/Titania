@@ -312,12 +312,13 @@ int main(void)
     }
     if (sc2) check_phase(&v, "recreated-640x480", sc2, imgs, nimgs, VK_SUCCESS);
 
-    /* Phase 4: minimize guard — SW_MINIMIZE must NOT trigger VK_SUBOPTIMAL_KHR */
+    /* Phase 4: native Vulkan minimized window reports VK_SUBOPTIMAL_KHR (c1fd1795e), then VK_SUCCESS on restore */
     ShowWindow(hwnd, SW_MINIMIZE);
     for (int i = 0; i < 10; i++) { pump(); Sleep(5); }
-    if (sc2) check_phase(&v, "minimized", sc2, imgs, nimgs, VK_SUCCESS);
+    if (sc2) check_phase(&v, "minimized", sc2, imgs, nimgs, VK_SUBOPTIMAL_KHR);
     ShowWindow(hwnd, SW_RESTORE);
     for (int i = 0; i < 10; i++) { pump(); Sleep(5); }
+    if (sc2) check_phase(&v, "restored-640x480", sc2, imgs, nimgs, VK_SUCCESS);
 
     /* Phase 5: explicit 0x0 client size guard — must NOT churn VK_SUBOPTIMAL_KHR */
     SetWindowPos(hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOZORDER);

@@ -334,8 +334,13 @@ static NTSTATUS WINAPI hook_qsi(int cls, void *buf, ULONG len, ULONG *ret)
         return ST_SUCCESS;
     }
     if (g_qsi_mode == 4) {
-        /* Return huge need (0x70000000) to test fallible / bounded allocation */
+#ifdef _WIN64
+        /* Artificial 64 MiB MAX_MOD_BUF removed in b50c67e5d; test bounded retry exhaustion with small need */
+        if (ret) *ret = 0x10000u;
+#else
+        /* On 32-bit, 1.75 GiB need exceeds VA space and tests fallible OOM handling */
         if (ret) *ret = 0x70000000u;
+#endif
         return ST_INFO_LENGTH_MISMATCH;
     }
     return ST_INFO_LENGTH_MISMATCH;
@@ -402,12 +407,17 @@ static void test_h13k6(HMODULE nt)
     CHECK(st == ST_INFO_LENGTH_MISMATCH && g_qsi_calls >= 2,
           "H13K-6 inflated n st=0x%08lx calls=%d", (unsigned long)st, (int)g_qsi_calls);
 
-    /* Case D: huge need -> clean STATUS_NO_MEMORY (no SIGABRT) */
+    /* Case D: 32-bit huge need -> clean STATUS_NO_MEMORY (no SIGABRT); 64-bit bounded retry exhaustion (1 probe + 8 retries) */
     g_qsi_mode = 4; g_qsi_calls = 0;
     len = 0;
     st = pRqmi(&len, (ULONG)sizeof(void *), NULL);
+#ifdef _WIN64
+    CHECK(st == ST_INFO_LENGTH_MISMATCH && g_qsi_calls == 9,
+          "H13K-6 retry exhaustion st=0x%08lx calls=%d", (unsigned long)st, (int)g_qsi_calls);
+#else
     CHECK(st == ST_NO_MEMORY && g_qsi_calls == 1,
           "H13K-6 huge need st=0x%08lx calls=%d", (unsigned long)st, (int)g_qsi_calls);
+#endif
 
     /* Restore original NtQuerySystemInformation prologue */
     memcpy(pQsi, saved, sizeof saved);

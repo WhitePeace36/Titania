@@ -340,10 +340,16 @@ static void test_vk_acquire_safety(void)
         CHECK(lr == VK_ERROR_LAYER_NOT_PRESENT && tmp_inst == VK_NULL_HANDLE,
               "vkCreateInstance explicit layer expected VK_ERROR_LAYER_NOT_PRESENT, got %d", lr);
 
+        /* Unreadable/NULL & overflowing ppEnabledExtensionNames rejected cleanly (1f3cecdad removed artificial 1<<20 cap) */
         VkInstanceCreateInfo bci = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, NULL, 0, NULL, (1u << 20) + 1u, NULL };
         VkResult br = vkCreateInstance(&bci, NULL, &tmp_inst);
-        CHECK(br == VK_ERROR_OUT_OF_HOST_MEMORY && tmp_inst == VK_NULL_HANDLE,
-              "vkCreateInstance huge enabledExtensionCount expected VK_ERROR_OUT_OF_HOST_MEMORY, got %d", br);
+        CHECK(br == VK_ERROR_INITIALIZATION_FAILED && tmp_inst == VK_NULL_HANDLE,
+              "vkCreateInstance NULL exts with huge count expected VK_ERROR_INITIALIZATION_FAILED, got %d", br);
+
+        VkInstanceCreateInfo oci = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, NULL, 0, NULL, 0x40000001u, &bad_layer };
+        VkResult or_ = vkCreateInstance(&oci, NULL, &tmp_inst);
+        CHECK(or_ == VK_ERROR_INITIALIZATION_FAILED && tmp_inst == VK_NULL_HANDLE,
+              "vkCreateInstance overflow enabledExtensionCount expected VK_ERROR_INITIALIZATION_FAILED, got %d", or_);
     }
 
     const char *exts[] = { "VK_KHR_surface", "VK_KHR_win32_surface" };

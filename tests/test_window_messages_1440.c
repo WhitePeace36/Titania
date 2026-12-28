@@ -120,6 +120,8 @@ static void test_ended(void)
     HANDLE th, p;
     DWORD tid;
     int i, k, before;
+    /* Win11 26100 (0f52e48ce / S119-OPEN-2): PostThreadMessageW converts caller to a GUI thread; convert main before baseline */
+    CHECK(IsGUIThread(TRUE) == 1 && IsGUIThread(FALSE) == 1, "convert main to GUI thread");
     run(makes_queue, NULL);
     before = queues();
     th = CreateThread(NULL, 0, target_thread, &t, 0, &tid);

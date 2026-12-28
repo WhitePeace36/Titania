@@ -79,11 +79,15 @@ static void test_cpusets_hardening(void *noaccess, void *readonly)
     SetLastError(0);
     CHECK(!pGetT(GetCurrentThread(), ids, 0x40000000u, &req) && GetLastError() == ERROR_INVALID_PARAMETER, "GetThreadSelectedCpuSets overflow count");
 
-    /* Set* cap guard (no OOM abort) */
+    /* Set* readable-range & overflow guards (artificial 65536 cap removed in 74d416781; no OOM abort) */
     SetLastError(0);
-    CHECK(!pSetP(GetCurrentProcess(), &cpu0, 0x10001u) && GetLastError() == ERROR_INVALID_PARAMETER, "SetProcessDefaultCpuSets huge count");
+    CHECK(!pSetP(GetCurrentProcess(), &cpu0, 0x10001u) && GetLastError() == ERROR_NOACCESS, "SetProcessDefaultCpuSets short-buf huge count");
     SetLastError(0);
-    CHECK(!pSetT(GetCurrentThread(), &cpu0, 0x10001u) && GetLastError() == ERROR_INVALID_PARAMETER, "SetThreadSelectedCpuSets huge count");
+    CHECK(!pSetT(GetCurrentThread(), &cpu0, 0x10001u) && GetLastError() == ERROR_NOACCESS, "SetThreadSelectedCpuSets short-buf huge count");
+    SetLastError(0);
+    CHECK(!pSetP(GetCurrentProcess(), &cpu0, 0x40000001u) && GetLastError() == ERROR_NOACCESS, "SetProcessDefaultCpuSets overflow count");
+    SetLastError(0);
+    CHECK(!pSetT(GetCurrentThread(), &cpu0, 0x40000001u) && GetLastError() == ERROR_NOACCESS, "SetThreadSelectedCpuSets overflow count");
 
     /* Unmapped / read-only pointers must fail cleanly without deadlocking cpuset_lock */
     SetLastError(0);

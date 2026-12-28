@@ -196,7 +196,16 @@ static void test_console_output(void *bad)
         VirtualFree(two, 0, MEM_RELEASE);
     }
 
-    /* SetConsoleScreenBufferSize(32767, 32767) must return FALSE + ERROR_NOT_ENOUGH_MEMORY (no 4.29 GiB abort) */
+    /* Invalid dimensions (<= 0 or smaller than window) must fail with ERROR_INVALID_PARAMETER on both arches */
+    {
+        COORD bad_dims[3] = { {0, 25}, {-1, 25}, {1, 1} };
+        for (int i = 0; i < 3; i++) {
+            SetLastError(0);
+            CHECK(!SetConsoleScreenBufferSize(b, bad_dims[i]) && GetLastError() == ERROR_INVALID_PARAMETER);
+        }
+    }
+#ifndef _WIN64
+    /* Artificial MAX_CONSOLE_CELLS cap removed in 287f9ba6e; on 32-bit, 32767x32767 overflows size_t -> ENOMEM */
     COORD huge = {32767, 32767};
     SetLastError(0);
     CHECK(!SetConsoleScreenBufferSize(b, huge) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
@@ -208,6 +217,7 @@ static void test_console_output(void *bad)
     ex.dwSize = huge;
     SetLastError(0);
     CHECK(!SetConsoleScreenBufferInfoEx(b, &ex) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+#endif
 
     /* Bad pointers must not leak lock/nosuspend. Structures raise (sweep125_win26100_{x64,x86}.tsv conbuf.<name>.noaccess,
      * GetConsoleMode sweep119 concount.GetConsoleMode.noaccess), character buffers fail with ERROR_NOACCESS */

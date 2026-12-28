@@ -406,7 +406,9 @@ int main(int argc, char **argv)
     WNDCLASSA wc = { 0 };
     WNDCLASSEXA ci = { sizeof ci };
     HMODULE u32 = GetModuleHandleA("user32.dll"), cc, re;
-    INITCOMMONCONTROLSEX icc = { sizeof icc, 0x7FFF };
+    /* Win11 26100 (73acaac9f): comctl32 v5 rejects v6-only ICC_STANDARD_CLASSES (0x4000) & ICC_LINK_CLASS (0x8000) */
+    INITCOMMONCONTROLSEX icc = { sizeof icc, 0x3FFF };
+    INITCOMMONCONTROLSEX icc_v6std = { sizeof icc_v6std, 0x4000 };
     wc.lpfnWndProc = DefWindowProcA; wc.lpszClassName = "wp575"; wc.hInstance = GetModuleHandleA(NULL);
     CHECK(RegisterClassA(&wc));
     printf("user32\n");
@@ -419,6 +421,7 @@ int main(int argc, char **argv)
     printf("comctl32\n");
     cc = LoadLibraryA("comctl32.dll");
     pInitCommonControlsEx = cc ? (BOOL (WINAPI *)(const INITCOMMONCONTROLSEX *))(void *)GetProcAddress(cc, "InitCommonControlsEx") : NULL;
+    CHECK(cc && pInitCommonControlsEx && !pInitCommonControlsEx(&icc_v6std));
     CHECK(cc && pInitCommonControlsEx && pInitCommonControlsEx(&icc));
     for (unsigned i = 0; i < sizeof comctl / sizeof *comctl; i++)
         for (int wide = 0; wide < 2; wide++) test_class(comctl[i], cc, FALSE, wide, TRUE);   /* comctl32 registers Unicode classes */

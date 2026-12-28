@@ -397,11 +397,14 @@ int main(void)
             CHECK(IDWriteFactory4_ComputeGlyphOrigins(f4, &ok_run, DWRITE_MEASURING_MODE_NATURAL, org, NULL, (D2D1_POINT_2F *)BAD_PTR) == E_INVALIDARG);
         }
 
-        /* CheckTypographicFeature huge glyph_count -> E_OUTOFMEMORY; bad ptrs -> E_INVALIDARG; >256 -> S_OK */
+        /* CheckTypographicFeature: artificial DWRITE_MAX_GLYPHS cap removed in 5105828f8;
+         * unreadable/overflowing glyph arrays -> E_INVALIDARG; >256 -> S_OK */
         {
             UINT8 ap1 = 0;
             CHECK(IDWriteTextAnalyzer2_CheckTypographicFeature(ta2, face, sa, L"en-us",
-                DWRITE_FONT_FEATURE_TAG_KERNING, (1u << 24), &g1, &ap1) == E_OUTOFMEMORY);
+                DWRITE_FONT_FEATURE_TAG_KERNING, (1u << 24), &g1, &ap1) == E_INVALIDARG);
+            CHECK(IDWriteTextAnalyzer2_CheckTypographicFeature(ta2, face, sa, L"en-us",
+                DWRITE_FONT_FEATURE_TAG_KERNING, 0x80000001u, &g1, &ap1) == E_INVALIDARG);
             CHECK(IDWriteTextAnalyzer2_CheckTypographicFeature(ta2, face, sa, L"en-us",
                 DWRITE_FONT_FEATURE_TAG_KERNING, 4, (const UINT16 *)BAD_PTR, &ap1) == E_INVALIDARG);
             CHECK(IDWriteTextAnalyzer2_CheckTypographicFeature(ta2, face, sa, L"en-us",
@@ -413,18 +416,20 @@ int main(void)
                 DWRITE_FONT_FEATURE_TAG_KERNING, 300, g300, ap300) == S_OK);
         }
 
-        /* build_analysis total bitmap pixel budget (> 64 MiB -> E_OUTOFMEMORY, no SIGABRT, lock not leaked) */
+        /* build_analysis: artificial 64 MiB MAX_ANALYSIS_BYTES cap removed in f92468e37;
+         * large >64 MiB run succeeds cleanly (no SIGABRT, lock released) */
         {
             const UINT32 BIG_N = 80;
             UINT16 gs[80];
             FLOAT advs[80];
             for (UINT32 i = 0; i < BIG_N; i++) { gs[i] = gM; advs[i] = 10.0f; }
-            /* At 2048px, each 'M' glyph bitmap is ~1.5-2.5 MiB -> 80 glyphs exceed 64 MiB total budget */
+            /* At 2048px, each 'M' glyph bitmap is ~1.5-2.5 MiB -> 80 glyphs exceed old 64 MiB cap */
             DWRITE_GLYPH_RUN huge_bmp = { face, 2048.0f, BIG_N, gs, advs, NULL, FALSE, 0 };
             IDWriteGlyphRunAnalysis *ga = (IDWriteGlyphRunAnalysis *)BAD_PTR;
             HRESULT hr = IDWriteFactory_CreateGlyphRunAnalysis(f0, &huge_bmp, 1.0f, NULL,
                 DWRITE_RENDERING_MODE_NATURAL, DWRITE_MEASURING_MODE_NATURAL, 0.0f, 0.0f, &ga);
-            CHECK(hr == E_OUTOFMEMORY && ga == NULL);
+            CHECK(hr == S_OK && ga != NULL && ga != (IDWriteGlyphRunAnalysis *)BAD_PTR);
+            if (hr == S_OK && ga) IDWriteGlyphRunAnalysis_Release(ga);
             /* Verify face->data->lock was released cleanly and normal rendering still works */
             DWRITE_GLYPH_RUN small_run = { face, 24.0f, 1, &gM, advs, NULL, FALSE, 0 };
             ga = NULL;
@@ -521,8 +526,9 @@ int main(void)
         const DWRITE_TYPOGRAPHIC_FEATURES *tf_ptr = &tf_ok;
         UINT32 flen = 3;
 
+        /* Artificial feature-range/count caps removed in f92468e37; short/unreadable arrays fail probe with E_INVALIDARG */
         CHECK(IDWriteTextAnalyzer_GetGlyphs(ta0, L"abc", 3, face, FALSE, FALSE, &sa, L"en-us",
-            NULL, &tf_ptr, &flen, 0x100000u, 16, cl, tp, gl, gp, &gn) == E_OUTOFMEMORY);
+            NULL, &tf_ptr, &flen, 0x100000u, 16, cl, tp, gl, gp, &gn) == E_INVALIDARG);
         CHECK(IDWriteTextAnalyzer_GetGlyphs(ta0, L"abc", 3, face, FALSE, FALSE, &sa, L"en-us",
             NULL, (const DWRITE_TYPOGRAPHIC_FEATURES **)BAD_PTR, &flen, 1, 16, cl, tp, gl, gp, &gn) == E_INVALIDARG);
         CHECK(IDWriteTextAnalyzer_GetGlyphs(ta0, L"abc", 3, face, FALSE, FALSE, &sa, L"en-us",
@@ -535,7 +541,7 @@ int main(void)
         DWRITE_TYPOGRAPHIC_FEATURES tf_huge = { &ff1, 0x100000u };
         const DWRITE_TYPOGRAPHIC_FEATURES *tf_huge_p = &tf_huge;
         CHECK(IDWriteTextAnalyzer_GetGlyphs(ta0, L"abc", 3, face, FALSE, FALSE, &sa, L"en-us",
-            NULL, &tf_huge_p, &flen, 1, 16, cl, tp, gl, gp, &gn) == E_OUTOFMEMORY);
+            NULL, &tf_huge_p, &flen, 1, 16, cl, tp, gl, gp, &gn) == E_INVALIDARG);
 
         DWRITE_TYPOGRAPHIC_FEATURES tf_bad_arr = { (DWRITE_FONT_FEATURE *)BAD_PTR, 1 };
         const DWRITE_TYPOGRAPHIC_FEATURES *tf_bad_arr_p = &tf_bad_arr;
@@ -553,7 +559,10 @@ int main(void)
             DWRITE_UNICODE_RANGE rng = { 0x0020, 0x007E };
             const WCHAR *fam_ok = L"Arial";
             const WCHAR *fam_bad = (const WCHAR *)BAD_PTR;
-            CHECK(IDWriteFontFallbackBuilder_AddMapping(fb, &rng, 1, &fam_ok, 0x100000u, NULL, NULL, NULL, 1.0f) == E_OUTOFMEMORY);
+            /* Artificial MAX_FAMILIES cap removed in f92468e37 -> unreadable family array returns E_INVALIDARG;
+             * Unicode codepoint ceiling (MAX_RANGES = 0x110000) still returns E_OUTOFMEMORY */
+            CHECK(IDWriteFontFallbackBuilder_AddMapping(fb, &rng, 1, &fam_ok, 0x100000u, NULL, NULL, NULL, 1.0f) == E_INVALIDARG);
+            CHECK(IDWriteFontFallbackBuilder_AddMapping(fb, &rng, 0x110001u, &fam_ok, 1, NULL, NULL, NULL, 1.0f) == E_OUTOFMEMORY);
             CHECK(IDWriteFontFallbackBuilder_AddMapping(fb, (const DWRITE_UNICODE_RANGE *)BAD_PTR, 1, &fam_ok, 1, NULL, NULL, NULL, 1.0f) == E_INVALIDARG);
             CHECK(IDWriteFontFallbackBuilder_AddMapping(fb, &rng, 1, (const WCHAR **)BAD_PTR, 1, NULL, NULL, NULL, 1.0f) == E_INVALIDARG);
             CHECK(IDWriteFontFallbackBuilder_AddMapping(fb, &rng, 1, &fam_bad, 1, NULL, NULL, NULL, 1.0f) == E_INVALIDARG);

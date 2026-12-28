@@ -138,13 +138,23 @@ static void test_pcn4(void)
     CHECK(ReadConsoleOutputCharacterW(out, rbuf, 4, c2, &n) && n == 4 && memcmp(rbuf, L"CHLD", 8) == 0,
           "PCN-4 parent read child's (20,2998) n=%lu", (unsigned long)n);
 
-    /* Oversized request (> MAX_CONSOLE_CELLS) must fail without corrupting current size */
+    /* Invalid resize (< window) must fail without corrupting current 120x3000 size on both arches */
+    COORD too_small = { 1, 1 };
+    SetLastError(0);
+    CHECK(!SetConsoleScreenBufferSize(out, too_small) && GetLastError() == ERROR_INVALID_PARAMETER,
+          "PCN-4 <window size should fail EINVAL, err=%lu", GetLastError());
+    CHECK(GetConsoleScreenBufferInfo(out, &csbi) && csbi.dwSize.X == 120 && csbi.dwSize.Y == 3000,
+          "PCN-4 size changed after failed <window resize: %dx%d", csbi.dwSize.X, csbi.dwSize.Y);
+
+#ifndef _WIN64
+    /* Artificial MAX_CONSOLE_CELLS cap removed in 287f9ba6e; on 32-bit, 32767x32767 overflows size_t -> ENOMEM */
     COORD huge = { 32767, 32767 };
     SetLastError(0);
     CHECK(!SetConsoleScreenBufferSize(out, huge) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
           "PCN-4 huge size should fail ENOMEM, err=%lu", GetLastError());
     CHECK(GetConsoleScreenBufferInfo(out, &csbi) && csbi.dwSize.X == 120 && csbi.dwSize.Y == 3000,
           "PCN-4 size changed after failed resize: %dx%d", csbi.dwSize.X, csbi.dwSize.Y);
+#endif
 
     /* Shrink back to 80x25 cleanly */
     COORD small_sz = { 80, 25 };

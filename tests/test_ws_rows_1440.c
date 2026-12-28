@@ -591,7 +591,8 @@ static DWORD WINAPI call_once(void *p)
     int *to = &c->r;
     const void *args[2] = { &c->v, &to };
     WS_HEAP *h = NULL;
-    if (c->out_size) s.size = c->out_size;
+    if (c->out_size == (ULONG)-1) s.fields = NULL;
+    else if (c->out_size) s.size = c->out_size;
     if (c->read) { f.type = WS_CUSTOM_TYPE; f.typeDescription = &custom; }
     if (c->write) { f_in.type = WS_CUSTOM_TYPE; f_in.typeDescription = &custom_in; }
     WsCreateHeap(65536, 0, NULL, 0, &h, NULL);
@@ -938,9 +939,17 @@ static void callbacks(void)
                 if (k == 1) open_own(rows[k], 3); else http_proxy_n(rows[k], k ? 2 : 3);
                 g_answered = 0;
                 g_hold = k < 2;
-                one_call c = { 1, 0, WAITS, .out_size = k == 2 ? 65u << 20 : 0 };
+                /* k == 2: artificial 64 MiB body cap removed in f8e0e3db2; trigger real pre-send failure
+                 * (3.5 GiB OOM on 32-bit, invalid output struct fields on 64-bit) so no request goes out */
+#ifdef _WIN64
+                one_call c = { 1, 0, WAITS, .out_size = k == 2 ? (ULONG)-1 : 0 };
+                HRESULT want_hr = k == 2 ? E_INVALIDARG : TIMED_OUT;
+#else
+                one_call c = { 1, 0, WAITS, .out_size = k == 2 ? 0xE0000000u : 0 };
+                HRESULT want_hr = k == 2 ? E_OUTOFMEMORY : TIMED_OUT;
+#endif
                 if (k == 1) c.hr = ask_own(1, &c.r); else call_once(&c);
-                CHECK(c.hr == (k == 2 ? E_OUTOFMEMORY : TIMED_OUT), "%s: the first one gives %08lx", g_row, c.hr);
+                CHECK(c.hr == want_hr, "%s: the first one gives %08lx", g_row, c.hr);
                 g_hold = 0;
                 for (int n = 0; n < 400 && k < 2 && !g_answered; n++) Sleep(5);
                 for (int v = 2; v < 5; v++) {

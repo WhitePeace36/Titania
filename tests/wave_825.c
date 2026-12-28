@@ -393,14 +393,15 @@ static void test_process_classes(void)
     memcpy((BYTE *)&dm + dm_sz, &(ULONG){ 1 }, 4);
     CHECK(qip(me, 23, &dm, dm_ex_sz, &ret) == ST_OK && dm.map == GetLogicalDrives());
     CHECK(qip(me, 23, &dm, dm_sz + 1, &ret) == ST_INFO_LENGTH_MISMATCH);
-    /* ProcessCommandLineInformation (60): ours, and a child's */
+    /* ProcessCommandLineInformation (60): ours, and a child's (Win11 26100 NFP-14 includes trailing NUL in MaximumLength & ReturnLength) */
     BYTE buf[4096];
     UNICODE_STRING *us = (UNICODE_STRING *)buf;
     const WCHAR *cl = GetCommandLineW();
-    ULONG want = (ULONG)(sizeof(UNICODE_STRING) + wcslen(cl) * 2);
+    ULONG want = (ULONG)(sizeof(UNICODE_STRING) + (wcslen(cl) + 1) * 2);
     CHECK(qip(me, 60, buf, 4, &ret) == ST_INFO_LENGTH_MISMATCH && ret == want);
     CHECK(qip(me, 60, buf, sizeof buf, &ret) == ST_OK && ret == want);
-    CHECK(us->Length == wcslen(cl) * 2 && !memcmp(us->Buffer, cl, us->Length) && us->Buffer == (WCHAR *)(buf + sizeof *us));
+    CHECK(us->Length == wcslen(cl) * 2 && us->MaximumLength == (wcslen(cl) + 1) * 2 &&
+          !memcmp(us->Buffer, cl, us->Length) && us->Buffer[wcslen(cl)] == 0 && us->Buffer == (WCHAR *)(buf + sizeof *us));
     WCHAR exe[MAX_PATH], line[MAX_PATH + 64];
     GetModuleFileNameW(NULL, exe, MAX_PATH);
     swprintf(line, MAX_PATH + 64, L"\"%ls\" wave825-child arg2", exe);

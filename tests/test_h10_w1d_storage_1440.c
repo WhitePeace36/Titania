@@ -49,10 +49,9 @@ static unsigned long long get_file_size64(const WCHAR *path)
 
 static void test_h10s1_profile(const WCHAR *dir)
 {
-    WCHAR psmall[MAX_PATH], p70[MAX_PATH], p4g[MAX_PATH];
+    WCHAR psmall[MAX_PATH], p70[MAX_PATH];
     wsprintfW(psmall, L"%s\\small.ini", dir);
     wsprintfW(p70, L"%s\\big70m.ini", dir);
-    wsprintfW(p4g, L"%s\\big4g.ini", dir);
 
     /* Sanity: normal small INI still works */
     CHECK(WritePrivateProfileStringW(L"S", L"K", L"okval", psmall));
@@ -60,35 +59,39 @@ static void test_h10s1_profile(const WCHAR *dir)
     DWORD n = GetPrivateProfileStringW(L"S", L"K", L"DEF", buf, 64, psmall);
     CHECK(n == 5 && wcscmp(buf, L"okval") == 0);
 
-    /* 70 MiB sparse INI (> 64 MiB cap): read returns default, write fails with ERROR_NOT_ENOUGH_MEMORY without truncating */
+    /* 70 MiB sparse INI (artificial 64 MiB cap removed in b50c67e5d / 78f3d0be2): reads & writes cleanly */
     const unsigned long long sz70 = 70ULL * 1024ULL * 1024ULL;
     CHECK(make_sparse_ini(p70, sz70));
     buf[0] = 0;
     n = GetPrivateProfileStringW(L"S", L"K", L"DEF", buf, 64, p70);
-    CHECK(n == 3 && wcscmp(buf, L"DEF") == 0);
-    SetLastError(0);
-    BOOL wok = WritePrivateProfileStringW(L"S", L"K", L"2", p70);
-    DWORD werr = GetLastError();
-    CHECK(!wok);
-    CHECK(werr == ERROR_NOT_ENOUGH_MEMORY);
-    CHECK(get_file_size64(p70) == sz70);
+    CHECK(n == 1 && wcscmp(buf, L"1") == 0);
+    CHECK(WritePrivateProfileStringW(L"S", L"K", L"2", p70));
+    buf[0] = 0;
+    n = GetPrivateProfileStringW(L"S", L"K", L"DEF", buf, 64, p70);
+    CHECK(n == 1 && wcscmp(buf, L"2") == 0);
 
-    /* >4 GiB sparse INI (4 GiB + 64 KiB): must NOT crash, wrap to 64 KiB, or truncate file on write */
+#ifndef _WIN64
+    /* >4 GiB sparse INI (4 GiB + 64 KiB > 32-bit SIZE_MAX): must NOT crash, wrap to 64 KiB, or truncate on write */
+    WCHAR p4g[MAX_PATH];
+    wsprintfW(p4g, L"%s\\big4g.ini", dir);
     const unsigned long long sz4g = (1ULL << 32) + 65536ULL;
     CHECK(make_sparse_ini(p4g, sz4g));
     buf[0] = 0;
     n = GetPrivateProfileStringW(L"S", L"K", L"DEF", buf, 64, p4g);
     CHECK(n == 3 && wcscmp(buf, L"DEF") == 0);
     SetLastError(0);
-    wok = WritePrivateProfileStringW(L"S", L"K", L"2", p4g);
-    werr = GetLastError();
+    BOOL wok = WritePrivateProfileStringW(L"S", L"K", L"2", p4g);
+    DWORD werr = GetLastError();
     CHECK(!wok);
     CHECK(werr == ERROR_NOT_ENOUGH_MEMORY);
     CHECK(get_file_size64(p4g) == sz4g);
+    DeleteFileW(p4g);
+#else
+    (void)get_file_size64;
+#endif
 
     DeleteFileW(psmall);
     DeleteFileW(p70);
-    DeleteFileW(p4g);
 }
 
 /* ================================================================== H10S-2 + H10S-7: esent.cpp */

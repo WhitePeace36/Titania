@@ -1158,7 +1158,8 @@ static void test_h14p6b_38_meta_and_tiff(IWICImagingFactory *wf, IWICComponentFa
     }
     for (UINT i = 0; i < 12; i++) REL(mbr.readers[i]);
 
-    /* H14P6B-38b: Crafted TIFF with StripOffsets (tag 273) count = 100000 (> 65536) must be rejected */
+    /* H14P6B-38b: Artificial 65536 StripOffsets cap removed in 14b5a3867; in-bounds c=100000 succeeds,
+     * while OOB c=200000 (> 128 KiB buffer) is rejected with WINCODEC_ERR_BADHEADER */
     size_t sz = 128 * 1024;
     BYTE *tif = (BYTE *)calloc(1, sz);
     if (tif) {
@@ -1170,6 +1171,7 @@ static void test_h14p6b_38_meta_and_tiff(IWICImagingFactory *wf, IWICComponentFa
         wr16(e, 257); wr16(e + 2, 4); wr32(e + 4, 1); wr32(e + 8, 1); e += 12;
         wr16(e, 258); wr16(e + 2, 3); wr32(e + 4, 1); wr16(e + 8, 8); e += 12;
         wr16(e, 262); wr16(e + 2, 3); wr32(e + 4, 1); wr16(e + 8, 1); e += 12;
+        BYTE *e_strip = e;
         wr16(e, 273); wr16(e + 2, 1); wr32(e + 4, 100000); wr32(e + 8, 0); e += 12; /* type=BYTE, count=100000, off=0 */
         wr16(e, 279); wr16(e + 2, 4); wr32(e + 4, 1); wr32(e + 8, 1); e += 12;
         wr32(e, 0);
@@ -1180,7 +1182,18 @@ static void test_h14p6b_38_meta_and_tiff(IWICImagingFactory *wf, IWICComponentFa
             SUCCEEDED(IWICStream_InitializeFromMemory(ws, tif, (DWORD)sz)) &&
             SUCCEEDED(IWICImagingFactory_CreateDecoder(wf, &GUID_ContainerFormatTiff, NULL, &dec)) && dec) {
             HRESULT hr = IWICBitmapDecoder_Initialize(dec, (IStream *)ws, WICDecodeMetadataCacheOnDemand);
-            CHECK(hr == WINCODEC_ERR_BADHEADER_VAL, "H14P6B-38 TIFF StripOffsets c=100000 rejected: hr=%#lx", (unsigned long)hr);
+            CHECK(hr == S_OK, "H14P6B-38 TIFF StripOffsets in-bounds c=100000 accepted: hr=%#lx", (unsigned long)hr);
+        }
+        REL(dec);
+        REL(ws);
+
+        wr32(e_strip + 4, 200000); /* OOB: 200000 > 128 KiB buffer */
+        ws = NULL; dec = NULL;
+        if (SUCCEEDED(IWICImagingFactory_CreateStream(wf, &ws)) && ws &&
+            SUCCEEDED(IWICStream_InitializeFromMemory(ws, tif, (DWORD)sz)) &&
+            SUCCEEDED(IWICImagingFactory_CreateDecoder(wf, &GUID_ContainerFormatTiff, NULL, &dec)) && dec) {
+            HRESULT hr = IWICBitmapDecoder_Initialize(dec, (IStream *)ws, WICDecodeMetadataCacheOnDemand);
+            CHECK(hr == WINCODEC_ERR_BADHEADER_VAL, "H14P6B-38 TIFF StripOffsets OOB c=200000 rejected: hr=%#lx", (unsigned long)hr);
         }
         REL(dec);
         REL(ws);

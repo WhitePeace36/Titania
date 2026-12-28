@@ -230,10 +230,11 @@ static void test_pe(HMODULE ntdll)
     void *rtl_exp = fnRtlDir((HMODULE)arena, FALSE, IMAGE_DIRECTORY_ENTRY_EXPORT, &rsz);
     CHECK(rtl_exp == arena + 0x410 && rsz == 0x40, "RtlImageDirectoryEntryToData(file) mismatch");
 
-    /* 3. Hostile: NumberOfRvaAndSizes = 0xFFFFFFFF, entry = 60000 -> must return NULL, zero crash */
+    /* 3. Hostile: NumberOfRvaAndSizes = 0xFFFFFFFF, entry = 60000 -> must return NULL, zero crash;
+     * Win11 26100 (db4044398 / S131-WO-36): RtlImageDirectoryEntryToData leaves *size untouched when dir >= NumberOfRvaAndSizes */
     snt->OptionalHeader.NumberOfRvaAndSizes = 0xFFFFFFFFu;
     CHECK(fnDirEx(arena, TRUE, 60000, &dir_sz, &found) == NULL && dir_sz == 0, "huge entry did not return NULL");
-    CHECK(fnRtlDir((HMODULE)arena, TRUE, 60000, &rsz) == NULL && rsz == 0, "Rtl huge entry did not return NULL");
+    CHECK(fnRtlDir((HMODULE)arena, TRUE, 60000, &rsz) == NULL && rsz == 0x40, "Rtl huge entry did not return NULL / preserve *size");
 
     /* 4. Hostile: NumberOfSections = 0xFFFF extending into PAGE_NOACCESS -> must return NULL, zero crash */
     snt->FileHeader.NumberOfSections = 0xFFFF;
