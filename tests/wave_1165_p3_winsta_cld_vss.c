@@ -565,7 +565,7 @@ static void test_resutils(void)
     CHECK(fFromPB(tbl, plist, &plsz, (const BYTE *)&pin, &retb, &reqb) == ERROR_SUCCESS && retb == reqb,
           "ResUtilPropertyListFromParameterBlock serialize");
     CHECK(fVerPriv(plist, retb) == ERROR_SUCCESS, "ResUtilVerifyPrivatePropertyList valid");
-    CHECK(fVerPriv(plist, 2) == ERROR_INVALID_PARAMETER, "ResUtilVerifyPrivatePropertyList truncated");
+    CHECK(fVerPriv(plist, 2) == ERROR_INSUFFICIENT_BUFFER, "ResUtilVerifyPrivatePropertyList truncated");
 
     DWORD gotPort = 0;
     WCHAR *gotHost = NULL;

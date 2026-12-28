@@ -43,6 +43,7 @@ constexpr DWORD RESUTIL_PROPITEM_READ_ONLY_ = 0x00000001u;
 constexpr DWORD RESUTIL_PROPITEM_REQUIRED_  = 0x00000002u;
 constexpr DWORD RESUTIL_PROPITEM_SIGNED_    = 0x00000004u;
 
+constexpr DWORD ERROR_BAD_ARGUMENTS_ = 160u;
 constexpr DWORD ERROR_MORE_DATA_ = 234u;
 constexpr DWORD ERROR_ARITHMETIC_OVERFLOW_ = 534u;
 constexpr DWORD ERROR_CLUSTER_NODE_NOT_FOUND_ = 5042u;
@@ -175,43 +176,53 @@ struct ParsedProp {
 /* Parse and validate a binary CLUSPROP_LIST buffer cleanly with full overflow checks. */
 static DWORD parse_clusprop_list(const void *buf, DWORD cbBuf, std::vector<ParsedProp> *out)
 {
-    if (!buf || cbBuf < sizeof(DWORD)) return ERROR_INVALID_PARAMETER;
+    if (!buf) return ERROR_INVALID_PARAMETER;
+    if (cbBuf < sizeof(DWORD)) return ERROR_INSUFFICIENT_BUFFER;
     if (!tt_mem_readable(buf, cbBuf)) return ERROR_INVALID_PARAMETER;
     const BYTE *p = (const BYTE *)buf;
     DWORD count = 0;
     memcpy(&count, p, sizeof(DWORD));
-    if (count > 65536u) return ERROR_INVALID_DATA;
     DWORD off = sizeof(DWORD);
     for (DWORD i = 0; i < count; i++) {
-        if (off > cbBuf || cbBuf - off < sizeof(CLUSPROP_VALUE_)) return ERROR_INVALID_DATA;
+        if (off > cbBuf || cbBuf - off < sizeof(CLUSPROP_VALUE_)) return ERROR_INSUFFICIENT_BUFFER;
         CLUSPROP_VALUE_ nhdr = {};
         memcpy(&nhdr, p + off, sizeof(nhdr));
-        if (nhdr.Syntax != CLUSPROP_SYNTAX_NAME_) return ERROR_INVALID_DATA;
         off += sizeof(CLUSPROP_VALUE_);
         DWORD naligned = align_clusprop(nhdr.cbLength);
-        if (naligned < nhdr.cbLength || naligned > cbBuf - off || (nhdr.cbLength & 1u) != 0)
+        if (naligned < nhdr.cbLength || naligned > cbBuf - off)
+            return ERROR_INSUFFICIENT_BUFFER;
+        if (nhdr.Syntax != CLUSPROP_SYNTAX_NAME_)
+            return ERROR_INVALID_PARAMETER;
+        if (nhdr.cbLength < sizeof(WCHAR) || (nhdr.cbLength & 1u) != 0)
             return ERROR_INVALID_DATA;
         size_t nwlen = nhdr.cbLength / sizeof(WCHAR);
-        const WCHAR *nw = (const WCHAR *)(p + off);
-        while (nwlen > 0 && nw[nwlen - 1] == 0) nwlen--;
-        std::u16string pname((const char16_t *)nw, nwlen);
+        std::u16string pname;
+        pname.reserve(nwlen > 0 ? nwlen - 1 : 0);
+        size_t first_nul = 0;
+        for (; first_nul < nwlen; first_nul++) {
+            WCHAR wc = 0;
+            memcpy(&wc, p + off + first_nul * sizeof(WCHAR), sizeof(WCHAR));
+            if (wc == 0) break;
+            pname.push_back((char16_t)wc);
+        }
+        if (first_nul + 1 != nwlen) return ERROR_INVALID_DATA;
         off += naligned;
 
         bool saw_val = false;
         while (true) {
-            if (off > cbBuf || cbBuf - off < sizeof(DWORD)) return ERROR_INVALID_DATA;
+            if (off > cbBuf || cbBuf - off < sizeof(DWORD)) return ERROR_INSUFFICIENT_BUFFER;
             DWORD syn = 0;
             memcpy(&syn, p + off, sizeof(DWORD));
             if (syn == CLUSPROP_SYNTAX_ENDMARK_) {
                 off += sizeof(DWORD);
                 break;
             }
-            if (cbBuf - off < sizeof(CLUSPROP_VALUE_)) return ERROR_INVALID_DATA;
+            if (cbBuf - off < sizeof(CLUSPROP_VALUE_)) return ERROR_INSUFFICIENT_BUFFER;
             CLUSPROP_VALUE_ vhdr = {};
             memcpy(&vhdr, p + off, sizeof(vhdr));
             off += sizeof(CLUSPROP_VALUE_);
             DWORD valigned = align_clusprop(vhdr.cbLength);
-            if (valigned < vhdr.cbLength || valigned > cbBuf - off) return ERROR_INVALID_DATA;
+            if (valigned < vhdr.cbLength || valigned > cbBuf - off) return ERROR_INSUFFICIENT_BUFFER;
             if (!saw_val && out) {
                 ParsedProp pp;
                 pp.name = pname;
@@ -229,21 +240,96 @@ static DWORD parse_clusprop_list(const void *buf, DWORD cbBuf, std::vector<Parse
     return ERROR_SUCCESS;
 }
 
+/* Scan sequentially so matching an earlier property succeeds even if trailing entries are corrupt/truncated,
+ * while strictly bounding every read within [buf, buf + cbBuf). */
 static DWORD find_clusprop(const void *buf, DWORD cbBuf, const WCHAR *propName,
                            DWORD expectFmt1, DWORD expectFmt2, ParsedProp *found)
 {
     size_t nlen = 0;
     if (!propName || !tt_safe_wcsnlen(propName, 4096, &nlen) || nlen == 0)
         return ERROR_INVALID_PARAMETER;
-    std::vector<ParsedProp> props;
-    DWORD err = parse_clusprop_list(buf, cbBuf, &props);
-    if (err != ERROR_SUCCESS) return err;
-    for (const auto &pp : props) {
-        if (wstr_ieq_n((const WCHAR *)pp.name.data(), pp.name.size(), propName, nlen)) {
-            if (expectFmt1 != 0 && pp.format != expectFmt1 && (expectFmt2 == 0 || pp.format != expectFmt2))
-                return ERROR_INVALID_DATA;
-            *found = pp;
-            return ERROR_SUCCESS;
+    if (!buf) return ERROR_INVALID_PARAMETER;
+    if (cbBuf < sizeof(DWORD)) return ERROR_FILE_NOT_FOUND;
+    if (!tt_mem_readable(buf, cbBuf)) return ERROR_INVALID_PARAMETER;
+    const BYTE *p = (const BYTE *)buf;
+    DWORD count = 0;
+    memcpy(&count, p, sizeof(DWORD));
+    DWORD off = sizeof(DWORD);
+    for (DWORD i = 0; i < count; i++) {
+        if (off > cbBuf || cbBuf - off < sizeof(CLUSPROP_VALUE_))
+            return ERROR_FILE_NOT_FOUND;
+        CLUSPROP_VALUE_ nhdr = {};
+        memcpy(&nhdr, p + off, sizeof(nhdr));
+        off += sizeof(CLUSPROP_VALUE_);
+        DWORD naligned = align_clusprop(nhdr.cbLength);
+        bool name_fits = (naligned >= nhdr.cbLength && naligned <= cbBuf - off);
+        if (nhdr.Syntax == CLUSPROP_SYNTAX_NAME_) {
+            size_t max_wchars = (cbBuf - off) / sizeof(WCHAR);
+            size_t actual_wlen = 0;
+            bool match = (nlen < max_wchars);
+            if (match) {
+                for (size_t k = 0; k < nlen; k++) {
+                    WCHAR ca = 0, cb = propName[k];
+                    memcpy(&ca, p + off + k * sizeof(WCHAR), sizeof(WCHAR));
+                    if (ca == 0 ||
+                        (ca < 128 && cb < 128 ? tt_ascii_tolower((uint32_t)ca) != tt_ascii_tolower((uint32_t)cb) : ca != cb)) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    WCHAR term = 0;
+                    memcpy(&term, p + off + nlen * sizeof(WCHAR), sizeof(WCHAR));
+                    if (term != 0) match = false;
+                    else actual_wlen = nlen;
+                }
+            }
+            if (match) {
+                if (!name_fits) return ERROR_INVALID_DATA;
+                DWORD voff = off + naligned;
+                if (voff > cbBuf || cbBuf - voff < sizeof(DWORD))
+                    return ERROR_INVALID_DATA;
+                DWORD vsyn = 0;
+                memcpy(&vsyn, p + voff, sizeof(DWORD));
+                if (vsyn == CLUSPROP_SYNTAX_ENDMARK_ || cbBuf - voff < sizeof(CLUSPROP_VALUE_))
+                    return ERROR_INVALID_DATA;
+                CLUSPROP_VALUE_ vhdr = {};
+                memcpy(&vhdr, p + voff, sizeof(vhdr));
+                voff += sizeof(CLUSPROP_VALUE_);
+                DWORD valigned = align_clusprop(vhdr.cbLength);
+                if (valigned < vhdr.cbLength || valigned > cbBuf - voff)
+                    return ERROR_INVALID_DATA;
+                DWORD fmt = vhdr.Syntax & 0xFFFFu;
+                if (expectFmt1 != 0 && fmt != expectFmt1 && (expectFmt2 == 0 || fmt != expectFmt2))
+                    return ERROR_INVALID_DATA;
+                found->name.assign((const char16_t *)propName, actual_wlen);
+                found->syntax = vhdr.Syntax;
+                found->format = fmt;
+                found->data = p + voff;
+                found->cb = vhdr.cbLength;
+                return ERROR_SUCCESS;
+            }
+        }
+        if (!name_fits) return ERROR_FILE_NOT_FOUND;
+        off += naligned;
+        while (true) {
+            if (off > cbBuf || cbBuf - off < sizeof(DWORD))
+                return ERROR_FILE_NOT_FOUND;
+            DWORD syn = 0;
+            memcpy(&syn, p + off, sizeof(DWORD));
+            if (syn == CLUSPROP_SYNTAX_ENDMARK_) {
+                off += sizeof(DWORD);
+                break;
+            }
+            if (cbBuf - off < sizeof(CLUSPROP_VALUE_))
+                return ERROR_FILE_NOT_FOUND;
+            CLUSPROP_VALUE_ vhdr = {};
+            memcpy(&vhdr, p + off, sizeof(vhdr));
+            off += sizeof(CLUSPROP_VALUE_);
+            DWORD valigned = align_clusprop(vhdr.cbLength);
+            if (valigned < vhdr.cbLength || valigned > cbBuf - off)
+                return ERROR_FILE_NOT_FOUND;
+            off += valigned;
         }
     }
     return ERROR_FILE_NOT_FOUND;
@@ -608,7 +694,7 @@ static WINAPI DWORD tt_ResUtilFindLongProperty(const void *pPropertyList, DWORD 
     if (plPropertyValue && !tt_mem_writable(plPropertyValue, sizeof(LONG)))
         return ERROR_INVALID_PARAMETER;
     ParsedProp pp;
-    DWORD err = find_clusprop(pPropertyList, cbPropertyListSize, pszPropertyName, CLUSPROP_FORMAT_LONG_, CLUSPROP_FORMAT_DWORD_, &pp);
+    DWORD err = find_clusprop(pPropertyList, cbPropertyListSize, pszPropertyName, CLUSPROP_FORMAT_LONG_, 0, &pp);
     if (err != ERROR_SUCCESS) return err;
     if (pp.cb < sizeof(LONG)) return ERROR_INVALID_DATA;
     if (plPropertyValue) memcpy(plPropertyValue, pp.data, sizeof(LONG));
@@ -872,6 +958,7 @@ static DWORD verify_property_table_impl(const RESUTIL_PROPERTY_ITEM_ *pPropertyT
                                         DWORD cbInPropertyListSize, BYTE *pOutParams, bool rejectReadOnly)
 {
     (void)Reserved;
+    if (!pPropertyTable) return ERROR_BAD_ARGUMENTS_;
     size_t n = 0;
     DWORD err = count_prop_table(pPropertyTable, &n);
     if (err != ERROR_SUCCESS) return err;
@@ -912,10 +999,10 @@ static DWORD verify_property_table_impl(const RESUTIL_PROPERTY_ITEM_ *pPropertyT
             memcpy(&v, pp.data, sizeof(DWORD));
             if (item->Flags & RESUTIL_PROPITEM_SIGNED_) {
                 LONG sv = (LONG)v, smin = (LONG)item->Minimum, smax = (LONG)item->Maximum;
-                if ((smin != 0 || smax != 0) && (sv < smin || sv > smax)) { free_staged(); return ERROR_INVALID_PARAMETER; }
+                if ((smin != 0 || smax != 0) && (sv < smin || sv > smax)) { free_staged(); return ERROR_INVALID_DATA; }
             } else if ((item->Minimum != 0 || item->Maximum != 0) && (v < item->Minimum || v > item->Maximum)) {
                 free_staged();
-                return ERROR_INVALID_PARAMETER;
+                return ERROR_INVALID_DATA;
             }
             if (param_ptr_ok(pOutParams, item->Offset, sizeof(DWORD)) &&
                 tt_mem_writable(pOutParams + item->Offset, sizeof(DWORD)))

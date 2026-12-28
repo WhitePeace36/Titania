@@ -268,7 +268,7 @@ static void test_hostlibs_and_loadperf(void)
         CHECK(fn != NULL);
         if (fn) {
             DWORD e = fn(L"x C:\\nonexistent_unf12_1440.ini", TRUE);
-            CHECK(e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND);
+            CHECK(e == ERROR_INVALID_PARAMETER);
         }
     }
 #ifdef _WIN64

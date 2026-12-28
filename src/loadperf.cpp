@@ -935,7 +935,10 @@ WINAPI DWORD tt_LoadPerfCounterTextStringsW(const WCHAR *cmd, BOOL quiet)
     } else {
         ini_path = positional[0];
     }
-    return load_perf_ini_locked(ini_path, false);
+    DWORD err = load_perf_ini_locked(ini_path, false);
+    if (err == LP_ERR_FILE_NOT_FOUND || err == LP_ERR_PATH_NOT_FOUND)
+        return LP_ERR_INVALID_PARAMETER;
+    return err;
 }
 
 WINAPI DWORD tt_LoadPerfCounterTextStringsA(const char *cmd, BOOL quiet)

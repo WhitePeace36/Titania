@@ -499,7 +499,10 @@ static void test_unification_parity(void)
                 if (dec) fnFree(dec);
                 fnFree(enc);
             }
-            CHECK(fnDec(L"\\ZZ", &dec, &dlen) != S_OK, "ADsDecodeBinaryData rejects bad hex escape");
+            dec = NULL; dlen = 0;
+            CHECK(fnDec(L"\\ZZ", &dec, &dlen) == S_OK && dec != NULL && dlen == 1 && dec[0] == 0x00,
+                  "ADsDecodeBinaryData decodes non-hex escape as 0");
+            if (dec) { fnFree(dec); dec = NULL; }
             void *bad_ads = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
             CHECK(bad_ads != NULL, "VirtualAlloc PAGE_NOACCESS");
             if (bad_ads) {

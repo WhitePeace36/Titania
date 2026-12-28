@@ -117,10 +117,10 @@ int main(void)
     ADsSetLastError(0, NULL, NULL);
     CHECK(ADsGetLastError(&err, text, 64, prov, 8) == S_OK && err == 0 && !text[0] && !prov[0]);
 
-    /* ADsEncodeBinaryData: "\xx" per byte */
+    /* ADsEncodeBinaryData: RFC 2254 uppercase "\XX" for non-printable/special bytes */
     BYTE bin[3] = { 0x00, 0xAB, 0x7F };
     LPWSTR enc = NULL;
-    CHECK(ADsEncodeBinaryData(bin, 3, &enc) == S_OK && enc && !wcscmp(enc, L"\\00\\ab\\7f"));
+    CHECK(ADsEncodeBinaryData(bin, 3, &enc) == S_OK && enc && !wcscmp(enc, L"\\00\\AB\\7F"));
     FreeADsMem(enc);
     enc = (LPWSTR)1;
     CHECK(ADsEncodeBinaryData(bin, 0, &enc) == S_OK && enc && !enc[0]);
@@ -170,15 +170,15 @@ int main(void)
 
     /* ADsOpenObject / ADsGetObject: unregistered provider vs built-in LDAPNamespace & syntax errors */
     void *obj = (void *)1;
-    CHECK(ADsGetObject(L"TTUNREG://CN=Users,DC=example,DC=com", &IID_IADs, &obj) == E_ADS_BAD_PATHNAME && obj == NULL);
+    CHECK(ADsGetObject(L"TTUNREG://CN=Users,DC=example,DC=com", &IID_IADs, &obj) == E_FAIL && obj == NULL);
     obj = (void *)1;
-    CHECK(ADsOpenObject(L"WinNT://localhost", L"user", L"pw", ADS_SECURE_AUTHENTICATION, &IID_IADs, &obj) == E_ADS_BAD_PATHNAME && obj == NULL);
-    CHECK(ADsOpenObject(L"no colon", NULL, NULL, 0, &IID_IADs, &obj) == MK_E_SYNTAX);
-    CHECK(ADsOpenObject(L":nothing", NULL, NULL, 0, &IID_IADs, &obj) == E_ADS_BAD_PATHNAME);
-    CHECK(ADsOpenObject(NULL, NULL, NULL, 0, &IID_IADs, &obj) == E_INVALIDARG);
+    CHECK(ADsOpenObject(L"WinNT://localhost", L"user", L"pw", ADS_SECURE_AUTHENTICATION, &IID_IADs, &obj) == E_FAIL && obj == NULL);
+    CHECK(ADsOpenObject(L"no colon", NULL, NULL, 0, &IID_IADs, &obj) == E_FAIL);
+    CHECK(ADsOpenObject(L":nothing", NULL, NULL, 0, &IID_IADs, &obj) == E_FAIL);
+    CHECK(ADsOpenObject(NULL, NULL, NULL, 0, &IID_IADs, &obj) == E_FAIL);
     CHECK(ADsOpenObject(L"LDAP://x", NULL, NULL, 0, NULL, &obj) == E_INVALIDARG);
     CHECK(ADsOpenObject(L"LDAP://x", NULL, NULL, 0, &IID_IADs, NULL) == E_INVALIDARG);
-    CHECK(ADsGetObject(NULL, &IID_IADs, &obj) == E_INVALIDARG);
+    CHECK(ADsGetObject(NULL, &IID_IADs, &obj) == E_FAIL);
     /* a provider registered under a ProgID that is not: E_FAIL, as Wine (Windows documents no value) */
     HKEY k;
     if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\ADs\\Providers\\TTNOPROG", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) == ERROR_SUCCESS) {

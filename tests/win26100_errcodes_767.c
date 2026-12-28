@@ -858,8 +858,8 @@ static void test_group5_system_services_api(void)
         if (pOpen) {
             static const GUID kIID_IUnknown = { 0, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
             void *out = (void *)(uintptr_t)0xdead;
-            CHECK(pOpen(L"no_colon_767", NULL, NULL, 0, &kIID_IUnknown, &out) == HR_MK_E_SYNTAX,
-                  "ADsOpenObject(no colon) -> MK_E_SYNTAX");
+            CHECK(pOpen(L"no_colon_767", NULL, NULL, 0, &kIID_IUnknown, &out) == (HRESULT)0x80004005u /* E_FAIL */,
+                  "ADsOpenObject(no colon) -> E_FAIL");
             CHECK(FAILED(pOpen(NULL, NULL, NULL, 0, &kIID_IUnknown, &out)), "ADsOpenObject(NULL path)");
         }
         FreeLibrary(ads);

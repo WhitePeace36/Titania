@@ -19073,3 +19073,9 @@ tests/test_tail_clean_1440.c          ^test_tail_clean_1440\b
 src/dinput.cpp                        ^test_fuzz_f32_1440\b
 src/oleaut32_typelib.cpp              ^test_fuzz_f32_1440\b
 tests/test_fuzz_f32_1440.c            ^test_fuzz_f32_1440\b
+
+# test_fuzz_r19_1440: Pass-2 Wave R19 Win11 26100 parity (#92-#94, p8r7/dir_mail)
+src/activeds.cpp                     ^test_fuzz_r19_1440\b
+src/resutils.cpp                     ^test_fuzz_r19_1440\b
+src/loadperf.cpp                     ^test_fuzz_r19_1440\b
+tests/test_fuzz_r19_1440.c           ^test_fuzz_r19_1440\b

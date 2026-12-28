@@ -1146,7 +1146,7 @@ static void test_h15n_25_resutils(void)
     params.KnownDw = 0x5555;
     params.RoDw = 0x6666;
     DWORD verr = pVerTbl(tbl, NULL, FALSE, plist_bad, pos, (BYTE *)&params);
-    CHECK(verr == ERROR_INVALID_PARAMETER, "H15N-25c VerifyPropertyTable err=%lu", (unsigned long)verr);
+    CHECK(verr == ERROR_INVALID_DATA, "H15N-25c VerifyPropertyTable err=%lu", (unsigned long)verr);
     CHECK(params.Str1 == (WCHAR *)(uintptr_t)0x1234 && params.KnownDw == 0x5555,
           "H15N-25c pOutParams must remain untouched on validation failure (Str1=%p)", (void *)params.Str1);
 

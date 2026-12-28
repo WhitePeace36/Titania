@@ -627,7 +627,7 @@ static WINAPI HRESULT tt_ADsGetLastError(DWORD *err, WCHAR *text, DWORD text_len
     return S_OK;
 }
 
-/* "\xx" per byte (lowercase hex), the form of binary values in LDAP search filters; FreeADsMem frees it */
+/* RFC 2254 LDAP filter escaping: printable ASCII literal, control/special/non-ASCII as "\XX" uppercase hex; FreeADsMem frees it */
 static WINAPI HRESULT tt_ADsEncodeBinaryData(const BYTE *src, DWORD len, WCHAR **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out)) || (len && (!src || !tt_mem_readable(src, len)))) return E_ADS_BAD_PARAMETER;
@@ -639,19 +639,29 @@ static WINAPI HRESULT tt_ADsEncodeBinaryData(const BYTE *src, DWORD len, WCHAR *
         return E_OUTOFMEMORY;
     WCHAR *r = (WCHAR *)tt_AllocADsMem((DWORD)bytes);
     if (!r) return E_OUTOFMEMORY;
-    static const char hex[] = "0123456789abcdef";
-    for (size_t i = 0; i < (size_t)len; i++) { r[i * 3] = '\\'; r[i * 3 + 1] = (WCHAR)hex[src[i] >> 4]; r[i * 3 + 2] = (WCHAR)hex[src[i] & 15]; }
-    r[(size_t)len * 3] = 0;
+    static const char hex[] = "0123456789ABCDEF";
+    size_t pos = 0;
+    for (size_t i = 0; i < (size_t)len; i++) {
+        BYTE b = src[i];
+        if (b < 0x20 || b >= 0x7F || b == '\\' || b == '*' || b == '(' || b == ')') {
+            r[pos++] = '\\';
+            r[pos++] = (WCHAR)hex[b >> 4];
+            r[pos++] = (WCHAR)hex[b & 15];
+        } else {
+            r[pos++] = (WCHAR)b;
+        }
+    }
+    r[pos] = 0;
     *out = r;
     return S_OK;
 }
 
-static int hex_nibble(WCHAR c)
+static int hex_nibble_or_zero(WCHAR c)
 {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
+    return 0;
 }
 
 static WINAPI HRESULT tt_ADsDecodeBinaryData(const WCHAR *src, BYTE **out, ULONG *out_len)
@@ -671,17 +681,17 @@ static WINAPI HRESULT tt_ADsDecodeBinaryData(const WCHAR *src, BYTE **out, ULONG
         WCHAR c = snap[i];
         BYTE b = 0;
         if (c == '\\') {
-            if (i + 2 >= slen) return E_ADS_BAD_PARAMETER;
-            int hi = hex_nibble(snap[i + 1]);
-            int lo = hex_nibble(snap[i + 2]);
-            if (hi < 0 || lo < 0) return E_ADS_BAD_PARAMETER;
+            /* Win11 decodes non-hex nibbles as 0; stay strictly within slen (never overread past NUL). */
+            int hi = (i + 1 < slen) ? hex_nibble_or_zero(snap[i + 1]) : 0;
+            int lo = (i + 2 < slen) ? hex_nibble_or_zero(snap[i + 2]) : 0;
             b = (BYTE)((hi << 4) | lo);
+            if (!decoded.append(&b, 1)) return E_OUTOFMEMORY;
+            if (i + 2 >= slen) break;
             i += 2;
         } else {
-            if (c > 0xFF) return E_ADS_BAD_PARAMETER;
-            b = (BYTE)c;
+            b = (BYTE)(c & 0xFFu);
+            if (!decoded.append(&b, 1)) return E_OUTOFMEMORY;
         }
-        if (!decoded.append(&b, 1)) return E_OUTOFMEMORY;
     }
     if (decoded.size() > UINT32_MAX) return E_OUTOFMEMORY;
     DWORD alloc_sz = (DWORD)(decoded.size() == 0 ? 1 : decoded.size());
@@ -1089,9 +1099,10 @@ static WINAPI HRESULT tt_ADsEnumerateNext(void *e, ULONG n, VARIANT_ *vars, ULON
 static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, const WCHAR *password, DWORD flags, const GUID *iid, void **obj)
 {
     if (!path && !iid && !obj) return E_FAIL;
-    if (!path || !iid || !obj || !tt_mem_writable(obj, sizeof(*obj)) || !tt_mem_readable(iid, sizeof(GUID)))
+    if (!iid || !obj || !tt_mem_writable(obj, sizeof(*obj)) || !tt_mem_readable(iid, sizeof(GUID)))
         return E_INVALIDARG;
     *obj = nullptr;
+    if (!path) return E_FAIL;
     GUID req_iid;
     memcpy(&req_iid, iid, sizeof(req_iid));
     std::u16string wpath, wuser, wpass;
@@ -1100,8 +1111,7 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
     if (password && !tt_read_guest_wstr(password, wpass, 4096)) return E_INVALIDARG;
     if (wpath.empty()) return E_FAIL;
     size_t colon = wpath.find(u':');
-    if (colon == std::u16string::npos) return (HRESULT)0x800401E4 /* MK_E_SYNTAX */;
-    if (!colon || colon > 64) return E_ADS_BAD_PATHNAME;
+    if (colon == std::u16string::npos || !colon || colon > 64) return E_FAIL;
     WCHAR key[128];
     copy_trunc(key, 128, (const WCHAR *)u"Software\\Microsoft\\ADs\\Providers\\");
     size_t kl = tt_wcslen(key);
@@ -1116,14 +1126,14 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
         DWORD type = 0, sz = sizeof progid - sizeof(WCHAR);
         LONG r = query(k, nullptr, nullptr, &type, (BYTE *)progid, &sz);
         close(k);
-        if (r || type != 1 /* REG_SZ */) return E_ADS_BAD_PATHNAME;
+        if (r || type != 1 /* REG_SZ */) return E_FAIL;
         progid[sz / sizeof(WCHAR)] = 0;
     } else if (colon == 4 &&
                (wpath[0] == 'L' || wpath[0] == 'l') && (wpath[1] == 'D' || wpath[1] == 'd') &&
                (wpath[2] == 'A' || wpath[2] == 'a') && (wpath[3] == 'P' || wpath[3] == 'p')) {
         copy_trunc(progid, 128, (const WCHAR *)u"LDAPNamespace");
     } else {
-        return E_ADS_BAD_PATHNAME;
+        return E_FAIL;
     }
     GUID clsid;
     /* a provider whose ProgID is not registered: E_FAIL, as Wine (Windows documents no value for it; review 135 F10/R3) */
@@ -1170,17 +1180,19 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
 static WINAPI HRESULT tt_ADsGetObject(const WCHAR *path, const GUID *iid, void **obj)
 {
     if (!path && !iid && !obj) return E_FAIL;
-    if (!path || !iid || !obj || !tt_mem_writable(obj, sizeof(*obj)) || !tt_mem_readable(iid, sizeof(GUID)))
+    if (!iid || !obj || !tt_mem_writable(obj, sizeof(*obj)) || !tt_mem_readable(iid, sizeof(GUID)))
         return E_INVALIDARG;
     *obj = nullptr;
+    if (!path) return E_FAIL;
     std::u16string wpath;
     if (!tt_read_guest_wstr(path, wpath, 32768)) return E_INVALIDARG;
     if (wpath.empty()) return E_FAIL;
     size_t colon = wpath.find(u':');
-    if (colon != std::u16string::npos && colon + 1 < wpath.size() && wpath[colon + 1] == u'\\')
+    if (colon == std::u16string::npos || !colon || colon > 64) return E_FAIL;
+    if (colon + 1 < wpath.size() && wpath[colon + 1] == u'\\')
         return E_FAIL;
     HRESULT hr = tt_ADsOpenObject((const WCHAR *)wpath.c_str(), nullptr, nullptr, ADS_SECURE_AUTHENTICATION, iid, obj);
-    if (hr != S_OK && hr != E_ADS_BAD_PATHNAME && hr != E_INVALIDARG && hr != E_POINTER)
+    if (hr != S_OK && hr != E_ADS_BAD_PATHNAME && hr != E_INVALIDARG && hr != E_POINTER && hr != E_FAIL)
         hr = tt_ADsOpenObject((const WCHAR *)wpath.c_str(), nullptr, nullptr, 0, iid, obj);
     return hr;
 }
