@@ -8491,11 +8491,7 @@ static NTSTATUS kmt_wait_sync_ctx_impl(UINT count, const UINT *handles, bool is_
                 return KMT_STATUS_INVALID_HANDLE;
         }
         kmt_fence_watch_need_locked(st, objs, count);
-        tt_nosuspend_enter();
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         pthread_cond_wait(&st->sync_cond, &st->sync_lock);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        tt_nosuspend_leave();
     }
     return KMT_STATUS_SUCCESS;
 }

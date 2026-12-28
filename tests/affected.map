@@ -19665,3 +19665,11 @@ src/msxml_http.cpp                    ^test_h24_unwind_b3_1440\b
 src/p2_security_ext.cpp               ^test_h24_unwind_b3_1440\b
 src/p2_web_mshtml_classes.cpp         ^test_h24_unwind_b3_1440\b
 tests/test_h24_unwind_b3_1440.c       ^test_h24_unwind_b3_1440\b
+
+# test_h25_gfx_p0_1440: Hunt-25 GFX/Vulkan/DComp/OpenGL/D3DKMT P0/P1
+src/vulkan.cpp                        ^test_h25_gfx_p0_1440\b
+src/dcomp.cpp                         ^test_h25_gfx_p0_1440\b
+src/dcomp_animator.inc                ^test_h25_gfx_p0_1440\b
+src/opengl.cpp                        ^test_h25_gfx_p0_1440\b
+src/d3dkmt.cpp                        ^test_h25_gfx_p0_1440\b
+tests/test_h25_gfx_p0_1440.c          ^test_h25_gfx_p0_1440\b

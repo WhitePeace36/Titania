@@ -213,10 +213,55 @@ void animator_show(Target *t, ComNode *dev_node, int64_t frame, int64_t period)
     pres_u.held(nullptr);
     wake_idle();
 }
+struct AnimatorDue { Target *t; ComNode *dev; };
+struct AnimatorDueBatch { std::vector<AnimatorDue> v; };
+/* at_end = true: strictly PlainLock-only (zero Lock, AppCall/COM Release, or delete). */
+void animator_drop_due_end(void *p)
+{
+    if (!p) return;
+    AnimatorDueBatch *b = static_cast<AnimatorDueBatch *>(p);
+    tt::PlainLock l(lock);
+    for (AnimatorDue &d : b->v) {
+        if (d.t) {
+            if (d.t->holds > 0) d.t->holds--;
+            d.t = NULL;
+        }
+    }
+    wake_idle();
+}
+void animator_drop_due_seh(void *p)
+{
+    if (!p || tt_unwind_ending) return;
+    AnimatorDueBatch *b = static_cast<AnimatorDueBatch *>(p);
+    for (AnimatorDue &d : b->v) {
+        if (ComNode *dev = d.dev) { d.dev = NULL; com_unpin(dev); }
+        TargetJunk junk;
+        Target *del = NULL;
+        {
+            Lock l;
+            if (Target *cur = d.t) {
+                d.t = NULL;
+                del = cur->drop(&junk);
+            }
+        }
+        junk.release();
+        delete del;
+    }
+    for (auto *e = tt_undos.top; e-- != tt_undos.e;)
+        if (e->obj == b && e->undo == animator_drop_due_end) { e->obj = nullptr; break; }
+    delete b;
+}
 WINAPI DWORD animator_main(void *)
 {
-    struct Due { Target *t; ComNode *dev; };
-    std::vector<Due> due;
+    tt::UnwindUndo runs_u((void *)(uintptr_t)1, [](void *p) {
+        if (!p) return;
+        tt::PlainLock l(lock);
+        __atomic_store_n(&animator_sleeps, false, __ATOMIC_RELAXED);
+        __atomic_store_n(&animator_runs, false, __ATOMIC_SEQ_CST);
+    }, true);
+    tt::UnwindUndo due_end((void *)nullptr, animator_drop_due_end, true);
+    tt::UnwindUndo due_seh((void *)nullptr, animator_drop_due_seh, false);
+    AnimatorDueBatch *due = NULL;
     pthread_mutex_lock(&lock);
     for (;;) {
         uint32_t calls = __atomic_load_n(&animator_calls, __ATOMIC_SEQ_CST);   /* before the look at the windows */
@@ -231,11 +276,17 @@ WINAPI DWORD animator_main(void *)
             if (n == never) continue;
             if (!has_size(t, &gone)) { hidden |= !gone; continue; }
             next = std::min(next, n);
-            if (n <= st.next) { t->holds++; due.push_back({ t, com_pin(t->adev) }); }
+            if (n <= st.next) {
+                if (!due) due = new (std::nothrow) AnimatorDueBatch();
+                if (!due || !tt::try_vec_grow(due->v, due->v.size() + 1)) break;
+                if (due->v.empty()) { due_end.held(due); due_seh.held(due); }
+                due->v.push_back({ t, com_pin(t->adev) });
+                t->holds++;
+            }
         }
         if (next == never && !hidden) break;
         pthread_mutex_unlock(&lock);
-        if (due.empty()) {   /* nothing moves until then (a constant segment, a begin time to come): sleep until it belongs to the next frame */
+        if (!due || due->v.empty()) {   /* nothing moves until then (a constant segment, a begin time to come): sleep until it belongs to the next frame */
             constexpr int64_t max_sleep = 5000000;   /* 0.5 s: recheck CLOCK_BOOTTIME after host suspend */
             int64_t wait = 0;
             if (next != never) {
@@ -253,16 +304,21 @@ WINAPI DWORD animator_main(void *)
             pthread_mutex_lock(&lock);
             continue;
         }
-        for (Due &d : due) {
-            animator_show(d.t, d.dev, st.next, period);
-            com_unpin(d.dev);
+        for (size_t i = 0; i < due->v.size(); i++) {
+            Target *t = due->v[i].t;
+            ComNode *dev = due->v[i].dev;
+            animator_show(t, dev, st.next, period);
+            due->v[i].dev = NULL;
+            com_unpin(dev);
             TargetJunk junk;
             Target *del = NULL;
-            { Lock l; del = d.t->drop(&junk); }
+            { Lock l; due->v[i].t = NULL; del = t->drop(&junk); }
             junk.release();
             delete del;
         }
-        due.clear();
+        due_seh.held(nullptr);
+        due_end.held(nullptr);
+        due->v.clear();
         int mon = clock_monitor();
         if (mon >= 0) tt_vblank_wait(mon, tt_vblank_now());
         else {
@@ -276,8 +332,10 @@ WINAPI DWORD animator_main(void *)
         }
         pthread_mutex_lock(&lock);
     }
+    runs_u.held(nullptr);
     __atomic_store_n(&animator_runs, false, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&lock);
+    delete due;
     return 0;
 }
 void start_animator()

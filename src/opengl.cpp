@@ -2991,13 +2991,19 @@ static void drop_current(void)
     return false;
 }
 
+static int (*gl_shown_state_hook)(struct tt_wl_window *) = nullptr;
+static inline int gl_wl_shown_state(struct tt_wl_window *ww)
+{
+    return __builtin_expect(gl_shown_state_hook != nullptr, 0) ? gl_shown_state_hook(ww) : tt_wl_shown_state(ww);
+}
+
 static void wait_frame_seq(glsurf *s, struct tt_wl_window *ww, uint32_t prev_seq)
 {
     /* at most ~100 ms: an invisible or minimised window gets no frame callbacks, its next swaps go by the vblanks */
     bool have_end = false;
     struct timespec end = {};
     while (__atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE) == prev_seq) {
-        if (__atomic_load_n(&s->dead, __ATOMIC_ACQUIRE) || !tt_wl_is_shown(ww)) return;
+        if (__atomic_load_n(&s->dead, __ATOMIC_ACQUIRE) || gl_wl_shown_state(ww) != 2) return;
         long ns;
         if (!have_end) {
             clock_gettime(CLOCK_MONOTONIC, &end);
@@ -3237,9 +3243,9 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
     if (s->wl_child) {
         bool child_vis = sync_child_locked(s);
         ww = s->ww;
-        shown_st = child_vis ? tt_wl_shown_state(ww) : 0;
+        shown_st = child_vis ? gl_wl_shown_state(ww) : 0;
     } else {
-        shown_st = tt_wl_shown_state(ww);   /* lock order: gl_lock -> tt_wl_lock */
+        shown_st = gl_wl_shown_state(ww);   /* lock order: gl_lock -> tt_wl_lock */
     }
     if (shown_st == 0) {
         s->frame_pending = s->no_frames = false;
@@ -3315,16 +3321,26 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return FALSE;
         }
+        int post_st;
         if (s->wl_child) {
             bool vis = sync_child_locked(s);
             ww = s->ww;
-            if (!vis || tt_wl_shown_state(ww) == 0) {
-                track_size(s);
-                glsurf_unref_locked(s);
-                pthread_mutex_unlock(&gl_lock);
-                if (p_glFlush && cur_ctx) p_glFlush();
-                return TRUE;
-            }
+            post_st = vis ? gl_wl_shown_state(ww) : 0;
+        } else {
+            ww = s->ww;
+            post_st = gl_wl_shown_state(ww);   /* lock order: gl_lock -> tt_wl_lock */
+        }
+        if (post_st == 0) {
+            s->frame_pending = s->no_frames = false;
+            s->preconfig_swapped = false;
+            track_size(s);
+            pthread_mutex_unlock(&gl_lock);
+            if (p_glFlush && cur_ctx) p_glFlush();
+            gl_exchange_front_back(s);
+            pthread_mutex_lock(&gl_lock);
+            glsurf_unref_locked(s);
+            pthread_mutex_unlock(&gl_lock);
+            return TRUE;
         }
         if (pace) arm_pacing_locked(s, pace);
         s->in_swap++;
@@ -3344,6 +3360,51 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
     pthread_mutex_unlock(&gl_lock);
     if (!ok) tt_set_last_error(ERROR_INVALID_HANDLE);
     return ok;
+}
+
+int tt_gl_h25_postwait_test(HDC dc)
+{
+    if (!gl_ready()) return -1;
+    HWND hw = tt_gdi_dc_window(dc);
+    if (!hw) return -2;
+    static int calls, swaps;
+    calls = 0; swaps = 0;
+    auto mock_shown = +[](struct tt_wl_window *) -> int { return ++calls == 1 ? 2 : 0; };
+    auto mock_swap = +[](EGLDisplay, EGLSurface) -> EGLBoolean { swaps++; return EGL_TRUE; };
+    glsurf *tmp = new (std::nothrow) glsurf();
+    if (!tmp) return -3;
+    tmp->hwnd = hw;
+    tmp->wayland = true;
+    tmp->ww = (struct tt_wl_window *)(uintptr_t)0x1;
+    tmp->surf = (EGLSurface)(uintptr_t)0x1;
+    tmp->edpy = dpy;
+    tmp->interval = 1;
+    tmp->frame_pending = true;
+    tmp->frame_wait_seq = 1;
+    tmp->frame_seq = 1;
+    glsurf *prev = nullptr;
+    auto sv_swap = h_eglSwapBuffers;
+    {
+        pthread_mutex_lock(&gl_lock);
+        auto it = surfaces.find(hw);
+        if (it != surfaces.end()) prev = it->second;
+        surfaces[hw] = tmp;
+        gl_shown_state_hook = mock_shown;
+        h_eglSwapBuffers = mock_swap;
+        pthread_mutex_unlock(&gl_lock);
+    }
+    BOOL ok = swap_buffers(dc);
+    int res = (ok && calls == 3 && swaps == 0 && !tmp->frame_pending) ? 1 : 0;
+    {
+        pthread_mutex_lock(&gl_lock);
+        gl_shown_state_hook = nullptr;
+        h_eglSwapBuffers = sv_swap;
+        if (prev) surfaces[hw] = prev;
+        else surfaces.erase(hw);
+        pthread_mutex_unlock(&gl_lock);
+    }
+    delete tmp;
+    return res;
 }
 
 /* user32 DestroyWindow; keep_format: the window lives on without its Wayland surface (re-parented into another

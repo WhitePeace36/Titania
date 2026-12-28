@@ -33,6 +33,7 @@
  * and left out), and a surface from a handle shows nothing. Honest E_NOTIMPL: CreateSurfaceFromHwnd;
  * IDCompositionDevice4 and later are not offered (Chromium checks them and goes without).
  */
+#include <setjmp.h>
 #include "titania.h"
 #include "module_lookup.h"
 #include "com.h"
@@ -1060,7 +1061,14 @@ struct SwapChain final : IDXGISwapChain4_ {
         if ((flags & 0x200 /* DXGI_PRESENT_ALLOW_TEARING */) && (sync || !(desc.flags & 0x800 /* DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING */))) return DXGI_ERROR_INVALID_CALL_;
         if (flags & 1 /* DXGI_PRESENT_TEST */) return S_OK;
         RECT dirty_sbo[16];
-        std::vector<RECT> dirty_heap;
+        tt::UnwindUndo dirty_u((void *)nullptr, [](void *p) { if (p && !tt_unwind_ending) delete static_cast<std::vector<RECT> *>(p); });
+        struct DirtyHeap {
+            std::vector<RECT> *v = NULL;
+            tt::UnwindUndo &u;
+            explicit DirtyHeap(tt::UnwindUndo &u_) : u(u_) {}
+            void reset() { if (v) { u.held(nullptr); delete v; v = NULL; } }
+            ~DirtyHeap() { reset(); }
+        } dirty_heap(dirty_u);
         RECT *dirty_ptr = NULL;
         UINT dirty_cnt = 0;
         if (p) {
@@ -1070,12 +1078,18 @@ struct SwapChain final : IDXGISwapChain4_ {
             if (!pp.scroll && pp.ndirty && pp.ndirty <= 1024u && pp.dirty) {
                 dirty_cnt = pp.ndirty;
                 if (dirty_cnt <= 16u) dirty_ptr = dirty_sbo;
-                else { dirty_heap.resize(dirty_cnt); dirty_ptr = dirty_heap.data(); }
+                else {
+                    dirty_heap.v = new (std::nothrow) std::vector<RECT>();
+                    if (!dirty_heap.v || !tt::try_vec_grow(*dirty_heap.v, dirty_cnt)) return E_OUTOFMEMORY;
+                    dirty_heap.u.held(dirty_heap.v);
+                    dirty_heap.v->resize(dirty_cnt);
+                    dirty_ptr = dirty_heap.v->data();
+                }
                 if (!dcomp_copy_in(dirty_ptr, pp.dirty, (size_t)dirty_cnt * sizeof(RECT))) return E_INVALIDARG;
             }
         }
         if (queue_full(flags)) return DXGI_ERROR_WAS_STILL_DRAWING_;
-        if (d12) return d12_present(this, sync, flags);
+        if (d12) { dirty_heap.reset(); return d12_present(this, sync, flags); }
         bool nowait = flags & 8 /* DXGI_PRESENT_DO_NOT_WAIT */;
         if (nowait && shown_busy(this)) return DXGI_ERROR_WAS_STILL_DRAWING_;   /* a window it is shown in is being presented by another thread: it would wait */
         SelfPin<SwapChain> pin(this);
@@ -1089,13 +1103,14 @@ struct SwapChain final : IDXGISwapChain4_ {
             w = desc.w; h = desc.h;
             has_prev = __atomic_load_n(&presents, __ATOMIC_RELAXED) != 0;
         }
-        if (!b || !f) { com_unpin(b); com_unpin(f); return DXGI_ERROR_INVALID_CALL_; }
+        if (!b || !f) { dirty_heap.reset(); com_unpin(b); com_unpin(f); return DXGI_ERROR_INVALID_CALL_; }
         {
             tt::UnwindUndo b_undo(b, com_unpin_cb), f_undo(f, com_unpin_cb);
             {
                 Ctx c(com_ptr(dev));
                 void *ctx = c.ctx;
                 if (!ctx) {
+                    dirty_heap.reset();
                     f_undo.end(); com_unpin(f);
                     b_undo.end(); com_unpin(b);
                     return DXGI_ERROR_INVALID_CALL_;
@@ -1112,6 +1127,7 @@ struct SwapChain final : IDXGISwapChain4_ {
                     }
                 } else d11_vf<void (WINAPI *)(void *, void *, void *)>(ctx, CTX_CopyResource, f->ptr, b->ptr);
             }
+            dirty_heap.reset();
             f_undo.end(); com_unpin(f);
             b_undo.end(); com_unpin(b);
             __atomic_add_fetch(&presents, 1, __ATOMIC_RELAXED);
@@ -4303,6 +4319,12 @@ void drop_item_vec(void *p)
     }
     v->clear();
 }
+void drop_item_vec_free(void *p)
+{
+    if (!p || tt_unwind_ending) return;
+    drop_item_vec(p);
+    delete static_cast<std::vector<Item> *>(p);
+}
 void rel_chain_unwind(void *p) { if (p && !tt_unwind_ending) rel_chain(p); }
 /* t's tree, at the next frame's time, into its swapchain (made when there is none); called with lock held and dev's
  * context c entered, returns with lock held. Releases lock across D3D11 chain creation/resize/draw so other threads
@@ -4396,14 +4418,20 @@ void *compose_with(Target *t, ComNode *dev_node, const Ctx &c, ComNode **other, 
     /* what an animation came to is still to be shown: at the next frame, or (no size, no swapchain) some later one */
     if (frame && busy) t->scene.next = std::min(t->scene.next, frame);
     if (!items.empty() || d) {
-        std::vector<Item> drop = std::move(items);
-        items.clear();
+        std::vector<Item> *drop = NULL;
+        if (!items.empty()) {
+            drop = new (std::nothrow) std::vector<Item>();
+            if (drop) drop->swap(items);
+            else items.clear();
+        }
         pthread_mutex_unlock(&lock);
         tt::UnwindUndo d_u(d, com_unpin_cb);
-        tt::UnwindUndo drop_u(&drop, drop_item_vec);
-        for (Item &it : drop) { ComNode *tx = it.tex; it.tex = NULL; com_unpin(tx); }
-        drop.clear();
-        drop_u.end();
+        tt::UnwindUndo drop_u(drop, drop_item_vec_free);
+        if (drop) {
+            for (Item &it : *drop) { ComNode *tx = it.tex; it.tex = NULL; com_unpin(tx); }
+            drop_u.end();
+            delete drop;
+        }
         d_u.end();
         com_unpin(d);
         pthread_mutex_lock(&lock);
@@ -4715,6 +4743,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
     holes.clear();
     if (h && !empty && !topmost && want_blend) child_holes(h, cw, ch, holes);
     bool keep_child = false;
+    tt::UnwindUndo keep_u((void *)nullptr, [](void *p) { if (p) tt_vk_keep_child(NULL); });
     if (win && (cur_hwnd != h || wfmt != sd.format || cur_blend != want_blend)) {   /* (shown elsewhere, or nowhere, or format/alpha changed) */
         d12_wait(d, cur_fv);
         tt::ComBoxNode<tt::IUnknown> *old_win = NULL;
@@ -4722,7 +4751,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
             Lock l;
             if (d->win == win) { old_win = d->win; d->win = NULL; d->hwnd = NULL; }
         }
-        if (h && cur_hwnd == h && !empty) { tt_vk_keep_child(h); keep_child = true; }
+        if (h && cur_hwnd == h && !empty) { tt_vk_keep_child(h); keep_child = true; keep_u.held((void *)(uintptr_t)1); }
         tt::UnwindUndo old_win_undo(old_win, d12_unpin_node);
         tt::ComBoxNode<tt::IUnknown> *drop_win = win;
         win = NULL;
@@ -4739,16 +4768,13 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         tt_vk_blend_next(want_blend ? h : NULL);
         HRESULT hr;
         {
-            tt::UnwindUndo vk_undo((void *)(uintptr_t)(keep_child ? 1 : 0), [](void *p) {
-                tt_vk_blend_next(NULL);
-                if (p) tt_vk_keep_child(NULL);
-            });
+            tt::UnwindUndo vk_undo((void *)(uintptr_t)1, [](void *) { tt_vk_blend_next(NULL); });
             hr = d12_vf<HRESULT (WINAPI *)(void *, void *, HWND, const SwapDesc1 *, const void *, void *, void **)>(
                 sc->factory, FAC_CreateSwapChainForHwnd, d->queue, h, &wd, nullptr, nullptr, &nw);
             vk_undo.end();
         }
         tt_vk_blend_next(NULL);
-        if (keep_child) { tt_vk_keep_child(NULL); keep_child = false; }
+        if (keep_child) { keep_u.end(); tt_vk_keep_child(NULL); keep_child = false; }
         if (hr < 0 || !nw) {
             if (!d->warned) { d->warned = true; TT_TRACE("dcomp: no D3D12 swapchain on window %p: %#x\n", h, (unsigned)hr); }
             h = NULL;
@@ -5121,6 +5147,91 @@ static WINAPI int64_t tt_TitaniaDcompTest(int what)
     const char *v = getenv("TITANIA_TEST_HOOKS");
     if (!v || v[0] != '1') return -3;
     if (what & 0x40000000) return shot_pixel((UINT)what & 0x3FFF, (UINT)what >> 14 & 0x3FFF);
+    if (what == 12) {
+        /* H25 RD #5: compose_with else-branch must heap-box drop across non-SEH longjmp. */
+        static jmp_buf h25_jb;
+        static int h25_rel_a, h25_rel_b, h25_off_stack;
+        static uintptr_t h25_sp_ref;
+        h25_rel_a = 0; h25_rel_b = 0; h25_off_stack = 0;
+        h25_sp_ref = (uintptr_t)__builtin_frame_address(0);
+        struct MockTex final : tt::IUnknown {
+            int which;
+            explicit MockTex(int w) : which(w) {}
+            HRESULT WINAPI QueryInterface(const GUID &, void **o) override { if (o) *o = NULL; return E_NOINTERFACE; }
+            ULONG WINAPI AddRef() override { return 1; }
+            ULONG WINAPI Release() override
+            {
+                if (which == 0) {
+                    h25_rel_a++;
+                    for (auto *e = tt_undos.top; e-- != tt_undos.e;) {
+                        if (e->undo == drop_item_vec_free && e->obj) {
+                            uintptr_t p = (uintptr_t)e->obj;
+                            uintptr_t diff = p > h25_sp_ref ? p - h25_sp_ref : h25_sp_ref - p;
+                            if (diff > 65536u) h25_off_stack = 1;
+                            break;
+                        }
+                    }
+                    _longjmp(h25_jb, 1);
+                }
+                h25_rel_b++;
+                return 0;
+            }
+        };
+        Core core;
+        MockTex mtA(0), mtB(1), mDev1(2), mDev2(3);
+        ComNode *d1 = new (std::nothrow) ComNode(&mDev1);
+        ComNode *d2 = new (std::nothrow) ComNode(&mDev2);
+        ComNode *txA = new (std::nothrow) ComNode(&mtA);
+        ComNode *txB = new (std::nothrow) ComNode(&mtB);
+        Target *t = new (std::nothrow) Target(&core);
+        if (!d1 || !d2 || !txA || !txB || !t) {
+            delete d1; delete d2; delete txA; delete txB; delete t;
+            return -1;
+        }
+        txA->refs = 0; txB->refs = 0;   /* collect() pins 0 -> 1 so drop triggers Release() */
+        Surface sA(&core), sB(&core);
+        sA.d3d = d1; sA.tex = txA; sA.w = 64; sA.h = 64;
+        sB.d3d = d1; sB.tex = txB; sB.w = 64; sB.h = 64;
+        Node nA = {}, nB = {};
+        nA.content = static_cast<IDCompVirtualSurface *>(&sA); nA.alpha = 1.0f; nA.cut = { 0, 0, 64, 64 };
+        nB.content = static_cast<IDCompVirtualSurface *>(&sB); nB.alpha = 1.0f; nB.cut = { 0, 0, 64, 64 };
+        t->scene.nodes.push_back(nA);
+        t->scene.nodes.push_back(nB);
+        Ctx empty_ctx(NULL);
+        ComNode *other = NULL;
+        auto run_inner = +[](Target *tgt, ComNode *dev2, const Ctx &c, ComNode **oth) __attribute__((noinline)) {
+            tt::UnwindUndo pres_u((void *)nullptr, target_drop_presenting, true);
+            pthread_mutex_lock(&lock);
+            compose_with(tgt, dev2, c, oth, false, pres_u);
+            pthread_mutex_unlock(&lock);
+        };
+        unsigned saved_locks = tt_unwind_locks.n;
+#if !TT_64
+        uintptr_t saved_fs0 = tt_undo_chain();
+#endif
+        int jumped = 0;
+        if (!_setjmp(h25_jb)) {
+            run_inner(t, d2, empty_ctx, &other);
+        } else {
+            jumped = 1;
+            tt_unwind_locks.n = saved_locks;
+#if !TT_64
+            tt_undo_chain_set(saved_fs0);
+#endif
+        }
+        auto clobber = []() __attribute__((noinline)) {
+            volatile unsigned char z[4096];
+            for (size_t i = 0; i < sizeof z; i++) z[i] = 0xCCu;
+        };
+        clobber();
+        tt_undo_left();
+        if (other) other->release();
+        t->scene.nodes.clear();
+        delete t;
+        delete d1;
+        delete d2;
+        return (jumped == 1 && h25_rel_a == 1 && h25_rel_b == 1 && h25_off_stack == 1) ? 1 : 0;
+    }
     ComNode *old_shot = NULL, *old_shot_dev = NULL;
     int64_t ret = 0;
     {
@@ -5132,6 +5243,7 @@ static WINAPI int64_t tt_TitaniaDcompTest(int what)
         if (what == 9) return std::count_if(targets.begin(), targets.end(), [](Target *t) { return t->chain && t->alpha; });
         if (what == 3 || what == 4 || what == 6) { __atomic_store_n(&capturing, what == 3, __ATOMIC_RELAXED); if (what == 4) { old_shot = shot; shot = NULL; old_shot_dev = shot_dev; shot_dev = NULL; } }
         else if (what == 10) __atomic_store_n(&fail_chain, true, __ATOMIC_RELAXED);
+        else if (what == 11) return (int64_t)(uintptr_t)(void *)&hk_create_for_composition;
         else if (what >= 100) { __atomic_store_n(&d12_fail_at, what - 100, __ATOMIC_RELAXED); }
         else if (what == 2) return (int64_t)__atomic_load_n(&d12_made, __ATOMIC_RELAXED);
         else ret = (int64_t)(composed | __atomic_load_n(&drawn, __ATOMIC_RELAXED) << 32);

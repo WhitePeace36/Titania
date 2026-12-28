@@ -4686,7 +4686,8 @@ static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_d
 
         VkMemoryGetFdInfoKHR fi = { VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, NULL, memory, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT };
         int fd = -1;
-        VkResult r = d.get_memory_fd(dev, &fi, &fd);
+        VkResult r;
+        { vk_nosuspend ns; r = d.get_memory_fd(dev, &fi, &fd); }
         if (r != VK_SUCCESS) return r;
 
         UINT kmt_h = 0;
@@ -4812,8 +4813,10 @@ static VKT_WINAPI VkResult tt_vkGetMemoryWin32HandlePropertiesKHR(VkDevice dev, 
      * physical device memory types for ICDs whose opaque fds are not dma-bufs. */
     VkMemoryFdPropertiesKHR fp = { VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR, NULL, 0 };
     VkResult r = VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    if (d.get_memory_fd_props)
+    if (d.get_memory_fd_props) {
+        vk_nosuspend ns;
         r = d.get_memory_fd_props(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fp);
+    }
     close(fd);
     if (r == VK_SUCCESS && fp.memoryTypeBits) {
         return tt_poke_copy(&props->memoryTypeBits, &fp.memoryTypeBits, sizeof fp.memoryTypeBits)
@@ -4822,7 +4825,7 @@ static VKT_WINAPI VkResult tt_vkGetMemoryWin32HandlePropertiesKHR(VkDevice dev, 
     PFN_vkGetPhysicalDeviceMemoryProperties mp_fn = __atomic_load_n(&tt_real_vkGetPhysicalDeviceMemoryProperties, __ATOMIC_ACQUIRE);
     if (mp_fn && d.pd) {
         VkPhysicalDeviceMemoryProperties mp = {};
-        mp_fn(d.pd, &mp);
+        { vk_nosuspend ns; mp_fn(d.pd, &mp); }
         uint32_t bits = mp.memoryTypeCount >= 32 ? ~0u : ((1u << mp.memoryTypeCount) - 1u);
         return tt_poke_copy(&props->memoryTypeBits, &bits, sizeof bits)
             ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -5065,7 +5068,8 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
         int fd = -1;
         if (!sw_sem) {
             VkSemaphoreGetFdInfoKHR fi = { VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR, NULL, sem, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT };
-            VkResult r = d.get_semaphore_fd(dev, &fi, &fd);
+            VkResult r;
+            { vk_nosuspend ns; r = d.get_semaphore_fd(dev, &fi, &fd); }
             if (r != VK_SUCCESS) return r;
         }
 
@@ -5184,7 +5188,7 @@ static VKT_WINAPI VkResult tt_vkImportSemaphoreWin32HandleKHR(VkDevice dev, cons
     } else {
         VkImportSemaphoreFdInfoKHR fi = { VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR, NULL, info_snap.semaphore, info_snap.flags,
                                           VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT, fd };
-        r = d.import_semaphore_fd(dev, &fi);
+        { vk_nosuspend ns; r = d.import_semaphore_fd(dev, &fi); }
         if (r != VK_SUCCESS) {
             close(fd);
             if (imp_fd_keep >= 0) close(imp_fd_keep);
@@ -5521,7 +5525,8 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
 
         VkFenceGetFdInfoKHR fi = { VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR, NULL, fen, VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT };
         int fd = -1;
-        VkResult r = d.get_fence_fd(dev, &fi, &fd);
+        VkResult r;
+        { vk_nosuspend ns; r = d.get_fence_fd(dev, &fi, &fd); }
         if (r != VK_SUCCESS) return r;
 
         UINT kmt_h = 0;
@@ -5620,7 +5625,8 @@ static VKT_WINAPI VkResult tt_vkImportFenceWin32HandleKHR(VkDevice dev, const Vk
 
     VkImportFenceFdInfoKHR fi = { VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR, NULL, info_snap.fence, info_snap.flags,
                                   VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT, fd };
-    VkResult r = d.import_fence_fd(dev, &fi);
+    VkResult r;
+    { vk_nosuspend ns; r = d.import_fence_fd(dev, &fi); }
     if (r != VK_SUCCESS) {
         close(fd);
         if (imp_fd_keep >= 0) close(imp_fd_keep);
@@ -9009,9 +9015,15 @@ static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImageKHR(VkDevice dev, VkS
             return wsi_acquire_result("vkAcquireNextImageKHR", res);
         }
         res = remote_acquire(r.get(), dev, timeout, sem, fence, &local_idx);
-    }   /* release rswap_ref before guest write (H13G-7) */
-    if ((res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) && !tt_poke_copy(idx, &local_idx, sizeof local_idx))
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if ((res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) && !tt_poke_copy(idx, &local_idx, sizeof local_idx)) {
+            tt::ScopedLock l(r->mu);
+            if (local_idx < r->images.size()) {
+                r->images[local_idx].free_ = true;
+                pthread_cond_broadcast(&r->cv);
+            }
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+    }
     return res;
 }
 static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImage2KHR(VkDevice dev, const VkAcquireNextImageInfoKHR *ai, uint32_t *idx)
@@ -9033,9 +9045,15 @@ static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImage2KHR(VkDevice dev, co
             return wsi_acquire_result("vkAcquireNextImage2KHR", res);
         }
         res = remote_acquire(r.get(), dev, ai_copy.timeout, ai_copy.semaphore, ai_copy.fence, &local_idx);
-    }   /* release rswap_ref before guest write (H13G-7) */
-    if ((res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) && !tt_poke_copy(idx, &local_idx, sizeof local_idx))
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if ((res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) && !tt_poke_copy(idx, &local_idx, sizeof local_idx)) {
+            tt::ScopedLock l(r->mu);
+            if (local_idx < r->images.size()) {
+                r->images[local_idx].free_ = true;
+                pthread_cond_broadcast(&r->cv);
+            }
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+    }
     return res;
 }
 /* The pNext chain of a vkQueuePresentKHR for some of its swapchains (`pos`: their indices in the
@@ -11248,6 +11266,148 @@ int tt_xp_test(HWND hwnd, int what)
         __atomic_store_n(&tt_real_vkBindImageMemory, sv_bind, __ATOMIC_RELEASE);
         __atomic_store_n(&tt_real_vkGetImageSubresourceLayout, sv_lay, __ATOMIC_RELEASE);
         return bits;
+    }
+    if (what == 17) {
+        /* H25 P0 #1 (vk_nosuspend on all 7 hand-exported Win32 external mem/sem/fence entry points)
+         * & H25 P1 #5 (remote swapchain vkAcquireNextImage(2)KHR restores free_ on tt_poke_copy fail). */
+        int bits = 0;
+        static int h25_ns_hits, h25_ns_bad;
+        static bool h25_props_fail;
+        h25_ns_hits = 0; h25_ns_bad = 0; h25_props_fail = false;
+        auto m_gmfd = +[](VkDevice, const VkMemoryGetFdInfoKHR *, int *fd) -> VkResult {
+            if (tt_nosuspend > 0) h25_ns_hits++; else h25_ns_bad++;
+            *fd = memfd_create("h25_mem", MFD_CLOEXEC);
+            return *fd >= 0 ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        auto m_gmfp = +[](VkDevice, VkExternalMemoryHandleTypeFlagBits, int, VkMemoryFdPropertiesKHR *p) -> VkResult {
+            if (tt_nosuspend > 0) h25_ns_hits++; else h25_ns_bad++;
+            if (h25_props_fail) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            p->memoryTypeBits = 0x5u;
+            return VK_SUCCESS;
+        };
+        auto m_mp = +[](VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *p) {
+            if (tt_nosuspend > 0) h25_ns_hits++; else h25_ns_bad++;
+            memset(p, 0, sizeof *p);
+            p->memoryTypeCount = 3;
+        };
+        auto m_gsfd = +[](VkDevice, const VkSemaphoreGetFdInfoKHR *, int *fd) -> VkResult {
+            if (tt_nosuspend > 0) h25_ns_hits++; else h25_ns_bad++;
+            *fd = memfd_create("h25_sem", MFD_CLOEXEC);
+            return *fd >= 0 ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        auto m_isfd = +[](VkDevice, const VkImportSemaphoreFdInfoKHR *fi) -> VkResult {
+            if (tt_nosuspend > 0) h25_ns_hits++; else h25_ns_bad++;
+            if (fi && fi->fd >= 0) close(fi->fd);
+            return VK_SUCCESS;
+        };
+        auto m_gffd = +[](VkDevice, const VkFenceGetFdInfoKHR *, int *fd) -> VkResult {
+            if (tt_nosuspend > 0) h25_ns_hits++; else h25_ns_bad++;
+            *fd = memfd_create("h25_fen", MFD_CLOEXEC);
+            return *fd >= 0 ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        auto m_iffd = +[](VkDevice, const VkImportFenceFdInfoKHR *fi) -> VkResult {
+            if (tt_nosuspend > 0) h25_ns_hits++; else h25_ns_bad++;
+            if (fi && fi->fd >= 0) close(fi->fd);
+            return VK_SUCCESS;
+        };
+        VkDevice fdev = (VkDevice)(uintptr_t)0x25D01;
+        VkPhysicalDevice fpd = (VkPhysicalDevice)(uintptr_t)0x25F01;
+        ext_win32_dev drec = {};
+        drec.dev = fdev; drec.pd = fpd;
+        drec.ext_mem_win32 = drec.ext_nv_mem_win32 = drec.ext_sem_win32 = drec.ext_fence_win32 = true;
+        drec.get_memory_fd = m_gmfd; drec.get_memory_fd_props = m_gmfp;
+        drec.get_semaphore_fd = m_gsfd; drec.import_semaphore_fd = m_isfd;
+        drec.get_fence_fd = m_gffd; drec.import_fence_fd = m_iffd;
+        VkDeviceMemory m_khr = (VkDeviceMemory)(uintptr_t)0x2501, m_nv = (VkDeviceMemory)(uintptr_t)0x2502;
+        VkSemaphore s_exp = (VkSemaphore)(uintptr_t)0x2503, s_imp = (VkSemaphore)(uintptr_t)0x2504;
+        VkFence f_exp = (VkFence)(uintptr_t)0x2505, f_imp = (VkFence)(uintptr_t)0x2506;
+        auto sv_mp = __atomic_exchange_n(&tt_real_vkGetPhysicalDeviceMemoryProperties, m_mp, __ATOMIC_ACQ_REL);
+        {
+            tt::ScopedLock l(vk_lock);
+            ext_win32_devs()->push_back(drec);
+            (*ext_mem_exports())[{ fdev, (uint64_t)m_khr }].export_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+            (*ext_mem_exports())[{ fdev, (uint64_t)m_nv }].nv_export_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT_NV;
+            (*ext_sem_exports())[{ fdev, (uint64_t)s_exp }].export_types = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+            (*ext_fence_exports())[{ fdev, (uint64_t)f_exp }].export_types = VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+            __atomic_store_n(&ext_mem_count, (uint32_t)ext_mem_exports()->size(), __ATOMIC_RELEASE);
+            __atomic_store_n(&ext_sem_count, (uint32_t)ext_sem_exports()->size(), __ATOMIC_RELEASE);
+            __atomic_store_n(&ext_fence_count, (uint32_t)ext_fence_exports()->size(), __ATOMIC_RELEASE);
+        }
+        HANDLE hm = NULL, hnv = NULL, hs = NULL, hf = NULL;
+        VkMemoryGetWin32HandleInfoKHR_ mgi = { VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR, NULL, m_khr, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT };
+        VkResult r1 = tt_vkGetMemoryWin32HandleKHR(fdev, &mgi, &hm);
+        VkResult r2 = tt_vkGetMemoryWin32HandleNV(fdev, m_nv, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT_NV, &hnv);
+        VkMemoryWin32HandlePropertiesKHR_ mp1 = { VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR, NULL, 0 };
+        VkMemoryWin32HandlePropertiesKHR_ mp2 = { VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR, NULL, 0 };
+        VkResult r3a = tt_vkGetMemoryWin32HandlePropertiesKHR(fdev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT, hm, &mp1);
+        h25_props_fail = true;
+        VkResult r3b = tt_vkGetMemoryWin32HandlePropertiesKHR(fdev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT, hm, &mp2);
+        VkSemaphoreGetWin32HandleInfoKHR_ sgi = { VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR, NULL, s_exp, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT };
+        VkResult r4 = tt_vkGetSemaphoreWin32HandleKHR(fdev, &sgi, &hs);
+        VkImportSemaphoreWin32HandleInfoKHR_ sii = { VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR, NULL, s_imp, VK_SEMAPHORE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT, hs, NULL };
+        VkResult r5 = tt_vkImportSemaphoreWin32HandleKHR(fdev, &sii);
+        VkFenceGetWin32HandleInfoKHR_ fgi = { VK_STRUCTURE_TYPE_FENCE_GET_WIN32_HANDLE_INFO_KHR, NULL, f_exp, VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT };
+        VkResult r6 = tt_vkGetFenceWin32HandleKHR(fdev, &fgi, &hf);
+        VkImportFenceWin32HandleInfoKHR_ fii = { VK_STRUCTURE_TYPE_IMPORT_FENCE_WIN32_HANDLE_INFO_KHR, NULL, f_imp, VK_FENCE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT, hf, NULL };
+        VkResult r7 = tt_vkImportFenceWin32HandleKHR(fdev, &fii);
+        if (r1 == VK_SUCCESS && r2 == VK_SUCCESS && r3a == VK_SUCCESS && mp1.memoryTypeBits == 0x5u &&
+            r3b == VK_SUCCESS && mp2.memoryTypeBits == 0x7u && r4 == VK_SUCCESS && r5 == VK_SUCCESS &&
+            r6 == VK_SUCCESS && r7 == VK_SUCCESS && h25_ns_hits == 9 && h25_ns_bad == 0 && tt_nosuspend == 0)
+            bits |= 0x01;
+        if (hm) tt_handle_close(hm);
+        if (hnv) tt_handle_close(hnv);
+        if (hs) tt_handle_close(hs);
+        if (hf) tt_handle_close(hf);
+        ext_win32_device_destroyed(fdev);
+        __atomic_store_n(&tt_real_vkGetPhysicalDeviceMemoryProperties, sv_mp, __ATOMIC_RELEASE);
+
+        /* Bit 1 & 2: remote vkAcquireNextImageKHR / vkAcquireNextImage2KHR rollback free_ on tt_poke_copy fail */
+        static void *h25_prot_page;
+        h25_prot_page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        int sp[2] = { -1, -1 };
+        if (h25_prot_page != MAP_FAILED && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp) == 0) {
+            auto m_prot_sem = +[](VkDevice, const VkImportSemaphoreFdInfoKHR *) -> VkResult {
+                mprotect(h25_prot_page, 4096, PROT_NONE);
+                return VK_SUCCESS;
+            };
+            rswap *rs = new (std::nothrow) rswap();
+            dev_rec *dr = new (std::nothrow) dev_rec();
+            if (rs && dr) {
+                VkSwapchainKHR sc = (VkSwapchainKHR)(uintptr_t)rs;
+                dr->dev = fdev; dr->import_semaphore_fd = m_prot_sem;
+                rs->dev = fdev; rs->shadow = sc; rs->sock = sp[0]; rs->d = dev_ref(dr);
+                rs->images.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, true, 0, 0, 0 });
+                { tt::ScopedLock l(vk_lock); rswaps.push_back(rs); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); }
+
+                uint32_t *bad_idx = (uint32_t *)h25_prot_page;
+                VkResult a1 = tt_vk_special_vkAcquireNextImageKHR(fdev, sc, 0, (VkSemaphore)(uintptr_t)1, VK_NULL_HANDLE, bad_idx);
+                uint32_t ok_idx = 99;
+                VkResult a1_retry = tt_vk_special_vkAcquireNextImageKHR(fdev, sc, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &ok_idx);
+                if (a1 == VK_ERROR_OUT_OF_HOST_MEMORY && a1_retry == VK_SUCCESS && ok_idx == 0) bits |= 0x02;
+
+                { tt::ScopedLock l(rs->mu); rs->images[0].free_ = true; }
+                mprotect(h25_prot_page, 4096, PROT_READ | PROT_WRITE);
+                VkAcquireNextImageInfoKHR ai = { VK_STRUCTURE_TYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR, NULL, sc, 0, (VkSemaphore)(uintptr_t)1, VK_NULL_HANDLE, 1 };
+                VkResult a2 = tt_vk_special_vkAcquireNextImage2KHR(fdev, &ai, bad_idx);
+                ai.semaphore = VK_NULL_HANDLE;
+                ok_idx = 99;
+                VkResult a2_retry = tt_vk_special_vkAcquireNextImage2KHR(fdev, &ai, &ok_idx);
+                if (a2 == VK_ERROR_OUT_OF_HOST_MEMORY && a2_retry == VK_SUCCESS && ok_idx == 0) bits |= 0x04;
+
+                tt_vk_special_vkDestroySwapchainKHR(fdev, sc, NULL);
+            } else {
+                delete rs; dev_unref(dr); close(sp[0]);
+            }
+            close(sp[1]);
+        }
+        if (h25_prot_page != MAP_FAILED) munmap(h25_prot_page, 4096);
+        h25_prot_page = NULL;
+        return bits;
+    }
+    if (what == 18) return keep_for ? 1 : 0;
+    if (what == 19) {
+        extern int tt_gl_h25_postwait_test(HDC dc);
+        return tt_gl_h25_postwait_test((HDC)hwnd);
     }
     int drm = sync_drm(), r = 0;
     if (what == 1) {
