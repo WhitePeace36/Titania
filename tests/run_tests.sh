@@ -517,6 +517,7 @@ if [ "$B" = build ]; then
     run "redist dotnet48 com_syspath (fresh-prefix 64-bit CoCreateInstance(CorRuntimeHost) triggers dotnet48; fixtures)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B" com_syspath
     run "redist dotnet48 sys_appdir (fresh-prefix LoadLibraryEx(system32\\mscoree.dll, SEARCH_APPLICATION_DIR) triggers dotnet48; fixtures)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B" sys_appdir
     run "redist dotnet48 com_syspath_x86 (fresh-prefix 32-bit CoCreateInstance(CorRuntimeHost) triggers dotnet48; fixtures)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B" com_syspath_x86
+    run "redist dotnet48 dxsetup_probe (DXSETUP.exe / dsetup32.dll LoadLibrary(mscoree.dll) does not trigger dotnet48; fixtures)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B" dxsetup_probe
     run "redist gameinput (GameInput entry: installer out of a pinned NuGet package, its pin, the package's signed file, MSI service install, gameinput.dll forwarder; fixtures)" "REDIST GAMEINPUT OK" sh ../../tests/redist_gameinput.sh "$PWD/$B"
     run "detach (the background vcredist install and ShellExecute's xdg-open hold no terminal or pipe of the program: | cat ends with it)" "DETACH OK" sh ../../tests/detach.sh "$PWD/$B"
     run "redist netcore policy (the framework and the roll-forward policy of an apphost's runtimeconfig.json pick the major; fixtures)" "REDIST NETCORE OK" sh ../../tests/redist_netcore.sh "$PWD/$B" "$PWD/build32" policy

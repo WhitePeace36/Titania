@@ -2315,13 +2315,14 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
         if (first_logon()) add_event_triggers(TT_LOGON, "");
     }
     int idle = 0;
-    int64_t last_check = 0;
+    int64_t last_check = mono_ms();
     const int look = tt_session_look_ms();
     while (!stop_requested.load(std::memory_order_acquire)) {
         int64_t now = sched_now(), mono = mono_s(), now_m = mono_ms();
         if (last_tick > now && last_tick - now > 1) { reload(now); last_tick = now; }
         /* sleep on descriptors (listen_fd, stop_ev_fd, running task pidfds) until next trigger, limit, or session look */
-        int64_t wait_ms = idle ? look : 2 * look;
+        const int64_t interval = idle ? look : 2 * look;
+        int64_t wait_ms = std::max<int64_t>(0, last_check + interval - now_m);
         for (Watch &w : watched) for (int64_t x : w.next) if (x < TS_NEVER) {
             int64_t d = x > now ? x - now : 0;
             if (d <= wait_ms / 1000) wait_ms = std::min(wait_ms, d * 1000);
@@ -2360,8 +2361,9 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
         reap();
         fire_due(now);
         last_tick = now;
-        if (mono_ms() - last_check >= look) {
-            last_check = mono_ms();
+        const int64_t check_m = mono_ms();
+        if (check_m - last_check >= interval) {
+            last_check = check_m;
             idle = session_alive() || !running.empty() || !pending.empty() || !queued.empty() ? 0 : idle + 1;
             if (idle >= 3) break;   /* the session is over */
         }
