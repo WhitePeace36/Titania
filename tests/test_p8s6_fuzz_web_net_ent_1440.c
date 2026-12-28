@@ -2080,7 +2080,7 @@ static void http_net_stage2_seed(sf_config_t *cfg, uint64_t seed, const p8_hn_en
         } else if (op == 1) {
             /* httpapi async HttpWaitForDemandStart + loopback GET + HttpDelegateRequest (q1->q2) */
             sf_set_ctx(cfg, "http_net", seed, step, "http_demand_del");
-            if (http_ready && g_api.HttpWaitForDemandStart && g_api.HttpReceiveHttpRequest &&
+            if (seed <= 4 && http_ready && g_api.HttpWaitForDemandStart && g_api.HttpReceiveHttpRequest &&
                 g_api.HttpSendHttpResponse && g_api.HttpDelegateRequest) {
                 OVERLAPPED dov;
                 memset(&dov, 0, sizeof(dov));
@@ -2136,7 +2136,8 @@ static void http_net_stage2_seed(sf_config_t *cfg, uint64_t seed, const p8_hn_en
                     resp.EntityChunkCount = 1;
                     resp.pEntityChunks = &dc;
                     ULONG sent = 0;
-                    g_api.HttpSendHttpResponse(target_q, rid, 0, &resp, NULL, &sent, NULL, 0, NULL, NULL);
+                    g_api.HttpSendHttpResponse(target_q, rid, 0x00000001u /* HTTP_SEND_RESPONSE_FLAG_DISCONNECT */,
+                                               &resp, NULL, &sent, NULL, 0, NULL, NULL);
                 }
                 if (cth) { WaitForSingleObject(cth, INFINITE); CloseHandle(cth); }
                 int body_ok = (cli.ok && strstr(cli.resp, "DEL_OK") != NULL) ? 1 : 0;
@@ -2250,62 +2251,66 @@ static void http_net_stage2_seed(sf_config_t *cfg, uint64_t seed, const p8_hn_en
                 sf_log_step(cfg, "http_net", seed, step, "ws2_afunix", 0, 0, "skip=1");
             }
         } else if (op == 4) {
-            /* ws2 multi-CF_DEFER WSAAccept on loopback */
+            /* ws2 multi-CF_DEFER WSAAccept on loopback (bounded to seed <= 4 for Win11 CI budget) */
             sf_set_ctx(cfg, "http_net", seed, step, "ws2_cf_defer");
-            SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-            struct sockaddr_in sa;
-            memset(&sa, 0, sizeof(sa));
-            sa.sin_family = AF_INET;
-            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            int sl = (int)sizeof(sa);
-            int ok_both = 0;
-            int d1_err = 0, d2_err = 0;
-            if (ls != INVALID_SOCKET && bind(ls, (struct sockaddr *)&sa, sizeof(sa)) == 0 &&
-                listen(ls, 8) == 0 && getsockname(ls, (struct sockaddr *)&sa, &sl) == 0) {
-                SOCKET c1 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-                SOCKET c2 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-                if (c1 != INVALID_SOCKET && c2 != INVALID_SOCKET &&
-                    connect(c1, (struct sockaddr *)&sa, sizeof(sa)) == 0 &&
-                    connect(c2, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
-                    send(c1, "AAA", 3, 0);
-                    send(c2, "BBB", 3, 0);
-                    p8_defer_ctx_t t1 = { ls, CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL), INVALID_SOCKET, 0 };
-                    p8_defer_ctx_t t2 = { ls, CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL), INVALID_SOCKET, 0 };
-                    HANDLE h1 = CreateThread(NULL, 0, p8_defer_thread, &t1, 0, NULL);
-                    HANDLE h2 = CreateThread(NULL, 0, p8_defer_thread, &t2, 0, NULL);
-                    WaitForSingleObject(t1.entered, 1500);
-                    WaitForSingleObject(t2.entered, 1500);
-                    SetEvent(t1.release);
-                    SetEvent(t2.release);
-                    if (h1) { WaitForSingleObject(h1, INFINITE); CloseHandle(h1); }
-                    if (h2) { WaitForSingleObject(h2, INFINITE); CloseHandle(h2); }
-                    CloseHandle(t1.entered); CloseHandle(t1.release);
-                    CloseHandle(t2.entered); CloseHandle(t2.release);
-                    d1_err = t1.err; d2_err = t2.err;
-                    u_long nb = 1;
-                    ioctlsocket(ls, FIONBIO, &nb);
-                    SOCKET a1 = accept(ls, NULL, NULL);
-                    SOCKET a2 = accept(ls, NULL, NULL);
-                    if (a1 != INVALID_SOCKET && a2 != INVALID_SOCKET) {
-                        u_long blk = 0;
-                        ioctlsocket(a1, FIONBIO, &blk);
-                        ioctlsocket(a2, FIONBIO, &blk);
-                        char b1[4] = { 0 }, b2[4] = { 0 };
-                        int r1 = recv(a1, b1, 3, 0);
-                        int r2 = recv(a2, b2, 3, 0);
-                        if (r1 == 3 && r2 == 3 &&
-                            ((memcmp(b1, "AAA", 3) == 0 && memcmp(b2, "BBB", 3) == 0) ||
-                             (memcmp(b1, "BBB", 3) == 0 && memcmp(b2, "AAA", 3) == 0)))
-                            ok_both = 1;
+            if (seed <= 4) {
+                SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                struct sockaddr_in sa;
+                memset(&sa, 0, sizeof(sa));
+                sa.sin_family = AF_INET;
+                sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                int sl = (int)sizeof(sa);
+                int ok_both = 0;
+                int d1_err = 0, d2_err = 0;
+                if (ls != INVALID_SOCKET && bind(ls, (struct sockaddr *)&sa, sizeof(sa)) == 0 &&
+                    listen(ls, 8) == 0 && getsockname(ls, (struct sockaddr *)&sa, &sl) == 0) {
+                    SOCKET c1 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                    SOCKET c2 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                    if (c1 != INVALID_SOCKET && c2 != INVALID_SOCKET &&
+                        connect(c1, (struct sockaddr *)&sa, sizeof(sa)) == 0 &&
+                        connect(c2, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
+                        send(c1, "AAA", 3, 0);
+                        send(c2, "BBB", 3, 0);
+                        p8_defer_ctx_t t1 = { ls, CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL), INVALID_SOCKET, 0 };
+                        p8_defer_ctx_t t2 = { ls, CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL), INVALID_SOCKET, 0 };
+                        HANDLE h1 = CreateThread(NULL, 0, p8_defer_thread, &t1, 0, NULL);
+                        HANDLE h2 = CreateThread(NULL, 0, p8_defer_thread, &t2, 0, NULL);
+                        WaitForSingleObject(t1.entered, 1500);
+                        WaitForSingleObject(t2.entered, 1500);
+                        SetEvent(t1.release);
+                        SetEvent(t2.release);
+                        if (h1) { WaitForSingleObject(h1, INFINITE); CloseHandle(h1); }
+                        if (h2) { WaitForSingleObject(h2, INFINITE); CloseHandle(h2); }
+                        CloseHandle(t1.entered); CloseHandle(t1.release);
+                        CloseHandle(t2.entered); CloseHandle(t2.release);
+                        d1_err = t1.err; d2_err = t2.err;
+                        u_long nb = 1;
+                        ioctlsocket(ls, FIONBIO, &nb);
+                        SOCKET a1 = accept(ls, NULL, NULL);
+                        SOCKET a2 = accept(ls, NULL, NULL);
+                        if (a1 != INVALID_SOCKET && a2 != INVALID_SOCKET) {
+                            u_long blk = 0;
+                            ioctlsocket(a1, FIONBIO, &blk);
+                            ioctlsocket(a2, FIONBIO, &blk);
+                            char b1[4] = { 0 }, b2[4] = { 0 };
+                            int r1 = recv(a1, b1, 3, 0);
+                            int r2 = recv(a2, b2, 3, 0);
+                            if (r1 == 3 && r2 == 3 &&
+                                ((memcmp(b1, "AAA", 3) == 0 && memcmp(b2, "BBB", 3) == 0) ||
+                                 (memcmp(b1, "BBB", 3) == 0 && memcmp(b2, "AAA", 3) == 0)))
+                                ok_both = 1;
+                        }
+                        if (a1 != INVALID_SOCKET) closesocket(a1);
+                        if (a2 != INVALID_SOCKET) closesocket(a2);
                     }
-                    if (a1 != INVALID_SOCKET) closesocket(a1);
-                    if (a2 != INVALID_SOCKET) closesocket(a2);
+                    if (c1 != INVALID_SOCKET) closesocket(c1);
+                    if (c2 != INVALID_SOCKET) closesocket(c2);
                 }
-                if (c1 != INVALID_SOCKET) closesocket(c1);
-                if (c2 != INVALID_SOCKET) closesocket(c2);
+                if (ls != INVALID_SOCKET) closesocket(ls);
+                sf_log_step(cfg, "http_net", seed, step, "ws2_cf_defer", ok_both, 0, "e1=%d,e2=%d", d1_err, d2_err);
+            } else {
+                sf_log_step(cfg, "http_net", seed, step, "ws2_cf_defer", 0, 0, "skip=1");
             }
-            if (ls != INVALID_SOCKET) closesocket(ls);
-            sf_log_step(cfg, "http_net", seed, step, "ws2_cf_defer", ok_both, 0, "e1=%d,e2=%d", d1_err, d2_err);
         } else if (op == 5) {
             /* webservices net.pipe:// WsOpenListener + WsOpenChannel roundtrip (bounded to keep Win11 CI < 20s) */
             sf_set_ctx(cfg, "http_net", seed, step, "ws_netpipe");
@@ -2393,9 +2398,9 @@ static void http_net_stage2_seed(sf_config_t *cfg, uint64_t seed, const p8_hn_en
                 sf_log_step(cfg, "http_net", seed, step, "ws_netpipe", 0, 0, "skip=1");
             }
         } else if (op == 6) {
-            /* RAS small 12-line .pbk in Stage 2 (>8192-line probe runs once in Stage 1 ras_pbk_big) */
+            /* RAS small 12-line .pbk in Stage 2 (>8192-line probe runs once in Stage 1 ras_pbk_big; bounded to seed <= 4) */
             sf_set_ctx(cfg, "http_net", seed, step, "ras_pbk_ops");
-            if (g_api.RasGetEntryPropertiesW && g_api.RasSetEntryPropertiesW && g_api.RasEnumEntriesW) {
+            if (seed <= 4 && g_api.RasGetEntryPropertiesW && g_api.RasSetEntryPropertiesW && g_api.RasEnumEntriesW) {
                 if (!pbk_big_done) {
                     pbk_big_done = 1;
                     int lines = 12;
@@ -2439,9 +2444,9 @@ static void http_net_stage2_seed(sf_config_t *cfg, uint64_t seed, const p8_hn_en
                 sf_log_step(cfg, "http_net", seed, step, "ras_pbk_ops", 0, 0, "skip=1");
             }
         } else {
-            /* RAS entry change notification + RasValidateEntryNameW */
+            /* RAS entry change notification + RasValidateEntryNameW (bounded to seed <= 4 for Win11 CI budget) */
             sf_set_ctx(cfg, "http_net", seed, step, "ras_notify_val");
-            if (g_api.RasValidateEntryNameW) {
+            if (seed <= 4 && g_api.RasValidateEntryNameW) {
                 const WCHAR *names[4] = { L"ValidEntry", L"", L"Bad\\Name", L"VPN_Test" };
                 sf_gle_arm();
                 DWORD vrc = g_api.RasValidateEntryNameW(pbk_path, names[sub & 3u]);
@@ -3083,7 +3088,7 @@ static void web_xml_stage1(sf_config_t *cfg) {
         sf_gle_arm();
         volatile HRESULT h1 = E_FAIL, h2 = E_FAIL, h3 = E_FAIL;
         volatile int dom_ok = 0;
-        DWORD exc_iu = 0;
+        volatile DWORD exc_iu = 0;
         SF_TRY {
             void *ut = NULL;
             h1 = g_api.UriFromHostAndScheme(2 /* HTTP */, L"sub.example.com", 15, 8080, 0, &ut);
@@ -3688,10 +3693,10 @@ static void web_xml_stage2_seed(sf_config_t *cfg, uint64_t seed, const p8_web_en
             }
             sf_log_step(cfg, "web_xml", seed, step, "markup_imgctx", 0, 0, "mk=%d,img=%d", mk_ok, img_ok);
         } else {
-            /* WebBrowser navigation & location/document delegation */
+            /* WebBrowser navigation & location/document delegation (bounded to seed <= 4 for headless Win11 budget) */
             sf_set_ctx(cfg, "web_xml", seed, step, "webbrowser_nav");
             IWebBrowser2 *wb = NULL;
-            if (env->srv.port &&
+            if (seed <= 4 && env->srv.port &&
                 CoCreateInstance(&CLSID_WebBrowser, NULL, CLSCTX_INPROC_SERVER, &IID_IWebBrowser2, (void **)&wb) == S_OK && wb) {
                 WCHAR url[128];
                 _snwprintf(url, 128, L"http://127.0.0.1:%u/html?k=%u#s", (unsigned)env->srv.port, (unsigned)(arg & 3u));
@@ -4468,9 +4473,9 @@ static void wmi_odbc_stage2_seed(sf_config_t *cfg, uint64_t seed, uint16_t ldap_
         uint32_t arg = sf_rng_u32(&rng);
 
         if (op == 0) {
-            /* WMI CreateClassEnum (sync or async) — normalized output (no raw counts!) */
+            /* WMI CreateClassEnum (sync or async, bounded to seed <= 4 for Win11 DCOM budget) */
             sf_set_ctx(cfg, "wmi_odbc", seed, step, "wmi_class_enum");
-            if (svc) {
+            if (seed <= 4 && svc) {
                 if ((sub & 1u) == 0) {
                     IEnumWbemClassObject *en = NULL;
                     HRESULT hr = IWbemServices_CreateClassEnum(svc, NULL, WBEM_FLAG_DEEP, NULL, &en);

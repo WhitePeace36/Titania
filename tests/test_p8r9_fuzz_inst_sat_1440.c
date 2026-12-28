@@ -2010,9 +2010,9 @@ static void sat_dlls_stage1(sf_config_t *cfg) {
         volatile DWORD seh = 0;
         volatile HRESULT hr_bad = E_FAIL;
         SF_TRY {
-            hr_bad = g_api.MimeOleCreateMessage((IUnknown *)(uintptr_t)0x1, (void **)&msg);
+            /* Pass NULL ppMessage (never bogus pUnkOuter=0x1, whose Release AVs outside SF_TRY on Win11). */
+            hr_bad = g_api.MimeOleCreateMessage(NULL, NULL);
         } SF_CATCH(seh) {} SF_TRY_END;
-        if (msg) { IUnknown_Release(msg); msg = NULL; }
         HRESULT hr_ok = g_api.MimeOleCreateMessage(NULL, (void **)&msg);
         HRESULT hr_qi = E_FAIL;
         if (SUCCEEDED(hr_ok) && msg) {
@@ -2124,7 +2124,9 @@ static void sat_dlls_stage1(sf_config_t *cfg) {
     if (g_api.TraceRegisterExW && g_api.TraceDeregisterW) {
         DWORD tid = g_api.TraceRegisterExW(L"TitaniaFuzz1440", 0);
         DWORD r_d = (tid != 0xFFFFFFFFu) ? g_api.TraceDeregisterW(tid) : 1u;
-        DWORD r_b = g_api.TraceDeregisterW(0xFFFFFFFFu);
+        volatile DWORD r_b = 0;
+        volatile DWORD exc_rt = 0;
+        SF_TRY { r_b = g_api.TraceDeregisterW(0xFFFFFFFFu); } SF_CATCH(exc_rt) { r_b = exc_rt; } SF_TRY_END;
         sf_log_step(cfg, P, 0, step++, "rtutils_s1", (int64_t)(tid != 0xFFFFFFFFu), 0,
                     "d=%lu,b=%lu", (unsigned long)r_d, (unsigned long)r_b);
     } else {

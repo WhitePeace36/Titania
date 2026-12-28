@@ -1120,8 +1120,8 @@ static void net_dhcp_stage1(sf_config_t *cfg) {
 
     /* 6. jsproxy */
     if (g_api.InternetInitializeAutoProxyDll && g_api.InternetDeInitializeAutoProxyDll && g_api.InternetGetProxyInfo) {
-        DWORD exc = 0;
-        BOOL ok = FALSE;
+        volatile DWORD exc = 0;
+        volatile BOOL ok = FALSE;
         sf_set_ctx(cfg, "net_dhcp", 0, ++step, "jsp_init_null");
         sf_gle_arm();
         SF_TRY { ok = g_api.InternetInitializeAutoProxyDll(0, NULL, NULL, NULL, NULL); } SF_CATCH(exc) { ok = -1; } SF_TRY_END;
@@ -1180,6 +1180,14 @@ static void net_dhcp_stage2_seed(sf_config_t *cfg, uint64_t seed) {
     LPVOID nbufs[4] = { NULL, NULL, NULL, NULL };
     DWORD  nsz[4]   = { 0, 0, 0, 0 };
     WSAEVENT evs[2] = { WSA_INVALID_EVENT, WSA_INVALID_EVENT };
+    char xmit_path[MAX_PATH];
+    xmit_path[0] = '\0';
+    int xmit_ready = 0;
+    if (seed <= 4 && g_api.TransmitFile) {
+        BYTE xpayload[48];
+        fill_pattern(xpayload, sizeof(xpayload), (uint32_t)seed ^ 0x5A5Au);
+        xmit_ready = write_temp_file_a("tf.bin", xpayload, sizeof(xpayload), xmit_path, sizeof(xmit_path));
+    }
 
     for (uint32_t step = 1; step <= cfg->steps; step++) {
         uint32_t op = sf_rng_u32(&rng) % 7u;
@@ -1262,23 +1270,19 @@ static void net_dhcp_stage2_seed(sf_config_t *cfg, uint64_t seed) {
             sf_log_step(cfg, "net_dhcp", seed, step, "ws2_dupsock", ok, 0, "h=%016llx", (unsigned long long)h);
             break;
         }
-        case 3: { /* Loopback TransmitFile */
+        case 3: { /* Loopback TransmitFile (bounded to seed <= 4, reusing 1 pre-created file/seed) */
             sf_set_ctx(cfg, "net_dhcp", seed, step, "ws2_xmitfile");
-            if (!g_api.TransmitFile) {
+            if (seed > 4 || !g_api.TransmitFile) {
                 sf_log_step(cfg, "net_dhcp", seed, step, "ws2_xmitfile", 0, 0, "skip=1");
                 break;
             }
             SOCKET sc = INVALID_SOCKET, ss = INVALID_SOCKET;
             int ok = 0;
             uint64_t h = 0;
-            BYTE payload[48];
-            fill_pattern(payload, sizeof(payload), arg);
-            char fpath[MAX_PATH];
-            if (write_temp_file_a("tf.bin", payload, sizeof(payload), fpath, sizeof(fpath)) &&
-                make_loopback_tcp_pair(&sc, &ss)) {
-                HANDLE hf = CreateFileA(fpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+            if (xmit_ready && make_loopback_tcp_pair(&sc, &ss)) {
+                HANDLE hf = CreateFileA(xmit_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
                 if (hf != INVALID_HANDLE_VALUE) {
-                    if (g_api.TransmitFile(sc, hf, sizeof(payload), 0, NULL, NULL, 0)) {
+                    if (g_api.TransmitFile(sc, hf, 48, 0, NULL, NULL, 0)) {
                         BYTE rx[48];
                         int got = 0;
                         while (got < (int)sizeof(rx)) {
@@ -1295,7 +1299,6 @@ static void net_dhcp_stage2_seed(sf_config_t *cfg, uint64_t seed) {
                 }
                 closesocket(sc);
                 closesocket(ss);
-                DeleteFileA(fpath);
             }
             sf_log_step(cfg, "net_dhcp", seed, step, "ws2_xmitfile", ok, 0, "h=%016llx", (unsigned long long)h);
             break;
@@ -1346,31 +1349,26 @@ static void net_dhcp_stage2_seed(sf_config_t *cfg, uint64_t seed) {
                         "sub=%u,seh=%08lx", (unsigned)sub, (unsigned long)exc);
             break;
         }
-        default: { /* dhcp + fast local/invalid-arg netapi name validation (zero NetBIOS/DNS RPC waits) */
+        default: { /* pure in-process netapi name/path validation (zero wkssvc/DHCP RPC waits; Stage 1 covers NetValidateName/Dhcp) */
             sf_set_ctx(cfg, "net_dhcp", seed, step, "dhcp_netval");
-            DWORD r1 = 0, r2 = 0, r3 = 0;
-            if (g_api.DhcpCApiInitialize && g_api.DhcpCApiCleanup) {
-                DWORD v = 0;
-                r1 = g_api.DhcpCApiInitialize(&v);
-                if (r1 == 0) g_api.DhcpCApiCleanup();
-            }
-            if (g_api.NetValidateName) {
-                /* Avoid ty=1 (~2s Win11 NetBIOS/RPC wait even on BAD*NAME); keep fast local ty=99 check. */
-                static const WCHAR *const kBadNms[4] = { L"BAD*NAME", L"BAD/HOST", L"BAD:NAME", L"NODE01" };
-                r2 = g_api.NetValidateName(NULL, kBadNms[arg & 3u], NULL, NULL, 99u);
-            }
+            DWORD r1 = 0, r2 = 0, pt = 0;
             if (g_api.NetpwNameValidate) {
                 static const WCHAR *const kPwNms[4] = { L"NODE01", L"BAD*NAME", L"USER_42", L"BAD/USER" };
-                r3 = g_api.NetpwNameValidate((WCHAR *)kPwNms[(arg >> 2) & 3u], 4 /* COMPUTER */, 0);
+                r1 = g_api.NetpwNameValidate((WCHAR *)kPwNms[arg & 3u], 4 /* COMPUTER */, 0);
+            }
+            if (g_api.NetpwPathType) {
+                static const WCHAR *const kPaths[4] = { L"\\\\srv\\share", L"C:\\dir\\f.txt", L"bad::path", L"\\\\s\\a\\b" };
+                r2 = g_api.NetpwPathType((WCHAR *)kPaths[(arg >> 2) & 3u], &pt, 0);
             }
             sf_log_step(cfg, "net_dhcp", seed, step, "dhcp_netval", (int64_t)r1, 0,
-                        "r2=%lu,r3=%lu", (unsigned long)r2, (unsigned long)r3);
+                        "r2=%lu,pt=%lx", (unsigned long)r2, (unsigned long)pt);
             break;
         }
         }
     }
 
     /* Clean per-seed teardown (0 leaks) */
+    if (xmit_ready) DeleteFileA(xmit_path);
     for (int i = 0; i < 4; i++) {
         if (nbufs[i] && g_api.NetApiBufferFree) g_api.NetApiBufferFree(nbufs[i]);
     }
@@ -1467,11 +1465,11 @@ static DWORD WINAPI net_dhcp_mt_worker(LPVOID arg) {
                 g_api.NetApiBufferFree(p);
             }
         }
-        if (g_api.NetValidateName)
-            g_api.NetValidateName(NULL, L"BAD/HOST", NULL, NULL, 99u);
-        if (g_api.DhcpCApiInitialize && g_api.DhcpCApiCleanup) {
-            DWORD dv = 0;
-            if (g_api.DhcpCApiInitialize(&dv) == 0) g_api.DhcpCApiCleanup();
+        if (g_api.NetpwNameValidate)
+            g_api.NetpwNameValidate((WCHAR *)L"NODE01", 4 /* COMPUTER */, 0);
+        if (g_api.NetpwPathType) {
+            DWORD pt = 0;
+            g_api.NetpwPathType((WCHAR *)L"\\\\srv\\share", &pt, 0);
         }
         WSAEVENT ev = WSACreateEvent();
         if (ev != WSA_INVALID_EVENT) {
@@ -1806,6 +1804,8 @@ static void fw_nsi_stage2_seed(sf_config_t *cfg, uint64_t seed) {
 
     void *rules[4] = { NULL, NULL, NULL, NULL };
     P8_HLINEAPP tapi_app = 0;
+    int tapi_init_failed = 0;
+    LONG tapi_init_err = 0;
     HANDLE fwp_eng = NULL;
     int fwp_prov_added = 0, fwp_sub_added = 0, fwp_flt_added = 0;
     GUID prov_k = { 0x77020001u ^ (uint32_t)seed, 0x1440, 0x4f77, { 0x81,0x22,0x33,0x44,0x55,0x66,0x77,(BYTE)seed } };
@@ -1951,12 +1951,16 @@ static void fw_nsi_stage2_seed(sf_config_t *cfg, uint64_t seed) {
                 break;
             }
             if (!tapi_app) {
-                DWORD nd = 0, ver = 0x00020002u;
-                P8_LINEINITEXPARAMS lp;
-                memset(&lp, 0, sizeof(lp));
-                lp.dwTotalSize = sizeof(lp);
-                lp.dwOptions = 2; /* USEEVENT */
-                LONG r = g_api.lineInitializeExW(&tapi_app, GetModuleHandleW(NULL), NULL, L"p8r7", &nd, &ver, &lp);
+                LONG r = tapi_init_err;
+                if (!tapi_init_failed) {
+                    DWORD nd = 0, ver = 0x00020002u;
+                    P8_LINEINITEXPARAMS lp;
+                    memset(&lp, 0, sizeof(lp));
+                    lp.dwTotalSize = sizeof(lp);
+                    lp.dwOptions = 2; /* USEEVENT */
+                    r = g_api.lineInitializeExW(&tapi_app, GetModuleHandleW(NULL), NULL, L"p8r7", &nd, &ver, &lp);
+                    if (r != 0 || !tapi_app) { tapi_init_failed = 1; tapi_init_err = r; }
+                }
                 sf_log_step(cfg, "fw_nsi", seed, step, "tapi_cycle", (int64_t)(uint32_t)r, 0, "op=init");
             } else if (arg & 1u) {
                 static const WCHAR *const kPhones[3] = { L"+1 (425) 555-0100", L"+49 (30) 123456", L"555-0199" };

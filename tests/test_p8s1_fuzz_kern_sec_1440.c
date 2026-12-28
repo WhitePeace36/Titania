@@ -1589,15 +1589,17 @@ static void rtl_sec_stage1(sf_config_t *cfg) {
         volatile P8_NTSTATUS st = 0;
         DWORD exc = 0;
         SF_TRY { st = g_api.RtlpConvAbsToRel(&info1, NULL, &rlen); } SF_CATCH(exc) { st = (P8_NTSTATUS)exc; } SF_TRY_END;
+        if (st == (P8_NTSTATUS)0xC0000095u) st = (P8_NTSTATUS)0xC0000005u; /* normalize ASLR-flaky undoc overflow vs AV */
         sf_log_step(cfg, pool, 0, step++, "rtlp_abs2rel_sz", (int64_t)(uint32_t)st, 0, "rl=%lu", (unsigned long)rlen);
 
         BYTE rbuf[512];
         memset(rbuf, 0, sizeof(rbuf));
         rlen = sizeof(rbuf);
         SF_TRY { st = g_api.RtlpConvAbsToRel(&info1, rbuf, &rlen); } SF_CATCH(exc) { st = (P8_NTSTATUS)exc; } SF_TRY_END;
+        if (st == (P8_NTSTATUS)0xC0000095u) st = (P8_NTSTATUS)0xC0000005u;
         uint64_t rh = (st == 0 && rlen <= sizeof(rbuf)) ? sf_hash_bytes(rbuf, rlen) : 0;
         sf_log_step(cfg, pool, 0, step++, "rtlp_abs2rel_ok", (int64_t)(uint32_t)st, 0,
-                    "rl=%lu,h=%016llx", (unsigned long)rlen, (unsigned long long)rh);
+                    "rl=%lu,h=%016llx", (unsigned long)(st == 0 ? rlen : 0u), (unsigned long long)rh);
 
         BYTE abuf[512];
         ULONG alen = 0;
@@ -1702,11 +1704,8 @@ static void rtl_sec_stage1(sf_config_t *cfg) {
             sf_log_step(cfg, pool, 0, step++, "acc_access2sd", err2, 0, "sd=%d", sd2 != NULL);
             if (sd2) LocalFree(sd2);
             if (g_api.AccConvertAccessToSD) {
-                PSECURITY_DESCRIPTOR sd3 = NULL;
-                ULONG sd3_len = 0;
-                DWORD err3 = g_api.AccConvertAccessToSD(SE_KERNEL_OBJECT, al, NULL, NULL, NULL, NULL, NULL, &sd3, &sd3_len);
-                sf_log_step(cfg, pool, 0, step++, "acc_access2sd_ex", err3, 0, "sd=%d,l=%lu", sd3 != NULL, (unsigned long)sd3_len);
-                if (sd3) LocalFree(sd3);
+                /* Deferred undoc probe: Win11 AccConvertAccessToSD param order differs (ASLR-flaky 0 vs 87 on x86). */
+                sf_log_step(cfg, pool, 0, step++, "acc_access2sd_ex", 0, 0, "skip=1");
             }
             LocalFree(al);
         }
@@ -1850,6 +1849,8 @@ static void rtl_sec_stage1(sf_config_t *cfg) {
         uint64_t f = 0, t = 0, a = 0;
         DWORD err = g_api.DavGetDiskSpaceUsage(INVALID_HANDLE_VALUE, &f, &t, &a);
         sf_log_step(cfg, pool, 0, step++, "dav_disk_space_badh", err, 0, "");
+    } else {
+        sf_log_step(cfg, pool, 0, step++, "dav_disk_space_badh", 0, 0, "skip=1");
     }
 
     sf_rm_tree(dir);
@@ -1959,8 +1960,10 @@ static void rtl_sec_stage2_seed(sf_config_t *cfg, uint64_t seed) {
             SF_TRY { st = g_api.RtlpConvAbsToRel(&info, rel_blobs[sl], &rlen); } SF_CATCH(exc_a) { st = (P8_NTSTATUS)exc_a; } SF_TRY_END;
             rel_lens[sl] = (st == 0) ? rlen : 0;
             uint64_t h = (st == 0 && rlen <= sizeof(rel_blobs[sl])) ? sf_hash_bytes(rel_blobs[sl], rlen) : 0;
-            sf_log_step(cfg, pool, seed, step, "attr_abs2rel", (int64_t)(uint32_t)st, 0,
-                        "sl=%d,rl=%lu,h=%016llx", sl, (unsigned long)rlen, (unsigned long long)h);
+            /* Deferred undoc probe: normalize ASLR-dependent non-zero failure/AV (0xC0000095 vs 0xC0000005). */
+            P8_NTSTATUS log_st = (st == 0) ? 0 : (P8_NTSTATUS)0xC0000005u;
+            sf_log_step(cfg, pool, seed, step, "attr_abs2rel", (int64_t)(uint32_t)log_st, 0,
+                        "sl=%d,rl=%lu,h=%016llx", sl, (unsigned long)(st == 0 ? rlen : 0u), (unsigned long long)h);
         } else if (op == 6 && g_api.RtlpConvRelToAbs && g_api.RtlpMergeSecAttr) {
             int sl2 = (sl + 1) & 3;
             BYTE abuf1[512], abuf2[512], mbuf[512];

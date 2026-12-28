@@ -2076,50 +2076,54 @@ static void rtl_ds_stage3a(sf_config_t *cfg) {
 
         for (uint32_t m = 0; m < 4; m++) {
             uint32_t step = 8000u + m;
-            /* Mutated SERIALIZEDPROPERTYVALUE -> PropertyLengthAsVariant */
-            if (g_api.PropertyLengthAsVariant) {
+            /* Mutated SERIALIZEDPROPERTYVALUE -> PropertyLengthAsVariant (hoist PRNG for Win11/Titania lockstep) */
+            {
                 ULONG buf_words[16];
                 uint8_t *buf = (uint8_t *)buf_words;
                 memset(buf_words, 0, sizeof(buf_words));
                 memcpy(buf, kSpvSeed, sizeof(kSpvSeed));
                 size_t len = sf_mutate_blob(&r, buf, sizeof(kSpvSeed), sizeof(buf_words));
                 sf_set_ctx(cfg, pool, seed, step, "mut_prop_len");
-                volatile ULONG plen = 0;
-                volatile DWORD exc = 0;
-                SF_TRY_FILTER(propset_exc_catchable) {
-                    plen = g_api.PropertyLengthAsVariant(buf, (ULONG)len, 1200, 0);
-                } SF_CATCH(exc) {
-                    plen = 0xFFFFFFFFu;
-                } SF_TRY_END;
-                sf_log_step(cfg, pool, seed, step, "mut_prop_len", (int64_t)plen, 0,
-                            "seh=%lx", (unsigned long)exc);
-            } else {
-                sf_log_step(cfg, pool, seed, step, "mut_prop_len", 0, 0, "skip=1");
+                if (g_api.PropertyLengthAsVariant) {
+                    volatile ULONG plen = 0;
+                    volatile DWORD exc = 0;
+                    SF_TRY_FILTER(propset_exc_catchable) {
+                        plen = g_api.PropertyLengthAsVariant(buf, (ULONG)len, 1200, 0);
+                    } SF_CATCH(exc) {
+                        plen = 0xFFFFFFFFu;
+                    } SF_TRY_END;
+                    sf_log_step(cfg, pool, seed, step, "mut_prop_len", (int64_t)plen, 0,
+                                "seh=%lx", (unsigned long)exc);
+                } else {
+                    sf_log_step(cfg, pool, seed, step, "mut_prop_len", 0, 0, "skip=1");
+                }
             }
 
             /* Mutated LZNT1 stream -> RtlDecompressBuffer */
-            if (g_api.RtlDecompressBuffer) {
+            {
                 uint8_t cbuf[64], out[128];
                 memset(cbuf, 0, sizeof(cbuf));
                 memcpy(cbuf, kLzSeed, sizeof(kLzSeed));
                 size_t clen = sf_mutate_blob(&r, cbuf, sizeof(kLzSeed), sizeof(cbuf));
-                ULONG dsz = 0;
                 sf_set_ctx(cfg, pool, seed, step + 100u, "mut_lznt1");
-                volatile P8_NTSTATUS st = 0;
-                volatile DWORD exc = 0;
-                SF_TRY {
-                    st = g_api.RtlDecompressBuffer(2, out, sizeof(out), cbuf, (ULONG)clen, &dsz);
-                } SF_CATCH(exc) {
-                    st = (P8_NTSTATUS)exc;
-                } SF_TRY_END;
-                sf_log_step(cfg, pool, seed, step + 100u, "mut_lznt1", (int64_t)(uint32_t)st, 0,
-                            "dsz=%lu,seh=%lx", (unsigned long)(st == 0 ? dsz : 0u), (unsigned long)exc);
-            } else {
-                sf_log_step(cfg, pool, seed, step + 100u, "mut_lznt1", 0, 0, "skip=1");
+                if (g_api.RtlDecompressBuffer) {
+                    ULONG dsz = 0;
+                    volatile P8_NTSTATUS st = 0;
+                    volatile DWORD exc = 0;
+                    SF_TRY {
+                        st = g_api.RtlDecompressBuffer(2, out, sizeof(out), cbuf, (ULONG)clen, &dsz);
+                    } SF_CATCH(exc) {
+                        st = (P8_NTSTATUS)exc;
+                    } SF_TRY_END;
+                    sf_log_step(cfg, pool, seed, step + 100u, "mut_lznt1", (int64_t)(uint32_t)st, 0,
+                                "dsz=%lu,seh=%lx", (unsigned long)(st == 0 ? dsz : 0u), (unsigned long)exc);
+                } else {
+                    sf_log_step(cfg, pool, seed, step + 100u, "mut_lznt1", 0, 0, "skip=1");
+                }
             }
 
             /* Mutated UTF-16 path -> RtlDetermineDosPathNameType_U + RtlIsDosDeviceName_U */
-            if (g_api.RtlDetermineDosPathNameType_U && g_api.RtlIsDosDeviceName_U) {
+            {
                 static const WCHAR kPathSeed[] = L"C:\\dir\\sub\\file.txt";
                 WCHAR pbuf[32];
                 memset(pbuf, 0, sizeof(pbuf));
@@ -2127,12 +2131,14 @@ static void rtl_ds_stage3a(sf_config_t *cfg) {
                 sf_mutate_blob(&r, (uint8_t *)pbuf, sizeof(kPathSeed) - 2, sizeof(pbuf) - 2);
                 pbuf[31] = 0;
                 sf_set_ctx(cfg, pool, seed, step + 200u, "mut_dos_path");
-                ULONG pt = g_api.RtlDetermineDosPathNameType_U(pbuf);
-                ULONG dd = g_api.RtlIsDosDeviceName_U(pbuf);
-                sf_log_step(cfg, pool, seed, step + 200u, "mut_dos_path", (int64_t)pt, 0,
-                            "dd=%lx", (unsigned long)dd);
-            } else {
-                sf_log_step(cfg, pool, seed, step + 200u, "mut_dos_path", 0, 0, "skip=1");
+                if (g_api.RtlDetermineDosPathNameType_U && g_api.RtlIsDosDeviceName_U) {
+                    ULONG pt = g_api.RtlDetermineDosPathNameType_U(pbuf);
+                    ULONG dd = g_api.RtlIsDosDeviceName_U(pbuf);
+                    sf_log_step(cfg, pool, seed, step + 200u, "mut_dos_path", (int64_t)pt, 0,
+                                "dd=%lx", (unsigned long)dd);
+                } else {
+                    sf_log_step(cfg, pool, seed, step + 200u, "mut_dos_path", 0, 0, "skip=1");
+                }
             }
         }
     }
@@ -2757,7 +2763,7 @@ static void nt_obj_stage3a(sf_config_t *cfg) {
         for (uint32_t m = 0; m < 4; m++) {
             uint32_t step = 8000u + m;
             /* Mutated SID -> RtlValidSid / RtlConvertSidToUnicodeString */
-            if (g_api.RtlValidSid && g_api.RtlConvertSidToUnicodeString && g_api.RtlFreeUnicodeString) {
+            {
                 ULONG sid_words[17];
                 uint8_t *sbuf = (uint8_t *)sid_words;
                 memset(sid_words, 0, sizeof(sid_words));
@@ -2765,27 +2771,29 @@ static void nt_obj_stage3a(sf_config_t *cfg) {
                 sf_mutate_blob(&r, sbuf, 12, 32);
                 if (sbuf[1] > 15) sbuf[1] &= 15; /* avoid OOB read beyond sid_words */
                 sf_set_ctx(cfg, pool, seed, step, "mut_sid");
-                volatile BOOLEAN valid = FALSE;
-                volatile P8_NTSTATUS st = 0;
-                volatile DWORD exc = 0;
-                SF_TRY {
-                    valid = g_api.RtlValidSid(sbuf);
-                    if (valid) {
-                        P8_UNICODE_STRING us = { 0, 0, NULL };
-                        st = g_api.RtlConvertSidToUnicodeString(&us, sbuf, TRUE);
-                        if (st == 0 && us.Buffer) g_api.RtlFreeUnicodeString(&us);
-                    }
-                } SF_CATCH(exc) {
-                    st = (P8_NTSTATUS)exc;
-                } SF_TRY_END;
-                sf_log_step(cfg, pool, seed, step, "mut_sid", (int64_t)valid, 0,
-                            "st=%08lx,seh=%lx", (unsigned long)(uint32_t)st, (unsigned long)exc);
-            } else {
-                sf_log_step(cfg, pool, seed, step, "mut_sid", 0, 0, "skip=1");
+                if (g_api.RtlValidSid && g_api.RtlConvertSidToUnicodeString && g_api.RtlFreeUnicodeString) {
+                    volatile BOOLEAN valid = FALSE;
+                    volatile P8_NTSTATUS st = 0;
+                    volatile DWORD exc = 0;
+                    SF_TRY {
+                        valid = g_api.RtlValidSid(sbuf);
+                        if (valid) {
+                            P8_UNICODE_STRING us = { 0, 0, NULL };
+                            st = g_api.RtlConvertSidToUnicodeString(&us, sbuf, TRUE);
+                            if (st == 0 && us.Buffer) g_api.RtlFreeUnicodeString(&us);
+                        }
+                    } SF_CATCH(exc) {
+                        st = (P8_NTSTATUS)exc;
+                    } SF_TRY_END;
+                    sf_log_step(cfg, pool, seed, step, "mut_sid", (int64_t)valid, 0,
+                                "st=%08lx,seh=%lx", (unsigned long)(uint32_t)st, (unsigned long)exc);
+                } else {
+                    sf_log_step(cfg, pool, seed, step, "mut_sid", 0, 0, "skip=1");
+                }
             }
 
             /* Mutated ACL -> RtlValidAcl + RtlGetAce */
-            if (g_api.RtlValidAcl && g_api.RtlGetAce) {
+            {
                 ULONG acl_words[32];
                 uint8_t *abuf = (uint8_t *)acl_words;
                 memset(acl_words, 0, sizeof(acl_words));
@@ -2796,41 +2804,45 @@ static void nt_obj_stage3a(sf_config_t *cfg) {
                 memcpy(&asz, abuf + 2, 2);
                 if (asz > sizeof(acl_words)) { asz = sizeof(acl_words); memcpy(abuf + 2, &asz, 2); }
                 sf_set_ctx(cfg, pool, seed, step + 100u, "mut_acl");
-                volatile BOOLEAN va = FALSE;
-                volatile P8_NTSTATUS sa = 0;
-                volatile DWORD exc = 0;
-                SF_TRY {
-                    va = g_api.RtlValidAcl((PACL)abuf);
-                    if (va) {
-                        PVOID ace = NULL;
-                        sa = g_api.RtlGetAce((PACL)abuf, 0, &ace);
-                    }
-                } SF_CATCH(exc) {
-                    sa = (P8_NTSTATUS)exc;
-                } SF_TRY_END;
-                sf_log_step(cfg, pool, seed, step + 100u, "mut_acl", (int64_t)va, 0,
-                            "sa=%08lx,seh=%lx", (unsigned long)(uint32_t)sa, (unsigned long)exc);
-            } else {
-                sf_log_step(cfg, pool, seed, step + 100u, "mut_acl", 0, 0, "skip=1");
+                if (g_api.RtlValidAcl && g_api.RtlGetAce) {
+                    volatile BOOLEAN va = FALSE;
+                    volatile P8_NTSTATUS sa = 0;
+                    volatile DWORD exc = 0;
+                    SF_TRY {
+                        va = g_api.RtlValidAcl((PACL)abuf);
+                        if (va) {
+                            PVOID ace = NULL;
+                            sa = g_api.RtlGetAce((PACL)abuf, 0, &ace);
+                        }
+                    } SF_CATCH(exc) {
+                        sa = (P8_NTSTATUS)exc;
+                    } SF_TRY_END;
+                    sf_log_step(cfg, pool, seed, step + 100u, "mut_acl", (int64_t)va, 0,
+                                "sa=%08lx,seh=%lx", (unsigned long)(uint32_t)sa, (unsigned long)exc);
+                } else {
+                    sf_log_step(cfg, pool, seed, step + 100u, "mut_acl", 0, 0, "skip=1");
+                }
             }
 
             /* Mutated T2_SET_PARAMS -> NtSetTimer2 (properly aligned struct) */
-            if (g_api.NtCreateTimer2 && g_api.NtSetTimer2 && g_api.NtClose) {
-                HANDLE ht = NULL;
-                if (g_api.NtCreateTimer2(&ht, NULL, NULL, 0, TIMER_ALL_ACCESS) == 0 && ht) {
-                    P8_T2_SET_PARAMS tp;
-                    memset(&tp, 0, sizeof(tp));
-                    sf_mutate_blob(&r, (uint8_t *)&tp, sizeof(tp), sizeof(tp));
-                    LONGLONG due = -600000000LL;
-                    sf_set_ctx(cfg, pool, seed, step + 200u, "mut_t2_params");
-                    P8_NTSTATUS st = g_api.NtSetTimer2(ht, &due, NULL, &tp);
-                    g_api.NtClose(ht);
-                    sf_log_step(cfg, pool, seed, step + 200u, "mut_t2_params", (int64_t)(uint32_t)st, 0, "");
+            {
+                P8_T2_SET_PARAMS tp;
+                memset(&tp, 0, sizeof(tp));
+                sf_mutate_blob(&r, (uint8_t *)&tp, sizeof(tp), sizeof(tp));
+                sf_set_ctx(cfg, pool, seed, step + 200u, "mut_t2_params");
+                if (g_api.NtCreateTimer2 && g_api.NtSetTimer2 && g_api.NtClose) {
+                    HANDLE ht = NULL;
+                    if (g_api.NtCreateTimer2(&ht, NULL, NULL, 0, TIMER_ALL_ACCESS) == 0 && ht) {
+                        LONGLONG due = -600000000LL;
+                        P8_NTSTATUS st = g_api.NtSetTimer2(ht, &due, NULL, &tp);
+                        g_api.NtClose(ht);
+                        sf_log_step(cfg, pool, seed, step + 200u, "mut_t2_params", (int64_t)(uint32_t)st, 0, "");
+                    } else {
+                        sf_log_step(cfg, pool, seed, step + 200u, "mut_t2_params", -1, 0, "");
+                    }
                 } else {
-                    sf_log_step(cfg, pool, seed, step + 200u, "mut_t2_params", -1, 0, "");
+                    sf_log_step(cfg, pool, seed, step + 200u, "mut_t2_params", 0, 0, "skip=1");
                 }
-            } else {
-                sf_log_step(cfg, pool, seed, step + 200u, "mut_t2_params", 0, 0, "skip=1");
             }
         }
     }
@@ -3335,87 +3347,93 @@ static void ktm_txf_stage3a(sf_config_t *cfg) {
         for (uint32_t m = 0; m < 4; m++) {
             uint32_t step = 8000u + m;
             /* Mutated self-relative SD passed to NtCreateWnfStateName (bounded inside sd_words) */
-            if (g_api.NtCreateWnfStateName && g_api.NtDeleteWnfStateName && sd_len > 0) {
+            {
                 ULONG sd_words[32];
                 uint8_t *sbuf = (uint8_t *)sd_words;
                 memset(sd_words, 0, sizeof(sd_words));
-                memcpy(sbuf, sd_seed, sd_len);
-                sf_mutate_blob(&r, sbuf, sd_len, 64);
-                /* Keep SE_SELF_RELATIVE set and bound all sub-structures inside sd_words[32] (128B). */
-                USHORT ctrl = 0;
-                memcpy(&ctrl, sbuf + 2, 2);
-                ctrl |= 0x8000u; /* SE_SELF_RELATIVE */
-                memcpy(sbuf + 2, &ctrl, 2);
-                for (int fi = 1; fi <= 4; fi++) {
-                    if (sd_words[fi] > 48u) sd_words[fi] = (sd_words[fi] & 31u) + 20u;
-                    ULONG off = sd_words[fi];
-                    if (off >= 20u) {
-                        if (fi <= 2) {
-                            /* SID at off: SubAuthorityCount <= 4 => max 24 bytes (off+24 <= 72 < 128). */
-                            if (sbuf[off + 1] > 4u) sbuf[off + 1] &= 3u;
-                        } else {
-                            /* ACL at off: clamp AclSize into remaining sd_words buffer. */
-                            USHORT asz = 0;
-                            memcpy(&asz, sbuf + off + 2, 2);
-                            USHORT max_asz = (USHORT)(sizeof(sd_words) - off);
-                            if (asz > max_asz) { asz = max_asz; memcpy(sbuf + off + 2, &asz, 2); }
+                if (sd_len > 0) memcpy(sbuf, sd_seed, sd_len);
+                sf_mutate_blob(&r, sbuf, sd_len > 0 ? sd_len : 20u, 64);
+                sf_set_ctx(cfg, pool, seed, step, "mut_wnf_sd");
+                if (g_api.NtCreateWnfStateName && g_api.NtDeleteWnfStateName && sd_len > 0) {
+                    /* Keep SE_SELF_RELATIVE set and bound all sub-structures inside sd_words[32] (128B). */
+                    USHORT ctrl = 0;
+                    memcpy(&ctrl, sbuf + 2, 2);
+                    ctrl |= 0x8000u; /* SE_SELF_RELATIVE */
+                    memcpy(sbuf + 2, &ctrl, 2);
+                    for (int fi = 1; fi <= 4; fi++) {
+                        if (sd_words[fi] > 48u) sd_words[fi] = (sd_words[fi] & 31u) + 20u;
+                        ULONG off = sd_words[fi];
+                        if (off >= 20u) {
+                            if (fi <= 2) {
+                                /* SID at off: SubAuthorityCount <= 4 => max 24 bytes (off+24 <= 72 < 128). */
+                                if (sbuf[off + 1] > 4u) sbuf[off + 1] &= 3u;
+                            } else {
+                                /* ACL at off: clamp AclSize into remaining sd_words buffer. */
+                                USHORT asz = 0;
+                                memcpy(&asz, sbuf + off + 2, 2);
+                                USHORT max_asz = (USHORT)(sizeof(sd_words) - off);
+                                if (asz > max_asz) { asz = max_asz; memcpy(sbuf + off + 2, &asz, 2); }
+                            }
                         }
                     }
+                    ULONG64 sn = 0;
+                    volatile P8_NTSTATUS st = 0;
+                    volatile DWORD exc = 0;
+                    SF_TRY {
+                        st = g_api.NtCreateWnfStateName(&sn, 3, 3, FALSE, NULL, 128, sbuf);
+                    } SF_CATCH(exc) {
+                        st = (P8_NTSTATUS)exc;
+                    } SF_TRY_END;
+                    if (st == 0 && sn) g_api.NtDeleteWnfStateName(&sn);
+                    sf_log_step(cfg, pool, seed, step, "mut_wnf_sd", (int64_t)(uint32_t)st, 0,
+                                "seh=%lx", (unsigned long)exc);
+                } else {
+                    sf_log_step(cfg, pool, seed, step, "mut_wnf_sd", 0, 0, "skip=1");
                 }
-                ULONG64 sn = 0;
-                sf_set_ctx(cfg, pool, seed, step, "mut_wnf_sd");
-                volatile P8_NTSTATUS st = 0;
-                volatile DWORD exc = 0;
-                SF_TRY {
-                    st = g_api.NtCreateWnfStateName(&sn, 3, 3, FALSE, NULL, 128, sbuf);
-                } SF_CATCH(exc) {
-                    st = (P8_NTSTATUS)exc;
-                } SF_TRY_END;
-                if (st == 0 && sn) g_api.NtDeleteWnfStateName(&sn);
-                sf_log_step(cfg, pool, seed, step, "mut_wnf_sd", (int64_t)(uint32_t)st, 0,
-                            "seh=%lx", (unsigned long)exc);
-            } else {
-                sf_log_step(cfg, pool, seed, step, "mut_wnf_sd", 0, 0, "skip=1");
             }
 
             /* Mutated WNF data payload + change-stamp check */
-            if (g_api.NtCreateWnfStateName && g_api.NtUpdateWnfStateData && g_api.NtDeleteWnfStateName && sd_len > 0) {
-                ULONG64 sn = 0;
-                if (g_api.NtCreateWnfStateName(&sn, 3, 3, FALSE, NULL, 64, sd_seed) == 0 && sn) {
-                    uint8_t pbuf[96];
-                    memset(pbuf, 0x41, sizeof(pbuf));
-                    size_t plen = sf_mutate_blob(&r, pbuf, 16, sizeof(pbuf));
-                    ULONG chk = sf_rng_u32(&r) & 1u;
-                    ULONG mst = sf_rng_u32(&r) % 3u;
-                    sf_set_ctx(cfg, pool, seed, step + 100u, "mut_wnf_data");
-                    P8_NTSTATUS st = g_api.NtUpdateWnfStateData(&sn, pbuf, (ULONG)plen, NULL, NULL, mst, chk);
-                    g_api.NtDeleteWnfStateName(&sn);
-                    sf_log_step(cfg, pool, seed, step + 100u, "mut_wnf_data", (int64_t)(uint32_t)st, 0,
-                                "pl=%lu", (unsigned long)plen);
+            {
+                uint8_t pbuf[96];
+                memset(pbuf, 0x41, sizeof(pbuf));
+                size_t plen = sf_mutate_blob(&r, pbuf, 16, sizeof(pbuf));
+                ULONG chk = sf_rng_u32(&r) & 1u;
+                ULONG mst = sf_rng_u32(&r) % 3u;
+                sf_set_ctx(cfg, pool, seed, step + 100u, "mut_wnf_data");
+                if (g_api.NtCreateWnfStateName && g_api.NtUpdateWnfStateData && g_api.NtDeleteWnfStateName && sd_len > 0) {
+                    ULONG64 sn = 0;
+                    if (g_api.NtCreateWnfStateName(&sn, 3, 3, FALSE, NULL, 64, sd_seed) == 0 && sn) {
+                        P8_NTSTATUS st = g_api.NtUpdateWnfStateData(&sn, pbuf, (ULONG)plen, NULL, NULL, mst, chk);
+                        g_api.NtDeleteWnfStateName(&sn);
+                        sf_log_step(cfg, pool, seed, step + 100u, "mut_wnf_data", (int64_t)(uint32_t)st, 0,
+                                    "pl=%lu", (unsigned long)plen);
+                    } else {
+                        sf_log_step(cfg, pool, seed, step + 100u, "mut_wnf_data", -1, 0, "");
+                    }
                 } else {
-                    sf_log_step(cfg, pool, seed, step + 100u, "mut_wnf_data", -1, 0, "");
+                    sf_log_step(cfg, pool, seed, step + 100u, "mut_wnf_data", 0, 0, "skip=1");
                 }
-            } else {
-                sf_log_step(cfg, pool, seed, step + 100u, "mut_wnf_data", 0, 0, "skip=1");
             }
 
             /* Mutated IoRing create flags/version */
-            if (g_api.CreateIoRing && g_api.CloseIoRing) {
+            {
                 uint8_t ibuf[16];
                 memset(ibuf, 0, sizeof(ibuf));
                 DWORD ver = 300;
                 memcpy(ibuf, &ver, 4);
                 sf_mutate_blob(&r, ibuf, 12, sizeof(ibuf));
-                DWORD mv = 0; P8_IORING_CREATE_FLAGS mf = { 0, 0 };
-                memcpy(&mv, ibuf, 4);
-                memcpy(&mf, ibuf + 4, 8);
-                HANDLE hr_ring = NULL;
                 sf_set_ctx(cfg, pool, seed, step + 200u, "mut_ioring_cr");
-                HRESULT hr = g_api.CreateIoRing(mv, mf, 8, 16, &hr_ring);
-                if (SUCCEEDED(hr) && hr_ring) g_api.CloseIoRing(hr_ring);
-                sf_log_step(cfg, pool, seed, step + 200u, "mut_ioring_cr", (int64_t)(uint32_t)hr, 0, "");
-            } else {
-                sf_log_step(cfg, pool, seed, step + 200u, "mut_ioring_cr", 0, 0, "skip=1");
+                if (g_api.CreateIoRing && g_api.CloseIoRing) {
+                    DWORD mv = 0; P8_IORING_CREATE_FLAGS mf = { 0, 0 };
+                    memcpy(&mv, ibuf, 4);
+                    memcpy(&mf, ibuf + 4, 8);
+                    HANDLE hr_ring = NULL;
+                    HRESULT hr = g_api.CreateIoRing(mv, mf, 8, 16, &hr_ring);
+                    if (SUCCEEDED(hr) && hr_ring) g_api.CloseIoRing(hr_ring);
+                    sf_log_step(cfg, pool, seed, step + 200u, "mut_ioring_cr", (int64_t)(uint32_t)hr, 0, "");
+                } else {
+                    sf_log_step(cfg, pool, seed, step + 200u, "mut_ioring_cr", 0, 0, "skip=1");
+                }
             }
         }
     }

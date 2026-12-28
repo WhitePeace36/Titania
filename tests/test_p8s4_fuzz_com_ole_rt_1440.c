@@ -4252,40 +4252,44 @@ static int run_winrt_ts_stage2_seed(sf_config_t *cfg, uint64_t seed, const WCHAR
             VariantClear(&tdv);
             sf_log_step(cfg, pool, seed, step, "ts_evtrig_vq", hr, 0, "c=%ld,xml=%d,ch=%d",
                         (long)vq_cnt, has_vq_xml, has_ch_xml);
-        } else if (op == 2 && fus_ac) {
+        } else if (op == 2) {
             sf_set_ctx(cfg, pool, seed, step, "fusion_stream");
-            IAssemblyCacheItem *item = NULL;
-            HRESULT hr = IAssemblyCache_CreateAssemblyCacheItem(fus_ac, 0, NULL, &item, NULL);
-            HRESULT hcm = E_FAIL; int cl_ok = 0;
-            if (SUCCEEDED(hr) && item) {
-                char aname[32]; snprintf(aname, sizeof aname, "P8FusS%u", (unsigned)(seed % 64u));
-                WCHAR wfile[48]; _snwprintf(wfile, 48, L"%hs.dll", aname);
-                IStream *stm = NULL;
-                if (IAssemblyCacheItem_CreateStream(item, 0, wfile, 1, 0, &stm, NULL) == S_OK && stm) {
-                    BYTE img[4096];
-                    DWORD sz = build_clr_dll(img, sizeof img, aname, 1, 0, (WORD)step, 0);
-                    ULONG wr = 0;
-                    IStream_Write(stm, img, sz, &wr);
-                    IStream *cl = NULL;
-                    if (IStream_Clone(stm, &cl) == S_OK && cl) {
-                        LARGE_INTEGER z = { 0 }; IStream_Seek(cl, z, STREAM_SEEK_SET, NULL);
-                        BYTE mz[2] = { 0 }; ULONG rd = 0;
-                        if (IStream_Read(cl, mz, 2, &rd) == S_OK && rd == 2 && mz[0] == 'M' && mz[1] == 'Z') cl_ok = 1;
-                        IStream_Release(cl);
+            if (fus_ac) {
+                IAssemblyCacheItem *item = NULL;
+                HRESULT hr = IAssemblyCache_CreateAssemblyCacheItem(fus_ac, 0, NULL, &item, NULL);
+                HRESULT hcm = E_FAIL; int cl_ok = 0;
+                if (SUCCEEDED(hr) && item) {
+                    char aname[32]; snprintf(aname, sizeof aname, "P8FusS%u", (unsigned)(seed % 64u));
+                    WCHAR wfile[48]; _snwprintf(wfile, 48, L"%hs.dll", aname);
+                    IStream *stm = NULL;
+                    if (IAssemblyCacheItem_CreateStream(item, 0, wfile, 1, 0, &stm, NULL) == S_OK && stm) {
+                        BYTE img[4096];
+                        DWORD sz = build_clr_dll(img, sizeof img, aname, 1, 0, (WORD)step, 0);
+                        ULONG wr = 0;
+                        IStream_Write(stm, img, sz, &wr);
+                        IStream *cl = NULL;
+                        if (IStream_Clone(stm, &cl) == S_OK && cl) {
+                            LARGE_INTEGER z = { 0 }; IStream_Seek(cl, z, STREAM_SEEK_SET, NULL);
+                            BYTE mz[2] = { 0 }; ULONG rd = 0;
+                            if (IStream_Read(cl, mz, 2, &rd) == S_OK && rd == 2 && mz[0] == 'M' && mz[1] == 'Z') cl_ok = 1;
+                            IStream_Release(cl);
+                        }
+                        IStream_Revert(stm);
+                        IStream_Release(stm);
                     }
-                    IStream_Revert(stm);
-                    IStream_Release(stm);
+                    ULONG disp = 0;
+                    hcm = IAssemblyCacheItem_Commit(item, 0, &disp);
+                    IAssemblyCacheItem_Release(item);
+                    if (SUCCEEDED(hcm)) {
+                        WCHAR wfull[64]; _snwprintf(wfull, 64, L"%hs, Version=1.0.%u.0", aname, (unsigned)step);
+                        ULONG ud = 0;
+                        IAssemblyCache_UninstallAssembly(fus_ac, 0, wfull, NULL, &ud);
+                    }
                 }
-                ULONG disp = 0;
-                hcm = IAssemblyCacheItem_Commit(item, 0, &disp);
-                IAssemblyCacheItem_Release(item);
-                if (SUCCEEDED(hcm)) {
-                    WCHAR wfull[64]; _snwprintf(wfull, 64, L"%hs, Version=1.0.%u.0", aname, (unsigned)step);
-                    ULONG ud = 0;
-                    IAssemblyCache_UninstallAssembly(fus_ac, 0, wfull, NULL, &ud);
-                }
+                sf_log_step(cfg, pool, seed, step, "fusion_stream", hcm, 0, "cl=%d", cl_ok);
+            } else {
+                sf_log_step(cfg, pool, seed, step, "fusion_stream", 0, 0, "skip=1");
             }
-            sf_log_step(cfg, pool, seed, step, "fusion_stream", hcm, 0, "cl=%d", cl_ok);
         } else if (op == 3 && opc_fac) {
             sf_set_ctx(cfg, pool, seed, step, "opc_dsm");
             P8OpcPkg *pkg = NULL;
