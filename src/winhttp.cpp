@@ -37,6 +37,8 @@ DWORD tt_ws_close_wait(tt_ws_conn *c);                                          
 DWORD tt_ws_query_close(tt_ws_conn *c, USHORT *status, std::string &reason);                       /* src/http.cpp */
 int tt_http_add_headers_sv(std::vector<std::pair<std::string, std::string>> &h, const char *data, size_t len, DWORD flags, bool keep_trailing = false); /* src/http.cpp */
 #include "util/unwind_undo.h"
+#include "util/box_vec.h"
+#include "util/try_alloc.h"
 #include "crypt_int.h"
 #include "util/tls_certs.h"
 #include "nt_io.h"
@@ -4073,11 +4075,13 @@ void wh_local_free(void *p)
 }
 void notify_proxy_change(uint64_t flags)
 {
-    std::vector<ProxyChangeReg> snap;
+    tt::BoxVec<ProxyChangeReg> snap;
+    if (!snap.v) return;
     pthread_mutex_lock(&g_wh_ext_mu);
-    if (g_proxy_change_regs) snap = *g_proxy_change_regs;
+    if (g_proxy_change_regs && tt::try_vec_grow(*snap.v, g_proxy_change_regs->size()))
+        snap.v->assign(g_proxy_change_regs->begin(), g_proxy_change_regs->end());
     pthread_mutex_unlock(&g_wh_ext_mu);
-    for (const auto &r : snap) if (r.cb && tt_code_callable((const void *)r.cb)) { tt::AppCall app; r.cb(flags, r.ctx); }
+    for (const auto &r : *snap.v) if (r.cb && tt_code_callable((const void *)r.cb)) { tt::AppCall app; r.cb(flags, r.ctx); }
 }
 } // namespace
 

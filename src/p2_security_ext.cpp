@@ -17,6 +17,7 @@
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/wipe.h"
 #include <arpa/inet.h>
 #include <sys/statvfs.h>
 #include <atomic>
@@ -2581,6 +2582,7 @@ static WINAPI DWORD tt_DsMakePasswordCredentialsW(const WCHAR *User, const WCHAR
         return ERROR_INVALID_PARAMETER;
     *pAuthIdentity = nullptr;
     std::u16string u, d, p;
+    tt_wipe_on_exit<std::u16string> wipe_p{p};
     if (!read_wstr_u16(User, u, 1024) || !read_wstr_u16(Domain, d, 1024) || !read_wstr_u16(Password, p, 1024))
         return ERROR_INVALID_PARAMETER;
     size_t u_bytes = (u.size() + 1) * sizeof(WCHAR);
@@ -2632,15 +2634,14 @@ static WINAPI DWORD tt_DsMakePasswordCredentialsA(const char *User, const char *
         return ERROR_INVALID_PARAMETER;
     *pAuthIdentity = nullptr;
     std::string ua, da, pa;
+    tt_wipe_on_exit<std::string> wipe_pa{pa};
     if (!read_astr_std(User, ua, 1024) || !read_astr_std(Domain, da, 1024) || !read_astr_std(Password, pa, 1024))
         return ERROR_INVALID_PARAMETER;
     std::u16string uw = tt_acp_to_u16(ua), dw = tt_acp_to_u16(da), pw = tt_acp_to_u16(pa);
-    std::vector<WCHAR> uz(uw.begin(), uw.end()); uz.push_back(0);
-    std::vector<WCHAR> dz(dw.begin(), dw.end()); dz.push_back(0);
-    std::vector<WCHAR> pz(pw.begin(), pw.end()); pz.push_back(0);
-    return tt_DsMakePasswordCredentialsW(User ? uz.data() : nullptr,
-                                         Domain ? dz.data() : nullptr,
-                                         Password ? pz.data() : nullptr,
+    tt_wipe_on_exit<std::u16string> wipe_pw{pw};
+    return tt_DsMakePasswordCredentialsW(User ? (const WCHAR *)uw.c_str() : nullptr,
+                                         Domain ? (const WCHAR *)dw.c_str() : nullptr,
+                                         Password ? (const WCHAR *)pw.c_str() : nullptr,
                                          pAuthIdentity);
 }
 

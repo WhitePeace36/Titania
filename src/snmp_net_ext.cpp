@@ -19,6 +19,8 @@
 #include "util/guest_probe.h"
 #include "util/locked_copy.h"
 #include "util/unwind_undo.h"
+#include "util/box_vec.h"
+#include "util/wipe.h"
 #include "util/com_box.h"
 #include "util/com_alloc.h"
 #include "util/k32_alloc.h"
@@ -43,6 +45,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <string_view>
 #include <deque>
 #include <map>
 #include <memory>
@@ -1657,16 +1660,16 @@ struct WsdSimpleXmlNode {
     std::vector<WsdSimpleXmlNode> children;
 };
 
-static bool wsd_parse_xml_elem(const std::string &s, size_t &pos, WsdSimpleXmlNode &out, int depth = 0)
+static bool wsd_parse_xml_elem(std::string_view s, size_t &pos, WsdSimpleXmlNode &out, int depth = 0)
 {
     if (depth > 16) return false;
     while (pos < s.size()) {
         size_t lt = s.find('<', pos);
-        if (lt == std::string::npos) return false;
+        if (lt == std::string_view::npos) return false;
         pos = lt;
         if (pos + 1 < s.size() && (s[pos + 1] == '?' || s[pos + 1] == '!')) {
             size_t end = s.find('>', pos + 2);
-            if (end == std::string::npos) return false;
+            if (end == std::string_view::npos) return false;
             pos = end + 1;
             continue;
         }
@@ -1676,11 +1679,11 @@ static bool wsd_parse_xml_elem(const std::string &s, size_t &pos, WsdSimpleXmlNo
     pos++;
     size_t name_start = pos;
     while (pos < s.size() && s[pos] != ' ' && s[pos] != '\t' && s[pos] != '\r' && s[pos] != '\n' && s[pos] != '/' && s[pos] != '>') pos++;
-    std::string qname = s.substr(name_start, pos - name_start);
+    std::string_view qname = s.substr(name_start, pos - name_start);
     if (qname.empty()) return false;
     size_t col = qname.find(':');
-    if (col != std::string::npos) { out.prefix = qname.substr(0, col); out.local = qname.substr(col + 1); }
-    else { out.prefix.clear(); out.local = qname; }
+    if (col != std::string_view::npos) { out.prefix.assign(qname.data(), col); out.local.assign(qname.data() + col + 1, qname.size() - col - 1); }
+    else { out.prefix.clear(); out.local.assign(qname.data(), qname.size()); }
 
     while (pos < s.size()) {
         while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) pos++;
@@ -1689,7 +1692,7 @@ static bool wsd_parse_xml_elem(const std::string &s, size_t &pos, WsdSimpleXmlNo
         if (s[pos] == '>') { pos++; break; }
         size_t as = pos;
         while (pos < s.size() && s[pos] != '=' && s[pos] != '>' && s[pos] != ' ') pos++;
-        std::string an = s.substr(as, pos - as);
+        std::string an(s.substr(as, pos - as));
         while (pos < s.size() && s[pos] == ' ') pos++;
         if (pos >= s.size() || s[pos] != '=') return false;
         pos++;
@@ -1698,24 +1701,24 @@ static bool wsd_parse_xml_elem(const std::string &s, size_t &pos, WsdSimpleXmlNo
         char q = s[pos++];
         size_t vs = pos;
         size_t ve = s.find(q, pos);
-        if (ve == std::string::npos) return false;
-        out.attrs[an] = s.substr(vs, ve - vs);
+        if (ve == std::string_view::npos) return false;
+        out.attrs[an] = std::string(s.substr(vs, ve - vs));
         pos = ve + 1;
     }
     while (pos < s.size()) {
         size_t lt = s.find('<', pos);
-        if (lt == std::string::npos) return false;
-        if (lt > pos) out.text += s.substr(pos, lt - pos);
+        if (lt == std::string_view::npos) return false;
+        if (lt > pos) out.text.append(s.data() + pos, lt - pos);
         pos = lt;
         if (pos + 1 < s.size() && s[pos + 1] == '/') {
             size_t gt = s.find('>', pos + 2);
-            if (gt == std::string::npos) return false;
+            if (gt == std::string_view::npos) return false;
             pos = gt + 1;
             return true;
         }
         if (pos + 1 < s.size() && (s[pos + 1] == '?' || s[pos + 1] == '!')) {
             size_t gt = s.find('>', pos + 2);
-            if (gt == std::string::npos) return false;
+            if (gt == std::string_view::npos) return false;
             pos = gt + 1;
             continue;
         }
@@ -1749,10 +1752,20 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
     static void addref_sink(IWSDiscoveryPublisherNotifyObj *p) { if (p) { tt::AppCall ac; p->AddRef(); } }
     static void release_sink(IWSDiscoveryPublisherNotifyObj *p) { if (p) { tt::AppCall ac; p->Release(); } }
 
-    void dispatch_incoming_probe(const std::string &datagram, const sockaddr_storage &src) {
+    struct ProbeArena {
+        std::deque<std::u16string> strs;
+        std::deque<WSDXML_NAMESPACE_T> nss;
+        std::deque<WSDXML_NAME_T> names;
+        std::deque<WSDXML_ELEMENT_T> elems;
+        std::deque<WSDXML_TEXT_T> texts;
+        std::deque<WSD_NAME_LIST_T> nlists;
+    };
+
+    static bool build_probe_message(std::string_view datagram, ProbeArena &arena,
+                                    WSD_SOAP_MESSAGE_T &soap, WSD_APP_SEQUENCE_T &appseq, WSD_PROBE_T &probe) {
         size_t pos = 0;
         WsdSimpleXmlNode env;
-        if (!wsd_parse_xml_elem(datagram, pos, env)) return;
+        if (!wsd_parse_xml_elem(datagram, pos, env)) return false;
         std::map<std::string, std::string> ns_map;
         auto collect_xmlns = [&](const WsdSimpleXmlNode &n) {
             for (const auto &kv : n.attrs) {
@@ -1770,21 +1783,21 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
             if (ch.local == "Header") hdr_n = &ch;
             else if (ch.local == "Body") body_n = &ch;
         }
-        if (!hdr_n || !body_n) return;
+        if (!hdr_n || !body_n) return false;
         const WsdSimpleXmlNode *probe_n = nullptr;
         for (const auto &ch : body_n->children) {
             collect_xmlns(ch);
             if (ch.local == "Probe") { probe_n = &ch; break; }
         }
-        if (!probe_n) return;
+        if (!probe_n) return false;
 
-        /* Arena for lifetime of synchronous ProbeHandler dispatch */
-        std::deque<std::u16string> strs;
-        std::deque<WSDXML_NAMESPACE_T> nss;
-        std::deque<WSDXML_NAME_T> names;
-        std::deque<WSDXML_ELEMENT_T> elems;
-        std::deque<WSDXML_TEXT_T> texts;
-        std::deque<WSD_NAME_LIST_T> nlists;
+        /* Arena for lifetime of synchronous ProbeHandler dispatch (heap-owned by caller) */
+        auto &strs = arena.strs;
+        auto &nss = arena.nss;
+        auto &names = arena.names;
+        auto &elems = arena.elems;
+        auto &texts = arena.texts;
+        auto &nlists = arena.nlists;
         auto keep_w = [&](const std::string &u8) -> const WCHAR * {
             strs.push_back(tt_utf8_to_u16(u8));
             return reinterpret_cast<const WCHAR *>(strs.back().c_str());
@@ -1815,8 +1828,6 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
             return e;
         };
 
-        WSD_SOAP_MESSAGE_T soap{};
-        WSD_APP_SEQUENCE_T appseq{};
         bool has_appseq = false;
         WSDXML_ELEMENT_T *hdr_any_head = nullptr, *hdr_any_tail = nullptr;
         for (const auto &ch : hdr_n->children) {
@@ -1841,7 +1852,6 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         if (has_appseq) soap.Header.AppSequence = &appseq;
         soap.Header.AnyHeaders = hdr_any_head;
 
-        WSD_PROBE_T probe{};
         WSD_NAME_LIST_T *t_head = nullptr, *t_tail = nullptr;
         WSDXML_ELEMENT_T *b_any_head = nullptr, *b_any_tail = nullptr;
         for (const auto &ch : probe_n->children) {
@@ -1872,12 +1882,26 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         probe.Scopes = nullptr;
         probe.Any = b_any_head;
         soap.Body = &probe;
+        return true;
+    }
+
+    void dispatch_incoming_probe(std::string_view datagram, const sockaddr_storage &src) {
+        auto *arena = new (std::nothrow) ProbeArena();
+        if (!arena) return;
+        WSD_SOAP_MESSAGE_T soap{};
+        WSD_APP_SEQUENCE_T appseq{};
+        WSD_PROBE_T probe{};
+        if (!build_probe_message(datagram, *arena, soap, appseq, probe)) {
+            delete arena;
+            return;
+        }
 
         auto *addr = new (std::nothrow) WsdUdpAddressImpl();
         auto *params = new (std::nothrow) WsdUdpMsgParamsImpl();
         if (!addr || !params) {
             if (addr) addr->Release();
             if (params) params->Release();
+            delete arena;
             return;
         }
         BYTE win_sa[128] = {};
@@ -1904,6 +1928,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         auto *snap = new (std::nothrow) std::vector<tt::ComBox<IWSDiscoveryPublisherNotifyObj>>();
         if (snap) {
             { tt::ScopedLock lk(mu_); *snap = sinks_; }
+            tt::UnwindUndo arena_undo(arena, [](void *x) { delete static_cast<ProbeArena *>(x); });
             tt::UnwindUndo params_undo(params, [](void *x) { static_cast<WsdUdpMsgParamsImpl *>(x)->Release(); });
             tt::UnwindUndo snap_undo(snap, [](void *x) { delete static_cast<std::vector<tt::ComBox<IWSDiscoveryPublisherNotifyObj>> *>(x); });
             for (const auto &s : *snap) {
@@ -1916,8 +1941,10 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
             snap_undo.end();
             delete snap;
             params_undo.end();
+            arena_undo.end();
         }
         params->Release();
+        delete arena;
     }
 
     static int open_multicast_listener() {
@@ -1962,7 +1989,9 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         int fd = a->listen_fd;
         delete a;
         self->listen_tid_.store((pid_t)syscall(SYS_gettid), std::memory_order_release);
-        std::vector<char> buf(65536);
+        tt::BoxVec<char> buf;
+        if (!buf.v || !tt::try_vec_grow(*buf.v, 65536)) goto done;
+        buf.v->resize(65536);
         while (!self->stop_.load(std::memory_order_acquire)) {
             struct pollfd pfds[2];
             nfds_t nf = 0;
@@ -1986,12 +2015,12 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
                     sockaddr_storage src{};
                     socklen_t slen = sizeof src;
                     ssize_t n;
-                    do n = recvfrom(fd, buf.data(), buf.size(), 0, (sockaddr *)&src, &slen);
+                    do n = recvfrom(fd, buf.v->data(), buf.v->size(), 0, (sockaddr *)&src, &slen);
                     while (n < 0 && errno == EINTR);
                     if (n <= 0) break;
-                    std::string pkt(buf.data(), (size_t)n);
-                    if (pkt.find("discovery/Probe") != std::string::npos &&
-                        pkt.find("discovery/ProbeMatches") == std::string::npos) {
+                    std::string_view pkt(buf.v->data(), (size_t)n);
+                    if (pkt.find("discovery/Probe") != std::string_view::npos &&
+                        pkt.find("discovery/ProbeMatches") == std::string_view::npos) {
                         if (!self->try_addref()) goto done;
                         {
                             tt::UnwindUndo self_undo(self, undo_release_self);
@@ -2235,21 +2264,26 @@ public:
     HRESULT WINAPI MatchProbeEx(const void *probe, void *params, const WCHAR *id, uint64_t ver, uint64_t inst,
                                 uint64_t msg, const WCHAR *sess, const void *types, const void *scopes, const void *xaddrs,
                                 const void *hAny, const void *rpAny, const void *pAny, const void *epAny, const void *any) override {
-        std::u16string id16, sess16, rel16;
-        if (!id || !read_wstr_wsd(id, id16) || id16.empty()) return HR_E_INVALIDARG_;
-        if (sess && !read_wstr_wsd(sess, sess16)) return HR_E_INVALIDARG_;
-        if (probe && tt_mem_readable(probe, sizeof(WSD_SOAP_MESSAGE_T))) {
-            const auto *pm = static_cast<const WSD_SOAP_MESSAGE_T *>(probe);
-            if (pm->Header.MessageID) read_wstr_wsd(pm->Header.MessageID, rel16);
+        auto *xml = new (std::nothrow) std::string();
+        if (!xml) return HR_E_OUTOFMEM_;
+        {
+            std::u16string id16, sess16, rel16;
+            if (!id || !read_wstr_wsd(id, id16) || id16.empty()) { delete xml; return HR_E_INVALIDARG_; }
+            if (sess && !read_wstr_wsd(sess, sess16)) { delete xml; return HR_E_INVALIDARG_; }
+            if (probe && tt_mem_readable(probe, sizeof(WSD_SOAP_MESSAGE_T))) {
+                const auto *pm = static_cast<const WSD_SOAP_MESSAGE_T *>(probe);
+                if (pm->Header.MessageID) read_wstr_wsd(pm->Header.MessageID, rel16);
+            }
+            *xml = wsd_build_soap_message(
+                "ProbeMatches", "ProbeMatches", true, "http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous",
+                tt_u16_to_utf8(rel16), tt_u16_to_utf8(id16), ver, true, inst, msg, tt_u16_to_utf8(sess16),
+                static_cast<const WSD_NAME_LIST_T *>(types), static_cast<const WSD_URI_LIST_T *>(scopes),
+                static_cast<const WSD_URI_LIST_T *>(xaddrs),
+                static_cast<const WSDXML_ELEMENT_T *>(hAny), static_cast<const WSDXML_ELEMENT_T *>(rpAny),
+                static_cast<const WSDXML_ELEMENT_T *>(pAny), static_cast<const WSDXML_ELEMENT_T *>(epAny),
+                static_cast<const WSDXML_ELEMENT_T *>(any));
         }
-        std::string xml = wsd_build_soap_message(
-            "ProbeMatches", "ProbeMatches", true, "http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous",
-            tt_u16_to_utf8(rel16), tt_u16_to_utf8(id16), ver, true, inst, msg, tt_u16_to_utf8(sess16),
-            static_cast<const WSD_NAME_LIST_T *>(types), static_cast<const WSD_URI_LIST_T *>(scopes),
-            static_cast<const WSD_URI_LIST_T *>(xaddrs),
-            static_cast<const WSDXML_ELEMENT_T *>(hAny), static_cast<const WSDXML_ELEMENT_T *>(rpAny),
-            static_cast<const WSDXML_ELEMENT_T *>(pAny), static_cast<const WSDXML_ELEMENT_T *>(epAny),
-            static_cast<const WSDXML_ELEMENT_T *>(any));
+        tt::UnwindUndo xml_u(xml, [](void *x) { delete static_cast<std::string *>(x); });
         if (params && tt_probe_com_iface(params, 6, true)) {
             auto *mp = static_cast<IWSDUdpMessageParametersObj *>(params);
             IWSDUdpAddressObj *ra = nullptr;
@@ -2269,7 +2303,7 @@ public:
                         tt_heap_free(win_sa);
                         ra_u.end();
                         tt::com_release_safe(ra);
-                        if (ghr == HR_OK_) wsd_send_unicast(local_sa, xml);
+                        if (ghr == HR_OK_) wsd_send_unicast(local_sa, *xml);
                     } else {
                         ra_u.end();
                         tt::com_release_safe(ra);
@@ -2280,6 +2314,8 @@ public:
                 }
             }
         }
+        xml_u.end();
+        delete xml;
         return HR_OK_;
     }
     HRESULT WINAPI MatchResolveEx(const void *res, void *params, const WCHAR *id, uint64_t ver, uint64_t inst,
@@ -8959,6 +8995,12 @@ struct MprInterfaceRec {
     std::u16string cred_user, cred_domain, cred_pass;
     std::vector<BYTE> cred_ex;
     std::unordered_map<HANDLE, MprIfTransportRec> transports;
+    MprInterfaceRec() = default;
+    MprInterfaceRec(const MprInterfaceRec &) = default;
+    MprInterfaceRec(MprInterfaceRec &&) noexcept = default;
+    MprInterfaceRec &operator=(const MprInterfaceRec &) = default;
+    MprInterfaceRec &operator=(MprInterfaceRec &&) noexcept = default;
+    ~MprInterfaceRec() { tt_wipe(cred_pass); tt_wipe(cred_ex); }
 };
 
 struct MprServerRec {
@@ -8973,6 +9015,12 @@ struct MprServerRec {
     std::unordered_map<uint64_t, std::vector<BYTE>> mib_entries;
     std::unordered_map<std::u16string, std::u16string> guid_to_friendly;
     std::unordered_map<std::u16string, std::u16string> friendly_to_guid;
+    MprServerRec() = default;
+    MprServerRec(const MprServerRec &) = default;
+    MprServerRec(MprServerRec &&) noexcept = default;
+    MprServerRec &operator=(const MprServerRec &) = default;
+    MprServerRec &operator=(MprServerRec &&) noexcept = default;
+    ~MprServerRec() { tt_wipe(server_creds); }
 };
 
 struct MprUserRec {
@@ -8997,7 +9045,9 @@ MprState &mprapi_state() { static MprState s; return s; }
 
 static void *mpr_alloc_buf(size_t sz)
 {
-    void *p = calloc(1, sz ? sz : 1u);
+    size_t alloc_sz = sz ? sz : 1u;
+    if (!tt::can_alloc_hw(alloc_sz)) return nullptr;
+    void *p = calloc(1, alloc_sz);
     if (!p) return nullptr;
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     st.bufs.insert(p);
@@ -9087,16 +9137,23 @@ static DWORD mpr_info_rebuild(const RTR_INFO_BLOCK_HEADER_ *src, bool has_skip, 
     const DWORD src_ver = hdr_words[0];
     const DWORD src_sz = hdr_words[1];
     const DWORD src_cnt = hdr_words[2];
-    if (src_sz < MPR_INFO_HDR_MIN_ || src_sz > (1u << 20) || src_cnt > 1024u ||
-        !tt_mem_readable(src, src_sz))
+    size_t toc_bytes = 0, min_hdr = 0;
+    if (src_sz < MPR_INFO_HDR_MIN_ ||
+        !tt::checked_mul((size_t)src_cnt, sizeof(RTR_TOC_ENTRY_), &toc_bytes) ||
+        !tt::checked_add(MPR_INFO_HDR_MIN_, toc_bytes, &min_hdr) ||
+        min_hdr > src_sz || !tt_mem_readable(src, src_sz))
         return ERROR_INVALID_PARAMETER;
-    size_t min_hdr = MPR_INFO_HDR_MIN_ + (size_t)src_cnt * sizeof(RTR_TOC_ENTRY_);
-    if (src_cnt > 0 && min_hdr > src_sz) return ERROR_INVALID_PARAMETER;
-    std::vector<BYTE> snap(src_sz);
+    std::vector<BYTE> snap;
+    if (!tt::try_vec_grow(snap, src_sz)) return ERROR_NOT_ENOUGH_MEMORY;
+    snap.resize(src_sz);
     if (!tt_poke_copy(snap.data(), src, src_sz)) return ERROR_INVALID_PARAMETER;
 
-    struct Block { DWORD type, item_sz, count; std::vector<BYTE> payload; };
-    std::vector<Block> blocks;
+    struct BlockRef { DWORD type, item_sz, count; bool from_add; size_t src_off, pbytes; };
+    size_t max_blocks = 0;
+    if (!tt::checked_add((size_t)src_cnt, (size_t)(add_entry ? 1u : 0u), &max_blocks))
+        return ERROR_INVALID_PARAMETER;
+    std::vector<BlockRef> blocks;
+    if (max_blocks && !tt::try_vec_grow(blocks, max_blocks)) return ERROR_NOT_ENOUGH_MEMORY;
     for (DWORD i = 0; i < src_cnt; i++) {
         RTR_TOC_ENTRY_ e;
         memcpy(&e, snap.data() + MPR_INFO_HDR_MIN_ + (size_t)i * sizeof(RTR_TOC_ENTRY_), sizeof e);
@@ -9105,32 +9162,39 @@ static DWORD mpr_info_rebuild(const RTR_INFO_BLOCK_HEADER_ *src, bool has_skip, 
         if (!tt::checked_mul((size_t)e.InfoSize, (size_t)e.Count, &pbytes) ||
             (pbytes > 0 && (!tt::checked_add((size_t)e.Offset, pbytes, &end_off) || end_off > src_sz || e.Offset < min_hdr)))
             return ERROR_INVALID_PARAMETER;
-        Block b{ e.InfoType, e.InfoSize, e.Count, {} };
-        if (pbytes > 0) b.payload.assign(snap.data() + e.Offset, snap.data() + e.Offset + pbytes);
-        blocks.push_back(std::move(b));
+        blocks.push_back(BlockRef{ e.InfoType, e.InfoSize, e.Count, false, (size_t)e.Offset, pbytes });
     }
+    std::vector<BYTE> add_buf;
     if (add_entry) {
         size_t abytes = 0;
-        if (!tt::checked_mul((size_t)add_item_sz, (size_t)add_count, &abytes) || abytes > (1u << 20))
+        if (!tt::checked_mul((size_t)add_item_sz, (size_t)add_count, &abytes))
             return ERROR_INVALID_PARAMETER;
-        if (abytes > 0 && (!add_data || !tt_mem_readable(add_data, abytes))) return ERROR_INVALID_PARAMETER;
-        Block nb{ add_type, add_item_sz, add_count, {} };
         if (abytes > 0) {
-            nb.payload.resize(abytes);
-            if (!tt_poke_copy(nb.payload.data(), add_data, abytes)) return ERROR_INVALID_PARAMETER;
+            if (!add_data || !tt_mem_readable(add_data, abytes)) return ERROR_INVALID_PARAMETER;
+            if (!tt::try_vec_grow(add_buf, abytes)) return ERROR_NOT_ENOUGH_MEMORY;
+            add_buf.resize(abytes);
+            if (!tt_poke_copy(add_buf.data(), add_data, abytes)) return ERROR_INVALID_PARAMETER;
         }
-        blocks.push_back(std::move(nb));
+        blocks.push_back(BlockRef{ add_type, add_item_sz, add_count, true, 0u, abytes });
     }
 
-    size_t hdr_bytes = MPR_INFO_HDR_MIN_ + blocks.size() * sizeof(RTR_TOC_ENTRY_);
-    size_t cur_off = (hdr_bytes + 7u) & ~7u;
+    size_t out_toc_bytes = 0, hdr_bytes = 0, cur_off = 0;
+    if (blocks.size() > UINT32_MAX ||
+        !tt::checked_mul(blocks.size(), sizeof(RTR_TOC_ENTRY_), &out_toc_bytes) ||
+        !tt::checked_add(MPR_INFO_HDR_MIN_, out_toc_bytes, &hdr_bytes) ||
+        !tt::checked_add(hdr_bytes, (size_t)7u, &cur_off))
+        return ERROR_INVALID_PARAMETER;
+    cur_off &= ~(size_t)7u;
+    if (cur_off > UINT32_MAX) return ERROR_INVALID_PARAMETER;
     std::vector<DWORD> offsets;
-    offsets.reserve(blocks.size());
+    if (!blocks.empty() && !tt::try_vec_grow(offsets, blocks.size())) return ERROR_NOT_ENOUGH_MEMORY;
     for (const auto &b : blocks) {
-        offsets.push_back(b.payload.empty() ? 0u : (DWORD)cur_off);
-        if (!b.payload.empty()) {
-            size_t next_off = 0;
-            if (!tt::checked_add(cur_off, (b.payload.size() + 7u) & ~7u, &next_off) || next_off > (1u << 20))
+        offsets.push_back(b.pbytes == 0 ? 0u : (DWORD)cur_off);
+        if (b.pbytes > 0) {
+            size_t aligned_sz = 0, next_off = 0;
+            if (!tt::checked_add(b.pbytes, (size_t)7u, &aligned_sz)) return ERROR_INVALID_PARAMETER;
+            aligned_sz &= ~(size_t)7u;
+            if (!tt::checked_add(cur_off, aligned_sz, &next_off) || next_off > UINT32_MAX)
                 return ERROR_INVALID_PARAMETER;
             cur_off = next_off;
         }
@@ -9146,8 +9210,10 @@ static DWORD mpr_info_rebuild(const RTR_INFO_BLOCK_HEADER_ *src, bool has_skip, 
         out->TocEntry[i].InfoSize = blocks[i].item_sz;
         out->TocEntry[i].Count = blocks[i].count;
         out->TocEntry[i].Offset = offsets[i];
-        if (!blocks[i].payload.empty())
-            memcpy((BYTE *)out + offsets[i], blocks[i].payload.data(), blocks[i].payload.size());
+        if (blocks[i].pbytes > 0) {
+            const BYTE *src_p = blocks[i].from_add ? add_buf.data() : (snap.data() + blocks[i].src_off);
+            memcpy((BYTE *)out + offsets[i], src_p, blocks[i].pbytes);
+        }
     }
     *ppNew = out;
     return ERROR_SUCCESS;
@@ -9181,11 +9247,12 @@ static WINAPI DWORD tt_MprInfoDuplicate(void *pSrc, void **ppDst)
 {
     if (!pSrc || !ppDst || !tt_mem_readable(pSrc, MPR_INFO_HDR_MIN_) || !tt_mem_writable(ppDst, sizeof(*ppDst)))
         return ERROR_INVALID_PARAMETER;
-    DWORD sz = ((const DWORD *)pSrc)[1];
-    if (sz < MPR_INFO_HDR_MIN_ || sz > (1u << 20) || !tt_mem_readable(pSrc, sz)) return ERROR_INVALID_PARAMETER;
+    DWORD sz = 0;
+    if (!tt_poke_copy(&sz, (const DWORD *)pSrc + 1, sizeof sz)) return ERROR_INVALID_PARAMETER;
+    if (sz < MPR_INFO_HDR_MIN_ || !tt_mem_readable(pSrc, sz)) return ERROR_INVALID_PARAMETER;
     void *cp = mpr_alloc_buf(sz);
     if (!cp) return ERROR_NOT_ENOUGH_MEMORY;
-    memcpy(cp, pSrc, sz);
+    if (!tt_poke_copy(cp, pSrc, sz)) { tt_MprAdminBufferFree(cp); return ERROR_INVALID_PARAMETER; }
     *ppDst = cp;
     return ERROR_SUCCESS;
 }
@@ -9209,16 +9276,21 @@ static WINAPI DWORD tt_MprInfoBlockFind(void *pHeader, DWORD dwInfoType, DWORD *
     if (!tt_poke_copy(hdr_words, pHeader, MPR_INFO_HDR_MIN_)) return ERROR_INVALID_PARAMETER;
     const DWORD src_sz = hdr_words[1];
     const DWORD src_cnt = hdr_words[2];
-    if (src_sz < MPR_INFO_HDR_MIN_ || src_sz > (1u << 20) || src_cnt > 1024u ||
-        !tt_mem_readable(pHeader, src_sz))
+    size_t toc_bytes = 0, min_hdr = 0;
+    if (src_sz < MPR_INFO_HDR_MIN_ ||
+        !tt::checked_mul((size_t)src_cnt, sizeof(RTR_TOC_ENTRY_), &toc_bytes) ||
+        !tt::checked_add(MPR_INFO_HDR_MIN_, toc_bytes, &min_hdr) ||
+        min_hdr > src_sz || !tt_mem_readable(pHeader, src_sz))
         return ERROR_INVALID_PARAMETER;
-    size_t min_hdr = MPR_INFO_HDR_MIN_ + (size_t)src_cnt * sizeof(RTR_TOC_ENTRY_);
-    if (src_cnt > 0 && min_hdr > src_sz) return ERROR_INVALID_PARAMETER;
-    std::vector<BYTE> snap(src_sz);
-    if (!tt_poke_copy(snap.data(), pHeader, src_sz)) return ERROR_INVALID_PARAMETER;
+    std::vector<RTR_TOC_ENTRY_> toc;
+    if (src_cnt > 0) {
+        if (!tt::try_vec_grow(toc, src_cnt)) return ERROR_NOT_ENOUGH_MEMORY;
+        toc.resize(src_cnt);
+        if (!tt_poke_copy(toc.data(), (const BYTE *)pHeader + MPR_INFO_HDR_MIN_, toc_bytes))
+            return ERROR_INVALID_PARAMETER;
+    }
     for (DWORD i = 0; i < src_cnt; i++) {
-        RTR_TOC_ENTRY_ e;
-        memcpy(&e, snap.data() + MPR_INFO_HDR_MIN_ + (size_t)i * sizeof(RTR_TOC_ENTRY_), sizeof e);
+        const RTR_TOC_ENTRY_ &e = toc[i];
         if (e.InfoType == dwInfoType) {
             if (pdwItemSize) *pdwItemSize = e.InfoSize;
             if (pdwItemCount) *pdwItemCount = e.Count;
@@ -9234,8 +9306,7 @@ static WINAPI DWORD tt_MprInfoBlockAdd(void *pHeader, DWORD dwInfoType, DWORD dw
 {
     if (!pHeader || !tt_mem_readable(pHeader, MPR_INFO_HDR_MIN_)) return ERROR_INVALID_PARAMETER;
     DWORD f = tt_MprInfoBlockFind(pHeader, dwInfoType, nullptr, nullptr, nullptr);
-    if (f == ERROR_INVALID_PARAMETER) return ERROR_INVALID_PARAMETER;
-    if (f == ERROR_SUCCESS) return ERROR_INVALID_PARAMETER;
+    if (f != ERR_NOT_FOUND_) return (f == ERROR_SUCCESS) ? ERROR_INVALID_PARAMETER : f;
     return mpr_info_rebuild((const RTR_INFO_BLOCK_HEADER_ *)pHeader, false, 0, true,
                             dwInfoType, dwItemSize, dwItemCount, lpItemData, ppNewHeader);
 }
@@ -9356,14 +9427,20 @@ static WINAPI DWORD tt_MprAdminServerSetCredentials(HANDLE hSrv, DWORD dwLevel, 
     if (dwLevel != 0u && dwLevel != 1u) return ERROR_INVALID_LEVEL;
     if (!pBuf || !tt_mem_readable(pBuf, sizeof(MPR_CREDENTIALSEX_0_))) return ERROR_INVALID_PARAMETER;
     MPR_CREDENTIALSEX_0_ snap{};
-    memcpy(&snap, pBuf, sizeof snap);
-    if (snap.dwSize > (1u << 16) || (snap.dwSize > 0 && (!snap.lpbCredentialsInfo || !tt_mem_readable(snap.lpbCredentialsInfo, snap.dwSize))))
+    if (!tt_poke_copy(&snap, pBuf, sizeof snap)) return ERROR_INVALID_PARAMETER;
+    if (snap.dwSize > 0 && (!snap.lpbCredentialsInfo || !tt_mem_readable(snap.lpbCredentialsInfo, snap.dwSize)))
         return ERROR_INVALID_PARAMETER;
     std::vector<BYTE> v;
-    if (snap.dwSize > 0) v.assign(snap.lpbCredentialsInfo, snap.lpbCredentialsInfo + snap.dwSize);
+    tt_wipe_on_exit<std::vector<BYTE>> wipe_v{v};
+    if (snap.dwSize > 0) {
+        if (!tt::try_vec_grow(v, snap.dwSize)) return ERROR_NOT_ENOUGH_MEMORY;
+        v.resize(snap.dwSize);
+        if (!tt_poke_copy(v.data(), snap.lpbCredentialsInfo, snap.dwSize)) return ERROR_INVALID_PARAMETER;
+    }
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto it = st.servers.find(hSrv);
     if (it == st.servers.end()) return ERROR_INVALID_HANDLE;
+    tt_wipe(it->second.server_creds);
     it->second.server_creds = std::move(v);
     return ERROR_SUCCESS;
 }
@@ -9373,13 +9450,19 @@ static WINAPI DWORD tt_MprAdminServerGetCredentials(HANDLE hSrv, DWORD dwLevel, 
     *ppBuf = nullptr;
     if (dwLevel != 0u && dwLevel != 1u) return ERROR_INVALID_LEVEL;
     std::vector<BYTE> v;
+    tt_wipe_on_exit<std::vector<BYTE>> wipe_v{v};
     {
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
         auto it = st.servers.find(hSrv);
         if (it == st.servers.end()) return ERROR_INVALID_HANDLE;
-        v = it->second.server_creds;
+        if (!it->second.server_creds.empty()) {
+            if (!tt::try_vec_grow(v, it->second.server_creds.size())) return ERROR_NOT_ENOUGH_MEMORY;
+            v.assign(it->second.server_creds.begin(), it->second.server_creds.end());
+        }
     }
-    auto *out = (MPR_CREDENTIALSEX_0_ *)mpr_alloc_buf(sizeof(MPR_CREDENTIALSEX_0_) + v.size());
+    size_t out_sz = 0;
+    if (!tt::checked_add(sizeof(MPR_CREDENTIALSEX_0_), v.size(), &out_sz)) return ERROR_NOT_ENOUGH_MEMORY;
+    auto *out = (MPR_CREDENTIALSEX_0_ *)mpr_alloc_buf(out_sz);
     if (!out) return ERROR_NOT_ENOUGH_MEMORY;
     out->dwSize = (DWORD)v.size();
     if (!v.empty()) {
@@ -9943,6 +10026,7 @@ static WINAPI DWORD tt_MprAdminInterfaceSetCredentials(const WCHAR *server, cons
                                                        const WCHAR *user, const WCHAR *dom, const WCHAR *pwd)
 {
     std::u16string s, nm, u, d, p;
+    tt_wipe_on_exit<std::u16string> wipe_p{p};
     if (!read_wstr_u16(server, s, 512) || !ifName || !read_wstr_u16(ifName, nm, 257) || nm.empty() ||
         !read_wstr_u16(user, u, 257) || !read_wstr_u16(dom, d, 257) || !read_wstr_u16(pwd, p, 257))
         return ERROR_INVALID_PARAMETER;
@@ -9952,7 +10036,8 @@ static WINAPI DWORD tt_MprAdminInterfaceSetCredentials(const WCHAR *server, cons
             if (ikv.second.name == nm) {
                 ikv.second.cred_user = std::move(u);
                 ikv.second.cred_domain = std::move(d);
-                ikv.second.cred_pass = std::move(p);
+                tt_wipe(ikv.second.cred_pass);
+                ikv.second.cred_pass = p;
                 return ERROR_SUCCESS;
             }
         }
@@ -9966,6 +10051,7 @@ static WINAPI DWORD tt_MprAdminInterfaceGetCredentials(const WCHAR *server, cons
     if (!read_wstr_u16(server, s, 512) || !ifName || !read_wstr_u16(ifName, nm, 257) || nm.empty())
         return ERROR_INVALID_PARAMETER;
     std::u16string u, d, p;
+    tt_wipe_on_exit<std::u16string> wipe_p{p};
     {
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
         bool found = false;
@@ -9990,16 +10076,22 @@ static WINAPI DWORD tt_MprAdminInterfaceSetCredentialsEx(HANDLE hSrv, HANDLE hIf
     if (dwLevel > 1u) return ERROR_INVALID_LEVEL;
     if (!pBuf || !tt_mem_readable(pBuf, sizeof(MPR_CREDENTIALSEX_0_))) return ERROR_INVALID_PARAMETER;
     MPR_CREDENTIALSEX_0_ snap{};
-    memcpy(&snap, pBuf, sizeof snap);
-    if (snap.dwSize > (1u << 16) || (snap.dwSize > 0 && (!snap.lpbCredentialsInfo || !tt_mem_readable(snap.lpbCredentialsInfo, snap.dwSize))))
+    if (!tt_poke_copy(&snap, pBuf, sizeof snap)) return ERROR_INVALID_PARAMETER;
+    if (snap.dwSize > 0 && (!snap.lpbCredentialsInfo || !tt_mem_readable(snap.lpbCredentialsInfo, snap.dwSize)))
         return ERROR_INVALID_PARAMETER;
     std::vector<BYTE> v;
-    if (snap.dwSize) v.assign(snap.lpbCredentialsInfo, snap.lpbCredentialsInfo + snap.dwSize);
+    tt_wipe_on_exit<std::vector<BYTE>> wipe_v{v};
+    if (snap.dwSize > 0) {
+        if (!tt::try_vec_grow(v, snap.dwSize)) return ERROR_NOT_ENOUGH_MEMORY;
+        v.resize(snap.dwSize);
+        if (!tt_poke_copy(v.data(), snap.lpbCredentialsInfo, snap.dwSize)) return ERROR_INVALID_PARAMETER;
+    }
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
     auto iit = sit->second.interfaces.find(hIf);
     if (iit == sit->second.interfaces.end()) return ERROR_INVALID_HANDLE;
+    tt_wipe(iit->second.cred_ex);
     iit->second.cred_ex = std::move(v);
     return ERROR_SUCCESS;
 }
@@ -10009,15 +10101,21 @@ static WINAPI DWORD tt_MprAdminInterfaceGetCredentialsEx(HANDLE hSrv, HANDLE hIf
     if (!ppBuf || !tt_mem_writable(ppBuf, sizeof(*ppBuf))) return ERROR_INVALID_PARAMETER;
     *ppBuf = nullptr;
     std::vector<BYTE> v;
+    tt_wipe_on_exit<std::vector<BYTE>> wipe_v{v};
     {
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         auto iit = sit->second.interfaces.find(hIf);
         if (iit == sit->second.interfaces.end()) return ERROR_INVALID_HANDLE;
-        v = iit->second.cred_ex;
+        if (!iit->second.cred_ex.empty()) {
+            if (!tt::try_vec_grow(v, iit->second.cred_ex.size())) return ERROR_NOT_ENOUGH_MEMORY;
+            v.assign(iit->second.cred_ex.begin(), iit->second.cred_ex.end());
+        }
     }
-    auto *out = (MPR_CREDENTIALSEX_0_ *)mpr_alloc_buf(sizeof(MPR_CREDENTIALSEX_0_) + v.size());
+    size_t out_sz = 0;
+    if (!tt::checked_add(sizeof(MPR_CREDENTIALSEX_0_), v.size(), &out_sz)) return ERROR_NOT_ENOUGH_MEMORY;
+    auto *out = (MPR_CREDENTIALSEX_0_ *)mpr_alloc_buf(out_sz);
     if (!out) return ERROR_NOT_ENOUGH_MEMORY;
     out->dwSize = (DWORD)v.size();
     if (!v.empty()) { out->lpbCredentialsInfo = (BYTE *)(out + 1); memcpy(out->lpbCredentialsInfo, v.data(), v.size()); }

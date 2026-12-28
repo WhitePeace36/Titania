@@ -4295,59 +4295,72 @@ struct MsiScriptHostSite : MsiActiveScriptSite {
 static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &target, bool resolved, bool ignore)
 {
     bool is_vbs = (base % 2) == 0;
-    ustr code, entry;
-    if (base == 37 || base == 38) {
-        code = resolved ? target : p->format(target);
-    } else if (base == 53 || base == 54) {
-        code = resolved ? source : p->prop(source);
-        entry = target;
-    } else if (base == 5 || base == 6) {
-        std::vector<Ptr<Record>> rows;
-        Ptr<Record> prm = make_rec(1);
-        if (prm) {
-            prm->f[1] = Field::of(source);
-            if (!p->db->run(u"SELECT `Data` FROM `Binary` WHERE `Name` = ?", prm.get(), &rows) && !rows.empty() && rows[0]->f[1].blob) {
-                const auto &d = rows[0]->f[1].blob->data;
-                if (d.size() >= 2 && d[0] == 0xFF && d[1] == 0xFE)
-                    code.assign((const char16_t *)(d.data() + 2), (d.size() - 2) / 2);
-                else
-                    code = ansi_to_u16(std::string((const char *)d.data(), d.size()).c_str());
-            }
-        }
-        entry = target;
-    } else { /* 21, 22: installed file */
-        auto fi = p->file_index.find(source);
-        if (fi != p->file_index.end()) {
-            std::string up = unix_path(p->files[fi->second].target);
-            struct stat st = {};
-            int fd = open_reg_ro_nb(up, &st);
-            if (fd >= 0 && st.st_size >= 0) {
-                tt::TryBuf raw;
-                std::unique_ptr<char[]> hbuf(new (std::nothrow) char[65536]);
-                char sbuf[2048];
-                char *buf = hbuf ? hbuf.get() : sbuf;
-                size_t bsz = hbuf ? 65536u : sizeof sbuf;
-                bool ok_rd = true;
-                for (;;) {
-                    ssize_t n = read(fd, buf, bsz);
-                    if (n > 0) {
-                        if (!raw.append(buf, (size_t)n)) { ok_rd = false; break; }
-                    } else if (n < 0 && errno == EINTR) continue;
-                    else { if (n < 0) ok_rd = false; break; }
+    struct ScriptSrc { ustr code, entry; };
+    auto *src_raw = new (std::nothrow) ScriptSrc();
+    if (!src_raw) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
+    {
+        std::unique_ptr<ScriptSrc> init_src(src_raw);
+        if (base == 37 || base == 38) {
+            init_src->code = resolved ? target : p->format(target);
+        } else if (base == 53 || base == 54) {
+            init_src->code = resolved ? source : p->prop(source);
+            init_src->entry = target;
+        } else if (base == 5 || base == 6) {
+            std::vector<Ptr<Record>> rows;
+            Ptr<Record> prm = make_rec(1);
+            if (prm) {
+                prm->f[1] = Field::of(source);
+                if (!p->db->run(u"SELECT `Data` FROM `Binary` WHERE `Name` = ?", prm.get(), &rows) && !rows.empty() && rows[0]->f[1].blob) {
+                    const auto &d = rows[0]->f[1].blob->data;
+                    if (d.size() >= 2 && d[0] == 0xFF && d[1] == 0xFE)
+                        init_src->code.assign((const char16_t *)(d.data() + 2), (d.size() - 2) / 2);
+                    else
+                        init_src->code = ansi_to_u16(std::string((const char *)d.data(), d.size()).c_str());
                 }
-                close(fd);
-                if (ok_rd && raw.size() >= 2 && (uint8_t)raw.data()[0] == 0xFF && (uint8_t)raw.data()[1] == 0xFE)
-                    code.assign((const char16_t *)(raw.data() + 2), (raw.size() - 2) / 2);
-                else if (ok_rd && raw.size() && raw.append("", 1))
-                    code = ansi_to_u16((const char *)raw.data());
-            } else if (fd >= 0) {
-                close(fd);
             }
+            init_src->entry = target;
+        } else { /* 21, 22: installed file */
+            auto fi = p->file_index.find(source);
+            if (fi != p->file_index.end()) {
+                std::string up = unix_path(p->files[fi->second].target);
+                struct stat st = {};
+                int fd = open_reg_ro_nb(up, &st);
+                if (fd >= 0 && st.st_size >= 0) {
+                    tt::TryBuf raw;
+                    std::unique_ptr<char[]> hbuf(new (std::nothrow) char[65536]);
+                    char sbuf[2048];
+                    char *buf = hbuf ? hbuf.get() : sbuf;
+                    size_t bsz = hbuf ? 65536u : sizeof sbuf;
+                    bool ok_rd = true;
+                    for (;;) {
+                        ssize_t n = read(fd, buf, bsz);
+                        if (n > 0) {
+                            if (!raw.append(buf, (size_t)n)) { ok_rd = false; break; }
+                        } else if (n < 0 && errno == EINTR) continue;
+                        else { if (n < 0) ok_rd = false; break; }
+                    }
+                    close(fd);
+                    if (ok_rd && raw.size() >= 2 && (uint8_t)raw.data()[0] == 0xFF && (uint8_t)raw.data()[1] == 0xFE)
+                        init_src->code.assign((const char16_t *)(raw.data() + 2), (raw.size() - 2) / 2);
+                    else if (ok_rd && raw.size() && raw.append("", 1))
+                        init_src->code = ansi_to_u16((const char *)raw.data());
+                } else if (fd >= 0) {
+                    close(fd);
+                }
+            }
+            init_src->entry = target;
         }
-        entry = target;
+        if (init_src->code.empty()) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
+        init_src.release();
     }
-    if (code.empty()) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
     tt_undo_left();
+    struct SrcGuard {
+        ScriptSrc *p;
+        tt::UnwindUndo u;
+        __attribute__((always_inline)) explicit SrcGuard(ScriptSrc *x)
+            : p(x), u(x, [](void *q) { delete static_cast<ScriptSrc *>(q); }, false) {}
+        __attribute__((always_inline)) ~SrcGuard() { u.end(); delete p; }
+    } src(src_raw);
     tt::CallRefs refs;
     tt_com_mta_usage(1);
     refs.hold((void *)1, [](void *) { tt_com_mta_usage(-1); });
@@ -4418,7 +4431,7 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
             if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
         };
         if (hr >= 0) {
-            WCHAR *gcode = stage_wstr(wc(code), code.size());
+            WCHAR *gcode = stage_wstr(wc(src.p->code), src.p->code.size());
             if (!gcode) hr = E_OUTOFMEMORY;
             else {
                 tt::UnwindUndo gcode_u(gcode, [](void *x) { tt_heap_free(x); });
@@ -4432,14 +4445,14 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
         if (hr >= 0) { tt::AppCall app; hr = as->SetScriptState(2 /* SCRIPTSTATE_CONNECTED */); }
         if (hr >= 0 && !site->had_error) {
             ret = ERROR_SUCCESS;
-            if (!entry.empty()) {
+            if (!src.p->entry.empty()) {
                 IDispatch *disp = nullptr;
                 HRESULT ghr = E_FAIL;
                 if (tt_probe_com_slots(as, { 10 })) { tt::AppCall app; ghr = as->GetScriptDispatch(nullptr, &disp); }
                 if (ghr >= 0 && disp) {
                     refs.hold(disp, [](void *x) { tt::com_release_safe(static_cast<IDispatch *>(x)); });
                     if (tt_probe_com_slots(disp, { 5, 6 })) {
-                        WCHAR *nm = stage_wstr(wc(entry), entry.size());
+                        WCHAR *nm = stage_wstr(wc(src.p->entry), src.p->entry.size());
                         if (!nm) ret = E_INSTALL_FAILURE;
                         else {
                             tt::UnwindUndo nm_u(nm, [](void *x) { tt_heap_free(x); });

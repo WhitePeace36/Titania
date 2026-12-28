@@ -19318,3 +19318,10 @@ src/ntdll_sec_syscalls.cpp            ^test_h23_s1_core_1440\b
 src/kernelbase_win10_sec.cpp          ^test_h23_s1_core_1440\b
 src/kernelbase_appmodel_ext.cpp       ^test_h23_s1_core_1440\b
 tests/test_h23_s1_core_1440.c         ^test_h23_s1_core_1440\b
+src/snmp_net_ext.cpp                 ^test_h23_s3_secnet_1440\b
+src/msi_package.cpp                  ^test_h23_s3_secnet_1440\b
+src/winhttp.cpp                      ^test_h23_s3_secnet_1440\b
+src/dnsapi.cpp                       ^test_h23_s3_secnet_1440\b
+src/samlib.cpp                       ^test_h23_s3_secnet_1440\b
+src/p2_security_ext.cpp              ^test_h23_s3_secnet_1440\b
+tests/test_h23_s3_secnet_1440.c      ^test_h23_s3_secnet_1440\b

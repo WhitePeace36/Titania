@@ -12,6 +12,7 @@
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/wipe.h"
 #include "fingerprint.h"
 #include "security_internal.h"
 #include <algorithm>
@@ -406,6 +407,12 @@ struct SamUser {
     BOOLEAN password_expired = 0;
     bool builtin_special = false;
     std::vector<BYTE> sd;
+    SamUser() = default;
+    SamUser(const SamUser &) = default;
+    SamUser(SamUser &&) noexcept = default;
+    SamUser &operator=(const SamUser &) = default;
+    SamUser &operator=(SamUser &&) noexcept = default;
+    ~SamUser() { tt_wipe(password); }
 };
 
 struct SamGroup {
@@ -1799,6 +1806,7 @@ static WINAPI NTSTATUS tt_SamSetInformationUser(HANDLE UserHandle, ULONG UserInf
 {
     if (!Buffer) return ST_INVALID_PARAMETER;
     std::u16string s1, s2;
+    tt_wipe_on_exit<std::u16string> wipe_s1{s1};
     ULONG u32 = 0;
     int64_t i64 = 0;
     USHORT cc = 0, cp = 0;
@@ -1877,7 +1885,7 @@ static WINAPI NTSTATUS tt_SamSetInformationUser(HANDLE UserHandle, ULONG UserInf
     case 14: u.workstations = s1; break;
     case 16: u.account_control = u32; break;
     case 17: u.account_expires = i64; break;
-    case 24: u.password = s1; u.password_expired = pwd_exp; break;
+    case 24: tt_wipe(u.password); u.password = s1; u.password_expired = pwd_exp; break;
     }
     d.modified_count++;
     return ST_SUCCESS;
@@ -2793,6 +2801,7 @@ static NTSTATUS change_user_password_locked(SamDomain &d, SamUser &u,
         return ST_WRONG_PASSWORD;
     if (new_pw.size() < d.min_pwd_len)
         return ST_PASSWORD_RESTRICTION;
+    tt_wipe(u.password);
     u.password = new_pw;
     u.password_expired = FALSE;
     d.modified_count++;
@@ -2802,6 +2811,7 @@ static NTSTATUS change_user_password_locked(SamDomain &d, SamUser &u,
 static WINAPI NTSTATUS tt_SamChangePasswordUser(HANDLE UserHandle, UNICODE_STRING *OldPassword, UNICODE_STRING *NewPassword)
 {
     std::u16string old_pw, new_pw;
+    tt_wipe_on_exit<std::u16string> wipe_old{old_pw}, wipe_new{new_pw};
     if (!probe_ustr(OldPassword, old_pw, false) || !probe_ustr(NewPassword, new_pw, false))
         return ST_INVALID_PARAMETER;
     auto &st = sam_state();
@@ -2820,6 +2830,7 @@ static WINAPI NTSTATUS tt_SamChangePasswordUser2(UNICODE_STRING *ServerName, UNI
                                                  UNICODE_STRING *OldPassword, UNICODE_STRING *NewPassword)
 {
     std::u16string sname, uname, old_pw, new_pw;
+    tt_wipe_on_exit<std::u16string> wipe_old{old_pw}, wipe_new{new_pw};
     if (!probe_ustr(ServerName, sname, true) || !probe_ustr(UserName, uname, false) || uname.empty() ||
         !probe_ustr(OldPassword, old_pw, false) || !probe_ustr(NewPassword, new_pw, false))
         return ST_INVALID_PARAMETER;
@@ -2849,6 +2860,7 @@ static WINAPI NTSTATUS tt_SamChangePasswordUser3(UNICODE_STRING *ServerName, UNI
     if (PasswordChangeFailureInfo) *PasswordChangeFailureInfo = nullptr;
 
     std::u16string sname, uname, old_pw, new_pw;
+    tt_wipe_on_exit<std::u16string> wipe_old{old_pw}, wipe_new{new_pw};
     if (!probe_ustr(ServerName, sname, true) || !probe_ustr(UserName, uname, false) || uname.empty() ||
         !probe_ustr(OldPassword, old_pw, false) || !probe_ustr(NewPassword, new_pw, false))
         return ST_INVALID_PARAMETER;
@@ -3046,6 +3058,7 @@ static WINAPI NTSTATUS tt_SamiSetDSRMPassword(UNICODE_STRING *ServerName, ULONG 
 {
     (void)UserId;
     std::u16string sname, pwd;
+    tt_wipe_on_exit<std::u16string> wipe_pwd{pwd};
     if (!probe_ustr(ServerName, sname, true) || !probe_ustr(ClearPassword, pwd, false))
         return ST_INVALID_PARAMETER;
     if (!is_local_server_name(sname)) return ST_RPC_SERVER_UNAVAILABLE;

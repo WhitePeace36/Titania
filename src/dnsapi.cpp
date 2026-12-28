@@ -22,6 +22,7 @@
 #include "util/sized_read.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/box_vec.h"
 #include "util/wipe.h"
 #include <arpa/inet.h>
 #include <array>
@@ -7235,7 +7236,7 @@ DWORD dns_wire_tcp_one(const sockaddr_storage &ss, const BYTE *q, size_t qlen, s
     int fd = socket(ss.ss_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) return ERROR_TIMEOUT_;
     int cr = connect(fd, (const sockaddr *)&ss, sl);
-    if (cr < 0 && errno != EINPROGRESS) { close(fd); return ERROR_TIMEOUT_; }
+    if (cr < 0 && errno != EINPROGRESS && errno != EINTR) { close(fd); return ERROR_TIMEOUT_; }
     if (cr < 0) {
         int pr = tt_poll_fd_eintr(fd, POLLOUT, timeout_ms);
         if (pr <= 0) { close(fd); return ERROR_TIMEOUT_; }
@@ -7351,7 +7352,18 @@ WINAPI DWORD raw_job_thread(void *p)
 {
     dns_raw_job *j = (dns_raw_job *)p;
     tt::UnwindUndo rel_undo(j, raw_job_release_undo);
-    std::vector<BYTE> reply;
+    tt::BoxVec<BYTE> reply;
+    if (!reply.v) {
+        raw_job_unlist(j);
+        int run = 0;
+        if (j->state.compare_exchange_strong(run, 1)) {
+            static const std::vector<BYTE> empty;
+            raw_deliver(j, (LONG)ERROR_NOT_ENOUGH_MEMORY, empty, 0, nullptr);
+        }
+        rel_undo.end();
+        raw_job_release(j);
+        return 0;
+    }
     sockaddr_storage used_srv = {};
     bool have_srv = false;
     ULONG used_proto = (j->req_proto == 2 || (j->qopts & DNS_QUERY_USE_TCP_ONLY_)) ? 2u : 1u;
@@ -7360,30 +7372,30 @@ WINAPI DWORD raw_job_thread(void *p)
     for (const sockaddr_storage &ss : j->servers) {
         if (j->state.load(std::memory_order_acquire) != 0) { st = 1223 /* ERROR_CANCELLED */; break; }
         if (force_tcp) {
-            st = dns_wire_tcp_one(ss, j->wire_q.data(), j->wire_q.size(), reply, 2000);
+            st = dns_wire_tcp_one(ss, j->wire_q.data(), j->wire_q.size(), *reply.v, 2000);
             used_proto = 2u;
         } else {
             bool trunc = false;
-            st = dns_wire_udp_one(ss, j->wire_q.data(), j->wire_q.size(), reply, trunc, 2000);
+            st = dns_wire_udp_one(ss, j->wire_q.data(), j->wire_q.size(), *reply.v, trunc, 2000);
             used_proto = 1u;
             if (st == 0 && trunc) {
                 std::vector<BYTE> tcp_rep;
                 if (dns_wire_tcp_one(ss, j->wire_q.data(), j->wire_q.size(), tcp_rep, 2000) == 0) {
-                    reply = std::move(tcp_rep);
+                    *reply.v = std::move(tcp_rep);
                     used_proto = 2u;
                 }
             }
         }
         if (st == 0) { used_srv = ss; have_srv = true; break; }
     }
-    if (st == 0 && reply.size() >= 12) {
-        int rc = reply[3] & 0x0F;
+    if (st == 0 && reply.v->size() >= 12) {
+        int rc = (*reply.v)[3] & 0x0F;
         if (rc != 0) st = rcode_error(rc);
     }
     raw_job_unlist(j);
     int run = 0;
     if (j->state.compare_exchange_strong(run, 1))
-        raw_deliver(j, (LONG)st, reply, used_proto, have_srv ? &used_srv : nullptr);
+        raw_deliver(j, (LONG)st, *reply.v, used_proto, have_srv ? &used_srv : nullptr);
     rel_undo.end();
     raw_job_release(j);
     return 0;
@@ -8790,7 +8802,7 @@ static WINAPI DWORD tt_Dns_SendEx(DnsMsgBuf_ *m, const void *sa, BOOL udp)
         temp = true;
         if (!udp) {
             int cr = connect(fd, (const sockaddr *)&ss, sl);
-            if (cr < 0 && errno != EINPROGRESS) { close(fd); return ERROR_TIMEOUT_; }
+            if (cr < 0 && errno != EINPROGRESS && errno != EINTR) { close(fd); return ERROR_TIMEOUT_; }
             if (cr < 0) {
                 int pr = tt_poll_fd_eintr(fd, POLLOUT, 2000);
                 int soerr = 0; socklen_t sel = sizeof soerr;
@@ -8841,7 +8853,7 @@ static WINAPI DWORD tt_Dns_OpenTcpConnectionAndSend(DnsMsgBuf_ *m, const void *s
     if (s < 0) return ERROR_TIMEOUT_;
     fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
     int cr = connect(s, (const sockaddr *)&ss, sl);
-    if (cr < 0 && errno != EINPROGRESS) { tt_Dns_CloseSocket(s); return ERROR_TIMEOUT_; }
+    if (cr < 0 && errno != EINPROGRESS && errno != EINTR) { tt_Dns_CloseSocket(s); return ERROR_TIMEOUT_; }
     if (cr < 0) {
         int pr = tt_poll_fd_eintr(s, POLLOUT, 2000);
         int soerr = 0; socklen_t sel = sizeof soerr;
