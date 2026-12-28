@@ -19160,3 +19160,12 @@ src/wayland_internal.h               ^test_h22_s2_s3_1440\b
 src/d3d10.cpp                        ^test_h22_s2_s3_1440\b
 src/wic_formats.cpp                  ^test_h22_s2_s3_1440\b
 tests/test_h22_s2_s3_1440.c          ^test_h22_s2_s3_1440\b
+src/p4_com_classes.cpp               ^test_h22_s6_1440\b
+src/p4_satellites.cpp                ^test_h22_s6_1440\b
+src/fwpuclnt.cpp                     ^test_h22_s6_1440\b
+src/dwmapi_ext.cpp                   ^test_h22_s6_1440\b
+src/utildll.cpp                      ^test_h22_s6_1440\b
+src/p2_web_script_classes.cpp        ^test_h22_s6_1440\b
+src/p2_web_mshtml_classes.cpp        ^test_h22_s6_1440\b
+src/dxva2.cpp                        ^test_h22_s6_1440\b
+tests/test_h22_s6_1440.c             ^test_h22_s6_1440\b

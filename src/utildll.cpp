@@ -696,34 +696,22 @@ static WINAPI void tt_ParseDecoratedAsyncDeviceName(const WCHAR *pDecorated, ASY
      * copies remainder into pDev->ModemName (+0x102), NUL-terminating both. */
     if (!pDecorated || !pDev) return;
 
-    std::u16string src;
+    /* Stream-parse, clamping both fields at 128 WCHARs + NUL so hostile inputs never write past the 516-byte struct. */
+    WCHAR devBuf[129], modemBuf[129];
+    size_t devLen = 0, modemLen = 0;
+    int field = 0; /* 0 DeviceName, 1 separator token, 2 ModemName (keeps its spaces) */
     for (size_t i = 0; ; i++) {
         uint16_t ch = 0;
         if (!tt_peek_u16(pDecorated + i, &ch)) return;
         if (ch == 0) break;
-        src.push_back((char16_t)ch);
+        if (field < 2 && ch == u' ') field++;
+        else if (field == 0 && devLen < 128) devBuf[devLen++] = ch;
+        else if (field == 2 && modemLen < 128) modemBuf[modemLen++] = ch;
     }
-
-    size_t pos = 0, n = src.size();
-    while (pos < n && src[pos] != u' ') pos++;
-    /* Clamp DeviceName at 128 WCHARs + NUL so hostile inputs never clobber ModemName at +0x102. */
-    size_t devCopy = (pos < 128) ? pos : 128;
-    WCHAR devBuf[129];
-    if (devCopy) memcpy(devBuf, src.data(), devCopy * sizeof(WCHAR));
-    devBuf[devCopy] = 0;
-    if (!tt_poke_copy(pDev->DeviceName, devBuf, (devCopy + 1) * sizeof(WCHAR))) return;
-
-    if (pos < n) {
-        pos++; /* skip first ' ' */
-        while (pos < n && src[pos] != u' ') pos++;
-    }
-    std::u16string modem;
-    if (pos < n) {
-        pos++; /* skip second ' ' */
-        modem.assign(src.data() + pos, n - pos);
-    }
-    modem.push_back(0);
-    tt_poke_copy((BYTE *)pDev + 0x102, modem.data(), modem.size() * sizeof(WCHAR));
+    devBuf[devLen] = 0;
+    modemBuf[modemLen] = 0;
+    if (!tt_poke_copy(pDev->DeviceName, devBuf, (devLen + 1) * sizeof(WCHAR))) return;
+    tt_poke_copy((BYTE *)pDev + 0x102, modemBuf, (modemLen + 1) * sizeof(WCHAR));
 }
 
 static WINAPI BOOL tt_GetAssociatedPortName(const WCHAR *pDeviceName, WCHAR *pPortName, ULONG cchPortName)

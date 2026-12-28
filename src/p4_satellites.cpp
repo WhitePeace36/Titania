@@ -2055,7 +2055,6 @@ struct MimeBodyImpl final : IMimeBody_sat {
     }
     HRESULT copy_props_impl(ULONG cNames, LPCSTR *prgszName, void *pPropertySet, std::vector<std::string> *moved_out) {
         if (!pPropertySet || !tt_probe_com_iface(pPropertySet, 13, true)) return E_INVALIDARG;
-        if (cNames > 4096) return E_INVALIDARG;
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
@@ -2066,8 +2065,11 @@ struct MimeBodyImpl final : IMimeBody_sat {
         {
             std::vector<std::pair<std::string, DWORD>> req;
             if (cNames > 0) {
-                if (!prgszName || !tt_mem_readable(prgszName, (size_t)cNames * sizeof(LPCSTR))) return E_INVALIDARG;
-                req.reserve(cNames);
+                size_t bytes = 0;
+                if (!prgszName || !tt::checked_mul((size_t)cNames, sizeof(LPCSTR), &bytes) ||
+                    !tt_mem_readable(prgszName, bytes))
+                    return E_INVALIDARG;
+                if (!tt::try_vec_grow(req, cNames)) return E_OUTOFMEMORY;
                 for (ULONG i = 0; i < cNames; i++) {
                     LPCSTR raw = nullptr;
                     memcpy(&raw, prgszName + i, sizeof(raw));

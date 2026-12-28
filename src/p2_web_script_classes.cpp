@@ -33642,14 +33642,12 @@ public:
         if (!probe_com_vtable(sa, 15)) return E_INVALIDARG;
         int32_t cnt = 0;
         { tt::AppCall app; hr = sa->getLength(&cnt); }
-        std::vector<RawAttr> next_raw;
+        using RawVec = std::vector<RawAttr>;
+        auto *next_raw = new (std::nothrow) RawVec();   /* on the heap in refs: the calls below may unwind */
+        if (!next_raw) { refs.undo(sa); return E_OUTOFMEMORY; }
+        refs.hold(next_raw, [](void *p) { delete static_cast<RawVec *>(p); });
         if (hr >= 0 && cnt > 0) {
-            size_t need = 0;
-            if (!tt::checked_mul((size_t)cnt, sizeof(RawAttr), &need)) { refs.undo(sa); return E_OUTOFMEMORY; }
-            void *volatile pr = malloc(need);
-            if (!pr) { refs.undo(sa); return E_OUTOFMEMORY; }
-            free(pr);
-            next_raw.reserve((size_t)cnt);
+            if (!tt::try_vec_grow(*next_raw, (size_t)cnt)) { refs.undo(sa); return E_OUTOFMEMORY; }
             for (int32_t i = 0; i < cnt && hr >= 0; i++) {
                 const WCHAR *u = nullptr, *l = nullptr, *q = nullptr, *t = nullptr, *val = nullptr;
                 int32_t ul = 0, ll = 0, ql = 0, tl = 0, vl = 0;
@@ -33664,17 +33662,17 @@ public:
                     if (!safe_read_wstr_len(u, ul, &r.uri) || !safe_read_wstr_len(l, ll, &r.local) ||
                         !safe_read_wstr_len(q, ql, &r.qname) || !safe_read_wstr_len(t, tl, &r.type) ||
                         !safe_read_wstr_len(val, vl, &r.value)) { hr = E_INVALIDARG; break; }
-                    next_raw.push_back(std::move(r));
+                    next_raw->push_back(std::move(r));
                 }
             }
         }
         refs.undo(sa);
         if (hr < 0) return hr;
-        pthread_mutex_lock(&mu_);
         std::vector<Attr> next;
-        next.reserve(next_raw.size());
+        if (!tt::try_vec_grow(next, next_raw->size())) return E_OUTOFMEMORY;
+        pthread_mutex_lock(&mu_);
         bool ok = true;
-        for (const auto &r : next_raw) {
+        for (const auto &r : *next_raw) {
             Attr a;
             if (!intern_attr_locked(r, &a)) { ok = false; break; }
             next.push_back(a);
@@ -34418,26 +34416,30 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         ctx->pos_at((ctx->is_v6 && off > 0) ? (off - 1) : off, &line, &col);
         ctx->loc->set_pos(line, col);
 
-        SaxParseCtx::ElemFrame frame;
-        frame.self_close = self_close;
-        frame.line = line;
-        frame.col = col;
+        /* The frame lives in ctx (freed by parse_bytes' refs) and the strings are staged and gone before each call:
+         * a handler that unwinds leaks none of them. A failed mapping drops the frame, as before. */
+        ctx->stack.push_back({ self_close, line, col, {} });
         if (ctx->use_ns || !ctx->is_v6) {
             for (int i = 0; i < nb_namespaces; i++) {
-                std::u16string pfx = namespaces[i * 2] ? tt_utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2])) : std::u16string();
-                std::u16string href = namespaces[i * 2 + 1] ? tt_utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2 + 1])) : std::u16string();
-                frame.prefixes.push_back(pfx);
                 tt::CallRefs pr;
-                WCHAR *gpfx = stage_guest_wstr_s(pr, pfx);
-                WCHAR *ghref = stage_guest_wstr_s(pr, href);
-                if (!gpfx || !ghref) { ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
+                WCHAR *gpfx, *ghref;
+                int32_t npfx, nhref;
+                {
+                    std::u16string pfx = namespaces[i * 2] ? tt_utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2])) : std::u16string();
+                    std::u16string href = namespaces[i * 2 + 1] ? tt_utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2 + 1])) : std::u16string();
+                    gpfx = stage_guest_wstr_s(pr, pfx);
+                    ghref = stage_guest_wstr_s(pr, href);
+                    npfx = (int32_t)pfx.size();
+                    nhref = (int32_t)href.size();
+                    ctx->stack.back().prefixes.push_back(std::move(pfx));
+                }
+                if (!gpfx || !ghref) { ctx->stack.pop_back(); ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
                 HRESULT r;
-                { tt::AppCall app; r = ctx->ch->startPrefixMapping(gpfx, (int32_t)pfx.size(), ghref, (int32_t)href.size()); }
-                if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
-                if (ctx->check_abort()) return;
+                { tt::AppCall app; r = ctx->ch->startPrefixMapping(gpfx, npfx, ghref, nhref); }
+                if (ctx->cb_failed(r)) { ctx->stack.pop_back(); ctx->fail_parse(r, kCb); return; }
+                if (ctx->check_abort()) { ctx->stack.pop_back(); return; }
             }
         }
-        ctx->stack.push_back(std::move(frame));
 
         ctx->atts->clear();
         auto push_ns_attrs = [&]() {
@@ -34511,19 +34513,24 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         if (!ns_first) push_ns_attrs();
 
         bool report_ns = ctx->use_ns || !ctx->is_v6;
-        std::u16string eu = (report_ns && uri) ? tt_utf8_to_u16(reinterpret_cast<const char *>(uri)) : std::u16string();
-        std::u16string el_raw = localname ? tt_utf8_to_u16(reinterpret_cast<const char *>(localname)) : std::u16string();
-        std::u16string eq = prefix ? (tt_utf8_to_u16(reinterpret_cast<const char *>(prefix)) + u":" + el_raw) : el_raw;
-        std::u16string el = report_ns ? el_raw : std::u16string();
         tt::CallRefs sr;
-        WCHAR *geu = stage_guest_wstr_s(sr, eu);
-        WCHAR *gel = stage_guest_wstr_s(sr, el);
-        WCHAR *geq = stage_guest_wstr_s(sr, eq);
+        WCHAR *geu, *gel, *geq;
+        int32_t neu, nel, neq;
+        {   /* staged, then gone before the call */
+            std::u16string eu = (report_ns && uri) ? tt_utf8_to_u16(reinterpret_cast<const char *>(uri)) : std::u16string();
+            std::u16string el_raw = localname ? tt_utf8_to_u16(reinterpret_cast<const char *>(localname)) : std::u16string();
+            std::u16string eq = prefix ? (tt_utf8_to_u16(reinterpret_cast<const char *>(prefix)) + u":" + el_raw) : el_raw;
+            std::u16string el = report_ns ? el_raw : std::u16string();
+            geu = stage_guest_wstr_s(sr, eu);
+            gel = stage_guest_wstr_s(sr, el);
+            geq = stage_guest_wstr_s(sr, eq);
+            neu = (int32_t)eu.size(); nel = (int32_t)el.size(); neq = (int32_t)eq.size();
+        }
         if (!geu || !gel || !geq) { ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
         HRESULT r;
         {
             tt::AppCall app;
-            r = ctx->ch->startElement(geu, (int32_t)eu.size(), gel, (int32_t)el.size(), geq, (int32_t)eq.size(),
+            r = ctx->ch->startElement(geu, neu, gel, nel, geq, neq,
                                       ctx->is_v6 ? ctx->loc->attrs_iface() : ctx->atts->sax_iface());
         }
         if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
@@ -35560,7 +35567,11 @@ public:
         VARIANT v;
         if (unwrap_byref_readonly(&varInput, &v) < 0) return E_INVALIDARG;
         SelfPinS<SAXXMLReaderObj> self_pin(this);
-        std::string bytes;
+        tt::CallRefs doc_refs;   /* the document lives on the heap in refs: the handlers parse_document calls may unwind */
+        auto *doc = new (std::nothrow) std::string();
+        if (!doc) return E_OUTOFMEMORY;
+        doc_refs.hold(doc, [](void *p) { delete static_cast<std::string *>(p); });
+        std::string &bytes = *doc;
         bool from_bstr = false;
         bool from_domdoc = false;
         if (v.vt == VT_BSTR) {
@@ -35628,17 +35639,19 @@ public:
     }
     HRESULT parse_document(std::string &bytes, bool from_bstr)
     {
-        std::u16string dv, de, ds;
-        bool hv = false, he = false, hs = false;
-        size_t ea0 = 0, ea1 = 0;
-        extract_xmldecl(bytes, &dv, &hv, &de, &he, &ds, &hs, &ea0, &ea1);
-        pthread_mutex_lock(&mu_);
-        xmldecl_ver_ = std::move(dv); has_xmldecl_ver_ = hv;
-        xmldecl_enc_ = de; has_xmldecl_enc_ = he;
-        xmldecl_standalone_ = std::move(ds); has_xmldecl_standalone_ = hs;
-        pthread_mutex_unlock(&mu_);
-        HRESULT ehr = preprocess_encoding(bytes, from_bstr, is_msxml6_, de, he, ea0, ea1);
-        if (FAILED(ehr)) return ehr;
+        {   /* gone before parse_bytes calls the handlers */
+            std::u16string dv, de, ds;
+            bool hv = false, he = false, hs = false;
+            size_t ea0 = 0, ea1 = 0;
+            extract_xmldecl(bytes, &dv, &hv, &de, &he, &ds, &hs, &ea0, &ea1);
+            pthread_mutex_lock(&mu_);
+            xmldecl_ver_ = std::move(dv); has_xmldecl_ver_ = hv;
+            xmldecl_enc_ = de; has_xmldecl_enc_ = he;
+            xmldecl_standalone_ = std::move(ds); has_xmldecl_standalone_ = hs;
+            pthread_mutex_unlock(&mu_);
+            HRESULT ehr = preprocess_encoding(bytes, from_bstr, is_msxml6_, de, he, ea0, ea1);
+            if (FAILED(ehr)) return ehr;
+        }
         HRESULT hr = parse_bytes(bytes);
         if (hr == S_OK && !is_msxml6_) {   /* msxml3 has them only during the parse (sweep131 sax.msxml3.*) */
             pthread_mutex_lock(&mu_);
@@ -35654,23 +35667,30 @@ public:
         auto rf = lookup_fn<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
         auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
         if (!rf || !ch) return E_FAIL;
-        HANDLE h = tt_open_local_url_file(u, false);
-        if (h == (HANDLE)(LONG_PTR)-1 || !h) return E_FAIL;
-        tt::TryBuf raw;
-        char buf[2048];
-        DWORD got = 0;
-        while (rf(h, buf, sizeof buf, &got, nullptr) && got > 0) {
-            if (!raw.append(buf, got)) { ch(h); return E_OUTOFMEMORY; }
-        }
-        ch(h);
-        std::string bytes;
-        if (raw.size()) {
-            size_t probe = 0;
-            if (!tt::checked_add(raw.size(), 65u, &probe)) return E_OUTOFMEMORY;
-            void *volatile pr = malloc(probe);
-            if (!pr) return E_OUTOFMEMORY;
-            free(pr);
-            bytes.assign(reinterpret_cast<const char *>(raw.data()), raw.size());
+        tt::CallRefs doc_refs;   /* as in parse() */
+        auto *doc = new (std::nothrow) std::string();
+        if (!doc) return E_OUTOFMEMORY;
+        doc_refs.hold(doc, [](void *p) { delete static_cast<std::string *>(p); });
+        std::string &bytes = *doc;
+        {   /* the raw copy is gone before parse_document */
+            HANDLE h = tt_open_local_url_file(u, false);
+            std::u16string().swap(u);
+            if (h == (HANDLE)(LONG_PTR)-1 || !h) return E_FAIL;
+            tt::TryBuf raw;
+            char buf[2048];
+            DWORD got = 0;
+            while (rf(h, buf, sizeof buf, &got, nullptr) && got > 0) {
+                if (!raw.append(buf, got)) { ch(h); return E_OUTOFMEMORY; }
+            }
+            ch(h);
+            if (raw.size()) {
+                size_t probe = 0;
+                if (!tt::checked_add(raw.size(), 65u, &probe)) return E_OUTOFMEMORY;
+                void *volatile pr = malloc(probe);
+                if (!pr) return E_OUTOFMEMORY;
+                free(pr);
+                bytes.assign(reinterpret_cast<const char *>(raw.data()), raw.size());
+            }
         }
         return parse_document(bytes, false);
     }

@@ -2150,13 +2150,18 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             if (!tt_probe_com_slots(pStm, {4})) return E_INVALIDARG;
             UnwindHostPinM pin(&o_->host_bridge_);
-            std::string utf8 = tt_mshtml::tt_mshtml_encode_html(o_->serialize_html());
             tt::CallRefs refs;
-            void *gbuf = stage_guest_bytes_m(refs, utf8.data(), utf8.size());
+            void *gbuf;
+            size_t utf8_sz;
+            {   /* staged, then gone before Write: a stream that unwinds leaks no host copy */
+                std::string utf8 = tt_mshtml::tt_mshtml_encode_html(o_->serialize_html());
+                gbuf = stage_guest_bytes_m(refs, utf8.data(), utf8.size());
+                utf8_sz = utf8.size();
+            }
             if (!gbuf) return E_OUTOFMEMORY;
             ULONG written = 0;
             HRESULT hr;
-            { tt::AppCall app; hr = pStm->Write(gbuf, (ULONG)utf8.size(), &written); }
+            { tt::AppCall app; hr = pStm->Write(gbuf, (ULONG)utf8_sz, &written); }
             if (ok_hr(hr) && fClearDirty) {
                 pthread_mutex_lock(&o_->mu_); o_->dirty_ = false; pthread_mutex_unlock(&o_->mu_);
             }

@@ -1971,41 +1971,49 @@ HRESULT WINAPI DxvahdVideoProcessor::VideoProcessBltHD(void *out_surface, UINT o
     if (!stream_count || stream_count > streams_.size()) return E_INVALIDARG;
     size_t sbytes = (size_t)stream_count * sizeof(*streams);
     if (!tt_mem_readable(streams, sbytes)) return E_POINTER;
-    std::vector<DXVAHD_STREAM_DATA_> local_streams(stream_count);
-    memcpy(local_streams.data(), streams, sbytes);
+    /* this pinned across the plugin / StretchRect (they may release it), and one heap snapshot freed before it if they unwind */
+    tt::CallRefs refs;
+    AddRef(); refs.hold(this);
+    struct Snap {
+        DXVAHD_STREAM_DATA_ s;
+        DXVAHD_STREAM_STATE_SOURCE_RECT_DATA_ src;
+        DXVAHD_STREAM_STATE_DESTINATION_RECT_DATA_ dst;
+    };
+    auto *snap = new (std::nothrow) Snap[stream_count];
+    if (!snap) return E_OUTOFMEMORY;
+    refs.hold(snap, [](void *p) { delete[] static_cast<Snap *>(p); });
     for (UINT i = 0; i < stream_count; i++) {
-        if (local_streams[i].Enable && !local_streams[i].pInputSurface) return E_INVALIDARG;
-        if (local_streams[i].PastFrames && !local_streams[i].ppPastSurfaces) return E_INVALIDARG;
-        if (local_streams[i].FutureFrames && !local_streams[i].ppFutureSurfaces) return E_INVALIDARG;
+        memcpy(&snap[i].s, streams + i, sizeof *streams);
+        if (snap[i].s.Enable && !snap[i].s.pInputSurface) return E_INVALIDARG;
+        if (snap[i].s.PastFrames && !snap[i].s.ppPastSurfaces) return E_INVALIDARG;
+        if (snap[i].s.FutureFrames && !snap[i].s.ppFutureSurfaces) return E_INVALIDARG;
     }
     if (dev_->has_plugin_) {
+        refs.undo(snap);
         tt::AppCall app;
         return dev_->cbs_.VideoProcessBltHD(sw_vp_, out_surface, out_frame, stream_count, streams);
     }
 
     /* Snapshot source/dest rects under lock, then invoke StretchRect on D3D9 device if available. */
     DXVAHD_BLT_STATE_TARGET_RECT_DATA_ target_rect;
-    std::vector<DXVAHD_STREAM_STATE_SOURCE_RECT_DATA_> src_rects(stream_count);
-    std::vector<DXVAHD_STREAM_STATE_DESTINATION_RECT_DATA_> dst_rects(stream_count);
     {
         tt::ScopedLock l(lock_);
         target_rect = target_rect_;
         for (UINT i = 0; i < stream_count; i++) {
-            src_rects[i] = streams_[i].src_rect;
-            dst_rects[i] = streams_[i].dst_rect;
+            snap[i].src = streams_[i].src_rect;
+            snap[i].dst = streams_[i].dst_rect;
         }
     }
     if (tt_probe_com_slots(dev_->d3d_dev_, { 34 }, false)) {
-        tt::CallRefs self; AddRef(); self.hold(this);
         for (UINT i = 0; i < stream_count; i++) {
-            if (!local_streams[i].Enable) continue;
-            const RECT *sr = src_rects[i].Enable ? &src_rects[i].SourceRect : nullptr;
-            const RECT *dr = dst_rects[i].Enable ? &dst_rects[i].DestinationRect
+            if (!snap[i].s.Enable) continue;
+            const RECT *sr = snap[i].src.Enable ? &snap[i].src.SourceRect : nullptr;
+            const RECT *dr = snap[i].dst.Enable ? &snap[i].dst.DestinationRect
                            : (target_rect.Enable ? &target_rect.TargetRect : nullptr);
             HRESULT hr;
             {
                 tt::AppCall app;
-                hr = d3d9_stretch_rect(dev_->d3d_dev_, local_streams[i].pInputSurface, sr, out_surface, dr, 2 /* D3DTEXF_LINEAR */);
+                hr = d3d9_stretch_rect(dev_->d3d_dev_, snap[i].s.pInputSurface, sr, out_surface, dr, 2 /* D3DTEXF_LINEAR */);
             }
             if (hr < 0) return hr;
         }

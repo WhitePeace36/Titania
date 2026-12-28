@@ -12639,57 +12639,53 @@ public:
     {
         if (!pErrorInfo || !tt_mem_readable(pErrorInfo, sizeof(OLEDB_ERRORINFO_))) return E_INVALIDARG;
         if (punkCustomError && !tt_probe_com_slots(punkCustomError, {})) return E_INVALIDARG;
-        auto *copied_args = new (std::nothrow) std::vector<VarBox>();
-        if (!copied_args) return E_OUTOFMEMORY;
-        tt::UnwindUndo args_undo(copied_args, [](void *p) { delete static_cast<std::vector<VarBox> *>(p); });
-        std::vector<DISPID> copied_named;
+        /* both copies on the heap under one undo: an exception out of AddRef must not leak them */
+        struct Copied { std::vector<VarBox> args; std::vector<DISPID> named; };
+        auto *copied = new (std::nothrow) Copied();
+        if (!copied) return E_OUTOFMEMORY;
+        tt::UnwindUndo copied_undo(copied, [](void *p) { delete static_cast<Copied *>(p); });
+        auto fail = [&](HRESULT hr) { copied_undo.end(); delete copied; return hr; };
         if (pdispparams) {
-            if (!tt_mem_readable(pdispparams, sizeof(DISPPARAMS))) { args_undo.end(); delete copied_args; return E_INVALIDARG; }
+            if (!tt_mem_readable(pdispparams, sizeof(DISPPARAMS))) return fail(E_INVALIDARG);
             DISPPARAMS dp;
             memcpy(&dp, pdispparams, sizeof dp);
             if (dp.cArgs > 0) {
                 size_t abytes = 0;
                 if (!dp.rgvarg || !tt::checked_mul((size_t)dp.cArgs, sizeof(VARIANT), &abytes) ||
-                    !tt_mem_readable(dp.rgvarg, abytes)) {
-                    args_undo.end(); delete copied_args; return E_INVALIDARG;
-                }
-                size_t vbytes = 0;
-                if (!tt::checked_mul((size_t)dp.cArgs, sizeof(VarBox), &vbytes)) {
-                    args_undo.end(); delete copied_args; return E_OUTOFMEMORY;
-                }
-                void *volatile pr = malloc(vbytes);
-                if (!pr) { args_undo.end(); delete copied_args; return E_OUTOFMEMORY; }
-                free(pr);
-                copied_args->reserve(dp.cArgs);
+                    !tt_mem_readable(dp.rgvarg, abytes))
+                    return fail(E_INVALIDARG);
+                if (!tt::try_vec_grow(copied->args, dp.cArgs)) return fail(E_OUTOFMEMORY);
                 for (UINT i = 0; i < dp.cArgs; i++) {
                     VARIANT cp;
                     HRESULT hr = safe_copy_variant_ind(&dp.rgvarg[i], &cp);
-                    if (hr < 0) { args_undo.end(); delete copied_args; return hr; }
+                    if (hr < 0) return fail(hr);
                     VarBox vb = adopt_var(cp);
-                    if (!vb) { args_undo.end(); delete copied_args; return E_OUTOFMEMORY; }
-                    copied_args->push_back(std::move(vb));
+                    if (!vb) return fail(E_OUTOFMEMORY);
+                    copied->args.push_back(std::move(vb));
                 }
             }
             if (dp.cNamedArgs > 0) {
-                if (!dp.rgdispidNamedArgs ||
-                    !tt_mem_readable(dp.rgdispidNamedArgs, (size_t)dp.cNamedArgs * sizeof(DISPID))) {
-                    args_undo.end(); delete copied_args; return E_INVALIDARG;
-                }
-                copied_named.assign(dp.rgdispidNamedArgs, dp.rgdispidNamedArgs + dp.cNamedArgs);
+                size_t nbytes = 0;
+                if (!dp.rgdispidNamedArgs || !tt::checked_mul((size_t)dp.cNamedArgs, sizeof(DISPID), &nbytes) ||
+                    !tt_mem_readable(dp.rgdispidNamedArgs, nbytes))
+                    return fail(E_INVALIDARG);
+                if (!tt::try_vec_grow(copied->named, dp.cNamedArgs)) return fail(E_OUTOFMEMORY);
+                copied->named.resize(dp.cNamedArgs);
+                if (!tt_peek_copy(copied->named.data(), dp.rgdispidNamedArgs, nbytes)) return fail(E_INVALIDARG);
             }
         }
         if (punkCustomError) { tt::AppCall app; punkCustomError->AddRef(); }
         ComBox<IUnknown> cust = adopt_com(punkCustomError);
-        if (punkCustomError && !cust) { args_undo.end(); delete copied_args; return E_OUTOFMEMORY; }
+        if (punkCustomError && !cust) return fail(E_OUTOFMEMORY);
         Rec r;
         r.info = *pErrorInfo;
         r.lookup_id = dwLookupID;
         r.dyn_id = dwDynamicErrorID;
         r.custom = std::move(cust);
-        r.args = std::move(*copied_args);
-        args_undo.end();
-        delete copied_args;
-        r.named_args = std::move(copied_named);
+        r.args = std::move(copied->args);
+        r.named_args = std::move(copied->named);
+        copied_undo.end();
+        delete copied;
         pthread_mutex_lock(&mu_);
         recs_.push_back(std::move(r));
         pthread_mutex_unlock(&mu_);

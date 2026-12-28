@@ -2907,7 +2907,9 @@ DWORD check_sa_bundle(const IPSEC_SA_BUNDLE0_W *src_ptr)
         if (DWORD e = probe_read_struct(b.keyModuleState, kms)) return e;
         if (DWORD e = blob(kms.stateBlob)) return e;
     }
-    if (b.numSAs && !tt_mem_readable(b.saList, b.numSAs * sizeof(IPSEC_SA0_W))) return FWP_E_INVALID_PARAMETER_;
+    size_t sbytes = 0;
+    if (!tt::checked_mul((size_t)b.numSAs, sizeof(IPSEC_SA0_W), &sbytes)) return FWP_E_INVALID_PARAMETER_;
+    if (sbytes && (!add_payload(sbytes) || !tt_mem_readable(b.saList, sbytes))) return FWP_E_INVALID_PARAMETER_;
     for (UINT32 i = 0; i < b.numSAs; i++) {
         IPSEC_SA0_W sa = {};
         memcpy(&sa, b.saList + i, sizeof sa);
