@@ -3983,13 +3983,13 @@ HRESULT WINAPI PresenterDisplay::SetVideoPosition(const MFVideoNormalizedRect_ *
     }
     if (mb) {
         tt::UnwindUndo mb_undo(mb, [](void *p) { if (p && !tt_unwind_ending) ((EvrComBox<IMFTransform_> *)p)->unpin(); });
-        if (src && mb->p && tt_probe_com_iface(mb->p, 5, true)) {
+        if (src && mb->p && tt_probe_com_iface(mb->p, 9, true)) {
             IMFAttributes_ *ma = nullptr;
             HRESULT ahr;
             { tt::AppCall app; ahr = mb->p->GetAttributes(&ma); }
             if (ahr >= 0 && ma) {
                 tt::UnwindUndo ma_undo(ma, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe((IMFAttributes_ *)p); });
-                if (tt_probe_com_iface(ma, 25, true)) {
+                if (tt_probe_com_iface(ma, 27, true)) {
                     static constexpr GUID VIDEO_ZOOM_RECT_ = { 0x7aaa1638, 0x1b7f, 0x4c93, { 0xbd, 0x89, 0x5b, 0x9c, 0x9f, 0xb6, 0xfc, 0xf0 } };
                     tt::AppCall app;
                     ma->SetBlob(StackGuid(VIDEO_ZOOM_RECT_), (const BYTE *)&src_loc, sizeof src_loc);

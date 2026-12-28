@@ -4158,8 +4158,8 @@ HRESULT MediaControl::get_RegFilterCollection(IDispatch **out)
 HRESULT GraphConfigImpl::Reconnect(IPin_ *pOut, IPin_ *pIn, const AM_MEDIA_TYPE *pmt, IBaseFilter_ *pUsing, HANDLE hAbort, DWORD flags)
 {
     if (!pOut && !pIn) return E_INVALIDARG;
-    if (pOut && !tt_probe_com_iface(pOut)) return E_POINTER;
-    if (pIn && !tt_probe_com_iface(pIn)) return E_POINTER;
+    if (pOut && !tt_probe_com_slots(pOut, { 5, 6 })) return E_POINTER;
+    if (pIn && !tt_probe_com_slots(pIn, { 5, 6 })) return E_POINTER;
     if (pUsing && !tt_probe_com_iface(pUsing)) return E_POINTER;
     if (pmt && !tt_mem_readable(pmt, sizeof(*pmt))) return E_POINTER;
     if (hAbort && w32.WaitForSingleObject && w32.WaitForSingleObject(hAbort, 0) == 0) return E_ABORT;
@@ -4176,7 +4176,7 @@ HRESULT GraphConfigImpl::Reconnect(IPin_ *pOut, IPin_ *pIn, const AM_MEDIA_TYPE 
         { tt::AppCall ac; chr = pIn->ConnectedTo(&out); }
         if (chr < 0 || !out) return VFW_E_NOT_CONNECTED;
         refs.hold(out, release_com_safe_undo);
-        if (!tt_probe_com_iface(out)) return VFW_E_NOT_CONNECTED;
+        if (!tt_probe_com_slots(out, { 5, 6 })) return VFW_E_NOT_CONNECTED;
     }
     if (pIn) {
         if (!tt::com_addref_safe(pIn)) return E_POINTER;
@@ -4187,7 +4187,7 @@ HRESULT GraphConfigImpl::Reconnect(IPin_ *pOut, IPin_ *pIn, const AM_MEDIA_TYPE 
         { tt::AppCall ac; chr = out->ConnectedTo(&in); }
         if (chr < 0 || !in) return VFW_E_NOT_CONNECTED;
         refs.hold(in, release_com_safe_undo);
-        if (!tt_probe_com_iface(in)) return VFW_E_NOT_CONNECTED;
+        if (!tt_probe_com_slots(in, { 5, 6 })) return VFW_E_NOT_CONNECTED;
     }
     auto disc_pin = [&](IPin_ *p) {
         IPin_ *peer = nullptr;
@@ -4195,7 +4195,7 @@ HRESULT GraphConfigImpl::Reconnect(IPin_ *pOut, IPin_ *pIn, const AM_MEDIA_TYPE 
         { tt::AppCall ac; chr = p->ConnectedTo(&peer); }
         if (chr >= 0 && peer) {
             refs.hold(peer, release_com_safe_undo);
-            if (tt_probe_com_iface(peer)) { tt::AppCall ac; peer->Disconnect(); }
+            if (tt_probe_com_slots(peer, { 5 })) { tt::AppCall ac; peer->Disconnect(); }
             refs.undo(peer);
         }
         { tt::AppCall ac; p->Disconnect(); }
@@ -4237,10 +4237,7 @@ HRESULT GraphConfigImpl::Reconnect(IPin_ *pOut, IPin_ *pIn, const AM_MEDIA_TYPE 
 }
 HRESULT GraphConfigImpl::Reconfigure(void *pCb, void *pvCtx, DWORD flags, HANDLE hAbort)
 {
-    if (!pCb || !tt_probe_com_iface(pCb)) return E_POINTER;
-    void *vt = nullptr;
-    memcpy(&vt, pCb, sizeof(vt));
-    if (!vt || !tt_mem_readable(vt, 4 * sizeof(void *))) return E_POINTER;
+    if (!pCb || !tt_probe_com_slots(pCb, { 3 })) return E_POINTER;
     if (hAbort && w32.WaitForSingleObject && w32.WaitForSingleObject(hAbort, 0) == 0) return E_ABORT;
     auto *cb = static_cast<IGraphConfigCallback_ *>(pCb);
     HRESULT hr = E_FAIL;
@@ -4324,7 +4321,7 @@ HRESULT GraphConfigImpl::GetStartTime(REFERENCE_TIME *prtStart)
 }
 HRESULT GraphConfigImpl::PushThroughData(IPin_ *pOut, void *pConn, HANDLE hAbort)
 {
-    if (!pOut || !tt_probe_com_iface(pOut)) return E_POINTER;
+    if (!pOut || !tt_probe_com_slots(pOut, { 6, 9 })) return E_POINTER;
     if (pConn && !tt_probe_com_iface(pConn)) return E_POINTER;
     if (hAbort && w32.WaitForSingleObject && w32.WaitForSingleObject(hAbort, 0) == 0) return E_ABORT;
     PIN_DIRECTION dir = PINDIR_INPUT;
@@ -4336,7 +4333,7 @@ HRESULT GraphConfigImpl::PushThroughData(IPin_ *pOut, void *pConn, HANDLE hAbort
     { tt::AppCall ac; hr = pOut->ConnectedTo(&peer); }
     if (hr < 0 || !peer) return VFW_E_NOT_CONNECTED;
     refs.hold(peer, release_com_safe_undo);
-    if (!tt_probe_com_iface(peer)) return VFW_E_NOT_CONNECTED;
+    if (!tt_probe_com_slots(peer, { 14 })) return VFW_E_NOT_CONNECTED;
     IPinConnection_q *pc = nullptr;
     bool owned_pc = false;
     if (pConn) {
@@ -4381,7 +4378,7 @@ HRESULT GraphConfigImpl::GetFilterFlags(IBaseFilter_ *pFilter, DWORD *pdwFlags)
 }
 HRESULT GraphConfigImpl::RemoveFilterEx(IBaseFilter_ *pFilter, DWORD flags)
 {
-    if (!pFilter || !tt_probe_com_iface(pFilter)) return E_POINTER;
+    if (!pFilter || !tt_probe_com_slots(pFilter, { 13 })) return E_POINTER;
     if (flags & ~1u /* REMFILTERF_LEAVECONNECTED */) return E_INVALIDARG;
     if (!(flags & 1u)) return g->RemoveFilter(pFilter);
     tt::CallRefs refs;

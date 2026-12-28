@@ -5205,7 +5205,7 @@ public:
         HRESULT WINAPI Load(IPropertyBag_r_ *bag, void *log) override
         {
             if (!bag) return S_OK;
-            if (!tt_probe_com_iface(bag)) return E_POINTER;
+            if (!tt_probe_com_slots(bag, { 3 })) return E_POINTER;
             tt::CallRefs self_pin;
             r_->AddRef();
             self_pin.hold(r_);

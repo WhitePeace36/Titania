@@ -1993,7 +1993,7 @@ HRESULT create_grabber(IMFAttributes_ *attrs, IMFMediaSink_ **out)
     }
     if (t_box) refs.hold(t_box, [](void *p) { static_cast<ComBox<IMFMediaType_> *>(p)->drop(); });
     if (cb_box) refs.hold(cb_box, [](void *p) { static_cast<ComBox<IMFSampleGrabberSinkCallback_> *>(p)->drop(); });
-    if (!t_box || !cb_box || !tt_probe_com_iface(t_box->ptr, 3, true) || !tt_probe_com_iface(cb_box->ptr, 3, true))
+    if (!t_box || !cb_box || !tt_probe_com_iface(t_box->ptr, 33, true) || !tt_probe_com_iface(cb_box->ptr, 3, true))
         return E_UNEXPECTED_;
     IMFMediaType_ *raw_t = t_box->ptr;
     { tt::AppCall app; raw_t->AddRef(); }
@@ -2025,6 +2025,7 @@ HRESULT create_grabber(IMFAttributes_ *attrs, IMFMediaSink_ **out)
     LONGLONG offset = 0;
     ULONGLONG off = 0;
     if (attrs && attrs->GetUINT64(MF_SAMPLEGRABBERSINK_SAMPLE_TIME_OFFSET, &off) >= 0) offset = (LONGLONG)off;
+    if (!tt_probe_com_iface(raw_t, 11, true)) return E_UNEXPECTED_;
     GUID major = {};
     { tt::AppCall app; raw_t->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major); }
     Grabber *g = new (std::nothrow) Grabber(raw_t, b1, b2, ignore_clock, offset, major);

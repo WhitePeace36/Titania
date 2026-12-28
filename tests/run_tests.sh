@@ -8326,6 +8326,7 @@ run "test_h22_s4_1440 8a (Bug Hunt 22 Slice 4 caps: CryptographicBuffer > 64 MiB
 run "test_h22_s4_1440 8b (Bug Hunt 22 Slice 4 caps: IPicture Save > 64 MiB)" "TEST_H22_S4_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h22_s4_1440.exe 8b
 run "test_h22_s4_1440 8c (Bug Hunt 22 Slice 4 caps: ImageList atlas/Read > 32768 px)" "TEST_H22_S4_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h22_s4_1440.exe 8c
 run "test_h22_s4_1440 8d (Bug Hunt 22 Slice 4 caps: ORPC [out] conformant array > 256 MiB)" "TEST_H22_S4_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h22_s4_1440.exe 8d
+run "test_h22_media_slots_1440 (Bug Hunt 22 media COM vtable-slot probes: EVR SetVideoPosition GetAttributes/SetBlob, AudioRenderer PropBag Load Read, mfsinks create_grabber GetGUID, quartz IGraphConfig Reconnect/Reconfigure/PushThroughData/RemoveFilterEx)" "TEST_H22_MEDIA_SLOTS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 ../titania test_h22_media_slots_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

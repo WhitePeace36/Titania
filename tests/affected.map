@@ -19201,3 +19201,8 @@ src/orpc.cpp                          ^test_h22_s4_1440\b
 src/oleclip.cpp                       ^test_h22_s4_1440\b
 src/util/box_vec.h                    ^test_h22_s4_1440\b
 tests/test_h22_s4_1440.c              ^test_h22_s4_1440\b
+src/mfformat.cpp                     ^test_h22_media_slots_1440\b
+src/dshow_render.cpp                 ^test_h22_media_slots_1440\b
+src/mfsinks.cpp                      ^test_h22_media_slots_1440\b
+src/quartz.cpp                       ^test_h22_media_slots_1440\b
+tests/test_h22_media_slots_1440.c    ^test_h22_media_slots_1440\b
