@@ -165,7 +165,7 @@ std::shared_ptr<FaceData> open_face_file(const std::string &path, int index)
         d->face = NULL;
         return nullptr;
     }
-    FT_Library_SetLcdFilter(d->lib, FT_LCD_FILTER_DEFAULT);
+    FT_Library_SetLcdFilter(d->lib, FT_LCD_FILTER_LIGHT);
     {
         tt::ScopedLock cl(face_cache_lock);
         auto it = face_live->find(k);
@@ -294,7 +294,7 @@ std::shared_ptr<FaceData> open_face_memory(const void *p, size_t n, int index, H
         d->face = NULL;
         return nullptr;
     }
-    FT_Library_SetLcdFilter(d->lib, FT_LCD_FILTER_DEFAULT);
+    FT_Library_SetLcdFilter(d->lib, FT_LCD_FILTER_LIGHT);
     return d;
 }
 UINT16 face_glyph_index(FaceData *d, UINT32 cp)
@@ -3241,10 +3241,10 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE
     FT_Matrix fm = { clamp_fixed(m.m11 * inv_sc), clamp_fixed(-m.m21 * inv_sc), clamp_fixed(-m.m12 * inv_sc), clamp_fixed(m.m22 * inv_sc) };
     /* sideways glyphs turn a quarter left (y-up: (x, y) -> (-y, x)) about their vertical origin */
     if (side) fm = { fm.xy, -fm.xx, fm.yy, -fm.yx };
-    bool snap_y = hint && !side && mode != 5 /* NATURAL_SYMMETRIC */;
+    bool snap_y = hint && !side && m.m12 == 0.0f && m.m21 == 0.0f;
     int load_target = aliased ? FT_LOAD_TARGET_MONO
-                    : lcd ? FT_LOAD_TARGET_LCD
-                    : (mode == 2 || mode == 3) ? FT_LOAD_TARGET_NORMAL : FT_LOAD_TARGET_LIGHT;
+                    : (mode == 2 || mode == 3) ? (lcd ? FT_LOAD_TARGET_LCD : FT_LOAD_TARGET_NORMAL)
+                    : FT_LOAD_TARGET_LIGHT;
     int load_flags = FT_LOAD_NO_BITMAP | (hint ? load_target : FT_LOAD_NO_HINTING);
     FT_Render_Mode render_mode = aliased ? FT_RENDER_MODE_MONO : lcd ? FT_RENDER_MODE_LCD : FT_RENDER_MODE_NORMAL;
     DWRITE_FONT_METRICS_ fmet; ff->GetMetrics(&fmet);

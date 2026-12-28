@@ -111,6 +111,163 @@ static void check_no_duplicate_faces(IDWriteFontCollection *coll, const WCHAR *n
     IDWriteFontFamily_Release(fam);
 }
 
+/* Minimal in-memory font loader for synthetic gasp-less vs explicit gasp=0 TTF tests */
+typedef struct { IDWriteFontFileStream s; BYTE *p; UINT64 n; } MemFont;
+static HRESULT STDMETHODCALLTYPE mf_qi(IDWriteFontFileStream *s, REFIID r, void **o)
+{ if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IDWriteFontFileStream)) { *o = s; return S_OK; } *o = NULL; return E_NOINTERFACE; }
+static ULONG STDMETHODCALLTYPE mf_ref(IDWriteFontFileStream *s) { (void)s; return 1; }
+static HRESULT STDMETHODCALLTYPE mf_read(IDWriteFontFileStream *s, const void **p, UINT64 off, UINT64 n, void **ctx)
+{ MemFont *m = (MemFont *)s; if (off > m->n || n > m->n - off) return E_FAIL; *p = m->p + off; *ctx = NULL; return S_OK; }
+static void STDMETHODCALLTYPE mf_rel(IDWriteFontFileStream *s, void *c) { (void)s; (void)c; }
+static HRESULT STDMETHODCALLTYPE mf_size(IDWriteFontFileStream *s, UINT64 *n) { *n = ((MemFont *)s)->n; return S_OK; }
+static HRESULT STDMETHODCALLTYPE mf_time(IDWriteFontFileStream *s, UINT64 *t) { (void)s; *t = 0; return S_OK; }
+static IDWriteFontFileStreamVtbl mf_st_vtbl = { mf_qi, mf_ref, mf_ref, mf_read, mf_rel, mf_size, mf_time };
+
+static HRESULT STDMETHODCALLTYPE ml_qi(IDWriteFontFileLoader *l, REFIID r, void **o)
+{ if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IDWriteFontFileLoader)) { *o = l; return S_OK; } *o = NULL; return E_NOINTERFACE; }
+static ULONG STDMETHODCALLTYPE ml_ref(IDWriteFontFileLoader *l) { (void)l; return 1; }
+static HRESULT STDMETHODCALLTYPE ml_create(IDWriteFontFileLoader *l, const void *k, UINT32 n, IDWriteFontFileStream **s)
+{ (void)l; if (n != sizeof(MemFont *)) return E_INVALIDARG; *s = &(*(MemFont *const *)k)->s; return S_OK; }
+static IDWriteFontFileLoaderVtbl mf_ld_vtbl = { ml_qi, ml_ref, ml_ref, ml_create };
+static IDWriteFontFileLoader mf_loader = { &mf_ld_vtbl };
+
+static void w16be(BYTE *p, UINT v) { p[0] = (BYTE)(v >> 8); p[1] = (BYTE)v; }
+static void w32be(BYTE *p, UINT v) { w16be(p, v >> 16); w16be(p + 2, v); }
+static UINT r16be(const BYTE *p) { return ((UINT)p[0] << 8) | p[1]; }
+static UINT r32be(const BYTE *p) { return (r16be(p) << 16) | r16be(p + 2); }
+
+typedef struct { char tag[4]; const BYTE *p; UINT n; } SfntTab;
+static int cmp_sfnt_tab(const void *a, const void *b)
+{ return memcmp(((const SfntTab *)a)->tag, ((const SfntTab *)b)->tag, 4); }
+
+/* Copy an SFNT font stripping any existing "gasp" table, optionally adding a replacement "gasp" */
+static BYTE *rebuild_font_gasp(const BYTE *src, UINT64 sz, const BYTE *gasp_data, UINT gasp_len, UINT *out_sz)
+{
+    if (sz < 12) return NULL;
+    UINT ntabs = r16be(src + 4);
+    if (12u + 16u * ntabs > sz || ntabs > 60) return NULL;
+    SfntTab tabs[64];
+    int n = 0;
+    for (UINT i = 0; i < ntabs; i++) {
+        const BYTE *rec = src + 12 + 16 * i;
+        UINT off = r32be(rec + 8), len = r32be(rec + 12);
+        if (!memcmp(rec, "gasp", 4) || (UINT64)off + len > sz) continue;
+        memcpy(tabs[n].tag, rec, 4); tabs[n].p = src + off; tabs[n].n = len; n++;
+    }
+    if (gasp_data && gasp_len) {
+        memcpy(tabs[n].tag, "gasp", 4); tabs[n].p = gasp_data; tabs[n].n = gasp_len; n++;
+    }
+    qsort(tabs, (size_t)n, sizeof(tabs[0]), cmp_sfnt_tab);
+    UINT off = 12u + 16u * (UINT)n, total = off;
+    for (int i = 0; i < n; i++) total += (tabs[i].n + 3u) & ~3u;
+    BYTE *out = (BYTE *)calloc(1, total);
+    if (!out) return NULL;
+    memcpy(out, src, 4);
+    w16be(out + 4, (UINT)n);
+    for (int i = 0; i < n; i++) {
+        BYTE *rec = out + 12 + 16 * i;
+        memcpy(rec, tabs[i].tag, 4);
+        w32be(rec + 8, off);
+        w32be(rec + 12, tabs[i].n);
+        memcpy(out + off, tabs[i].p, tabs[i].n);
+        off += (tabs[i].n + 3u) & ~3u;
+    }
+    *out_sz = total;
+    return out;
+}
+
+static IDWriteFontFace2 *create_mem_face2(IDWriteFactory3 *f3, MemFont *mf, BYTE *buf, UINT sz)
+{
+    mf->s.lpVtbl = &mf_st_vtbl; mf->p = buf; mf->n = sz;
+    IDWriteFontFile *file = NULL;
+    IDWriteFontFace *face = NULL;
+    IDWriteFontFace2 *face2 = NULL;
+    if (IDWriteFactory3_CreateCustomFontFileReference(f3, &mf, sizeof(mf), &mf_loader, &file) == S_OK && file) {
+        if (IDWriteFactory3_CreateFontFace(f3, DWRITE_FONT_FACE_TYPE_TRUETYPE, 1, &file, 0,
+                DWRITE_FONT_SIMULATIONS_NONE, &face) == S_OK && face) {
+            IDWriteFontFace_QueryInterface(face, &IID_IDWriteFontFace2, (void **)&face2);
+            IDWriteFontFace_Release(face);
+        }
+        IDWriteFontFile_Release(file);
+    }
+    return face2;
+}
+
+static void test_gasp_grid_fit(IDWriteFactory3 *f3, IDWriteFontFace *base_face)
+{
+    UINT32 nf = 1;
+    IDWriteFontFile *ff = NULL;
+    if (FAILED(IDWriteFontFace_GetFiles(base_face, &nf, &ff)) || !ff) {
+        CHECK(0, "GetFiles for gasp test");
+        return;
+    }
+    IDWriteFontFileLoader *ldr = NULL;
+    const void *key = NULL;
+    UINT32 key_sz = 0;
+    IDWriteFontFileStream *st = NULL;
+    BYTE *src_copy = NULL;
+    UINT64 fsz = 0;
+    if (SUCCEEDED(IDWriteFontFile_GetLoader(ff, &ldr)) && ldr &&
+        SUCCEEDED(IDWriteFontFile_GetReferenceKey(ff, &key, &key_sz)) && key &&
+        SUCCEEDED(IDWriteFontFileLoader_CreateStreamFromKey(ldr, key, key_sz, &st)) && st &&
+        SUCCEEDED(IDWriteFontFileStream_GetFileSize(st, &fsz)) && fsz > 12) {
+        const void *frag = NULL;
+        void *ctx = NULL;
+        if (SUCCEEDED(IDWriteFontFileStream_ReadFileFragment(st, &frag, 0, fsz, &ctx)) && frag) {
+            src_copy = (BYTE *)malloc((size_t)fsz);
+            if (src_copy) memcpy(src_copy, frag, (size_t)fsz);
+            IDWriteFontFileStream_ReleaseFileFragment(st, ctx);
+        }
+    }
+    if (st) IDWriteFontFileStream_Release(st);
+    if (ldr) IDWriteFontFileLoader_Release(ldr);
+    IDWriteFontFile_Release(ff);
+
+    CHECK(src_copy != NULL, "read base font bytes for gasp test");
+    if (!src_copy) return;
+
+    UINT no_gasp_sz = 0, zero_gasp_sz = 0;
+    static const BYTE gasp_zero[8] = { 0x00, 0x01, 0x00, 0x01, 0xFF, 0xFF, 0x00, 0x00 };
+    BYTE *no_gasp_buf = rebuild_font_gasp(src_copy, fsz, NULL, 0, &no_gasp_sz);
+    BYTE *zero_gasp_buf = rebuild_font_gasp(src_copy, fsz, gasp_zero, sizeof(gasp_zero), &zero_gasp_sz);
+    free(src_copy);
+
+    CHECK(no_gasp_buf && zero_gasp_buf, "rebuild synthetic TTF variants");
+    if (no_gasp_buf && zero_gasp_buf) {
+        CHECK(IDWriteFactory3_RegisterFontFileLoader(f3, &mf_loader) == S_OK, "RegisterFontFileLoader");
+        MemFont mf_none = { { 0 }, NULL, 0 }, mf_zero = { { 0 }, NULL, 0 };
+        IDWriteFontFace2 *f_none = create_mem_face2(f3, &mf_none, no_gasp_buf, no_gasp_sz);
+        IDWriteFontFace2 *f_zero = create_mem_face2(f3, &mf_zero, zero_gasp_buf, zero_gasp_sz);
+        CHECK(f_none != NULL && f_zero != NULL, "create_mem_face2 no_gasp/zero_gasp");
+        if (f_none) {
+            DWRITE_RENDERING_MODE rm = DWRITE_RENDERING_MODE_DEFAULT;
+            DWRITE_GRID_FIT_MODE gf = DWRITE_GRID_FIT_MODE_DEFAULT;
+            CHECK(IDWriteFontFace2_GetRecommendedRenderingMode(f_none, 14.0f, 96.0f, 96.0f, NULL, FALSE,
+                    DWRITE_OUTLINE_THRESHOLD_ANTIALIASED, DWRITE_MEASURING_MODE_NATURAL, NULL, &rm, &gf) == S_OK &&
+                  gf == DWRITE_GRID_FIT_MODE_ENABLED,
+                  "no-gasp font 14px must default to GRID_FIT_MODE_ENABLED (got mode=%d fit=%d)", rm, gf);
+            /* Outline threshold still disables grid-fit */
+            CHECK(IDWriteFontFace2_GetRecommendedRenderingMode(f_none, 120.0f, 96.0f, 96.0f, NULL, FALSE,
+                    DWRITE_OUTLINE_THRESHOLD_ANTIALIASED, DWRITE_MEASURING_MODE_NATURAL, NULL, &rm, &gf) == S_OK &&
+                  rm == DWRITE_RENDERING_MODE_OUTLINE && gf == DWRITE_GRID_FIT_MODE_DISABLED,
+                  "no-gasp font 120px outline must disable grid-fit (got mode=%d fit=%d)", rm, gf);
+            IDWriteFontFace2_Release(f_none);
+        }
+        if (f_zero) {
+            DWRITE_RENDERING_MODE rm = DWRITE_RENDERING_MODE_DEFAULT;
+            DWRITE_GRID_FIT_MODE gf = DWRITE_GRID_FIT_MODE_DEFAULT;
+            CHECK(IDWriteFontFace2_GetRecommendedRenderingMode(f_zero, 14.0f, 96.0f, 96.0f, NULL, FALSE,
+                    DWRITE_OUTLINE_THRESHOLD_ANTIALIASED, DWRITE_MEASURING_MODE_NATURAL, NULL, &rm, &gf) == S_OK &&
+                  gf == DWRITE_GRID_FIT_MODE_DISABLED,
+                  "explicit gasp=0 font 14px must stay GRID_FIT_MODE_DISABLED (got mode=%d fit=%d)", rm, gf);
+            IDWriteFontFace2_Release(f_zero);
+        }
+        IDWriteFactory3_UnregisterFontFileLoader(f3, &mf_loader);
+    }
+    free(no_gasp_buf);
+    free(zero_gasp_buf);
+}
+
 int main(void)
 {
     HMODULE dw = LoadLibraryA("dwrite.dll");
@@ -369,6 +526,93 @@ int main(void)
         if (rp) IDWriteRenderingParams_Release(rp);
         if (brt) IDWriteBitmapRenderTarget_Release(brt);
         if (gdi) IDWriteGdiInterop_Release(gdi);
+
+        /* 6. 14px 'H' vertical stem in NATURAL_SYMMETRIC + CLEARTYPE reaches peak RGB 255
+         *    (pins FT_LCD_FILTER_LIGHT 3-tap filter vs FT_LCD_FILTER_DEFAULT 5-tap blur) */
+        UINT32 cpH = 'H';
+        UINT16 gidH = 0;
+        CHECK(IDWriteFontFace_GetGlyphIndices(face, &cpH, 1, &gidH) == S_OK && gidH != 0, "GetGlyphIndices 'H'");
+        DWRITE_GLYPH_RUN runH = { face, 14.0f, 1, &gidH, NULL, NULL, FALSE, 0 };
+        IDWriteGlyphRunAnalysis *a_h0 = NULL, *a_h5 = NULL;
+        CHECK(IDWriteFactory3_CreateGlyphRunAnalysis(f3, &runH, NULL, DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+                DWRITE_MEASURING_MODE_NATURAL, DWRITE_GRID_FIT_MODE_ENABLED,
+                DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE, 4.0f, 20.0f, &a_h0) == S_OK && a_h0,
+              "14px 'H' NATURAL_SYMMETRIC dy=0.0");
+        CHECK(IDWriteFactory3_CreateGlyphRunAnalysis(f3, &runH, NULL, DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+                DWRITE_MEASURING_MODE_NATURAL, DWRITE_GRID_FIT_MODE_ENABLED,
+                DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE, 4.0f, 20.5f, &a_h5) == S_OK && a_h5,
+              "14px 'H' NATURAL_SYMMETRIC dy=0.5");
+        if (a_h0 && a_h5) {
+            RECT r0 = { 0 }, r5 = { 0 };
+            CHECK(IDWriteGlyphRunAnalysis_GetAlphaTextureBounds(a_h0, DWRITE_TEXTURE_CLEARTYPE_3x1, &r0) == S_OK &&
+                  r0.right > r0.left && r0.bottom > r0.top, "H dy=0.0 bounds");
+            CHECK(IDWriteGlyphRunAnalysis_GetAlphaTextureBounds(a_h5, DWRITE_TEXTURE_CLEARTYPE_3x1, &r5) == S_OK &&
+                  r5.right > r5.left && r5.bottom > r5.top, "H dy=0.5 bounds");
+            UINT32 w0 = (UINT32)(r0.right - r0.left), h0 = (UINT32)(r0.bottom - r0.top), sz0 = w0 * h0 * 3;
+            UINT32 w5 = (UINT32)(r5.right - r5.left), h5 = (UINT32)(r5.bottom - r5.top), sz5 = w5 * h5 * 3;
+            BYTE *b0 = (BYTE *)calloc(1, sz0 ? sz0 : 1);
+            BYTE *b5 = (BYTE *)calloc(1, sz5 ? sz5 : 1);
+            CHECK(b0 && b5 &&
+                  IDWriteGlyphRunAnalysis_CreateAlphaTexture(a_h0, DWRITE_TEXTURE_CLEARTYPE_3x1, &r0, b0, sz0) == S_OK &&
+                  IDWriteGlyphRunAnalysis_CreateAlphaTexture(a_h5, DWRITE_TEXTURE_CLEARTYPE_3x1, &r5, b5, sz5) == S_OK,
+                  "H CreateAlphaTexture");
+            if (b0 && b5 && h0 >= 3) {
+                BYTE stem_max = 0;
+                for (UINT32 y = 0; y < 2 && y < h0; y++) {
+                    for (UINT32 x = 0; x < w0 * 3; x++) {
+                        BYTE v = b0[y * w0 * 3 + x];
+                        if (v > stem_max) stem_max = v;
+                    }
+                }
+                CHECK(stem_max == 255, "14px 'H' vertical stem peak RGB=%u (expected 255)", (unsigned)stem_max);
+                /* 7. Vertical snapping: dy=0.0 vs dy=0.5 with GRID_FIT_MODE_ENABLED shifts by +1 whole pixel
+                 *    with byte-identical bitmap (no crossbar 50/50 row split) */
+                CHECK(w0 == w5 && h0 == h5 && r5.top == r0.top + 1 && r5.bottom == r0.bottom + 1,
+                      "NATURAL_SYMMETRIC snap_y bounds r0=%ld,%ld-%ld,%ld r5=%ld,%ld-%ld,%ld",
+                      r0.left, r0.top, r0.right, r0.bottom, r5.left, r5.top, r5.right, r5.bottom);
+                CHECK(sz0 == sz5 && memcmp(b0, b5, sz0) == 0,
+                      "NATURAL_SYMMETRIC GRID_FIT_MODE_ENABLED dy=0.0 vs 0.5 bitmap must match");
+            }
+            free(b0);
+            free(b5);
+        }
+        if (a_h0) IDWriteGlyphRunAnalysis_Release(a_h0);
+        if (a_h5) IDWriteGlyphRunAnalysis_Release(a_h5);
+
+        /* 7b. GRID_FIT_MODE_DISABLED preserves fractional dy (distinct subpixel-shifted rows) */
+        IDWriteGlyphRunAnalysis *d_h0 = NULL, *d_h5 = NULL;
+        CHECK(IDWriteFactory3_CreateGlyphRunAnalysis(f3, &runH, NULL, DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+                DWRITE_MEASURING_MODE_NATURAL, DWRITE_GRID_FIT_MODE_DISABLED,
+                DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE, 4.0f, 20.0f, &d_h0) == S_OK && d_h0,
+              "14px 'H' GRID_FIT_MODE_DISABLED dy=0.0");
+        CHECK(IDWriteFactory3_CreateGlyphRunAnalysis(f3, &runH, NULL, DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+                DWRITE_MEASURING_MODE_NATURAL, DWRITE_GRID_FIT_MODE_DISABLED,
+                DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE, 4.0f, 20.5f, &d_h5) == S_OK && d_h5,
+              "14px 'H' GRID_FIT_MODE_DISABLED dy=0.5");
+        if (d_h0 && d_h5) {
+            RECT r0 = { 0 }, r5 = { 0 };
+            CHECK(IDWriteGlyphRunAnalysis_GetAlphaTextureBounds(d_h0, DWRITE_TEXTURE_CLEARTYPE_3x1, &r0) == S_OK &&
+                  IDWriteGlyphRunAnalysis_GetAlphaTextureBounds(d_h5, DWRITE_TEXTURE_CLEARTYPE_3x1, &r5) == S_OK,
+                  "H disabled bounds");
+            UINT32 w0 = (UINT32)(r0.right - r0.left), h0 = (UINT32)(r0.bottom - r0.top), sz0 = w0 * h0 * 3;
+            UINT32 w5 = (UINT32)(r5.right - r5.left), h5 = (UINT32)(r5.bottom - r5.top), sz5 = w5 * h5 * 3;
+            BYTE *b0 = (BYTE *)calloc(1, sz0 ? sz0 : 1);
+            BYTE *b5 = (BYTE *)calloc(1, sz5 ? sz5 : 1);
+            CHECK(b0 && b5 &&
+                  IDWriteGlyphRunAnalysis_CreateAlphaTexture(d_h0, DWRITE_TEXTURE_CLEARTYPE_3x1, &r0, b0, sz0) == S_OK &&
+                  IDWriteGlyphRunAnalysis_CreateAlphaTexture(d_h5, DWRITE_TEXTURE_CLEARTYPE_3x1, &r5, b5, sz5) == S_OK,
+                  "H disabled CreateAlphaTexture");
+            int diff = (w0 != w5) || (h0 != h5) || (sz0 == sz5 && memcmp(b0, b5, sz0) != 0);
+            CHECK(diff, "GRID_FIT_MODE_DISABLED dy=0.0 vs 0.5 must produce distinct subpixel-shifted rows");
+            free(b0);
+            free(b5);
+        }
+        if (d_h0) IDWriteGlyphRunAnalysis_Release(d_h0);
+        if (d_h5) IDWriteGlyphRunAnalysis_Release(d_h5);
+
+        /* 8. Synthetic in-memory TTF with NO gasp table -> DWRITE_GRID_FIT_MODE_ENABLED,
+         *    while explicit gasp=0 -> DWRITE_GRID_FIT_MODE_DISABLED */
+        test_gasp_grid_fit(f3, face);
     }
 
     if (segoe_face) IDWriteFontFace_Release(segoe_face);

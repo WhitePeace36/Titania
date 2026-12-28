@@ -386,10 +386,11 @@ void dwrite_recommended_mode(FaceData *d, double ppem, bool aliased_threshold, i
 {
     bool outline = ppem >= (aliased_threshold ? 350.0 : 100.0);
     int gasp = 0;
+    bool no_gasp = false;
     if (!outline && measuring == 0) {
         tt::ScopedLock l(d->lock);
         gasp = FT_Get_Gasp(d->face, (FT_UInt)ceil(std::max(0.0, ppem)) /* NaN: 0 */);
-        if (gasp == FT_GASP_NO_TABLE) gasp = 0;
+        if (gasp == FT_GASP_NO_TABLE) { no_gasp = true; gasp = 0; }
     }
     if (!*mode) {
         if (outline) *mode = 6;                                    /* OUTLINE */
@@ -398,7 +399,7 @@ void dwrite_recommended_mode(FaceData *d, double ppem, bool aliased_threshold, i
     }
     if (!*grid_fit) {
         if (outline) *grid_fit = 1;                                /* DISABLED */
-        else *grid_fit = measuring || (gasp & (FT_GASP_DO_GRIDFIT | FT_GASP_SYMMETRIC_GRIDFIT)) ? 2 : 1;
+        else *grid_fit = measuring || no_gasp || (gasp & (FT_GASP_DO_GRIDFIT | FT_GASP_SYMMETRIC_GRIDFIT)) ? 2 : 1;
     }
 }
 
