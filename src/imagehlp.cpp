@@ -1482,9 +1482,23 @@ static WINAPI BOOL tt_MapAndLoad(const char *ImageName, const char *DllPath,
 
     PeInfo pe;
     if (!parse_pe_mem(base, fsize, pe, false)) {
-        /* Check if it's a pure DOS MZ image */
-        uint16_t mz = 0;
-        if (peek_rd16(base, mz) && mz == IMAGE_DOS_SIG_) {
+        /* Win11 26100: only pure 16-bit DOS MZ (e_lfanew == 0) or in-bounds NE/LE/LX OS/2 images
+         * map as fDOSImage; out-of-bounds e_lfanew or truncated/corrupt PE headers fail ERROR_BAD_FORMAT. */
+        uint8_t dos[64];
+        bool is_dos = false;
+        if (fsize >= sizeof(dos) && tt_peek_copy(dos, base, sizeof(dos)) && rd16(dos) == IMAGE_DOS_SIG_) {
+            uint32_t lfanew = rd32(dos + 60);
+            if (lfanew == 0) {
+                is_dos = true;
+            } else if (lfanew <= fsize - 2u) {
+                uint16_t sig16 = 0;
+                if (peek_rd16(base + lfanew, sig16) &&
+                    (sig16 == 0x454Eu /* NE */ || sig16 == 0x454Cu /* LE */ || sig16 == 0x584Cu /* LX */)) {
+                    is_dos = true;
+                }
+            }
+        }
+        if (is_dos) {
             char *mname = (char *)tt_heap_alloc(resolved.size() + 1, false);
             if (!mname) {
                 k32_UnmapViewOfFile(base);

@@ -409,6 +409,15 @@ static void build_script_msi(const WCHAR *path)
     msi_sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('SCRIPT_SRC', 'Sub Main()\nEnd Sub')");
     msi_sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')");
     msi_sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('RunVbs', 54, 'SCRIPT_SRC', 'Main')");
+    {
+        MSIHANDLE si = 0;
+        if (MsiGetSummaryInformationW(db, NULL, 4, &si) == ERROR_SUCCESS && si) {
+            MsiSummaryInfoSetPropertyW(si, 9 /* PID_REVNUMBER */, VT_LPSTR, 0, NULL, L"{14409B01-1440-4000-8000-000000000099}");
+            MsiSummaryInfoSetPropertyW(si, 14 /* PID_PAGECOUNT */, VT_I4, 200, NULL, NULL);
+            MsiSummaryInfoPersist(si);
+            MsiCloseHandle(si);
+        }
+    }
     CHECK(MsiDatabaseCommit(db) == ERROR_SUCCESS, "MsiDatabaseCommit script");
     MsiCloseHandle(db);
 }
@@ -1081,6 +1090,15 @@ static void test_h13w14_h13w16_nothrow_and_rollback(void)
         msi_sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductVersion', '1.0.0')");
         msi_sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('Manufacturer', 'Titania')");
         msi_sql(db, "INSERT INTO `Error` (`Error`, `Message`) VALUES (25001, 'CustomError [1]')");
+        {
+            MSIHANDLE si = 0;
+            if (MsiGetSummaryInformationW(db, NULL, 4, &si) == ERROR_SUCCESS && si) {
+                MsiSummaryInfoSetPropertyW(si, 9 /* PID_REVNUMBER */, VT_LPSTR, 0, NULL, L"{14409B14-1440-4000-8000-000000000099}");
+                MsiSummaryInfoSetPropertyW(si, 14 /* PID_PAGECOUNT */, VT_I4, 200, NULL, NULL);
+                MsiSummaryInfoPersist(si);
+                MsiCloseHandle(si);
+            }
+        }
         CHECK(MsiDatabaseCommit(db) == ERROR_SUCCESS, "H13W-14: commit adv msi");
         MsiCloseHandle(db);
     }

@@ -1036,6 +1036,21 @@ static void test_msi_drlocator_linear(void)
             if (vr == 0) { vr = fnExec(vw, 0); fnClose(vw); }
             CHECK(vr == 0, "MSI SQL[%zu] r=%u", i, vr);
         }
+        {
+            typedef UINT (WINAPI *pGetSiW)(DWORD, LPCWSTR, UINT, DWORD *);
+            typedef UINT (WINAPI *pSetSiW)(DWORD, UINT, UINT, int, FILETIME *, LPCWSTR);
+            typedef UINT (WINAPI *pPersSi)(DWORD);
+            pGetSiW fnGetSi = (pGetSiW)(void *)GetProcAddress(h, "MsiGetSummaryInformationW");
+            pSetSiW fnSetSi = (pSetSiW)(void *)GetProcAddress(h, "MsiSummaryInfoSetPropertyW");
+            pPersSi fnPersSi = (pPersSi)(void *)GetProcAddress(h, "MsiSummaryInfoPersist");
+            DWORD si = 0;
+            if (fnGetSi && fnSetSi && fnPersSi && fnGetSi(db, NULL, 4, &si) == 0 && si) {
+                fnSetSi(si, 9, 30, 0, NULL, L"{11111111-2222-3333-4444-555555552105}");
+                fnSetSi(si, 14, 3, 200, NULL, NULL);
+                fnPersSi(si);
+                fnClose(si);
+            }
+        }
         CHECK(fnCommit(db) == 0, "MsiDatabaseCommit");
         fnClose(db);
 

@@ -19026,3 +19026,10 @@ src/cryptxml.cpp                      ^test_fuzz_r14_1440\b
 src/crypt_message.cpp                 ^test_fuzz_r14_1440\b
 src/msasn1.cpp                        ^test_fuzz_r14_1440\b
 tests/test_fuzz_r14_1440.c            ^test_fuzz_r14_1440\b
+# test_fuzz_r15_1440: Pass-2 Wave R15 Win11 26100 MSI/AppHelp/ImageHlp parity (#78-#80)
+src/msi_api.cpp                       ^test_fuzz_r15_1440\b
+src/msi_package.cpp                   ^test_fuzz_r15_1440\b
+src/msi_ext.cpp                       ^test_fuzz_r15_1440\b
+src/apphelp.cpp                       ^test_fuzz_r15_1440\b
+src/imagehlp.cpp                      ^test_fuzz_r15_1440\b
+tests/test_fuzz_r15_1440.c            ^test_fuzz_r15_1440\b

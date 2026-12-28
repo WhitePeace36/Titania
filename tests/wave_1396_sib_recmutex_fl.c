@@ -945,6 +945,7 @@ static void test_msi_locks(void)
         DWORD hsi = 0;
         if (pGetSi(hdb, NULL, 4, &hsi) == ERROR_SUCCESS) {
             pSetSi(hsi, 9 /* PID_REVNUMBER */, 30 /* VT_LPSTR */, 0, NULL, L"{13969999-1111-2222-3333-444455556666}");
+            pSetSi(hsi, 14 /* PID_PAGECOUNT */, 3 /* VT_I4 */, 200, NULL, NULL);
             CHECK(pPersSi(hsi) == ERROR_SUCCESS, "MsiSummaryInfoPersist");
             pClose(hsi);
         }

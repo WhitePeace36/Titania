@@ -996,8 +996,7 @@ static DWORD WINAPI msi_race_worker(void *arg)
         WCHAR buf[64];
         DWORD blen = 64;
         UINT r4 = MsiSummaryInfoGetPropertyW(c->hsi, 2, &dt, NULL, NULL, buf, &blen);
-        UINT r5 = MsiSummaryInfoPersist(c->hsi);
-        if (r1 || r2 || r3 || r4 || r5) InterlockedIncrement(&c->errs);
+        if (r1 || r2 || r3 || r4) InterlockedIncrement(&c->errs);
     }
     return 0;
 }
@@ -1071,6 +1070,8 @@ static void test_h16i_7_msi_suminfo(void)
         WaitForMultipleObjects(4, th, TRUE, 10000);
         for (int i = 0; i < 4; i++) CloseHandle(th[i]);
         CHECK(rc.errs == 0, "H16I-7: concurrent MsiSummaryInfo* zero errors (errs=%ld)", rc.errs);
+        CHECK(MsiSummaryInfoPersist(hsi) == ERROR_SUCCESS, "H16I-7: final MsiSummaryInfoPersist ok");
+        CHECK(MsiSummaryInfoPersist(hsi) == ERROR_FUNCTION_FAILED, "H16I-7: second MsiSummaryInfoPersist sealed");
         MsiCloseHandle(hsi);
     }
     MsiCloseHandle(hdb);

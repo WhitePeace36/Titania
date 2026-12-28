@@ -161,9 +161,11 @@ static void test_h15i_5_and_16(const char *tmp_dir)
     CHECK(M.GetSumInfoW(db, NULL, 4, &hWrite) == ERROR_SUCCESS && hWrite, "H15I-5 open write suminfo");
     CHECK(M.SumSetPropW(hWrite, 2, VT_LPSTR_, 0, NULL, L"InitTitle") == ERROR_SUCCESS, "H15I-5 set initial title");
     CHECK(M.SumPersist(hWrite) == ERROR_SUCCESS, "H15I-5 persist initial title");
+    M.CloseHandle(hWrite); hWrite = 0;
 
-    /* Open read-only suminfo snapshot BEFORE updating & persisting hWrite */
+    /* Open read-only suminfo snapshot BEFORE updating & persisting a fresh write handle (Win11 seals handle after Persist) */
     CHECK(M.GetSumInfoW(db, NULL, 0, &hRead) == ERROR_SUCCESS && hRead, "H15I-5 open read suminfo");
+    CHECK(M.GetSumInfoW(db, NULL, 4, &hWrite) == ERROR_SUCCESS && hWrite, "H15I-5 open second write suminfo");
     CHECK(M.SumSetPropW(hWrite, 2, VT_LPSTR_, 0, NULL, L"UpdatedTitle") == ERROR_SUCCESS, "H15I-5 set updated title");
     CHECK(M.SumPersist(hWrite) == ERROR_SUCCESS, "H15I-5 persist updated title");
 

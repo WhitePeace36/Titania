@@ -1826,16 +1826,40 @@ static WINAPI UINT tt_MsiDeleteUserDataA(const char *prod_code, const char *user
     return MSI_ERR_UNKNOWN_PRODUCT;
 }
 
+static UINT check_patch_file_open(const ustr &path)
+{
+    typedef HANDLE (WINAPI *create_file_w_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    typedef BOOL (WINAPI *close_handle_t)(HANDLE);
+    static void *s_cf, *s_ch;
+    auto cf = (create_file_w_t)tt_cached_builtin(&s_cf, "kernel32", "CreateFileW");
+    auto ch = (close_handle_t)tt_cached_builtin(&s_ch, "kernel32", "CloseHandle");
+    if (!cf || !ch) return MSI_ERR_PATCH_FMT;
+    DWORD saved_gle = tt_get_last_error();
+    HANDLE hf = cf((const WCHAR *)path.c_str(), 0x80000000u /* GENERIC_READ */, 1u /* FILE_SHARE_READ */,
+                   nullptr, 3u /* OPEN_EXISTING */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    if (!hf || hf == INVALID_HANDLE_VALUE) {
+        DWORD err = tt_get_last_error();
+        tt_set_last_error(saved_gle);
+        return err ? (UINT)err : ERROR_FILE_NOT_FOUND;
+    }
+    ch(hf);
+    tt_set_last_error(saved_gle);
+    return ERROR_SUCCESS;
+}
+
 static WINAPI UINT tt_MsiExtractPatchXMLDataW(const WCHAR *patch_path, DWORD reserved, WCHAR *xml_buf, DWORD *xml_cch)
 {
     if (reserved != 0 || !xml_cch || !tt_mem_writable(xml_cch, sizeof *xml_cch)) return ERROR_INVALID_PARAMETER;
+    DWORD cch = 0;
+    memcpy(&cch, xml_cch, sizeof cch);
     ustr p;
     if (!probe_wstr(patch_path, p) || p.empty()) return ERROR_INVALID_PARAMETER;
-    if (xml_buf && *xml_cch) {
+    if (xml_buf && cch) {
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)*xml_cch, sizeof(WCHAR), &bytes) || !tt_mem_writable(xml_buf, bytes))
+        if (!tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) || !tt_mem_writable(xml_buf, bytes))
             return ERROR_INVALID_PARAMETER;
     }
+    if (UINT r = check_patch_file_open(p)) return r;
     *xml_cch = 0;
     return MSI_ERR_PATCH_FMT;
 }
@@ -1843,9 +1867,12 @@ static WINAPI UINT tt_MsiExtractPatchXMLDataW(const WCHAR *patch_path, DWORD res
 static WINAPI UINT tt_MsiExtractPatchXMLDataA(const char *patch_path, DWORD reserved, char *xml_buf, DWORD *xml_cch)
 {
     if (reserved != 0 || !xml_cch || !tt_mem_writable(xml_cch, sizeof *xml_cch)) return ERROR_INVALID_PARAMETER;
+    DWORD cch = 0;
+    memcpy(&cch, xml_cch, sizeof cch);
     std::string p;
     if (!probe_astr(patch_path, p) || p.empty()) return ERROR_INVALID_PARAMETER;
-    if (xml_buf && *xml_cch && !tt_mem_writable(xml_buf, *xml_cch)) return ERROR_INVALID_PARAMETER;
+    if (xml_buf && cch && !tt_mem_writable(xml_buf, cch)) return ERROR_INVALID_PARAMETER;
+    if (UINT r = check_patch_file_open(ansi_to_u16(p.c_str()))) return r;
     *xml_cch = 0;
     return MSI_ERR_PATCH_FMT;
 }

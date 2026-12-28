@@ -123,6 +123,14 @@ static void test_msi_win11_invariants(void)
     CHECK(MsiDatabaseOpenViewA(hdb, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('W919KEY', 'W919VAL')", &hv) == ERROR_SUCCESS);
     CHECK(MsiViewExecute(hv, 0) == ERROR_SUCCESS);
     MsiCloseHandle(hv);
+    {
+        MSIHANDLE si = 0;
+        CHECK(MsiGetSummaryInformationA(hdb, NULL, 4, &si) == ERROR_SUCCESS && si != 0);
+        CHECK(MsiSummaryInfoSetPropertyA(si, 9 /* PID_REVNUMBER */, VT_LPSTR, 0, NULL, "{09190001-0000-4000-8000-000000000919}") == ERROR_SUCCESS);
+        CHECK(MsiSummaryInfoSetPropertyA(si, 14 /* PID_PAGECOUNT */, VT_I4, 200, NULL, NULL) == ERROR_SUCCESS);
+        CHECK(MsiSummaryInfoPersist(si) == ERROR_SUCCESS);
+        MsiCloseHandle(si);
+    }
     CHECK(MsiDatabaseCommit(hdb) == ERROR_SUCCESS);
     MsiCloseHandle(hdb);
 

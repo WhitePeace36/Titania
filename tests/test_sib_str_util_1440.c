@@ -462,7 +462,7 @@ int main(void)
                     }
                     fnClose(hdb2);
                 }
-                /* Also verify path-opened persist clears handle and respects update budget on re-set */
+                /* Also verify path-opened persist clears handle and seals it against further SetProperty/Persist (Win11 26100 p8r9) */
                 DWORD hsi_p = 0;
                 CHECK(fnGetSi(0, msi_path, 1, &hsi_p) == ERROR_SUCCESS && hsi_p, "path-open hsi_p updates=1");
                 if (hsi_p) {
@@ -470,9 +470,9 @@ int main(void)
                     CHECK(fnSiPersist(hsi_p) == ERROR_SUCCESS, "path Persist 1");
                     UINT cnt = 99;
                     CHECK(fnSiCnt(hsi_p, &cnt) == ERROR_SUCCESS && cnt == 0, "path after persist cnt=%u", cnt);
-                    CHECK(fnSiSet(hsi_p, 2, 30, 0, NULL, L"PathTitle2") == ERROR_SUCCESS, "path SetProperty 2 after clear");
-                    CHECK(fnSiSet(hsi_p, 14, 3, 7, NULL, NULL) == ERROR_FUNCTION_FAILED, "path updates=1 budget enforced after clear");
-                    CHECK(fnSiPersist(hsi_p) == ERROR_SUCCESS, "path Persist 2");
+                    CHECK(fnSiSet(hsi_p, 2, 30, 0, NULL, L"PathTitle2") == ERROR_FUNCTION_FAILED, "path SetProperty 2 sealed after persist");
+                    CHECK(fnSiSet(hsi_p, 14, 3, 7, NULL, NULL) == ERROR_FUNCTION_FAILED, "path SetProperty I4 sealed after persist");
+                    CHECK(fnSiPersist(hsi_p) == ERROR_FUNCTION_FAILED, "path Persist 2 sealed after persist");
                     fnClose(hsi_p);
                 }
                 DeleteFileW(msi_path);

@@ -758,6 +758,15 @@ static void test_msi(void)
             exec_sql(hdb, L"INSERT INTO `Property` (`Property`, `Value`) VALUES ('SCRCODE', 'Function RunEntry()\r\nRunEntry = 1\r\nEnd Function')");
             /* Type 54 = VBScript (6) | Property (48) -> reads code from Property 'SCRCODE', invokes entry 'RunEntry' */
             exec_sql(hdb, L"INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('P128Scr', 54, 'SCRCODE', 'RunEntry')");
+            {
+                MSIHANDLE si = 0;
+                if (MsiGetSummaryInformationW(hdb, NULL, 4, &si) == ERROR_SUCCESS && si) {
+                    MsiSummaryInfoSetPropertyW(si, 9 /* PID_REVNUMBER */, VT_LPSTR, 0, NULL, L"{11111111-2222-3333-4444-555555550128}");
+                    MsiSummaryInfoSetPropertyW(si, 14 /* PID_PAGECOUNT */, VT_I4, 200, NULL, NULL);
+                    MsiSummaryInfoPersist(si);
+                    MsiCloseHandle(si);
+                }
+            }
             CHECK(MsiDatabaseCommit(hdb) == ERROR_SUCCESS, "msi commit db");
             MsiCloseHandle(hdb);
 

@@ -368,6 +368,21 @@ static void test_msi_disk_version_precedence(pGetVerSizeW_t pVerSize)
         CHECK(msi_exec_sql(pOpenView, pExec, pClose, db,
                            "INSERT INTO `DrLocator` (`Signature_`, `Path`, `Depth`) VALUES ('Sig1', 'C:\\windows\\system32', 0)"),
               "INSERT DrLocator failed");
+        {
+            typedef UINT (WINAPI *pGetSiA)(MSIHANDLE_, LPCSTR, UINT, MSIHANDLE_ *);
+            typedef UINT (WINAPI *pSetSiA)(MSIHANDLE_, UINT, UINT, int, FILETIME *, LPCSTR);
+            typedef UINT (WINAPI *pPersSi_t)(MSIHANDLE_);
+            pGetSiA pGetSi = (pGetSiA)(void *)GetProcAddress(msi, "MsiGetSummaryInformationA");
+            pSetSiA pSetSi = (pSetSiA)(void *)GetProcAddress(msi, "MsiSummaryInfoSetPropertyA");
+            pPersSi_t pPersSi = (pPersSi_t)(void *)GetProcAddress(msi, "MsiSummaryInfoPersist");
+            MSIHANDLE_ si = 0;
+            if (pGetSi && pSetSi && pPersSi && pGetSi(db, NULL, 4, &si) == 0 && si) {
+                pSetSi(si, 9, 30, 0, NULL, "{14400002-0000-4000-8000-000000000002}");
+                pSetSi(si, 14, 3, 200, NULL, NULL);
+                pPersSi(si);
+                pClose(si);
+            }
+        }
         CHECK(pCommit(db) == 0, "MsiDatabaseCommit failed");
         pClose(db);
 

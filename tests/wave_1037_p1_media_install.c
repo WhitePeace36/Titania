@@ -157,6 +157,16 @@ static void write_package(const char *path, int costable)
     sql(db, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Sequence`) VALUES ('f1', 'C1', 'LONGNA~1.TXT|longname.txt', 5000, 1)");
     sql(db, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Sequence`) VALUES ('f2', 'C2', 'orphan.txt', 10, 2)");
     sql(db, "INSERT INTO `Media` (`DiskId`, `LastSequence`) VALUES (1, 2)");
+    {
+        MSIHANDLE si = 0;
+        CHECK(MsiGetSummaryInformationA(db, NULL, 4, &si) == 0 && si != 0, "suminfo");
+        if (si) {
+            MsiSummaryInfoSetPropertyA(si, 9 /* PID_REVNUMBER */, VT_LPSTR, 0, NULL, PACKAGEA);
+            MsiSummaryInfoSetPropertyA(si, 14 /* PID_PAGECOUNT */, VT_I4, 200, NULL, NULL);
+            CHECK(MsiSummaryInfoPersist(si) == 0, "persist suminfo");
+            MsiCloseHandle(si);
+        }
+    }
     CHECK(MsiDatabaseCommit(db) == 0, "commit package");
     MsiCloseHandle(db);
 }

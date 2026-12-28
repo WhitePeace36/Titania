@@ -1002,6 +1002,15 @@ static void test_msi_package(void)
             MsiCloseHandle(view);
         }
     }
+    {
+        MSIHANDLE si = 0;
+        if (MsiGetSummaryInformationW(db, NULL, 4, &si) == ERROR_SUCCESS && si) {
+            MsiSummaryInfoSetPropertyW(si, 9 /* PID_REVNUMBER */, VT_LPSTR, 0, NULL, L"{11111111-2222-3333-4444-555555551506}");
+            MsiSummaryInfoSetPropertyW(si, 14 /* PID_PAGECOUNT */, VT_I4, 200, NULL, NULL);
+            MsiSummaryInfoPersist(si);
+            MsiCloseHandle(si);
+        }
+    }
     MsiDatabaseCommit(db);
     MsiCloseHandle(db);
 

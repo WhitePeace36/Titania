@@ -463,8 +463,7 @@ static int child_commits(const WCHAR *dir, int what)
         CHECK(!MsiOpenDatabaseW(f, MSIDBOPEN_CREATE, &db) && !sql(db, L"CREATE TABLE `G` (`K` SHORT NOT NULL, `N` CHAR(8), `D` OBJECT PRIMARY KEY `K`)") && !MsiDatabaseCommit(db), "new database");
         MsiCloseHandle(db);
     }
-    if (what) CHECK(!MsiGetSummaryInformationW(0, f, 1, &si), "summary");
-    else {
+    if (!what) {
         for (int k = 0; k < 2; k++) { memset(b, 'a' + k, LETTERS); CHECK(put(big[k], b, LETTERS), "stream"); }
         CHECK(!MsiOpenDatabaseW(f, MSIDBOPEN_TRANSACT, &db) && (!new || !sql(db, L"INSERT INTO `G` (`K`, `N`) VALUES (1, '')")) &&
               !MsiDatabaseOpenViewW(db, L"UPDATE `G` SET `N` = ?, `D` = ? WHERE `K` = 1", &v), "database");
@@ -472,7 +471,8 @@ static int child_commits(const WCHAR *dir, int what)
     for (int k = 0; !g_fail && GetTickCount64() - t0 < 10000; k++) {
         if (what) {
             memset(b, 'a' + k % 2, LETTERS); b[LETTERS] = 0;
-            CHECK(!MsiSummaryInfoSetPropertyA(si, 6, VT_LPSTR, 0, NULL, b) && !MsiSummaryInfoPersist(si), "MsiSummaryInfoPersist %d", k);
+            CHECK(!MsiGetSummaryInformationW(0, f, 1, &si) && !MsiSummaryInfoSetPropertyA(si, 6, VT_LPSTR, 0, NULL, b) && !MsiSummaryInfoPersist(si), "MsiSummaryInfoPersist %d", k);
+            MsiCloseHandle(si); si = 0;
         } else CHECK(!MsiRecordSetStringA(r, 1, k % 2 ? "b" : "a") && !MsiRecordSetStreamW(r, 2, big[k % 2]) && !MsiViewExecute(v, r) && !MsiViewClose(v) && !MsiDatabaseCommit(db), "commit %d", k);
         if (k == 1) SetEvent(up);
     }

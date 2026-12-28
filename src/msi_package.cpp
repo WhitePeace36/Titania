@@ -6164,6 +6164,9 @@ static UINT open_package(const ustr &path, DWORD *ph, bool ignore_machine)
             }
             return E_INSTALL_PACKAGE_INVALID;
         }
+        /* Windows requires PID_REVNUMBER (9) and PID_PAGECOUNT (14) in Summary Information. */
+        if (!db->suminfo || db->suminfo->str(9).empty() || !db->suminfo->props.count(14))
+            return E_INSTALL_PACKAGE_INVALID;
     }
     Ptr<Package> p;
     UINT r = package_create(db.get(), full, ustr(), p);

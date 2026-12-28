@@ -758,6 +758,21 @@ static void test_h20_s5_29_30_msi(const WCHAR *dir)
         CHECK(msi_exec_sql(pOpenV, pExec, pCloseV, pClose, db,
                            L"INSERT INTO `RemoveIniFile` (`RemoveIniFile`, `FileName`, `DirProperty`, `Section`, `Key`, `Value`, `Action`, `Component_`) VALUES ('RI1', 'empty30.ini', 'INIDIR', 'Sec', 'Key', '', 2, 'C1')"),
               "H20-S5-29: INSERT RemoveIniFile");
+        {
+            typedef UINT (WINAPI *fnGetSiW)(DWORD, LPCWSTR, UINT, DWORD *);
+            typedef UINT (WINAPI *fnSetSiW)(DWORD, UINT, UINT, int, FILETIME *, LPCWSTR);
+            typedef UINT (WINAPI *fnPersSi)(DWORD);
+            fnGetSiW pGetSi = (fnGetSiW)(void *)GetProcAddress(msi, "MsiGetSummaryInformationW");
+            fnSetSiW pSetSi = (fnSetSiW)(void *)GetProcAddress(msi, "MsiSummaryInfoSetPropertyW");
+            fnPersSi pPersSi = (fnPersSi)(void *)GetProcAddress(msi, "MsiSummaryInfoPersist");
+            DWORD si = 0;
+            if (pGetSi && pSetSi && pPersSi && pGetSi(db, NULL, 4, &si) == 0 && si) {
+                pSetSi(si, 9, 30, 0, NULL, L"{12345678-1234-1234-1234-123456782030}");
+                pSetSi(si, 14, 3, 200, NULL, NULL);
+                pPersSi(si);
+                pClose(si);
+            }
+        }
         CHECK(pCommit(db) == 0, "H20-S5-29: MsiDatabaseCommit");
         pClose(db);
     }

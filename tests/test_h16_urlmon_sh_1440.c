@@ -1148,6 +1148,21 @@ static int run_guard_child(const char *which)
                 pClose(view);
             }
         }
+        {
+            typedef UINT (WINAPI *fnGetSiW)(DWORD, LPCWSTR, UINT, DWORD *);
+            typedef UINT (WINAPI *fnSetSiW)(DWORD, UINT, UINT, int, FILETIME *, LPCWSTR);
+            typedef UINT (WINAPI *fnPersSi)(DWORD);
+            fnGetSiW pGetSi = (fnGetSiW)(void *)GetProcAddress(msi, "MsiGetSummaryInformationW");
+            fnSetSiW pSetSi = (fnSetSiW)(void *)GetProcAddress(msi, "MsiSummaryInfoSetPropertyW");
+            fnPersSi pPersSi = (fnPersSi)(void *)GetProcAddress(msi, "MsiSummaryInfoPersist");
+            DWORD si = 0;
+            if (pGetSi && pSetSi && pPersSi && pGetSi(db, NULL, 4, &si) == 0 && si) {
+                pSetSi(si, 9, 30, 0, NULL, L"{14401440-1111-2222-3333-444455551609}");
+                pSetSi(si, 14, 3, 200, NULL, NULL);
+                pPersSi(si);
+                pClose(si);
+            }
+        }
         pCommit(db);
         pClose(db);
         fn = guard_msi_fn;

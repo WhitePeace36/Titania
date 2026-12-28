@@ -332,6 +332,21 @@ static void test_msi_set_state_and_enum_patches(void)
             msi_exec(open_view, exec, close_h, hDb, L"INSERT INTO `Feature` (`Feature`, `Feature_Parent`, `Title`, `Description`, `Display`, `Level`, `Directory_`, `Attributes`) VALUES ('F1', '', 'F1', 'F1', 1, 1, 'TARGETDIR', 0)");
             msi_exec(open_view, exec, close_h, hDb, L"INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `Condition`, `KeyPath`) VALUES ('C1', '{11111111-1111-1111-1111-111111111111}', 'TARGETDIR', 0, 'ProductName', '')");
             msi_exec(open_view, exec, close_h, hDb, L"INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('F1', 'C1')");
+            {
+                typedef UINT (WINAPI *pGetSiW)(DWORD, LPCWSTR, UINT, DWORD *);
+                typedef UINT (WINAPI *pSetSiW)(DWORD, UINT, UINT, int, FILETIME *, LPCWSTR);
+                typedef UINT (WINAPI *pPersSi)(DWORD);
+                pGetSiW get_si = (pGetSiW)(void *)GetProcAddress(msi, "MsiGetSummaryInformationW");
+                pSetSiW set_si = (pSetSiW)(void *)GetProcAddress(msi, "MsiSummaryInfoSetPropertyW");
+                pPersSi pers_si = (pPersSi)(void *)GetProcAddress(msi, "MsiSummaryInfoPersist");
+                DWORD hSi = 0;
+                if (get_si && set_si && pers_si && get_si(hDb, NULL, 4, &hSi) == 0 && hSi) {
+                    set_si(hSi, 9, 30, 0, NULL, L"{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEE1315}");
+                    set_si(hSi, 14, 3, 200, NULL, NULL);
+                    pers_si(hSi);
+                    close_h(hSi);
+                }
+            }
             commit(hDb);
             close_h(hDb);
 

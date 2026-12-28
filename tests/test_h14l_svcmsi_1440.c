@@ -683,6 +683,21 @@ static void test_h14l_msi(void)
             swprintf(ins_ca, 256, L"INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('RunTestCA', 1, 'SelfBin', '%ls')", ca_sym_w);
             pOpenView(hdb, ins_ca, &hv);
             pExec(hv, 0); pCloseView(hv); pClose(hv);
+            {
+                typedef UINT (WINAPI *fnGetSiW)(DWORD, LPCWSTR, UINT, DWORD *);
+                typedef UINT (WINAPI *fnSetSiW)(DWORD, UINT, UINT, int, FILETIME *, LPCWSTR);
+                typedef UINT (WINAPI *fnPersSi)(DWORD);
+                fnGetSiW pGetSi = (fnGetSiW)(void *)GetProcAddress(hMsi, "MsiGetSummaryInformationW");
+                fnSetSiW pSetSi = (fnSetSiW)(void *)GetProcAddress(hMsi, "MsiSummaryInfoSetPropertyW");
+                fnPersSi pPersSi = (fnPersSi)(void *)GetProcAddress(hMsi, "MsiSummaryInfoPersist");
+                DWORD si = 0;
+                if (pGetSi && pSetSi && pPersSi && pGetSi(hdb, NULL, 4, &si) == 0 && si) {
+                    pSetSi(si, 9, 30, 0, NULL, L"{11111111-2222-3333-4444-555555551410}");
+                    pSetSi(si, 14, 3, 200, NULL, NULL);
+                    pPersSi(si);
+                    pClose(si);
+                }
+            }
             pCommit(hdb);
             pClose(hdb);
 

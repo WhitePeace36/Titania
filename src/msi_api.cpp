@@ -1300,7 +1300,10 @@ static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *f
     Ptr<SumInfoObj> si = get<SumInfoObj>(h, O_SUMINFO);
     if (!si) return ERROR_INVALID_HANDLE;
     if (in_custom_action() && si->of_package) return E_FUNCTION_FAILED;
-    if (!si->updates) return E_FUNCTION_FAILED;
+    {
+        tt::ScopedLock sl(g_suminfo_mu);
+        if (!si->updates) return E_FUNCTION_FAILED;
+    }
     if (pid == 0) return E_DATATYPE_MISMATCH;
     if (type == 0 /* VT_EMPTY */) return E_FUNCTION_FAILED;   /* Win11 26100 (not a type mismatch) */
     UINT want = suminfo_type(pid);
@@ -1311,6 +1314,7 @@ static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *f
     if (want == 64 && (!ft || !tt_peek_copy(&ft_val, ft, sizeof ft_val))) return ERROR_INVALID_PARAMETER;
     if (want == 30 && !raw_str) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock sl(g_suminfo_mu);
+    if (!si->updates) return E_FUNCTION_FAILED;
     if (!si->si->props.count(pid)) {
         size_t base = 0;
         {
@@ -1391,11 +1395,12 @@ static WINAPI UINT tt_MsiSummaryInfoPersist(DWORD h)
     if (DWORD rh = remote_of(h, O_SUMINFO)) return r_si_persist(rh);
     Ptr<SumInfoObj> si = get<SumInfoObj>(h, O_SUMINFO);
     if (!si) return ERROR_INVALID_HANDLE;
-    Database *db = si->db.get();
-    if (!db) return E_FUNCTION_FAILED;   /* opened to read, or the database is */
+    Ptr<Database> db;
     std::shared_ptr<SummaryInfo> snap;
     {
         tt::ScopedLock sl(g_suminfo_mu);
+        db = si->db;
+        if (!db) return E_FUNCTION_FAILED;   /* opened to read, already persisted, or the database is read-only */
         snap = tt::try_make_shared<SummaryInfo>(*si->si);
     }
     if (!snap) return 14 /* ERROR_OUTOFMEMORY */;
@@ -1435,12 +1440,17 @@ static WINAPI UINT tt_MsiSummaryInfoPersist(DWORD h)
         }
     }
     if (r == ERROR_SUCCESS) {
-        /* Win11 26100 (S128-RP-02): persist flushes and clears the handle's in-memory properties */
-        tt::ScopedLock sl(g_suminfo_mu);
-        si->si->props.clear();
-        tt::ScopedLock bl(si_base_mu);
-        auto it = si_base_props.find(si->si.get());
-        if (it != si_base_props.end()) it->second = 0;
+        /* Win11 26100: persist flushes, clears the handle's in-memory properties, and seals it against further set/persist */
+        Ptr<Database> old_db;
+        {
+            tt::ScopedLock sl(g_suminfo_mu);
+            si->si->props.clear();
+            si->updates = 0;
+            old_db = std::move(si->db);
+            tt::ScopedLock bl(si_base_mu);
+            auto it = si_base_props.find(si->si.get());
+            if (it != si_base_props.end()) it->second = 0;
+        }
     }
     return r;
 }

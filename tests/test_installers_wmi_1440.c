@@ -550,6 +550,16 @@ static void test_h7s6(void)
     sql(db, "CREATE TABLE `CustomAction` (`Action` CHAR(72) NOT NULL, `Type` SHORT NOT NULL, `Source` CHAR(72), `Target` CHAR(255) PRIMARY KEY `Action`)");
     /* Type 6 = VBScript stored in Binary table */
     sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('RunVbs', 6, 'TestVbs', '')");
+    {
+        MSIHANDLE si = 0;
+        CHECK(!MsiGetSummaryInformationA(db, NULL, 4, &si) && si);
+        if (si) {
+            MsiSummaryInfoSetPropertyA(si, 9 /* PID_REVNUMBER */, VT_LPSTR, 0, NULL, "{14400706-0000-4000-8000-000000000706}");
+            MsiSummaryInfoSetPropertyA(si, 14 /* PID_PAGECOUNT */, VT_I4, 200, NULL, NULL);
+            CHECK(!MsiSummaryInfoPersist(si));
+            MsiCloseHandle(si);
+        }
+    }
     CHECK(!MsiDatabaseCommit(db));
     MsiCloseHandle(db);
 

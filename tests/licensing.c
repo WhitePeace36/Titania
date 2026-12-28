@@ -1310,7 +1310,7 @@ static void test_apphelp(void *bad)
                 pCloseDb(pdb_tags);
             }
 
-            /* Corrupted SDB with overflowing list length must fail safely */
+            /* Corrupted SDB with overflowing root list length must be rejected at open (Win11 26100 p8r9) */
             DWORD bad_sz = 0xFFFFFFFFu;
             memcpy(sdb_bytes + 14, &bad_sz, 4);
             hf = CreateFileW(sdb_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -1319,13 +1319,10 @@ static void test_apphelp(void *bad)
                 WriteFile(hf, sdb_bytes, sizeof(sdb_bytes), &wr, NULL);
                 CloseHandle(hf);
             }
+            SetLastError(0);
             PDB_ pdb_corrupt = pOpenDb(sdb_path, 0);
-            CHECK(pdb_corrupt != NULL);
-            if (pdb_corrupt) {
-                CHECK(pFirstChild(pdb_corrupt, 0) == 0);
-                CHECK(pFirstChild(pdb_corrupt, 12) == 0);
-                pCloseDb(pdb_corrupt);
-            }
+            CHECK(pdb_corrupt == NULL && GetLastError() == ERROR_INVALID_DATA);
+            if (pdb_corrupt) pCloseDb(pdb_corrupt);
 
             /* Bad magic SDB rejected */
             hf = CreateFileW(bad_sdb, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);

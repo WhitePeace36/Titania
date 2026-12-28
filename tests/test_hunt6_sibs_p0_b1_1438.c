@@ -133,6 +133,21 @@ static void test_msi_hardening(void)
         CHECK(msi_exec(pOpenView, pExec, pClose, db, L"INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('InstallInitialize', 1500)") == 0);
         CHECK(msi_exec(pOpenView, pExec, pClose, db, L"INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('MsiPublishAssemblies', 6250)") == 0);
         CHECK(msi_exec(pOpenView, pExec, pClose, db, L"INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('InstallFinalize', 6600)") == 0);
+        {
+            typedef UINT (WINAPI *fnGetSiW)(DWORD, LPCWSTR, UINT, DWORD *);
+            typedef UINT (WINAPI *fnSetSiW)(DWORD, UINT, UINT, int, FILETIME *, LPCWSTR);
+            typedef UINT (WINAPI *fnPersSi)(DWORD);
+            fnGetSiW pGetSi = (fnGetSiW)(void *)GetProcAddress(msi, "MsiGetSummaryInformationW");
+            fnSetSiW pSetSi = (fnSetSiW)(void *)GetProcAddress(msi, "MsiSummaryInfoSetPropertyW");
+            fnPersSi pPersSi = (fnPersSi)(void *)GetProcAddress(msi, "MsiSummaryInfoPersist");
+            DWORD si = 0;
+            if (pGetSi && pSetSi && pPersSi && pGetSi(db, NULL, 4, &si) == 0 && si) {
+                pSetSi(si, 9, 30, 0, NULL, L"{11112222-3333-4444-5555-666677771438}");
+                pSetSi(si, 14, 3, 200, NULL, NULL);
+                pPersSi(si);
+                pClose(si);
+            }
+        }
         CHECK(pCommit(db) == ERROR_SUCCESS);
         pClose(db);
 

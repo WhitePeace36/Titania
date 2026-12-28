@@ -1025,6 +1025,27 @@ bool pdb_read_file_from_disk(const std::u16string &path, std::vector<BYTE> &out)
     return true;
 }
 
+bool sdb_validate_database(const std::vector<BYTE> &data)
+{
+    if (data.size() < SDB_HEADER_SIZE_) return false;
+    DWORD maj = 0, magic = 0;
+    memcpy(&maj, data.data(), sizeof(DWORD));
+    memcpy(&magic, data.data() + 8, sizeof(DWORD));
+    if (magic != SDB_MAGIC_ || maj < 2u || maj > 3u) return false;
+    /* Win11 26100 SdbOpenDatabase walks top-level root tags (e.g. locating TAG_STRINGTABLE) */
+    size_t off = SDB_HEADER_SIZE_;
+    while (off < data.size()) {
+        size_t hdr = 0, dlen = 0;
+        if (!sdb_parse_tag_header(data, off, data.size(), nullptr, &hdr, &dlen))
+            return false;
+        size_t next = 0;
+        if (!tt::checked_add(off, hdr, &next) || !tt::checked_add(next, dlen, &next) || next <= off)
+            return false;
+        off = next;
+    }
+    return true;
+}
+
 PDB pdb_register(PdbEntry &&entry)
 {
     pthread_mutex_lock(&pdb_lock);
@@ -1413,6 +1434,10 @@ static WINAPI PDB tt_SdbOpenDatabase(LPCWSTR path, DWORD type)
     std::vector<BYTE> data;
     if (!pdb_read_file_from_disk(open_path, data))
         return nullptr;
+    if (!sdb_validate_database(data)) {
+        tt_set_last_error(ERROR_INVALID_DATA);
+        return nullptr;
+    }
 
     PdbEntry entry;
     entry.path = std::move(open_path);
@@ -2331,7 +2356,7 @@ static WINAPI HSDB tt_SdbInitDatabase(DWORD flags, LPCWSTR path)
     if (!db_path.empty()) {
         DWORD saved = tt_get_last_error();
         std::vector<BYTE> data;
-        bool ok = pdb_read_file_from_disk(db_path, data);
+        bool ok = pdb_read_file_from_disk(db_path, data) && sdb_validate_database(data);
         if (ok) {
             PdbEntry pe;
             pe.path = db_path;
