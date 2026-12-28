@@ -578,7 +578,7 @@ static char *file_manifest(const WCHAR *path, LPCWSTR resname, size_t *len, DWOR
         if (!r) *why = rwhy ? rwhy : 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */;
         return r;
     }
-    char *m = st.st_size > 0 && (uint64_t)st.st_size < (64u << 20) ? (char *)malloc((size_t)st.st_size + 1) : nullptr;
+    char *m = st.st_size > 0 && (uint64_t)st.st_size <= (uint64_t)(SIZE_MAX - 1) ? (char *)malloc((size_t)st.st_size + 1) : nullptr;
     if (m) {
         size_t n = (size_t)st.st_size;
         if (!tt_pread_all(fd, m, n, 0)) { free(m); m = nullptr; }
@@ -613,7 +613,7 @@ static void load_process_manifest(void)
         struct stat st = {};
         int fd = open_reg_ro_nb(mpath.c_str(), &st);
         if (fd >= 0) {
-            if (st.st_size > 0 && (uint64_t)st.st_size < (64u << 20)) {
+            if (st.st_size > 0 && (uint64_t)st.st_size <= (uint64_t)(SIZE_MAX - 1)) {
                 size_t sz = (size_t)st.st_size;
                 m = (char *)malloc(sz + 1);
                 if (m) {
@@ -701,20 +701,23 @@ static bool read_file(const std::string &path, std::string &out)
     struct stat st = {};
     int fd = open_reg_ro_nb(path.c_str(), &st);
     if (fd < 0) return false;
-    if (st.st_size <= 0 || (uint64_t)st.st_size > (16u << 20)) { close(fd); return false; }
+    if (st.st_size <= 0 || (uint64_t)st.st_size > (uint64_t)SIZE_MAX) { close(fd); return false; }
     out.clear();
-    out.reserve((size_t)st.st_size);
+    if (!tt::try_str_reserve(out, (size_t)st.st_size)) { close(fd); return false; }
     char buf[2048];
     for (;;) {
         ssize_t n;
         do { n = read(fd, buf, sizeof buf); } while (n < 0 && errno == EINTR);
         if (n < 0) { close(fd); out.clear(); return false; }
         if (n == 0) break;
-        if (out.size() > (16u << 20) - (size_t)n) { close(fd); out.clear(); return false; }
+        size_t need = 0;
+        if (!tt::checked_add(out.size(), (size_t)n, &need) || !tt::try_str_reserve(out, need)) {
+            close(fd); out.clear(); return false;
+        }
         out.append(buf, (size_t)n);
     }
     close(fd);
-    return !out.empty() && out.size() <= (16u << 20);
+    return !out.empty();
 }
 static bool parse_version(const char *v, uint64_t *out)
 {

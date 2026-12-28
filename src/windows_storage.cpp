@@ -396,11 +396,11 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
     ClosableTearOff close_iface;
 
     /* Adopts already-acquired refs so no guest COM call runs inside new (no SEH unwind leak). */
-    RasWithContentTypeObj(IRandomAccessStream_ *ras, IInputStream_ *in, IOutputStream_ *out, IClosable_ *cl, std::u16string ct)
-        : inner(ras), inner_in(in), inner_out(out), inner_close(cl), content_type(std::move(ct)),
+    RasWithContentTypeObj(IRandomAccessStream_ *ras, IInputStream_ *in, IOutputStream_ *out, IClosable_ *cl, const std::u16string &ct)
+        : inner(ras), inner_in(in), inner_out(out), inner_close(cl), content_type(ct),
           ct_iface(this), ras_iface(this), in_iface(this), out_iface(this), close_iface(this) {}
 
-    static RasWithContentTypeObj *create(IRandomAccessStream_ *ras, std::u16string ct)
+    static RasWithContentTypeObj *create(IRandomAccessStream_ *ras, const std::u16string &ct)
     {
         tt::CallRefs refs;
         IRandomAccessStream_ *inner_ref = nullptr;
@@ -446,7 +446,7 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
                 }
             }
         }
-        auto *obj = new (std::nothrow) RasWithContentTypeObj(inner_ref, in, out, cl, std::move(ct));
+        auto *obj = new (std::nothrow) RasWithContentTypeObj(inner_ref, in, out, cl, ct);
         if (!obj) return nullptr;
         if (cl) refs.give(cl);
         if (out) refs.give(out);
@@ -1413,14 +1413,15 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
             }
             refs.hold(opened, [](void *x) { tt::com_release_safe(static_cast<IRandomAccessStream_ *>(x)); });
         } else if (!http_url.empty()) {
-            std::u16string fetched_ct;
-            HRESULT hr = ws_http_fetch_to_ras(http_url, &opened, fetched_ct);
+            WsUnwindBox<std::u16string> fetched_ct;
+            if (!fetched_ct) return E_OUTOFMEMORY;
+            HRESULT hr = ws_http_fetch_to_ras(http_url, &opened, *fetched_ct);
             if (FAILED(hr) || !opened) {
                 *op = new (std::nothrow) CompletedOpenReadOp(nullptr, FAILED(hr) ? hr : E_FAIL);
                 return *op ? S_OK : E_OUTOFMEMORY;
             }
             refs.hold(opened, [](void *x) { tt::com_release_safe(static_cast<IRandomAccessStream_ *>(x)); });
-            auto *wrapped = RasWithContentTypeObj::create(opened, fetched_ct);
+            auto *wrapped = RasWithContentTypeObj::create(opened, *fetched_ct);
             if (!wrapped) return E_OUTOFMEMORY;
             refs.hold(wrapped);
             refs.undo(opened);
@@ -2220,7 +2221,8 @@ struct StreamedFileDataRequestObj final : IOutputStream_ {
     bool failed = false;
     ClosableTearOff cl{this};
     ReqTearOff rq{this};
-    explicit StreamedFileDataRequestObj(IOutputStream_ *os) : inner(os) { if (inner) tt::com_addref_safe(inner); }
+    /* Adopts caller's pre-retained ref on os (no guest AddRef inside operator new). */
+    explicit StreamedFileDataRequestObj(IOutputStream_ *os) : inner(os) {}
     ~StreamedFileDataRequestObj() { tt::com_release_safe(inner); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2289,12 +2291,14 @@ struct StorageItemObj final : IStorageItem_ws {
             tt::CallRefs refs;
             p->AddRef();
             refs.hold(p);
-            std::u16string cur, suri;
+            struct OpenBufs { std::u16string cur, suri, wp, lo; };
+            WsUnwindBox<OpenBufs> ob;
+            if (!ob) return E_OUTOFMEMORY;
             IStreamedFileDataRequestedHandler_ws *shnd = nullptr;
             {
                 tt::ScopedLock lk(p->mu);
-                cur = p->path;
-                suri = p->streamed_uri;
+                ob->cur = p->path;
+                ob->suri = p->streamed_uri;
                 shnd = p->streamed_handler;
             }
             if (shnd) {
@@ -2320,8 +2324,7 @@ struct StorageItemObj final : IStorageItem_ws {
                 hr = ras->QueryInterface(g_os, (void **)&os);
                 if (SUCCEEDED(hr) && os) {
                     auto *req = new (std::nothrow) StreamedFileDataRequestObj(os);
-                    os->Release();
-                    if (!req) return E_OUTOFMEMORY;
+                    if (!req) { tt::com_release_safe(os); return E_OUTOFMEMORY; }
                     refs.hold(req);
                     if (tt_probe_com_slots(shnd, { 3 }, false)) {
                         tt::AppCall app;
@@ -2336,46 +2339,48 @@ struct StorageItemObj final : IStorageItem_ws {
                     u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IRandomAccessStream>");
                 return *op ? S_OK : E_OUTOFMEMORY;
             }
-            if (!suri.empty()) {
-                std::u16string wp, lo;
-                for (char16_t c : suri) lo.push_back((c >= u'A' && c <= u'Z') ? (char16_t)(c + 32) : c);
+            if (!ob->suri.empty()) {
+                for (char16_t c : ob->suri) ob->lo.push_back((c >= u'A' && c <= u'Z') ? (char16_t)(c + 32) : c);
                 bool is_file = false;
                 IRandomAccessStream_ *ras = nullptr;
                 HRESULT hr = E_FAIL;
-                if ((tt_file_url_to_win_path(suri, &wp, nullptr, &is_file) && is_file && !wp.empty()) ||
-                    resolve_app_uri(suri, wp)) {
+                if ((tt_file_url_to_win_path(ob->suri, &ob->wp, nullptr, &is_file) && is_file && !ob->wp.empty()) ||
+                    resolve_app_uri(ob->suri, ob->wp)) {
                     auto open_fn = (HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **))tt_builtin_lookup("shcore", "CreateRandomAccessStreamOnFile");
-                    hr = open_fn ? open_fn((const WCHAR *)wp.c_str(), (DWORD)accessMode, &IID_IRandomAccessStream, (void **)&ras) : E_FAIL;
-                } else if (lo.rfind(u"http://", 0) == 0 || lo.rfind(u"https://", 0) == 0) {
+                    hr = open_fn ? open_fn((const WCHAR *)ob->wp.c_str(), (DWORD)accessMode, &IID_IRandomAccessStream, (void **)&ras) : E_FAIL;
+                } else if (ob->lo.rfind(u"http://", 0) == 0 || ob->lo.rfind(u"https://", 0) == 0) {
                     std::u16string ct;
-                    hr = ws_http_fetch_to_ras(suri, &ras, ct);
+                    hr = ws_http_fetch_to_ras(ob->suri, &ras, ct);
                 } else {
                     hr = hr_from_win32(50);
                 }
+                if (ras) refs.hold(ras, [](void *x) { tt::com_release_safe(static_cast<IRandomAccessStream_ *>(x)); });
                 *op = new (std::nothrow) CompletedOpenReadOp(SUCCEEDED(hr) ? ras : nullptr, hr, IID_IAsyncOp_Ras_ws,
                     u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IRandomAccessStream>");
-                if (ras) tt::com_release_safe(ras);
                 return *op ? S_OK : E_OUTOFMEMORY;
             }
             auto open_fn = (HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **))tt_builtin_lookup("shcore", "CreateRandomAccessStreamOnFile");
             tt::IInspectable *ras = nullptr;
-            HRESULT hr = open_fn ? open_fn((const WCHAR *)cur.c_str(), (DWORD)accessMode, &IID_IRandomAccessStream, (void **)&ras) : E_FAIL;
+            HRESULT hr = open_fn ? open_fn((const WCHAR *)ob->cur.c_str(), (DWORD)accessMode, &IID_IRandomAccessStream, (void **)&ras) : E_FAIL;
+            if (ras) refs.hold(ras, [](void *x) { tt::com_release_safe(static_cast<tt::IInspectable *>(x)); });
             *op = new (std::nothrow) CompletedOpenReadOp(ras, hr, IID_IAsyncOp_Ras_ws,
                 u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IRandomAccessStream>");
-            if (ras) { tt::AppCall app; ras->Release(); }
             return *op ? S_OK : E_OUTOFMEMORY;
         }
         HRESULT WINAPI OpenTransactedWriteAsync(tt::IInspectable **op) override
         {
             if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
             *op = nullptr;
-            std::u16string cur;
-            { tt::ScopedLock lk(p->mu); cur = p->path; }
-            auto open_fn = (HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **))tt_builtin_lookup("shcore", "CreateRandomAccessStreamOnFile");
             IRandomAccessStream_ *ras = nullptr;
-            HRESULT hr = open_fn ? open_fn((const WCHAR *)cur.c_str(), 1u /* ReadWrite */, &IID_IRandomAccessStream, (void **)&ras) : E_FAIL;
+            HRESULT hr = E_FAIL;
+            {
+                std::u16string cur;
+                { tt::ScopedLock lk(p->mu); cur = p->path; }
+                auto open_fn = (HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **))tt_builtin_lookup("shcore", "CreateRandomAccessStreamOnFile");
+                hr = open_fn ? open_fn((const WCHAR *)cur.c_str(), 1u /* ReadWrite */, &IID_IRandomAccessStream, (void **)&ras) : E_FAIL;
+            }
             StorageStreamTransactionWsObj *tx = (SUCCEEDED(hr) && ras) ? new (std::nothrow) StorageStreamTransactionWsObj(ras) : nullptr;
-            if (ras) { tt::AppCall app; ras->Release(); }
+            if (ras) tt::com_release_safe(ras);
             if (SUCCEEDED(hr) && !tx) return E_OUTOFMEMORY;
             auto *res = new (std::nothrow) CompletedOpenReadOp(tx, SUCCEEDED(hr) ? S_OK : hr, IID_IAsyncOp_StorageStreamTx_ws,
                 u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageStreamTransaction>");
@@ -3160,16 +3165,21 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
     {
         if (!token || !tt_mem_writable(token, sizeof(*token))) return E_POINTER;
         *token = nullptr;
-        std::u16string meta = read_opt_hstr(metadata);
-        std::u16string path;
-        if (!extract_item_path(file, path)) return E_INVALIDARG;
+        tt::CallRefs self_ref;
+        AddRef();
+        self_ref.hold(this);
+        struct AddBufs { std::u16string meta, path; };
+        WsUnwindBox<AddBufs> ab;
+        if (!ab) return E_OUTOFMEMORY;
+        ab->meta = read_opt_hstr(metadata);
+        if (!extract_item_path(file, ab->path)) return E_INVALIDARG;
         char buf[32];
         snprintf(buf, sizeof(buf), "tok_%u", next_tok.fetch_add(1));
         std::u16string t;
         for (const char *p = buf; *p; p++) t.push_back((char16_t)*p);
         {
             tt::ScopedLock lk(mu);
-            entries[t] = { std::move(path), std::move(meta) };
+            entries[t] = { std::move(ab->path), std::move(ab->meta) };
         }
         return tt_hstring_create(t.c_str(), token);
     }
@@ -3180,12 +3190,18 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         uint32_t len = 0;
         const WCHAR *buf = token ? tt_hstring_buffer(token, &len) : nullptr;
         if (!buf || !len) return E_INVALIDARG;
-        std::u16string key((const char16_t *)buf, len);
-        std::u16string meta = read_opt_hstr(metadata);
-        std::u16string path;
-        if (!extract_item_path(file, path)) return E_INVALIDARG;
+        tt::CallRefs self_ref;
+        AddRef();
+        self_ref.hold(this);
+        struct RepBufs { std::u16string key, meta, path; };
+        WsUnwindBox<RepBufs> rb;
+        if (!rb) return E_OUTOFMEMORY;
+        if (!tt::try_str_reset_resize(rb->key, len)) return E_OUTOFMEMORY;
+        memcpy(&rb->key[0], buf, (size_t)len * sizeof(char16_t));
+        rb->meta = read_opt_hstr(metadata);
+        if (!extract_item_path(file, rb->path)) return E_INVALIDARG;
         tt::ScopedLock lk(mu);
-        entries[std::move(key)] = { std::move(path), std::move(meta) };
+        entries[std::move(rb->key)] = { std::move(rb->path), std::move(rb->meta) };
         return S_OK;
     }
     HRESULT WINAPI GetItemAsync(HSTRING token, tt::IInspectable **op) override { return get_item_async_impl(token, 0, op); }
@@ -3232,6 +3248,9 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
     {
         if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
         *value = 0;
+        tt::CallRefs self_ref;
+        AddRef();
+        self_ref.hold(this);
         std::u16string path;
         if (!extract_item_path(file, path)) return E_INVALIDARG;
         std::u16string lp = lower_u16(path);
@@ -3272,10 +3291,7 @@ struct SortColumnArrayObj final : ISortColumnArray_ws {
     int sort_type = 0;
     std::vector<SORTCOLUMN_ws> cols;
 
-    SortColumnArrayObj(int st, const SORTCOLUMN_ws *arr, UINT count) : sort_type(st)
-    {
-        if (arr && count) cols.assign(arr, arr + count);
-    }
+    explicit SortColumnArrayObj(int st) : sort_type(st) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -5452,11 +5468,18 @@ static WINAPI HRESULT tt_ws_CreateSortColumnArray(int flags, const tt_windows_st
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
-    if (cSortColumns > 64) return E_INVALIDARG;
-    if (cSortColumns > 0 && (!rgSortColumns || !tt_mem_readable(rgSortColumns, cSortColumns * sizeof(*rgSortColumns))))
+    size_t col_bytes = 0;
+    if (cSortColumns > 0 && (!rgSortColumns ||
+        !tt::checked_mul((size_t)cSortColumns, sizeof(*rgSortColumns), &col_bytes) ||
+        !tt_mem_readable(rgSortColumns, col_bytes)))
         return E_INVALIDARG;
-    auto *obj = new (std::nothrow) tt_windows_storage::SortColumnArrayObj(flags, rgSortColumns, cSortColumns);
+    auto *obj = new (std::nothrow) tt_windows_storage::SortColumnArrayObj(flags);
     if (!obj) return E_OUTOFMEMORY;
+    if (cSortColumns > 0) {
+        if (!tt::try_vec_grow(obj->cols, cSortColumns)) { obj->Release(); return E_OUTOFMEMORY; }
+        obj->cols.resize(cSortColumns);
+        if (!tt_peek_copy(obj->cols.data(), rgSortColumns, col_bytes)) { obj->Release(); return E_INVALIDARG; }
+    }
     HRESULT hr = obj->QueryInterface(*riid, ppv);
     obj->Release();
     return hr;

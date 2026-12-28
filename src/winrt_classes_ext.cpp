@@ -107,6 +107,20 @@ struct SelfPin {
     SelfPin &operator=(const SelfPin &) = delete;
 };
 
+/* Heap-backed RAII box freed on normal exit or SEH/longjmp unwind (never passes stack address to tt_undos). */
+template <class T> struct WinrtUnwindBox {
+    T *ptr = nullptr;
+    tt::UnwindUndo undo;
+    static void drop(void *p) { delete static_cast<T *>(p); }
+    __attribute__((always_inline)) WinrtUnwindBox() : ptr(new (std::nothrow) T()), undo(ptr, drop, false) {}
+    ~WinrtUnwindBox() { undo.end(); delete ptr; }
+    T *operator->() const { return ptr; }
+    T &operator*() const { return *ptr; }
+    explicit operator bool() const { return ptr != nullptr; }
+    WinrtUnwindBox(const WinrtUnwindBox &) = delete;
+    WinrtUnwindBox &operator=(const WinrtUnwindBox &) = delete;
+};
+
 /* Thread-safe agile COM pointer holder: NEVER calls AddRef/Release while holding mu_ (M4) */
 template <class T>
 class AgileComPtr {
@@ -114,16 +128,53 @@ class AgileComPtr {
     T *ptr_ = nullptr;
     uint32_t readers_ = 0;
     std::vector<T *> retired_;
+    static void drop_drain(void *p)
+    {
+        auto *v = static_cast<std::vector<T *> *>(p);
+        if (!v) return;
+        if (!tt_unwind_ending) {
+            while (!v->empty()) {
+                T *q = v->back();
+                v->pop_back();
+                if (q) tt::com_release_safe(q);
+            }
+        }
+        delete v;
+    }
+    void end_read_and_drain(tt::UnwindUndo *r_undo = nullptr)
+    {
+        std::vector<T *> *drain = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            if (readers_ > 0) readers_--;
+            if (r_undo) r_undo->end();
+            if (readers_ == 0 && !retired_.empty()) {
+                drain = new (std::nothrow) std::vector<T *>();
+                if (drain) drain->swap(retired_);
+            }
+        }
+        if (drain) {
+            tt::UnwindUndo d_undo(drain, drop_drain, false);
+            while (!drain->empty()) {
+                T *q = drain->back();
+                drain->pop_back();
+                if (q) tt::com_release_safe(q);
+            }
+            d_undo.end();
+            delete drain;
+        }
+    }
     static void end_read_cb(void *arg)
     {
         auto *self = static_cast<AgileComPtr *>(arg);
-        std::vector<T *> drain;
-        {
-            tt::ScopedLock l(self->mu_);
+        if (!self) return;
+        if (tt_unwind_ending) {
+            tt_mutex_lock_plain(&self->mu_);
             if (self->readers_ > 0) self->readers_--;
-            if (self->readers_ == 0 && !self->retired_.empty()) drain.swap(self->retired_);
+            tt_mutex_unlock_plain(&self->mu_);
+            return;
         }
-        for (T *r : drain) if (r) tt::com_release_safe(r);
+        self->end_read_and_drain(nullptr);
     }
 public:
     AgileComPtr() = default;
@@ -153,19 +204,22 @@ public:
     T *get(tt::IUnknown *owner)
     {
         SelfPin self_pin(owner);
+        tt::UnwindUndo r_undo(nullptr, end_read_cb, /*at_end=*/true);
         T *p = nullptr;
         {
             tt::ScopedLock l(mu_);
             p = ptr_;
-            if (p) readers_++;
+            if (p) {
+                readers_++;
+                r_undo.held(this);
+            }
         }
         if (!p) return nullptr;
-        {
-            tt::UnwindUndo r_undo(this, end_read_cb);
-            { tt::AppCall app; p->AddRef(); }
-            r_undo.end();
-        }
-        end_read_cb(this);
+        tt::UnwindUndo p_undo(nullptr, [](void *x) { tt::com_release_safe(static_cast<T *>(x)); });
+        { tt::AppCall app; p->AddRef(); }
+        p_undo.held(p);
+        end_read_and_drain(&r_undo);
+        p_undo.end();
         return p;
     }
     HRESULT get_out(tt::IUnknown *owner, T **out)
@@ -181,26 +235,27 @@ public:
     T *detach(tt::IUnknown *owner = nullptr)
     {
         SelfPin self_pin(owner);
+        tt::UnwindUndo r_undo(nullptr, end_read_cb, /*at_end=*/true);
         T *p = nullptr;
         {
             tt::ScopedLock l(mu_);
             p = ptr_;
             ptr_ = nullptr;
             if (p && readers_ > 0) {
-                /* Keep alive for in-flight readers; caller still owns 1 ref? Give caller a fresh ref outside lock. */
+                /* Keep alive for in-flight readers; give caller a fresh ref outside lock. */
                 retired_.push_back(p);
                 readers_++;
+                r_undo.held(this);
             } else {
                 return p;
             }
         }
         /* Slow path when concurrent readers existed during detach: add ref for caller, then drain */
-        {
-            tt::UnwindUndo r_undo(this, end_read_cb);
-            { tt::AppCall app; p->AddRef(); }
-            r_undo.end();
-        }
-        end_read_cb(this);
+        tt::UnwindUndo p_undo(nullptr, [](void *x) { tt::com_release_safe(static_cast<T *>(x)); });
+        { tt::AppCall app; p->AddRef(); }
+        p_undo.held(p);
+        end_read_and_drain(&r_undo);
+        p_undo.end();
         return p;
     }
     HRESULT detach_out(tt::IUnknown *owner, T **out)
@@ -5408,42 +5463,82 @@ class JsonObjectImpl final : public IJsonObject_ {
     };
     ValueTearOff val_;
     StringableTearOff strable_;
-    void end_read_and_drain()
+    static void drop_json_drain(void *p)
     {
-        std::vector<IJsonValue_ *> drain;
+        auto *v = static_cast<std::vector<IJsonValue_ *> *>(p);
+        if (!v) return;
+        if (!tt_unwind_ending) {
+            while (!v->empty()) {
+                IJsonValue_ *q = v->back();
+                v->pop_back();
+                if (q) tt::com_release_safe(q);
+            }
+        }
+        delete v;
+    }
+    void end_read_and_drain(tt::UnwindUndo *r_undo = nullptr)
+    {
+        std::vector<IJsonValue_ *> *drain = nullptr;
         {
             tt::ScopedLock l(mu_);
-            readers_--;
-            if (readers_ == 0 && !retired_.empty()) drain.swap(retired_);
+            if (readers_ > 0) readers_--;
+            if (r_undo) r_undo->end();
+            if (readers_ == 0 && !retired_.empty()) {
+                drain = new (std::nothrow) std::vector<IJsonValue_ *>();
+                if (drain) drain->swap(retired_);
+            }
         }
-        for (auto *p : drain) if (p) tt::com_release_safe(p);
+        if (drain) {
+            tt::UnwindUndo d_undo(drain, drop_json_drain, false);
+            while (!drain->empty()) {
+                IJsonValue_ *q = drain->back();
+                drain->pop_back();
+                if (q) tt::com_release_safe(q);
+            }
+            d_undo.end();
+            delete drain;
+        }
     }
     /* Returns an AddRef'd value (caller must Release), never calling AddRef/Release under mu_ */
-    static void end_read_cb(void *p) { static_cast<JsonObjectImpl *>(p)->end_read_and_drain(); }
+    static void end_read_cb(void *p)
+    {
+        auto *self = static_cast<JsonObjectImpl *>(p);
+        if (!self) return;
+        if (tt_unwind_ending) {
+            tt_mutex_lock_plain(&self->mu_);
+            if (self->readers_ > 0) self->readers_--;
+            tt_mutex_unlock_plain(&self->mu_);
+            return;
+        }
+        self->end_read_and_drain(nullptr);
+    }
     HRESULT find_key_addref(HSTRING name, IJsonValue_ **out)
     {
         *out = nullptr;
-        std::u16string k;
-        if (!read_hstring_u16(name, k)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IJsonObject_ *>(this));
+        tt::UnwindUndo r_undo(nullptr, end_read_cb, /*at_end=*/true);
         IJsonValue_ *found = nullptr;
         {
+            std::u16string k;
+            if (!read_hstring_u16(name, k)) return E_INVALIDARG;
             tt::ScopedLock l(mu_);
             auto it = index_.find(k);
             if (it != index_.end()) found = entries_[it->second].second;
-            if (found) readers_++;
+            if (found) {
+                readers_++;
+                r_undo.held(this);
+            }
         }
         if (!found) return WEB_E_JSON_VALUE_NOT_FOUND_;
         bool addref_ok = false;
-        {
-            tt::UnwindUndo r_undo(this, end_read_cb);
-            if (tt_probe_com_iface(found, 3, true)) {
-                { tt::AppCall app; found->AddRef(); }
-                addref_ok = true;
-            }
-            r_undo.end();
+        tt::UnwindUndo p_undo(nullptr, [](void *x) { tt::com_release_safe(static_cast<IJsonValue_ *>(x)); });
+        if (tt_probe_com_iface(found, 3, true)) {
+            { tt::AppCall app; found->AddRef(); }
+            p_undo.held(found);
+            addref_ok = true;
         }
-        end_read_and_drain();
+        end_read_and_drain(&r_undo);
+        p_undo.end();
         if (!addref_ok) return E_FAIL;
         *out = found;
         return S_OK;
@@ -5463,53 +5558,56 @@ public:
         JsonDepthGuard dg;
         if (!dg.ok) return E_FAIL;
         SelfPin self_pin(static_cast<IJsonObject_ *>(this));
-        std::vector<std::pair<std::u16string, IJsonValue_ *>> snap;
+        struct StrBufs {
+            std::vector<std::pair<std::u16string, IJsonValue_ *>> snap;
+            std::u16string out, ek, ev;
+        };
+        WinrtUnwindBox<StrBufs> sb;
+        if (!sb) return E_OUTOFMEMORY;
+        tt::UnwindUndo r_undo(nullptr, end_read_cb, /*at_end=*/true);
         {
             tt::ScopedLock l(mu_);
-            snap = entries_;
+            sb->snap = entries_;
             readers_++;
+            r_undo.held(this);
         }
         tt::CallRefs refs;
-        {
-            tt::UnwindUndo r_undo(this, end_read_cb);
-            for (auto &e : snap) {
-                if (e.second && tt_probe_com_iface(e.second, 3, true)) {
-                    { tt::AppCall app; e.second->AddRef(); }
-                    refs.hold(e.second, [](void *p) { tt::com_release_safe(static_cast<IJsonValue_ *>(p)); });
-                } else {
-                    e.second = nullptr;
-                }
+        for (auto &e : sb->snap) {
+            if (e.second && tt_probe_com_iface(e.second, 3, true)) {
+                { tt::AppCall app; e.second->AddRef(); }
+                refs.hold(e.second, [](void *p) { tt::com_release_safe(static_cast<IJsonValue_ *>(p)); });
+            } else {
+                e.second = nullptr;
             }
-            r_undo.end();
         }
-        end_read_and_drain();
-        std::u16string out = u"{";
+        end_read_and_drain(&r_undo);
+        sb->out = u"{";
         HRESULT hr = S_OK;
-        for (size_t i = 0; i < snap.size(); ++i) {
-            if (i > 0) out.push_back(u',');
-            std::u16string ek = json_escape_u16(snap[i].first);
-            std::u16string ev = u"null";
-            if (snap[i].second) {
-                if (!tt_probe_com_iface(snap[i].second, 13, true)) { hr = E_FAIL; break; }
+        for (size_t i = 0; i < sb->snap.size(); ++i) {
+            if (i > 0) sb->out.push_back(u',');
+            sb->ek = json_escape_u16(sb->snap[i].first);
+            sb->ev = u"null";
+            if (sb->snap[i].second) {
+                if (!tt_probe_com_iface(sb->snap[i].second, 13, true)) { hr = E_FAIL; break; }
                 HSTRING sv = nullptr;
-                { tt::AppCall app; hr = snap[i].second->Stringify(&sv); }
+                { tt::AppCall app; hr = sb->snap[i].second->Stringify(&sv); }
                 if (hr < 0) break;
-                if (!read_hstring_u16(sv, ev)) { tt_hstring_delete(sv); hr = E_FAIL; break; }
+                if (!read_hstring_u16(sv, sb->ev)) { tt_hstring_delete(sv); hr = E_FAIL; break; }
                 tt_hstring_delete(sv);
             }
             size_t total_chars = 0;
-            if (!tt::checked_add(out.size(), ek.size() + 2, &total_chars) ||
-                !tt::checked_add(total_chars, ev.size(), &total_chars)) {
+            if (!tt::checked_add(sb->out.size(), sb->ek.size() + 2, &total_chars) ||
+                !tt::checked_add(total_chars, sb->ev.size(), &total_chars)) {
                 hr = E_OUTOFMEMORY;
                 break;
             }
-            out += ek;
-            out.push_back(u':');
-            out += ev;
+            sb->out += sb->ek;
+            sb->out.push_back(u':');
+            sb->out += sb->ev;
         }
         if (hr < 0) return hr;
-        out.push_back(u'}');
-        return make_hstring_u16_out(out, v);
+        sb->out.push_back(u'}');
+        return make_hstring_u16_out(sb->out, v);
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -5537,14 +5635,15 @@ public:
     HRESULT WINAPI SetNamedValue(HSTRING name, IJsonValue_ *v) override
     {
         if (v && !tt_probe_com_iface(v, 13, true)) return E_INVALIDARG;
-        std::u16string k;
-        if (!read_hstring_u16(name, k)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IJsonObject_ *>(this));
+        WinrtUnwindBox<std::u16string> k;
+        if (!k) return E_OUTOFMEMORY;
+        if (!read_hstring_u16(name, *k)) return E_INVALIDARG;
         if (v) { tt::AppCall app; v->AddRef(); }
         IJsonValue_ *to_rel = nullptr;
         {
             tt::ScopedLock l(mu_);
-            auto it = index_.find(k);
+            auto it = index_.find(*k);
             if (it != index_.end()) {
                 IJsonValue_ *old = entries_[it->second].second;
                 entries_[it->second].second = v;
@@ -5554,11 +5653,11 @@ public:
                 }
             } else {
                 size_t idx = entries_.size();
-                entries_.push_back({ k, v });
-                index_.emplace(std::move(k), idx);
+                entries_.push_back({ *k, v });
+                index_.emplace(std::move(*k), idx);
             }
         }
-        if (to_rel) { tt::AppCall app; to_rel->Release(); }
+        if (to_rel) tt::com_release_safe(to_rel);
         return S_OK;
     }
     /* Internal helper used by JSON parser; steals caller's ref on v */
@@ -5705,9 +5804,15 @@ public:
         JsonDepthGuard dg;
         if (!dg.ok) return E_FAIL;
         SelfPin self_pin(static_cast<IJsonArray_ *>(this));
-        std::vector<IJsonValue_ *> snap = items_;
+        struct ArrStrBufs {
+            std::vector<IJsonValue_ *> snap;
+            std::u16string out, ev;
+        };
+        WinrtUnwindBox<ArrStrBufs> sb;
+        if (!sb) return E_OUTOFMEMORY;
+        sb->snap = items_;
         tt::CallRefs refs;
-        for (auto *&e : snap) {
+        for (auto *&e : sb->snap) {
             if (e && tt_probe_com_iface(e, 13, true)) {
                 { tt::AppCall app; e->AddRef(); }
                 refs.hold(e, [](void *p) { tt::com_release_safe(static_cast<IJsonValue_ *>(p)); });
@@ -5715,27 +5820,27 @@ public:
                 e = nullptr;
             }
         }
-        std::u16string out = u"[";
-        for (size_t i = 0; i < snap.size(); ++i) {
-            if (i > 0) out.push_back(u',');
-            std::u16string ev = u"null";
-            if (snap[i]) {
-                if (!tt_probe_com_iface(snap[i], 13, true)) return E_FAIL;
+        sb->out = u"[";
+        for (size_t i = 0; i < sb->snap.size(); ++i) {
+            if (i > 0) sb->out.push_back(u',');
+            sb->ev = u"null";
+            if (sb->snap[i]) {
+                if (!tt_probe_com_iface(sb->snap[i], 13, true)) return E_FAIL;
                 HSTRING sv = nullptr;
                 HRESULT hr;
-                { tt::AppCall app; hr = snap[i]->Stringify(&sv); }
+                { tt::AppCall app; hr = sb->snap[i]->Stringify(&sv); }
                 if (hr < 0) return hr;
-                if (!read_hstring_u16(sv, ev)) { tt_hstring_delete(sv); return E_FAIL; }
+                if (!read_hstring_u16(sv, sb->ev)) { tt_hstring_delete(sv); return E_FAIL; }
                 tt_hstring_delete(sv);
             }
             size_t total_chars = 0;
-            if (!tt::checked_add(out.size(), ev.size() + 2, &total_chars)) {
+            if (!tt::checked_add(sb->out.size(), sb->ev.size() + 2, &total_chars)) {
                 return E_OUTOFMEMORY;
             }
-            out += ev;
+            sb->out += sb->ev;
         }
-        out.push_back(u']');
-        return make_hstring_u16_out(out, v);
+        sb->out.push_back(u']');
+        return make_hstring_u16_out(sb->out, v);
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -14507,41 +14612,77 @@ class ConstraintVectorImpl final : public IVector_<tt::IInspectable *> {
     }
     /* under mu_: true if p was retired (the caller must not release it) */
     bool retire_locked(tt::IInspectable *p) { if (!p || !readers_) return false; retired_.push_back(p); return true; }
+    static void drop_drain(void *p)
+    {
+        auto *v = static_cast<std::vector<tt::IInspectable *> *>(p);
+        if (!v) return;
+        if (!tt_unwind_ending) {
+            while (!v->empty()) {
+                tt::IInspectable *q = v->back();
+                v->pop_back();
+                if (q) tt::com_release_safe(q);
+            }
+        }
+        delete v;
+    }
+    void end_read_and_drain(tt::UnwindUndo *r_undo = nullptr)
+    {
+        std::vector<tt::IInspectable *> *drain = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            if (readers_ > 0) readers_--;
+            if (r_undo) r_undo->end();
+            if (readers_ == 0 && !retired_.empty()) {
+                drain = new (std::nothrow) std::vector<tt::IInspectable *>();
+                if (drain) drain->swap(retired_);
+            }
+        }
+        if (drain) {
+            tt::UnwindUndo d_undo(drain, drop_drain, false);
+            while (!drain->empty()) {
+                tt::IInspectable *q = drain->back();
+                drain->pop_back();
+                if (q) tt::com_release_safe(q);
+            }
+            d_undo.end();
+            delete drain;
+        }
+    }
     static void end_read_cb(void *arg)
     {
         auto *self = static_cast<ConstraintVectorImpl *>(arg);
-        std::vector<tt::IInspectable *> drain;
-        {
-            tt::ScopedLock l(self->mu_);
+        if (!self) return;
+        if (tt_unwind_ending) {
+            tt_mutex_lock_plain(&self->mu_);
             if (self->readers_ > 0) self->readers_--;
-            if (self->readers_ == 0 && !self->retired_.empty()) drain.swap(self->retired_);
+            tt_mutex_unlock_plain(&self->mu_);
+            return;
         }
-        for (auto *p : drain) if (p) tt::com_release_safe(p);
+        self->end_read_and_drain(nullptr);
     }
     /* AddRef'd copy of items_[start, start + cap) */
     std::vector<tt::IInspectable *> snapshot(size_t start, size_t cap)
     {
         SelfPin self_pin(static_cast<IVector_<tt::IInspectable *> *>(this));
-        std::vector<tt::IInspectable *> snap;
+        WinrtUnwindBox<std::vector<tt::IInspectable *>> snap;
+        if (!snap) return {};
+        tt::UnwindUndo r_undo(nullptr, end_read_cb, /*at_end=*/true);
         {
             tt::ScopedLock l(mu_);
-            for (size_t i = start; i < items_.size() && i - start < cap; ++i) snap.push_back(items_[i]);
+            for (size_t i = start; i < items_.size() && i - start < cap; ++i) snap->push_back(items_[i]);
             readers_++;
+            r_undo.held(this);
         }
         tt::CallRefs refs;
-        {
-            tt::UnwindUndo r_undo(this, end_read_cb);
-            for (auto *p : snap) {
-                if (p) {
-                    { tt::AppCall app; p->AddRef(); }
-                    refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
-                }
+        for (auto *p : *snap) {
+            if (p) {
+                { tt::AppCall app; p->AddRef(); }
+                refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
             }
-            r_undo.end();
         }
-        end_read_cb(this);
-        for (auto *p : snap) if (p) refs.give(p);
-        return snap;
+        end_read_and_drain(&r_undo);
+        for (auto *p : *snap) if (p) refs.give(p);
+        return std::move(*snap);
     }
 public:
     ConstraintVectorImpl() { iter_.outer = this; }

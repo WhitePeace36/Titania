@@ -3949,57 +3949,72 @@ static HRESULT parse_library_stream(tt::IUnknown *stm)
     if (hr < 0) return hr;
     return (saw_root && closed_root) ? S_OK : E_FAIL;
 }
-static size_t find_library_xml_end(const std::vector<uint8_t> &raw)
-{
-    static constexpr char kClose[] = "</libraryDescription";
-    static constexpr size_t kCloseLen = sizeof(kClose) - 1;
-    auto is_ws = [](uint16_t c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
-    bool is_u16 = raw.size() >= 2 && ((raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == 0xFE && raw[1] == 0xFF));
-    bool is_be = is_u16 && raw[0] == 0xFE;
-    size_t step = is_u16 ? 2u : 1u;
-    size_t pos = is_u16 ? 2u : 0u;
-    auto ch_at = [&](size_t off) -> uint16_t {
-        if (!is_u16) return raw[off];
-        return is_be ? (uint16_t)(((uint16_t)raw[off] << 8) | raw[off + 1])
-                     : (uint16_t)(raw[off] | ((uint16_t)raw[off + 1] << 8));
-    };
-    auto match_lit = [&](size_t off, const char *lit, size_t n) -> bool {
-        if (off + n * step > raw.size()) return false;
-        for (size_t k = 0; k < n; k++)
-            if (ch_at(off + k * step) != (uint8_t)lit[k]) return false;
-        return true;
-    };
-    while (pos + step <= raw.size()) {
-        if (ch_at(pos) != '<') { pos += step; continue; }
-        if (match_lit(pos, "<!--", 4)) {
-            pos += 4 * step;
-            bool found = false;
-            while (pos + 3 * step <= raw.size()) {
-                if (match_lit(pos, "-->", 3)) { pos += 3 * step; found = true; break; }
+/* Incremental O(N) scanner for </libraryDescription...> across streamed chunks (UTF-8 / UTF-16LE / UTF-16BE). */
+struct LibXmlEndScan {
+    enum Mode { Normal, Comment, Cdata, CloseWs } mode = Normal;
+    bool init = false, is_u16 = false, is_be = false;
+    size_t step = 1, pos = 0;
+
+    size_t feed(const std::vector<uint8_t> &raw)
+    {
+        static constexpr char kClose[] = "</libraryDescription";
+        static constexpr size_t kCloseLen = sizeof(kClose) - 1;
+        if (!init) {
+            if (raw.size() < 2) return 0;
+            init = true;
+            is_u16 = (raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == 0xFE && raw[1] == 0xFF);
+            is_be = is_u16 && raw[0] == 0xFE;
+            step = is_u16 ? 2u : 1u;
+            pos = is_u16 ? 2u : 0u;
+        }
+        auto ch_at = [&](size_t off) -> uint16_t {
+            if (!is_u16) return raw[off];
+            return is_be ? (uint16_t)(((uint16_t)raw[off] << 8) | raw[off + 1])
+                         : (uint16_t)(raw[off] | ((uint16_t)raw[off + 1] << 8));
+        };
+        auto match_lit = [&](size_t off, const char *lit, size_t n) -> bool {
+            for (size_t k = 0; k < n; k++)
+                if (ch_at(off + k * step) != (uint8_t)lit[k]) return false;
+            return true;
+        };
+        auto is_ws = [](uint16_t c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+
+        for (;;) {
+            if (mode == Comment) {
+                if (pos + 3 * step > raw.size()) return 0;
+                if (match_lit(pos, "-->", 3)) { pos += 3 * step; mode = Normal; }
+                else pos += step;
+            } else if (mode == Cdata) {
+                if (pos + 3 * step > raw.size()) return 0;
+                if (match_lit(pos, "]]>", 3)) { pos += 3 * step; mode = Normal; }
+                else pos += step;
+            } else if (mode == CloseWs) {
+                if (pos + step > raw.size()) return 0;
+                uint16_t c = ch_at(pos);
+                if (is_ws(c)) { pos += step; continue; }
+                if (c == '>') return pos + step;
+                mode = Normal;
+            } else {
+                if (pos + step > raw.size()) return 0;
+                if (ch_at(pos) != '<') { pos += step; continue; }
+                size_t avail = (raw.size() - pos) / step;
+                if (avail >= 4 && match_lit(pos, "<!--", 4)) { pos += 4 * step; mode = Comment; continue; }
+                if (avail >= 9 && match_lit(pos, "<![CDATA[", 9)) { pos += 9 * step; mode = Cdata; continue; }
+                if (avail >= kCloseLen && match_lit(pos, kClose, kCloseLen)) {
+                    pos += kCloseLen * step;
+                    mode = CloseWs;
+                    continue;
+                }
+                auto prefix_of = [&](const char *lit, size_t n) -> bool {
+                    return avail < n && match_lit(pos, lit, avail);
+                };
+                if (prefix_of("<!--", 4) || prefix_of("<![CDATA[", 9) || prefix_of(kClose, kCloseLen))
+                    return 0;
                 pos += step;
             }
-            if (!found) return 0;
-            continue;
         }
-        if (match_lit(pos, "<![CDATA[", 9)) {
-            pos += 9 * step;
-            bool found = false;
-            while (pos + 3 * step <= raw.size()) {
-                if (match_lit(pos, "]]>", 3)) { pos += 3 * step; found = true; break; }
-                pos += step;
-            }
-            if (!found) return 0;
-            continue;
-        }
-        if (match_lit(pos, kClose, kCloseLen)) {
-            size_t j = pos + kCloseLen * step;
-            while (j + step <= raw.size() && is_ws(ch_at(j))) j += step;
-            if (j + step <= raw.size() && ch_at(j) == '>') return j + step;
-        }
-        pos += step;
     }
-    return 0;
-}
+};
 static bool looks_like_xml_start(const uint8_t *buf, size_t len)
 {
     if (len >= 2 && ((buf[0] == 0xFF && buf[1] == 0xFE) || (buf[0] == 0xFE && buf[1] == 0xFF))) return true;
@@ -4042,9 +4057,10 @@ static WINAPI HRESULT tt_SHResolveLibrary(IShellItem_s32 *psiLibrary)
                          3u /* OPEN_EXISTING */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
     if (fh == (HANDLE)(intptr_t)-1) return hr;
     std::vector<uint8_t> raw;
-    BYTE chunk[8192];
+    BYTE chunk[2048];
     DWORD got = 0;
     size_t xml_end = 0;
+    LibXmlEndScan scan;
     bool first = true, oom = false;
     for (;;) {
         if (!read_f(fh, chunk, sizeof(chunk), &got, nullptr) || got == 0) break;
@@ -4054,7 +4070,7 @@ static WINAPI HRESULT tt_SHResolveLibrary(IShellItem_s32 *psiLibrary)
         }
         if (!sh_vec_grow(raw, got)) { oom = true; break; }
         raw.insert(raw.end(), chunk, chunk + got);
-        xml_end = find_library_xml_end(raw);
+        xml_end = scan.feed(raw);
         if (xml_end > 0) break;
     }
     close_h(fh);

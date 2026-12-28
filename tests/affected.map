@@ -19325,3 +19325,11 @@ src/dnsapi.cpp                       ^test_h23_s3_secnet_1440\b
 src/samlib.cpp                       ^test_h23_s3_secnet_1440\b
 src/p2_security_ext.cpp              ^test_h23_s3_secnet_1440\b
 tests/test_h23_s3_secnet_1440.c      ^test_h23_s3_secnet_1440\b
+src/winrt_classes_ext.cpp            ^test_h23_s4_rem_1440\b
+src/shell32_pidl.cpp                 ^test_h23_s4_rem_1440\b
+src/urlmon.cpp                       ^test_h23_s4_rem_1440\b
+src/actctx.cpp                       ^test_h23_s4_rem_1440\b
+src/ole32_moniker.cpp                ^test_h23_s4_rem_1440\b
+src/windows_storage.cpp              ^test_h23_s4_rem_1440\b
+src/opcservices.cpp                  ^test_h23_s4_rem_1440\b
+tests/test_h23_s4_rem_1440.c         ^test_h23_s4_rem_1440\b
