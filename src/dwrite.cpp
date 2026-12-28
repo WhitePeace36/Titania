@@ -63,6 +63,7 @@
 #include <limits>
 
 void gdi_text_init(void);   /* gdi_text.cpp: FreeType + fontconfig with Titania's own fonts */
+int tt_host_pixel_geometry(void);   /* 0=FLAT, 1=RGB, 2=BGR from host Fontconfig FC_RGBA */
 
 
 /* ================================================================== font data */
@@ -4138,11 +4139,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
     }
     HRESULT WINAPI CreateRenderingParams(IDWriteRenderingParams **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof *p)) return E_INVALIDARG;
-        auto *r = new (std::nothrow) RenderingParams();
-        if (!r) { tt_poke(p, (IDWriteRenderingParams *)NULL); return E_OUTOFMEMORY; }
-        if (!tt_poke(p, static_cast<IDWriteRenderingParams *>(r))) { r->Release(); return E_INVALIDARG; }
-        return S_OK;
+        return CreateMonitorRenderingParams(nullptr, p);
     }
     HRESULT WINAPI CreateMonitorRenderingParams(void *monitor, IDWriteRenderingParams **p) override
     {
@@ -4150,8 +4147,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         if (!p || !tt_mem_writable(p, sizeof *p)) return E_INVALIDARG;
         auto *r = new (std::nothrow) RenderingParams();
         if (!r) { tt_poke(p, (IDWriteRenderingParams *)NULL); return E_OUTOFMEMORY; }
-        pthread_once(&host_fc_rgba_once, init_host_fc_rgba);
-        int geo = host_fc_rgba_val == FC_RGBA_RGB ? 1 : host_fc_rgba_val == FC_RGBA_BGR ? 2 : 0;
+        int geo = tt_host_pixel_geometry();
         static const char16_t kAvalonKey[] = u"SOFTWARE\\Microsoft\\Avalon.Graphics\\DISPLAY1";
         const HANDLE roots[2] = { (HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, (HANDLE)(ULONG_PTR)0x80000001 /* HKCU */ };
         const DWORD key_sam[2] = { 0x100u /* KEY_WOW64_64KEY */, 0u };
@@ -5418,6 +5414,12 @@ FallbackList *make_fallback_list(CollectionData *d, const std::string &fam, cons
     return l;
 }
 } // namespace
+
+int tt_host_pixel_geometry(void)
+{
+    pthread_once(&host_fc_rgba_once, init_host_fc_rgba);
+    return host_fc_rgba_val == FC_RGBA_RGB ? 1 : host_fc_rgba_val == FC_RGBA_BGR ? 2 : 0;
+}
 
 int dwrite_fallback_index(const WCHAR *family, const WCHAR *locale, UINT32 cp, int weight, int style)
 {

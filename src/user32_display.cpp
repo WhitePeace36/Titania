@@ -16,6 +16,7 @@
 #include <unordered_set>
 extern int tt_mouse_buttons_swapped;
 extern HWND tt_gdi_dc_window(HDC h);
+extern int tt_host_pixel_geometry(void);
 
 /* ------------------------------------------------------------------ monitors & display modes */
 
@@ -2673,9 +2674,32 @@ static UINT spi_wheel_chars = 3;                                       /* SPI_GE
 static BOOL spi_drag_full = TRUE;                                      /* SPI_GET/SETDRAGFULLWINDOWS */
 static BOOL spi_client_anim = TRUE;                                    /* SPI_GET/SETCLIENTAREAANIMATION */
 static BOOL spi_font_smooth = TRUE;                                    /* SPI_GET/SETFONTSMOOTHING */
-static UINT spi_font_smooth_type = 2;                                  /* FE_FONTSMOOTHINGCLEARTYPE */
+static UINT spi_font_smooth_type = 1;                                  /* lazy: 1=STANDARD, 2=CLEARTYPE */
 static UINT spi_font_smooth_contrast = 1200;
-static UINT spi_font_smooth_orient = 1;
+static UINT spi_font_smooth_orient = 1;                                /* lazy: 0=BGR, 1=RGB */
+static int spi_font_smooth_type_set = 0;
+static int spi_font_smooth_orient_set = 0;
+static UINT spi_font_smooth_get(UINT &slot, int &inited, bool is_orient)
+{
+    if (!__atomic_load_n(&inited, __ATOMIC_ACQUIRE)) {
+        int geo = tt_host_pixel_geometry();
+        UINT def = is_orient ? (geo == 2 ? 0u : 1u) : (geo ? 2u : 1u);
+        pthread_mutex_lock(&access_lock);
+        if (!__atomic_load_n(&inited, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&slot, def, __ATOMIC_RELAXED);
+            __atomic_store_n(&inited, 1, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&access_lock);
+    }
+    return __atomic_load_n(&slot, __ATOMIC_RELAXED);
+}
+static void spi_font_smooth_set(UINT &slot, int &inited, UINT v)
+{
+    pthread_mutex_lock(&access_lock);
+    __atomic_store_n(&slot, v, __ATOMIC_RELAXED);
+    __atomic_store_n(&inited, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&access_lock);
+}
 static UINT spi_hover_time = 400, spi_menu_delay = 400;
 static UINT spi_hover_w = 4, spi_hover_h = 4;
 static UINT spi_ss_timeout = 0, spi_ss_active = FALSE, spi_title_wrap = TRUE, spi_kbd_pref = FALSE, spi_screen_reader = FALSE,
@@ -3183,10 +3207,16 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         maybe_broadcast();
         return TRUE;
     }
-    case 0x200A: /* SPI_GETFONTSMOOTHINGTYPE */ return spi_get_u32(spi_font_smooth_type);
+    case 0x200A: /* SPI_GETFONTSMOOTHINGTYPE */
+        if (!p || !tt_mem_writable(p, sizeof(UINT))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        if (!tt_poke((UINT *)p, spi_font_smooth_get(spi_font_smooth_type, spi_font_smooth_type_set, false))) {
+            tt_set_last_error(ERROR_NOACCESS_);
+            return FALSE;
+        }
+        return TRUE;
     case 0x200B: { /* SPI_SETFONTSMOOTHINGTYPE */
         UINT v = (UINT)(uintptr_t)p;
-        __atomic_store_n(&spi_font_smooth_type, v, __ATOMIC_RELAXED);
+        spi_font_smooth_set(spi_font_smooth_type, spi_font_smooth_type_set, v);
         if (f & 1) spi_reg_set_dword((const WCHAR *)u"Control Panel\\Desktop", (const WCHAR *)u"FontSmoothingType", v);
         maybe_broadcast();
         return TRUE;
@@ -3217,10 +3247,15 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         return TRUE;
     case 0x2012: /* SPI_GETFONTSMOOTHINGORIENTATION */
         if (b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        return spi_get_u32(spi_font_smooth_orient);
+        if (!p || !tt_mem_writable(p, sizeof(UINT))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        if (!tt_poke((UINT *)p, spi_font_smooth_get(spi_font_smooth_orient, spi_font_smooth_orient_set, true))) {
+            tt_set_last_error(ERROR_NOACCESS_);
+            return FALSE;
+        }
+        return TRUE;
     case 0x2013: { /* SPI_SETFONTSMOOTHINGORIENTATION */
         UINT v = (UINT)(uintptr_t)p;
-        __atomic_store_n(&spi_font_smooth_orient, v, __ATOMIC_RELAXED);
+        spi_font_smooth_set(spi_font_smooth_orient, spi_font_smooth_orient_set, v);
         if (f & 1) spi_reg_set_dword((const WCHAR *)u"Control Panel\\Desktop", (const WCHAR *)u"FontSmoothingOrientation", v);
         maybe_broadcast();
         return TRUE;

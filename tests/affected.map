@@ -20157,3 +20157,8 @@ src/crypt_chain.cpp                   ^test_swbf2_tok_cert_1440\b
 src/pipe.cpp                          ^test_swbf2_tok_cert_1440\b
 src/rpc_rt.cpp                        ^test_swbf2_tok_cert_1440\b
 tests/test_swbf2_tok_cert_1440.c      ^test_swbf2_tok_cert_1440\b
+# test_steam_blur_v4_1440: Steam blur v4 3-link fix (Fontconfig SPI font smoothing, Avalon.Graphics\DISPLAY1 seed, CreateRenderingParams primary-monitor delegation)
+src/dwrite.cpp                        ^test_steam_blur_v4_1440\b
+src/user32_display.cpp                ^test_steam_blur_v4_1440\b
+src/registry.cpp                      ^test_steam_blur_v4_1440\b
+tests/test_steam_blur_v4_1440.c       ^test_steam_blur_v4_1440\b

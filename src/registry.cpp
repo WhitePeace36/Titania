@@ -4310,6 +4310,8 @@ void seed_defaults()
     if (!has(desk, u"LogPixels")) set_dword(desk, u"LogPixels", 96);
     walk(reg.current_user, u"Software\\Classes", true);   /* HKCR's user half: Windows always has it */
     walk(reg.current_user, u"Software\\AppDataLow", true);   /* Low integrity processes' keys (labelled Low: key_kind) */
+    /* Empty primary-monitor key so Chromium queries DirectWrite gamma/contrast while Fontconfig stays live */
+    walk(reg.current_user, u"Software\\Microsoft\\Avalon.Graphics\\DISPLAY1", true);
     /* Standard Wine/Proton keys consistent with exposed wine_get_version (anti-cheat Proton allow-path) */
     walk(m, u"Software\\Wine", true);
     walk(m, u"Software\\Wow6432Node\\Wine", true);
