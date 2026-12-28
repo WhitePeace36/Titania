@@ -4189,14 +4189,16 @@ class AccPropServicesImpl final : public IAccPropServices_ {
 
     HRESULT store_server(const std::string &id_str, const GUID *paProps, int32_t cProps, tt::IUnknown *pServer, int32_t annoScope)
     {
-        if (cProps <= 0 || cProps > 4096 || !paProps || !pServer) return E_INVALIDARG;
+        if (cProps <= 0 || !paProps || !pServer) return E_INVALIDARG;
         if (!guest_com_ok(pServer, 3)) return E_POINTER;
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)cProps, sizeof(GUID), &bytes) || !tt_mem_readable(paProps, bytes)) return E_INVALIDARG;
         SelfPin self_pin(this);
-        auto *gids = new (std::nothrow) std::vector<GUID>((size_t)cProps);
+        auto *gids = new (std::nothrow) std::vector<GUID>();
         if (!gids) return E_OUTOFMEMORY;
         tt::UnwindUndo gids_undo(gids, [](void *p) { delete static_cast<std::vector<GUID> *>(p); });
+        if (!tt::try_vec_grow(*gids, (size_t)cProps)) { gids_undo.end(); delete gids; return E_OUTOFMEMORY; }
+        gids->resize((size_t)cProps);
         memcpy(gids->data(), paProps, bytes);
 
         tt::CallRefs refs;
@@ -4204,54 +4206,69 @@ class AccPropServicesImpl final : public IAccPropServices_ {
             guest_addref(pServer);
             refs.hold(pServer, guest_release_cb);
         }
-        std::vector<VARIANT> old_vals;
-        std::vector<tt::IUnknown *> old_srvs;
-        pthread_mutex_lock(&mu_);
-        for (const GUID &g : *gids) {
-            Key k{ id_str, GuidKey{ g } };
-            auto &e = props_[k];
-            old_vals.push_back(e.val);
-            if (e.server) old_srvs.push_back(e.server);
-            tt_VariantInit(&e.val);
-            e.server = pServer;
-            e.scope = annoScope;
+        {
+            std::vector<VARIANT> old_vals;
+            std::vector<tt::IUnknown *> old_srvs;
+            if (!tt::try_vec_grow(old_vals, gids->size()) || !tt::try_vec_grow(old_srvs, gids->size())) {
+                gids_undo.end();
+                delete gids;
+                return E_OUTOFMEMORY;
+            }
+            {
+                tt::ScopedLock lk(mu_);
+                for (const GUID &g : *gids) {
+                    Key k{ id_str, GuidKey{ g } };
+                    auto &e = props_[k];
+                    old_vals.push_back(e.val);
+                    if (e.server) old_srvs.push_back(e.server);
+                    tt_VariantInit(&e.val);
+                    e.server = pServer;
+                    e.scope = annoScope;
+                }
+            }
+            size_t nprops = gids->size();
+            gids_undo.end();
+            delete gids;
+            for (size_t i = 0; i < nprops; i++) refs.give(pServer);
+            for (auto *s : old_srvs) refs.hold(s, guest_release_cb);
+            old_srvs.clear(); old_srvs.shrink_to_fit();
+            for (auto &v : old_vals) hold_variant_clear(refs, v);
         }
-        pthread_mutex_unlock(&mu_);
-        size_t nprops = gids->size();
-        gids_undo.end();
-        delete gids;
-        for (size_t i = 0; i < nprops; i++) refs.give(pServer);
-        for (auto *s : old_srvs) refs.hold(s, guest_release_cb);
-        for (auto &v : old_vals) hold_variant_clear(refs, v);
-        old_srvs.clear(); old_srvs.shrink_to_fit();
-        old_vals.clear(); old_vals.shrink_to_fit();
         return S_OK;
     }
 
     HRESULT clear_keys(const std::string &id_str, const GUID *paProps, int32_t cProps)
     {
-        if (cProps <= 0 || cProps > 4096 || !paProps) return E_INVALIDARG;
+        if (cProps <= 0 || !paProps) return E_INVALIDARG;
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)cProps, sizeof(GUID), &bytes) || !tt_mem_readable(paProps, bytes)) return E_INVALIDARG;
-        std::vector<GUID> gids((size_t)cProps);
-        memcpy(gids.data(), paProps, bytes);
-
+        SelfPin self_pin(this);
         tt::CallRefs refs;
-        std::vector<VARIANT> old_vals;
-        std::vector<tt::IUnknown *> old_srvs;
-        pthread_mutex_lock(&mu_);
-        for (const GUID &g : gids) {
-            Key k{ id_str, GuidKey{ g } };
-            auto it = props_.find(k);
-            if (it != props_.end()) {
-                old_vals.push_back(it->second.val);
-                if (it->second.server) old_srvs.push_back(it->second.server);
-                props_.erase(it);
+        {
+            std::vector<GUID> gids;
+            if (!tt::try_vec_grow(gids, (size_t)cProps)) return E_OUTOFMEMORY;
+            gids.resize((size_t)cProps);
+            memcpy(gids.data(), paProps, bytes);
+
+            std::vector<VARIANT> old_vals;
+            std::vector<tt::IUnknown *> old_srvs;
+            {
+                tt::ScopedLock lk(mu_);
+                for (const GUID &g : gids) {
+                    Key k{ id_str, GuidKey{ g } };
+                    auto it = props_.find(k);
+                    if (it != props_.end()) {
+                        old_vals.push_back(it->second.val);
+                        if (it->second.server) old_srvs.push_back(it->second.server);
+                        props_.erase(it);
+                    }
+                }
             }
+            gids.clear(); gids.shrink_to_fit();
+            for (auto *s : old_srvs) refs.hold(s, guest_release_cb);
+            old_srvs.clear(); old_srvs.shrink_to_fit();
+            for (auto &v : old_vals) hold_variant_clear(refs, v);
         }
-        pthread_mutex_unlock(&mu_);
-        for (auto *s : old_srvs) refs.hold(s, guest_release_cb);
-        for (auto &v : old_vals) hold_variant_clear(refs, v);
         return S_OK;
     }
 
@@ -11350,30 +11367,34 @@ public:
     HRESULT WINAPI PerformOperations() override
     {
         SelfPin self_pin(this);
-        std::vector<QueuedOp> ops;
-        std::vector<ComBox *> global_sink_boxes;
+        struct PerformState {
+            std::vector<QueuedOp> ops;
+            std::vector<ComBox *> global_sink_boxes;
+            std::vector<IFileOperationProgressSink_ *> global_sinks;
+        };
+        tt::CallRefs refs;
+        auto *pst = new (std::nothrow) PerformState();
+        if (!pst) return E_OUTOFMEMORY;
+        refs.hold(pst, [](void *p) { delete static_cast<PerformState *>(p); });
         DWORD op_flags = 0;
         HWND owner = nullptr;
         ComBox *pd_box = nullptr;
-        pthread_mutex_lock(&mu_);
-        if (queue_.empty()) {
-            pthread_mutex_unlock(&mu_);
-            return (HRESULT)0x8000FFFFu; /* E_UNEXPECTED */
+        {
+            tt::ScopedLock lk(mu_);
+            if (queue_.empty()) return (HRESULT)0x8000FFFFu; /* E_UNEXPECTED */
+            pst->ops.swap(queue_);
+            op_flags = flags_;
+            owner = owner_;
+            if (progress_dlg_) { pd_box = progress_dlg_; pd_box->pin(); }
+            for (auto &kv : sinks_) {
+                if (kv.second) { kv.second->pin(); pst->global_sink_boxes.push_back(kv.second); }
+            }
         }
-        ops.swap(queue_);
-        op_flags = flags_;
-        owner = owner_;
-        if (progress_dlg_) { pd_box = progress_dlg_; pd_box->pin(); }
-        for (auto &kv : sinks_) {
-            if (kv.second) { kv.second->pin(); global_sink_boxes.push_back(kv.second); }
-        }
-        pthread_mutex_unlock(&mu_);
-        tt::CallRefs refs;
-        for (auto &op : ops) {
+        for (auto &op : pst->ops) {
             if (op.dst_folder) refs.hold(op.dst_folder, guest_release_cb);
             if (op.sink) refs.hold(op.sink, guest_release_cb);
         }
-        for (auto *b : global_sink_boxes) refs.hold(b, combox_unpin_cb);
+        for (auto *b : pst->global_sink_boxes) refs.hold(b, combox_unpin_cb);
         IOperationsProgressDialog *opd = nullptr;
         GuestRef opd_g;
         if (pd_box) {
@@ -11387,11 +11408,10 @@ public:
         if (opd) {
             tt::AppCall app;
             opd->StartProgressDialog(owner, 0);
-            opd->UpdateProgress(0, (ULONGLONG)ops.size(), 0, 0, 0, (ULONGLONG)ops.size());
+            opd->UpdateProgress(0, (ULONGLONG)pst->ops.size(), 0, 0, 0, (ULONGLONG)pst->ops.size());
         }
-        std::vector<IFileOperationProgressSink_ *> global_sinks;
-        for (auto *b : global_sink_boxes) {
-            if (b->ptr && guest_com_ok(b->ptr, 17)) global_sinks.push_back(static_cast<IFileOperationProgressSink_ *>(b->ptr));
+        for (auto *b : pst->global_sink_boxes) {
+            if (b->ptr && guest_com_ok(b->ptr, 17)) pst->global_sinks.push_back(static_cast<IFileOperationProgressSink_ *>(b->ptr));
         }
 
         static constexpr DWORD kDefaultTsf = 0x200u | 0x20u | 0x10u | 0x2u; /* TSF_COPY_LOCALIZED_NAME|COPY_WRITE_TIME|COPY_CREATION_TIME|OVERWRITE_EXIST */
@@ -11428,8 +11448,8 @@ public:
         auto fn_fnf  = lookup_api<BOOL (WINAPI *)(HANDLE, void *)>("kernel32", "FindNextFileW");
         auto fn_fc   = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FindClose");
 
-        for (auto *s : global_sinks) { tt::AppCall app; s->StartOperations(); }
-        for (auto *s : global_sinks) { tt::AppCall app; s->ResetTimer(); }
+        for (auto *s : pst->global_sinks) { tt::AppCall app; s->StartOperations(); }
+        for (auto *s : pst->global_sinks) { tt::AppCall app; s->ResetTimer(); }
 
         BOOL any_aborted = FALSE;
         auto run_shfo = [&](UINT func, const std::u16string &src, const std::u16string *dst) -> HRESULT {
@@ -11463,24 +11483,32 @@ public:
         };
 
         auto notify_pre_move = [&](DWORD tsf, IShellItem_ *src_it, IShellItem_ *dst_it, const WCHAR *new_name, IFileOperationProgressSink_ *item_sink) {
-            for (auto *s : global_sinks) { tt::AppCall app; s->PreMoveItem(tsf, src_it, dst_it, new_name); }
+            for (auto *s : pst->global_sinks) { tt::AppCall app; s->PreMoveItem(tsf, src_it, dst_it, new_name); }
             if (item_sink && guest_com_ok(item_sink, 9)) { tt::AppCall app; item_sink->PreMoveItem(tsf, src_it, dst_it, new_name); }
         };
         auto notify_post_move = [&](DWORD tsf, IShellItem_ *src_it, IShellItem_ *dst_it, const WCHAR *new_name, HRESULT hr, IShellItem_ *created, IFileOperationProgressSink_ *item_sink) {
             if (item_sink && guest_com_ok(item_sink, 9)) { tt::AppCall app; item_sink->PostMoveItem(tsf, src_it, dst_it, new_name, hr, created); }
-            for (auto *s : global_sinks) { tt::AppCall app; s->PostMoveItem(tsf, src_it, dst_it, new_name, hr, created); }
+            for (auto *s : pst->global_sinks) { tt::AppCall app; s->PostMoveItem(tsf, src_it, dst_it, new_name, hr, created); }
         };
 
         auto do_move_item = [&](const std::u16string &sp, const std::u16string &dp, IShellItem_ *dst_folder_it,
                                 const std::u16string &req_name, DWORD tsf, bool is_merge_child, IFileOperationProgressSink_ *item_sink, int depth, auto &&self) -> HRESULT {
-            std::u16string leaf = req_name.empty() ? path_leaf(sp) : req_name;
-            std::u16string target = path_join(dp, leaf);
+            struct MoveFrame {
+                std::u16string leaf, target, child_src;
+                std::vector<std::pair<bool, std::u16string>> kids;
+            };
+            tt::CallRefs mrefs;
+            auto *mf = new (std::nothrow) MoveFrame();
+            if (!mf) return E_OUTOFMEMORY;
+            mrefs.hold(mf, [](void *p) { delete static_cast<MoveFrame *>(p); });
+            mf->leaf = req_name.empty() ? path_leaf(sp) : req_name;
+            mf->target = path_join(dp, mf->leaf);
             IShellItem_ *src_it = make_item_for_path(sp);
             GuestRef src_g(src_it);
             IShellItem_ *dst_it = (dst_folder_it && guest_com_ok(dst_folder_it, 3)) ? (guest_addref(dst_folder_it), dst_folder_it) : make_item_for_path(dp);
             GuestRef dst_g(dst_it);
             const WCHAR *pre_name = (const WCHAR *)req_name.c_str();
-            const WCHAR *post_name = (const WCHAR *)leaf.c_str();
+            const WCHAR *post_name = (const WCHAR *)mf->leaf.c_str();
             DWORD post_tsf = is_merge_child ? (tsf | 0x1000u) : tsf;
             notify_pre_move(tsf, src_it, dst_it, pre_name, item_sink);
 
@@ -11490,7 +11518,7 @@ public:
                 notify_post_move(post_tsf, src_it, dst_it, post_name, HRESULT_ERROR_FILE_NOT_FOUND_, nullptr, item_sink);
                 return S_OK;
             }
-            DWORD ta = fn_gfa ? fn_gfa((const WCHAR *)target.c_str()) : 0xFFFFFFFFu;
+            DWORD ta = fn_gfa ? fn_gfa((const WCHAR *)mf->target.c_str()) : 0xFFFFFFFFu;
             bool src_dir = (sa & 0x10u) != 0;
             bool tgt_exists = (ta != 0xFFFFFFFFu);
             bool tgt_dir = tgt_exists && (ta & 0x10u) != 0;
@@ -11501,15 +11529,18 @@ public:
             }
             if (src_dir && tgt_dir) {
                 /* Guard against host-protected dirs, symlinks/reparse points, target-inside-source, and runaway recursion */
-                auto norm_cmp = [](std::u16string s) {
-                    for (char16_t &c : s) if (c == u'/') c = u'\\';
-                    while (s.size() > 3 && s.back() == u'\\') s.pop_back();
-                    return to_lower_u16(s);
-                };
-                std::u16string nsrc = norm_cmp(sp), ntgt = norm_cmp(target);
-                bool tgt_in_src = !nsrc.empty() && !ntgt.empty() &&
-                    (ntgt == nsrc || (ntgt.size() > nsrc.size() && ntgt.compare(0, nsrc.size(), nsrc) == 0 &&
-                                      (nsrc.back() == u'\\' || ntgt[nsrc.size()] == u'\\')));
+                bool tgt_in_src = false;
+                {
+                    auto norm_cmp = [](std::u16string s) {
+                        for (char16_t &c : s) if (c == u'/') c = u'\\';
+                        while (s.size() > 3 && s.back() == u'\\') s.pop_back();
+                        return to_lower_u16(s);
+                    };
+                    std::u16string nsrc = norm_cmp(sp), ntgt = norm_cmp(mf->target);
+                    tgt_in_src = !nsrc.empty() && !ntgt.empty() &&
+                        (ntgt == nsrc || (ntgt.size() > nsrc.size() && ntgt.compare(0, nsrc.size(), nsrc) == 0 &&
+                                          (nsrc.back() == u'\\' || ntgt[nsrc.size()] == u'\\')));
+                }
                 if (depth > 64 || tt_host_protected((const WCHAR *)sp.c_str()) ||
                     (sa & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) ||
                     (ta & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) || tgt_in_src) {
@@ -11518,43 +11549,47 @@ public:
                     return S_OK;
                 }
                 /* Directory merge: PostMoveItem with COPYENGINE_S_NOT_HANDLED, then move children (files before subdirs, sorted) */
-                IShellItem_ *tgt_it = make_item_for_path(target);
+                IShellItem_ *tgt_it = make_item_for_path(mf->target);
                 GuestRef tgt_g(tgt_it);
                 notify_post_move(post_tsf, src_it, dst_it, post_name, kCopyEngineNotHandled, tgt_it, item_sink);
                 bool broke = false;   /* not all of it was listed */
                 if (fn_fff && fn_fnf && fn_fc) {
-                    struct FindDataW_ {
-                        DWORD attrs; DWORD ft[6]; DWORD sz_hi, sz_lo, r0, r1; WCHAR name[260]; WCHAR alt[14];
-                    } fd = {};
-                    std::u16string pat = sp + u"\\*";
-                    std::vector<std::pair<bool, std::u16string>> kids;
-                    HANDLE h = fn_fff((const WCHAR *)pat.c_str(), &fd);
-                    if (h != INVALID_HANDLE_VALUE) {
-                        do {
-                            std::u16string nm((const char16_t *)fd.name);
-                            if (nm == u"." || nm == u"..") continue;
-                            if (!tt_is_safe_win_child_name(nm) || (fd.attrs & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */)) {
-                                any_aborted = TRUE;
-                                continue;
-                            }
-                            kids.push_back({ (fd.attrs & 0x10u) != 0, nm });
-                        } while (fn_fnf(h, &fd));
-                        broke = tt_get_last_error() != ERROR_NO_MORE_FILES;
-                        fn_fc(h);
-                    } else broke = tt_get_last_error() != ERROR_FILE_NOT_FOUND;
-                    std::sort(kids.begin(), kids.end());
-                    for (const auto &k : kids)
-                        self(path_join(sp, k.second), target, tgt_it, std::u16string(), kMergeTsf, true, item_sink, depth + 1, self);
+                    {
+                        struct FindDataW_ {
+                            DWORD attrs; DWORD ft[6]; DWORD sz_hi, sz_lo, r0, r1; WCHAR name[260]; WCHAR alt[14];
+                        } fd = {};
+                        std::u16string pat = sp + u"\\*";
+                        HANDLE h = fn_fff((const WCHAR *)pat.c_str(), &fd);
+                        if (h != INVALID_HANDLE_VALUE) {
+                            do {
+                                std::u16string nm((const char16_t *)fd.name);
+                                if (nm == u"." || nm == u"..") continue;
+                                if (!tt_is_safe_win_child_name(nm) || (fd.attrs & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */)) {
+                                    any_aborted = TRUE;
+                                    continue;
+                                }
+                                mf->kids.push_back({ (fd.attrs & 0x10u) != 0, std::move(nm) });
+                            } while (fn_fnf(h, &fd));
+                            broke = tt_get_last_error() != ERROR_NO_MORE_FILES;
+                            fn_fc(h);
+                        } else broke = tt_get_last_error() != ERROR_FILE_NOT_FOUND;
+                    }
+                    std::sort(mf->kids.begin(), mf->kids.end());
+                    static const std::u16string kEmptyU16;
+                    for (const auto &k : mf->kids) {
+                        mf->child_src = path_join(sp, k.second);
+                        self(mf->child_src, mf->target, tgt_it, kEmptyU16, kMergeTsf, true, item_sink, depth + 1, self);
+                    }
                 }
                 if (fn_rmd && !fn_rmd((const WCHAR *)sp.c_str()) && broke) any_aborted = TRUE;   /* the rest stays */
                 return S_OK;
             }
-            HRESULT hr = run_shfo(1u /* FO_MOVE */, sp, &target);
+            HRESULT hr = run_shfo(1u /* FO_MOVE */, sp, &mf->target);
             if (hr < 0) {
                 any_aborted = TRUE;
                 notify_post_move(post_tsf, src_it, dst_it, post_name, hr, nullptr, item_sink);
             } else {
-                IShellItem_ *created = make_item_for_path(target);
+                IShellItem_ *created = make_item_for_path(mf->target);
                 GuestRef created_g(created);
                 notify_post_move(post_tsf, src_it, dst_it, post_name, kCopyEngineDontProcessChildren, created, item_sink);
             }
@@ -11562,7 +11597,7 @@ public:
         };
 
         HRESULT final_hr = S_OK;
-        for (auto &op : ops) {
+        for (auto &op : pst->ops) {
             if (op.dst_folder && guest_com_ok(op.dst_folder, 3)) {
                 guest_addref(op.dst_folder);
                 pthread_mutex_lock(&mu_);
@@ -11612,12 +11647,12 @@ public:
         if (opd) {
             {
                 tt::AppCall app;
-                opd->UpdateProgress((ULONGLONG)ops.size(), (ULONGLONG)ops.size(), 0, 0, (ULONGLONG)ops.size(), (ULONGLONG)ops.size());
+                opd->UpdateProgress((ULONGLONG)pst->ops.size(), (ULONGLONG)pst->ops.size(), 0, 0, (ULONGLONG)pst->ops.size(), (ULONGLONG)pst->ops.size());
                 opd->StopProgressDialog();
             }
             opd_g.reset(nullptr);
         }
-        for (auto *s : global_sinks) { tt::AppCall app; s->FinishOperations(final_hr); }
+        for (auto *s : pst->global_sinks) { tt::AppCall app; s->FinishOperations(final_hr); }
         return final_hr;
     }
     HRESULT WINAPI GetAnyOperationsAborted(BOOL *pf) override

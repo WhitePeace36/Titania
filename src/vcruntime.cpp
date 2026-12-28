@@ -317,10 +317,13 @@ static WINAPI __attribute__((noinline, cold)) bool validate_vftable(const void *
     ULONG_PTR base = col_base(cp, &c);
     if (!td_readable(R<type_info_>(base, c.type_descriptor)) || !peek(R<hierarchy_t>(base, c.hierarchy), &h)) return false;
     const UINT *bases = R<UINT>(base, h.bases);
+    size_t arr_bytes = 0;
+    if (h.count && ((ULONG_PTR)bases < 0x10000 || __builtin_mul_overflow((size_t)h.count, sizeof(UINT), &arr_bytes) || !tt_mem_readable(bases, arr_bytes))) return false;
 #else
     if (!td_readable(c.type_descriptor) || !peek(c.hierarchy, &h)) return false;
+    size_t arr_bytes = 0;
+    if (h.count && ((ULONG_PTR)h.bases < 0x10000 || __builtin_mul_overflow((size_t)h.count, sizeof(const void *), &arr_bytes) || !tt_mem_readable(h.bases, arr_bytes))) return false;
 #endif
-    if (h.count > 4096) return false;
     for (UINT i = 0; i < h.count; i++) {
         base_desc_t bd;
 #ifdef __x86_64__

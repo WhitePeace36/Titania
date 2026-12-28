@@ -1851,21 +1851,24 @@ struct MimeBodyImpl final : IMimeBody_sat {
     HRESULT WINAPI Load(IStream_sat *pStm) override {
         if (!sat_stream_vtable_ok(pStm, 3)) return E_INVALIDARG;
         tt::CallRefs refs; AddRef(); refs.hold(this);
-        std::string hdrs;
+        auto *hdrs = new (std::nothrow) std::string();
+        if (!hdrs) return E_OUTOFMEMORY;
+        refs.hold(hdrs, [](void *p) { delete static_cast<std::string *>(p); });
         char c = 0;
-        while (hdrs.size() < 65536) {
+        for (;;) {
             ULONG got = 0;
             HRESULT hr;
             { tt::AppCall app; hr = pStm->Read(&c, 1, &got); }
             if (FAILED(hr)) return hr;
             if (got == 0) break;
-            hdrs.push_back(c);
-            size_t n = hdrs.size();
-            if ((n >= 4 && hdrs.compare(n - 4, 4, "\r\n\r\n") == 0) ||
-                (n >= 2 && hdrs.compare(n - 2, 2, "\n\n") == 0)) break;
+            if (!tt::try_str_reserve(*hdrs, hdrs->size() + 1)) return E_OUTOFMEMORY;
+            hdrs->push_back(c);
+            size_t n = hdrs->size();
+            if ((n >= 4 && hdrs->compare(n - 4, 4, "\r\n\r\n") == 0) ||
+                (n >= 2 && hdrs->compare(n - 2, 2, "\n\n") == 0)) break;
         }
         pthread_mutex_lock(&mu_);
-        parse_headers_locked(hdrs);
+        parse_headers_locked(*hdrs);
         dirty_ = false;
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -2155,11 +2158,13 @@ struct MimeBodyImpl final : IMimeBody_sat {
         return S_OK;
     }
     HRESULT WINAPI DeleteExcept(ULONG cNames, LPCSTR *prgszName) override {
-        if (cNames > 4096) return E_INVALIDARG;
         std::vector<std::pair<std::string, DWORD>> keep;
         if (cNames > 0) {
-            if (!prgszName || !tt_mem_readable(prgszName, (size_t)cNames * sizeof(LPCSTR))) return E_INVALIDARG;
-            keep.reserve(cNames);
+            size_t bytes = 0;
+            if (!prgszName || !tt::checked_mul((size_t)cNames, sizeof(LPCSTR), &bytes) ||
+                !tt_mem_readable(prgszName, bytes))
+                return E_INVALIDARG;
+            if (!tt::try_vec_grow(keep, cNames)) return E_OUTOFMEMORY;
             for (ULONG i = 0; i < cNames; i++) {
                 LPCSTR raw = nullptr;
                 memcpy(&raw, prgszName + i, sizeof(raw));
@@ -3601,15 +3606,15 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (FAILED(hr) || got < sizeof(DWORD)) return E_FAIL;
         DWORD count = 0;
         memcpy(&count, gbuf, sizeof(count));
-        if (count > 4096) return E_INVALIDARG;
-        auto *offs = new (std::nothrow) std::vector<BODYOFFSETS_>(count);
+        auto *offs = new (std::nothrow) std::vector<BODYOFFSETS_>();
         if (!offs) return E_OUTOFMEMORY;
         refs.hold(offs, [](void *p) { delete static_cast<std::vector<BODYOFFSETS_> *>(p); });
         for (DWORD i = 0; i < count; i++) {
             got = 0;
             { tt::AppCall app; hr = pStm->Read(gbuf, sizeof(BODYOFFSETS_), &got); }
             if (FAILED(hr) || got < sizeof(BODYOFFSETS_)) return E_FAIL;
-            (*offs)[i] = *gbuf;
+            if (!tt::try_vec_grow(*offs, offs->size() + 1)) return E_OUTOFMEMORY;
+            offs->push_back(*gbuf);
         }
         pthread_mutex_lock(&mu_);
         for (size_t i = 0; i < offs->size() && i < bodies_.size(); i++) {

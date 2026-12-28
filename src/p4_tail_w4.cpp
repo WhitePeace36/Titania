@@ -898,8 +898,8 @@ struct WiaSnapPv_ {
 static bool wia_snap_specs(const WIA_PROPSPEC_ *ps, size_t count, std::vector<WiaSnapSpec_> &out)
 {
     out.clear();
-    out.reserve(count);
     if (!tt_probe_read_array(ps, count, sizeof(WIA_PROPSPEC_))) return false;
+    if (!tt::try_vec_grow(out, count)) return false;
     for (size_t i = 0; i < count; i++) {
         WIA_PROPSPEC_ raw{};
         memcpy(&raw, &ps[i], sizeof(raw));
@@ -922,8 +922,8 @@ static bool wia_snap_specs(const WIA_PROPSPEC_ *ps, size_t count, std::vector<Wi
 static bool wia_snap_pvs(const WIA_PROPVARIANT_ *pv, size_t count, std::vector<WiaSnapPv_> &out)
 {
     out.clear();
-    out.reserve(count);
     if (!tt_probe_read_array(pv, count, sizeof(WIA_PROPVARIANT_))) return false;
+    if (!tt::try_vec_grow(out, count)) return false;
     for (size_t i = 0; i < count; i++) {
         WIA_PROPVARIANT_ raw{};
         memcpy(&raw, &pv[i], sizeof(raw));
@@ -1041,7 +1041,7 @@ static void wia_prop_ctx_lookup(const WIA_PROPERTY_CONTEXT_ *pCtx, ULONG propid,
     if (!pCtx || !tt_mem_readable(pCtx, sizeof(*pCtx))) return;
     WIA_PROPERTY_CONTEXT_ snap{};
     memcpy(&snap, pCtx, sizeof(snap));
-    if (snap.cProps == 0 || snap.cProps > 4096u || !snap.pProps || !snap.pChanged) return;
+    if (snap.cProps == 0 || !snap.pProps || !snap.pChanged) return;
     if (!tt_probe_read_array(snap.pProps, snap.cProps, sizeof(ULONG)) ||
         !tt_probe_read_array(snap.pChanged, snap.cProps, sizeof(BOOL)))
         return;
@@ -1618,12 +1618,15 @@ static WINAPI HRESULT tt_wiasCreatePropContext(ULONG cPropSpec, const WIA_PROPSP
 {
     if (!tt_probe_write_obj(pContext)) return E_POINTER;
     memset(pContext, 0, sizeof(*pContext));
-    if (cProps > 4096u || cPropSpec > 4096u) return E_INVALIDARG;
     if (cProps > 0 && (!pPropIdMap || !tt_probe_read_array(pPropIdMap, cProps, sizeof(ULONG)))) return E_INVALIDARG;
     if (cPropSpec > 0 && (!pPropSpec || !tt_probe_read_array(pPropSpec, cPropSpec, sizeof(WIA_PROPSPEC_))))
         return E_INVALIDARG;
-    ULONG *props = cProps ? (ULONG *)tt_CoTaskMemAlloc(cProps * sizeof(ULONG)) : nullptr;
-    BOOL *changed = cProps ? (BOOL *)tt_CoTaskMemAlloc(cProps * sizeof(BOOL)) : nullptr;
+    size_t props_bytes = 0, chg_bytes = 0;
+    if (cProps && (!tt::checked_mul((size_t)cProps, sizeof(ULONG), &props_bytes) ||
+                   !tt::checked_mul((size_t)cProps, sizeof(BOOL), &chg_bytes)))
+        return E_OUTOFMEMORY;
+    ULONG *props = cProps ? (ULONG *)tt_CoTaskMemAlloc(props_bytes) : nullptr;
+    BOOL *changed = cProps ? (BOOL *)tt_CoTaskMemAlloc(chg_bytes) : nullptr;
     if (cProps && (!props || !changed)) {
         if (props) tt_CoTaskMemFree(props);
         if (changed) tt_CoTaskMemFree(changed);
@@ -2034,14 +2037,18 @@ static WINAPI HRESULT tt_wiasGetPropertyAttributes(BYTE *pWiasContext, LONG cPro
                                                    const WIA_PROPSPEC_ *pPropSpec, ULONG *pulAccessFlags,
                                                    WIA_PROPVARIANT_ *pPropVar)
 {
-    if (cPropSpec <= 0 || cPropSpec > 4096) return E_INVALIDARG;
+    if (cPropSpec <= 0) return E_INVALIDARG;
     std::vector<WiaSnapSpec_> specs;
     if (!wia_snap_specs(pPropSpec, (size_t)cPropSpec, specs) ||
         !tt_probe_write_array(pulAccessFlags, (size_t)cPropSpec, sizeof(ULONG)) ||
         (pPropVar && !tt_probe_write_array(pPropVar, (size_t)cPropSpec, sizeof(WIA_PROPVARIANT_))))
         return E_INVALIDARG;
-    std::vector<ULONG> flags((size_t)cPropSpec, WIA_PROP_RW_ | WIA_PROP_NONE_);
-    std::vector<WiaPropVal_> vals((size_t)cPropSpec);
+    std::vector<ULONG> flags;
+    std::vector<WiaPropVal_> vals;
+    if (!tt::try_vec_grow(flags, (size_t)cPropSpec) || !tt::try_vec_grow(vals, (size_t)cPropSpec))
+        return E_OUTOFMEMORY;
+    flags.assign((size_t)cPropSpec, WIA_PROP_RW_ | WIA_PROP_NONE_);
+    vals.resize((size_t)cPropSpec);
     {
         tt::ScopedLock lk(g_wia_mu);
         WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
@@ -2179,14 +2186,17 @@ static WINAPI HRESULT tt_wiasQueueEvent(BSTR bstrDeviceId, const GUID *pEventGUI
 static WINAPI HRESULT tt_wiasReadMultiple(BYTE *pWiasContext, ULONG ulCount, const WIA_PROPSPEC_ *ps,
                                           WIA_PROPVARIANT_ *pv, WIA_PROPVARIANT_ *pvOld)
 {
-    if (ulCount == 0 || ulCount > 4096u) return E_INVALIDARG;
+    if (ulCount == 0) return E_INVALIDARG;
     std::vector<WiaSnapSpec_> specs;
     if (!wia_snap_specs(ps, ulCount, specs) ||
         !tt_probe_write_array(pv, ulCount, sizeof(WIA_PROPVARIANT_)) ||
         (pvOld && !tt_probe_write_array(pvOld, ulCount, sizeof(WIA_PROPVARIANT_))))
         return E_INVALIDARG;
-    std::vector<WiaPropVal_> snaps(ulCount);
-    std::vector<bool> found(ulCount, false);
+    std::vector<WiaPropVal_> snaps;
+    std::vector<uint8_t> found;
+    if (!tt::try_vec_grow(snaps, ulCount) || !tt::try_vec_grow(found, ulCount)) return E_OUTOFMEMORY;
+    snaps.resize(ulCount);
+    found.assign(ulCount, 0);
     {
         tt::ScopedLock lk(g_wia_mu);
         WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
@@ -2367,12 +2377,14 @@ static WINAPI HRESULT tt_wiasSendEndOfPage(BYTE *pWiasContext, LONG lPageCount, 
 static WINAPI HRESULT tt_wiasSetItemPropAttribs(BYTE *pWiasContext, LONG cPropSpec,
                                                 const WIA_PROPSPEC_ *pPropSpec, const WIA_PROPERTY_INFO_ *pwpi)
 {
-    if (cPropSpec <= 0 || cPropSpec > 4096) return E_INVALIDARG;
+    if (cPropSpec <= 0) return E_INVALIDARG;
     std::vector<WiaSnapSpec_> specs;
     if (!wia_snap_specs(pPropSpec, (size_t)cPropSpec, specs) ||
         !tt_probe_read_array(pwpi, (size_t)cPropSpec, sizeof(WIA_PROPERTY_INFO_)))
         return E_INVALIDARG;
-    std::vector<WIA_PROPERTY_INFO_> infos(pwpi, pwpi + cPropSpec);
+    std::vector<WIA_PROPERTY_INFO_> infos;
+    if (!tt::try_vec_grow(infos, (size_t)cPropSpec)) return E_OUTOFMEMORY;
+    infos.assign(pwpi, pwpi + cPropSpec);
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
@@ -2407,12 +2419,12 @@ static WINAPI HRESULT tt_wiasSetItemPropAttribs(BYTE *pWiasContext, LONG cPropSp
 static WINAPI HRESULT tt_wiasSetItemPropNames(BYTE *pWiasContext, LONG cItemProps,
                                               ULONG *ppId, LPWSTR *ppNames)
 {
-    if (cItemProps <= 0 || cItemProps > 4096) return E_INVALIDARG;
+    if (cItemProps <= 0) return E_INVALIDARG;
     if (!tt_probe_read_array(ppId, (size_t)cItemProps, sizeof(ULONG)) ||
         !tt_probe_read_array(ppNames, (size_t)cItemProps, sizeof(LPWSTR)))
         return E_INVALIDARG;
     std::vector<std::pair<std::string, ULONG>> pairs;
-    pairs.reserve((size_t)cItemProps);
+    if (!tt::try_vec_grow(pairs, (size_t)cItemProps)) return E_OUTOFMEMORY;
     for (LONG i = 0; i < cItemProps; i++) {
         std::u16string ws;
         if (!ppNames[i] || !w4_read_wstr(ppNames[i], ws, 512)) return E_INVALIDARG;
@@ -2430,7 +2442,7 @@ static WINAPI HRESULT tt_wiasSetPropChanged(ULONG propid, WIA_PROPERTY_CONTEXT_ 
     if (!tt_probe_read_obj(pContext)) return E_INVALIDARG;
     WIA_PROPERTY_CONTEXT_ snap{};
     memcpy(&snap, pContext, sizeof(snap));
-    if (snap.cProps == 0 || snap.cProps > 4096u || !snap.pProps || !snap.pChanged) return E_INVALIDARG;
+    if (snap.cProps == 0 || !snap.pProps || !snap.pChanged) return E_INVALIDARG;
     if (!tt_probe_read_array(snap.pProps, snap.cProps, sizeof(ULONG)) ||
         !tt_probe_write_array(snap.pChanged, snap.cProps, sizeof(BOOL)))
         return E_INVALIDARG;
@@ -2447,14 +2459,16 @@ static WINAPI HRESULT tt_wiasSetPropertyAttributes(BYTE *pWiasContext, LONG cPro
                                                    const WIA_PROPSPEC_ *pPropSpec, const ULONG *pulAccessFlags,
                                                    const WIA_PROPVARIANT_ *pPropVar)
 {
-    if (cPropSpec <= 0 || cPropSpec > 4096) return E_INVALIDARG;
+    if (cPropSpec <= 0) return E_INVALIDARG;
     std::vector<WiaSnapSpec_> specs;
     std::vector<WiaSnapPv_> pvs;
     if (!wia_snap_specs(pPropSpec, (size_t)cPropSpec, specs) ||
         !tt_probe_read_array(pulAccessFlags, (size_t)cPropSpec, sizeof(ULONG)) ||
         (pPropVar && !wia_snap_pvs(pPropVar, (size_t)cPropSpec, pvs)))
         return E_INVALIDARG;
-    std::vector<ULONG> flags(pulAccessFlags, pulAccessFlags + cPropSpec);
+    std::vector<ULONG> flags;
+    if (!tt::try_vec_grow(flags, (size_t)cPropSpec)) return E_OUTOFMEMORY;
+    flags.assign(pulAccessFlags, pulAccessFlags + cPropSpec);
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
@@ -2485,9 +2499,11 @@ static WINAPI HRESULT tt_wiasSetValidFlag(BYTE *pWiasContext, ULONG propid, ULON
 static WINAPI HRESULT tt_wiasSetValidListFloat(BYTE *pWiasContext, ULONG propid, ULONG ulCount,
                                                FLOAT fNom, const FLOAT *pfValues)
 {
-    if (ulCount == 0 || ulCount > 4096u || !tt_probe_read_array(pfValues, ulCount, sizeof(FLOAT)))
+    if (ulCount == 0 || !tt_probe_read_array(pfValues, ulCount, sizeof(FLOAT)))
         return E_INVALIDARG;
-    std::vector<FLOAT> vals(pfValues, pfValues + ulCount);
+    std::vector<FLOAT> vals;
+    if (!tt::try_vec_grow(vals, ulCount)) return E_OUTOFMEMORY;
+    vals.assign(pfValues, pfValues + ulCount);
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
@@ -2502,9 +2518,11 @@ static WINAPI HRESULT tt_wiasSetValidListFloat(BYTE *pWiasContext, ULONG propid,
 static WINAPI HRESULT tt_wiasSetValidListGuid(BYTE *pWiasContext, ULONG propid, ULONG ulCount,
                                               GUID guidNom, const GUID *pguidValues)
 {
-    if (ulCount == 0 || ulCount > 4096u || !tt_probe_read_array(pguidValues, ulCount, sizeof(GUID)))
+    if (ulCount == 0 || !tt_probe_read_array(pguidValues, ulCount, sizeof(GUID)))
         return E_INVALIDARG;
-    std::vector<GUID> vals(pguidValues, pguidValues + ulCount);
+    std::vector<GUID> vals;
+    if (!tt::try_vec_grow(vals, ulCount)) return E_OUTOFMEMORY;
+    vals.assign(pguidValues, pguidValues + ulCount);
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
@@ -2518,9 +2536,11 @@ static WINAPI HRESULT tt_wiasSetValidListGuid(BYTE *pWiasContext, ULONG propid, 
 static WINAPI HRESULT tt_wiasSetValidListLong(BYTE *pWiasContext, ULONG propid, ULONG ulCount,
                                               LONG lNom, const LONG *plValues)
 {
-    if (ulCount == 0 || ulCount > 4096u || !tt_probe_read_array(plValues, ulCount, sizeof(LONG)))
+    if (ulCount == 0 || !tt_probe_read_array(plValues, ulCount, sizeof(LONG)))
         return E_INVALIDARG;
-    std::vector<LONG> vals(plValues, plValues + ulCount);
+    std::vector<LONG> vals;
+    if (!tt::try_vec_grow(vals, ulCount)) return E_OUTOFMEMORY;
+    vals.assign(plValues, plValues + ulCount);
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
@@ -2535,12 +2555,12 @@ static WINAPI HRESULT tt_wiasSetValidListLong(BYTE *pWiasContext, ULONG propid, 
 static WINAPI HRESULT tt_wiasSetValidListStr(BYTE *pWiasContext, ULONG propid, ULONG ulCount,
                                              BSTR bstrNom, const BSTR *pbstrValues)
 {
-    if (ulCount == 0 || ulCount > 4096u || !tt_probe_read_array(pbstrValues, ulCount, sizeof(BSTR)))
+    if (ulCount == 0 || !tt_probe_read_array(pbstrValues, ulCount, sizeof(BSTR)))
         return E_INVALIDARG;
     std::u16string nom;
     if (bstrNom && !w4_read_wstr(bstrNom, nom, 4096)) return E_INVALIDARG;
     std::vector<std::u16string> vals;
-    vals.reserve(ulCount);
+    if (!tt::try_vec_grow(vals, ulCount)) return E_OUTOFMEMORY;
     for (ULONG i = 0; i < ulCount; i++) {
         std::u16string s;
         if (!pbstrValues[i] || !w4_read_wstr(pbstrValues[i], s, 4096)) return E_INVALIDARG;
@@ -2625,7 +2645,7 @@ static WINAPI HRESULT tt_wiasUpdateValidFormat(BYTE *pWiasContext, WIA_PROPERTY_
 static WINAPI HRESULT tt_wiasValidateItemProperties(BYTE *pWiasContext, ULONG nPropSpec,
                                                     const WIA_PROPSPEC_ *pPropSpec)
 {
-    if (nPropSpec == 0 || nPropSpec > 4096u) return E_INVALIDARG;
+    if (nPropSpec == 0) return E_INVALIDARG;
     std::vector<WiaSnapSpec_> specs;
     if (!wia_snap_specs(pPropSpec, nPropSpec, specs)) return E_INVALIDARG;
     tt::ScopedLock lk(g_wia_mu);
@@ -2680,7 +2700,7 @@ static WINAPI HRESULT tt_wiasWriteBufToFile(LONG lFlags, MINIDRV_TRANSFER_CONTEX
 static WINAPI HRESULT tt_wiasWriteMultiple(BYTE *pWiasContext, ULONG ulCount, const WIA_PROPSPEC_ *ps,
                                            const WIA_PROPVARIANT_ *pv)
 {
-    if (ulCount == 0 || ulCount > 4096u) return E_INVALIDARG;
+    if (ulCount == 0) return E_INVALIDARG;
     std::vector<WiaSnapSpec_> specs;
     std::vector<WiaSnapPv_> pvs;
     if (!wia_snap_specs(ps, ulCount, specs) || !wia_snap_pvs(pv, ulCount, pvs))
@@ -4282,12 +4302,13 @@ public:
         auto *gc = static_cast<char *>(tt_heap_alloc(1, true));
         if (!gc) return E_OUTOFMEMORY;
         refs.hold(gc, tt_heap_free);
-        while (raw->size() < 65536) {
+        for (;;) {
             ULONG got = 0;
             HRESULT rhr = E_FAIL;
             { tt::AppCall app; rhr = pStm->Read(gc, 1, &got); }
             if (FAILED(rhr)) return rhr;
             if (got == 0) break;
+            if (!tt::try_str_reserve(*raw, raw->size() + 1)) return E_OUTOFMEMORY;
             raw->push_back(*gc);
             size_t n = raw->size();
             if ((n >= 4 && raw->compare(n - 4, 4, "\r\n\r\n") == 0) ||
@@ -6326,6 +6347,7 @@ static WINAPI HRESULT tt_HrSaveAttachToFile(IMimeMessageTree_w4 *pMsg, HANDLE hA
 
     struct SaveAttachState {
         std::u16string fname = u"attachment.dat";
+        std::u16string tmp_dir;
         std::u16string tmp_path;
         HANDLE hf = INVALID_HANDLE_VALUE;
         ch_t close_fn = nullptr;
@@ -6344,7 +6366,12 @@ static WINAPI HRESULT tt_HrSaveAttachToFile(IMimeMessageTree_w4 *pMsg, HANDLE hA
         ULONG got;
         BYTE buf[65536];
     };
-    std::u16string tmp_dir;
+    tt::CallRefs refs;
+    auto *st = new (std::nothrow) SaveAttachState();
+    if (!st) return E_OUTOFMEMORY;
+    st->close_fn = ch;
+    st->del_fn = dfw;
+    refs.hold(st, [](void *p) { delete static_cast<SaveAttachState *>(p); });
     {
         std::vector<WCHAR> tmpdir(260, 0);
         DWORD tn = gtp((DWORD)tmpdir.size(), tmpdir.data());
@@ -6353,18 +6380,11 @@ static WINAPI HRESULT tt_HrSaveAttachToFile(IMimeMessageTree_w4 *pMsg, HANDLE hA
             tn = gtp((DWORD)tmpdir.size(), tmpdir.data());
         }
         if (tn > 0 && tn < tmpdir.size()) {
-            tmp_dir.assign((const char16_t *)tmpdir.data(), tn);
-            if (tmp_dir.back() != u'\\' && tmp_dir.back() != u'/') tmp_dir.push_back(u'\\');
+            st->tmp_dir.assign((const char16_t *)tmpdir.data(), tn);
+            if (st->tmp_dir.back() != u'\\' && st->tmp_dir.back() != u'/') st->tmp_dir.push_back(u'\\');
         }
     }
-    if (tmp_dir.empty()) return E_FAIL;
-
-    tt::CallRefs refs;
-    auto *st = new (std::nothrow) SaveAttachState();
-    if (!st) return E_OUTOFMEMORY;
-    st->close_fn = ch;
-    st->del_fn = dfw;
-    refs.hold(st, [](void *p) { delete static_cast<SaveAttachState *>(p); });
+    if (st->tmp_dir.empty()) return E_FAIL;
 
     static unsigned long g_attach_tmp_seq = 0;
     auto open_tmp = [&]() -> HRESULT {
@@ -6372,7 +6392,7 @@ static WINAPI HRESULT tt_HrSaveAttachToFile(IMimeMessageTree_w4 *pMsg, HANDLE hA
         unsigned long seq = __atomic_add_fetch(&g_attach_tmp_seq, 1u, __ATOMIC_RELAXED);
         char suf[64];
         snprintf(suf, sizeof suf, ".tt_att_%u_%lu.tmp", (unsigned)getpid(), seq);
-        st->tmp_path = tmp_dir + tt_acp_to_u16(suf, strlen(suf));
+        st->tmp_path = st->tmp_dir + tt_acp_to_u16(suf, strlen(suf));
         HANDLE h = cfw((LPCWSTR)st->tmp_path.c_str(), 0x40000000u, 0, nullptr, 2u, 0x80u, nullptr);
         if (!h || h == INVALID_HANDLE_VALUE) {
             st->tmp_path.clear();
@@ -6451,7 +6471,7 @@ static WINAPI HRESULT tt_HrSaveAttachToFile(IMimeMessageTree_w4 *pMsg, HANDLE hA
     }
     ch(st->hf);
     st->hf = INVALID_HANDLE_VALUE;
-    std::u16string full = tmp_dir + st->fname;
+    std::u16string full = st->tmp_dir + st->fname;
     if (!mfe((LPCWSTR)st->tmp_path.c_str(), (LPCWSTR)full.c_str(), 1u /* MOVEFILE_REPLACE_EXISTING */)) {
         DWORD err = tt_get_last_error();
         return err ? (HRESULT)(0x80070000u | (err & 0xFFFFu)) : E_FAIL;

@@ -328,18 +328,23 @@ DWORD WINAPI notify_main(void *)
         }
         delete static_cast<Job *>(p);
     }, true);
-    pthread_mutex_lock(&nq.lock);
+    struct UnlockGuard {
+        pthread_mutex_t &m;
+        explicit UnlockGuard(pthread_mutex_t &mu) : m(mu) { pthread_mutex_unlock(&m); }
+        ~UnlockGuard() { pthread_mutex_lock(&m); }
+    };
+    tt::ScopedLock l(nq.lock);
     nq.tid = pthread_self();
     nq.tid_set = true;
     for (;;) {
         while (!nq.head) {
-            if (!nq.guess_due) { pthread_cond_wait(&nq.cond, &nq.lock); continue; }
-            struct timespec due = { (time_t)(nq.guess_due / 10000000), (long)(nq.guess_due % 10000000 * 100) };
-            if (pthread_cond_clockwait(&nq.cond, &nq.lock, CLOCK_MONOTONIC, &due) != ETIMEDOUT || now_100ns() < nq.guess_due) continue;
+            if (tt_process_only_exiter()) return 0;
+            if (!nq.guess_due) { tt_cond_wait_look(&nq.cond, &nq.lock); continue; }
+            int64_t deadline_ns = (int64_t)nq.guess_due * 100LL;
+            if (tt_cond_wait_look(&nq.cond, &nq.lock, deadline_ns) && now_100ns() < nq.guess_due) continue;
             nq.guess_due = 0;
-            pthread_mutex_unlock(&nq.lock);
+            UnlockGuard u(nq.lock);
             tell_guesses();
-            pthread_mutex_lock(&nq.lock);
         }
         Job *j = nq.head;
         nq.head = j->next;
@@ -347,15 +352,17 @@ DWORD WINAPI notify_main(void *)
         nq.busy = true;
         nq.seq++;
         job_unwind.held(j);
-        pthread_mutex_unlock(&nq.lock);
-        j->run();
-        pthread_mutex_lock(&nq.lock);
+        {
+            UnlockGuard u(nq.lock);
+            j->run();
+        }
         nq.busy = false;
         job_unwind.held(nullptr);
         if (nq.drain_waiters) pthread_cond_broadcast(&nq.done_cond);
-        pthread_mutex_unlock(&nq.lock);
-        delete j;
-        pthread_mutex_lock(&nq.lock);
+        {
+            UnlockGuard u(nq.lock);
+            delete j;
+        }
     }
     return 0;
 }
@@ -363,11 +370,13 @@ void flush_dirty_endpoint_registry();
 /* called from application threads that register a callback (they have a TEB); false: no thread, no callback would ever come */
 bool notify_start()
 {
-    pthread_mutex_lock(&nq.lock);
-    bool start = !nq.started;
-    nq.started = true;
-    nq.crashed = false;
-    pthread_mutex_unlock(&nq.lock);
+    bool start = false;
+    {
+        tt::ScopedLock l(nq.lock);
+        start = !nq.started;
+        nq.started = true;
+        nq.crashed = false;
+    }
     if (!start) return true;
     HANDLE h = test_thread_fails() ? nullptr : api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, notify_main, nullptr, 0, nullptr);
     if (h) {
@@ -392,22 +401,28 @@ template <class F> bool notify_post(F f)
 {
     Job *j = new (std::nothrow) FnJob<F>(f);
     if (!j) return false;
-    bool need_restart = false;
-    pthread_mutex_lock(&nq.lock);
-    if (!nq.started) {
-        if (!nq.crashed || !tt_thread_has_teb()) {
-            pthread_mutex_unlock(&nq.lock);
-            delete j;
-            return false;   /* nobody listens, or TEB-less thread cannot restart */
+    bool need_restart = false, posted = false;
+    {
+        tt::ScopedLock l(nq.lock);
+        if (!nq.started) {
+            if (!nq.crashed || !tt_thread_has_teb()) {
+                posted = false;   /* nobody listens, or TEB-less thread cannot restart */
+            } else {
+                nq.started = true;
+                nq.crashed = false;
+                need_restart = true;
+                posted = true;
+            }
+        } else {
+            posted = true;
         }
-        nq.started = true;
-        nq.crashed = false;
-        need_restart = true;
+        if (posted) {
+            if (nq.tail) nq.tail->next = j; else nq.head = j;
+            nq.tail = j;
+            pthread_cond_signal(&nq.cond);
+        }
     }
-    if (nq.tail) nq.tail->next = j; else nq.head = j;
-    nq.tail = j;
-    pthread_cond_signal(&nq.cond);
-    pthread_mutex_unlock(&nq.lock);
+    if (!posted) { delete j; return false; }
     if (need_restart) {
         HANDLE h = test_thread_fails() ? nullptr : api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, notify_main, nullptr, 0, nullptr);
         if (h) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
@@ -1547,8 +1562,10 @@ inline void session_addref(Session *s) { if (s) __atomic_add_fetch(&s->refs, 1, 
 inline void session_release(Session *s) { if (s && __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0) delete s; }
 struct SessionRef {
     Session *s;
-    explicit SessionRef(Session *p = nullptr) : s(p) {}
-    ~SessionRef() { session_release(s); }
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit SessionRef(Session *p = nullptr)
+        : s(p), undo(p, [](void *q) { session_release(static_cast<Session *>(q)); }, /*at_end=*/true) {}
+    ~SessionRef() { undo.end(); session_release(s); }
     Session *operator->() const { return s; }
     operator Session *() const { return s; }
     SessionRef(const SessionRef &) = delete;
@@ -1631,10 +1648,11 @@ template <class F> void session_notify(Session *s, F f)
         if (!cbs) { s_undo.end(); session_release(s); return; }
         tt::UnwindUndo cbs_del(cbs, delete_audio_boxes<IAudioSessionEvents>, true);
         tt::UnwindUndo cbs_undo(cbs, drain_audio_boxes<IAudioSessionEvents>, false);
-        pthread_mutex_lock(&sess_lock);
-        cbs->reserve(s->events.size());
-        for (auto *b : s->events) { b->pin(); cbs->push_back(b); }
-        pthread_mutex_unlock(&sess_lock);
+        {
+            tt::ScopedLock l(sess_lock);
+            cbs->reserve(s->events.size());
+            for (auto *b : s->events) { b->pin(); cbs->push_back(b); }
+        }
         for (auto *b : *cbs) { tt::AppCall app; f(b->p); }
         cbs_undo.end();
         drain_audio_boxes<IAudioSessionEvents>(cbs);
@@ -1787,10 +1805,14 @@ public:
     } adjust_{ this };
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IAudioClockAdjustment) { AddRef(); *out = static_cast<IAudioClockAdjustment *>(&adjust_); return S_OK; }
+        if (!piid) { (void)tt_poke(out, (void *)nullptr); return E_POINTER; }
+        if (*piid == IID_IAudioClockAdjustment) {
+            if (!tt_poke(out, static_cast<void *>(static_cast<IAudioClockAdjustment *>(&adjust_)))) return E_POINTER;
+            AddRef();
+            return S_OK;
+        }
         return qi(*piid, out, { &IID_IAudioClient, &IID_IAudioClient2, &IID_IAudioClient3 });
     }
 
@@ -3531,13 +3553,19 @@ public:
     HRESULT WINAPI GetChannelCount(UINT32 *n) override
     {
         if (!n) return NULL_REF_;
-        SessionRef s(cur_session());
-        *n = ch_count(s);
-        return S_OK;
+        if (!tt_mem_writable(n, sizeof(*n))) return E_POINTER;
+        UINT32 count = 0;
+        {
+            SessionRef s(cur_session());
+            count = ch_count(s);
+        }
+        return tt_poke(n, count) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetChannelVolume(UINT32 i, float v, const GUID *ctx) override
     {
         if (!vol_ok(v)) return E_INVALIDARG;
+        GUID g = GUID_NULL_;
+        if (ctx && !tt_peek_copy(&g, ctx, sizeof g)) return E_POINTER;
         SessionRef s(cur_session());
         {
             tt::ScopedLock l(sess_lock);
@@ -3545,52 +3573,58 @@ public:
             s->chvol[i] = v;
             s->vol_publish_locked();
         }
-        changed(s, i, ctx);
+        changed(s, i, &g);
         return S_OK;
     }
     HRESULT WINAPI GetChannelVolume(UINT32 i, float *v) override
     {
         if (!v) return NULL_REF_;
-        SessionRef s(cur_session());
+        if (!tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         float val = 0.0f;
         {
+            SessionRef s(cur_session());
             tt::ScopedLock l(sess_lock);
             if (i >= ch_count_locked(s)) return E_INVALIDARG;
             val = s->chvol[i];
         }
-        *v = val;
-        return S_OK;
+        return tt_poke(v, val) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetAllVolumes(UINT32 n, const float *v, const GUID *ctx) override
     {
         if (!v) return NULL_REF_;
-        SessionRef s(cur_session());
-        if (n != ch_count(s) || n > 32) return E_INVALIDARG;
+        GUID g = GUID_NULL_;
+        if (ctx && !tt_peek_copy(&g, ctx, sizeof g)) return E_POINTER;
+        if (n > 32) return E_INVALIDARG;
+        {
+            SessionRef s(cur_session());
+            if (n != ch_count(s)) return E_INVALIDARG;
+        }
         float tmp[32];
+        if (n && !tt_peek_copy(tmp, v, n * sizeof(float))) return E_POINTER;
         for (UINT32 i = 0; i < n; i++) {
-            tmp[i] = v[i];
             if (!vol_ok(tmp[i])) return E_INVALIDARG;
         }
+        SessionRef s(cur_session());
         {
             tt::ScopedLock l(sess_lock);
             if (n != ch_count_locked(s)) return E_INVALIDARG;
             memcpy(s->chvol, tmp, n * sizeof(float));
             s->vol_publish_locked();
         }
-        changed(s, (DWORD)-1, ctx);
+        changed(s, (DWORD)-1, &g);
         return S_OK;
     }
     HRESULT WINAPI GetAllVolumes(UINT32 n, float *v) override
     {
         if (!v) return NULL_REF_;
-        SessionRef s(cur_session());
         float tmp[32];
         {
+            SessionRef s(cur_session());
             tt::ScopedLock l(sess_lock);
-            if (n != ch_count_locked(s)) return E_INVALIDARG;
+            if (n != ch_count_locked(s) || n > 32) return E_INVALIDARG;
             memcpy(tmp, s->chvol, n * sizeof(float));
         }
-        memcpy(v, tmp, n * sizeof(float));
+        if (n && !tt_poke_copy(v, tmp, n * sizeof(float))) return E_POINTER;
         return S_OK;
     }
 };
@@ -3931,9 +3965,10 @@ void notify_session_created(Device *d, Session *s)
         if (!cbs) { s_undo.end(); session_release(s); return; }
         tt::UnwindUndo cbs_del(cbs, delete_audio_boxes<IAudioSessionNotification>, true);
         tt::UnwindUndo cbs_undo(cbs, drain_audio_boxes<IAudioSessionNotification>, false);
-        pthread_mutex_lock(&sess_lock);
-        for (const auto &p : sess_cbs) if (p.first == d) { p.second->pin(); cbs->push_back(p.second); }
-        pthread_mutex_unlock(&sess_lock);
+        {
+            tt::ScopedLock l(sess_lock);
+            for (const auto &p : sess_cbs) if (p.first == d) { p.second->pin(); cbs->push_back(p.second); }
+        }
         if (!cbs->empty()) {
             SessionControl *ctl = new (std::nothrow) SessionControl(s);
             if (ctl) {

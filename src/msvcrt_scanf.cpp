@@ -282,7 +282,7 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
                 size_t k = 0;
                 while (word[k] && c != EOF_ && (c | 0x20) == word[k] && len < width) { take(c); k++; }
                 bool ok = word[k] == 0 || (word[0] == 'i' && k == 3);   /* stopped right after "inf" */
-                if (!ok) { if (c == EOF_) return at_eof_failure(); done(); return assigned; }
+                if (!ok) { if (c == EOF_ && len < width) return at_eof_failure(); done(); return assigned; }
             } else {
                 while (c != EOF_ && isd(c)) { digits = true; take(c); }
                 if (*dp && c == uch(*dp)) {
@@ -298,7 +298,7 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
                     bool expdigits = false;
                     while (c != EOF_ && c >= '0' && c <= '9') { take(c); expdigits = true; }
                     /* "1e" and "1e+" are no number: the characters are consumed (bug: read as 1) */
-                    if (!expdigits) { if (c == EOF_) return at_eof_failure(); done(); return assigned; }
+                    if (!expdigits) { if (c == EOF_ && len < width) return at_eof_failure(); done(); return assigned; }
                 }
             }
             done();

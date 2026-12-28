@@ -30,6 +30,7 @@
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
+#include "util/io_threads.h"
 #include "util/guest_raise.h"
 #include "winmm_int.h"
 
@@ -1215,45 +1216,54 @@ void midi_play(Device *d)
         ((UINT (WINAPI *)(HANDLE, MIDIHDR_ *, UINT))wapi("midiOutUnprepareHeader"))(mo, &h, sizeof h);
     };
     auto notes_off = [&] { for (unsigned c = 0; c < 16; c++) mshort(mo, 0xB0 | c | 123 << 8); };
-    pthread_mutex_lock(&d->lock);
-    for (;;) {
-        double from = d->pos_ms, to = d->to_ms, sp = d->speed();
-        size_t i = 0;
-        /* chase: controller, program and pitch state and SysEx before the start, without notes */
-        for (; i < d->events.size() && d->events[i].ms < from; i++) {
-            const MidiEv &e = d->events[i];
-            if (e.kind == 0 && (e.msg & 0xF0) != 0x90 && (e.msg & 0xF0) != 0x80 && (e.msg & 0xF0) != 0xA0) mshort(mo, e.msg);
-            else if (e.kind == 1) mlong(e.sysex);
-        }
-        uint64_t t0 = tt_monotonic_100ns();
-        d->started_at = t0;
-        bool was_muted = d->muted;
-        auto now_ms = [&] { return from + (double)(tt_monotonic_100ns() - t0) / 10000.0 * sp; };
-        for (; i < d->events.size() && d->events[i].ms <= to && !d->stop_req; ) {
-            if (d->muted != was_muted) { was_muted = d->muted; if (was_muted) notes_off(); }   /* set audio all off: at once */
-            const MidiEv &e = d->events[i];
-            double now = now_ms();
-            if (e.ms > now) {
-                cond_wait_us(&d->cv, &d->lock, (int64_t)(std::min(e.ms - now, 20.0) * 1000.0 / sp) + 1);
-                continue;
-            }
-            if (!d->muted || e.kind != 0 || (e.msg & 0xF0) != 0x90) {
-                /* stamped with its due time: the timer's wake-up jitter does not reach the output */
-                if (e.kind == 0) tt_midi_short_at(mo, e.msg, t0 + (uint64_t)((e.ms - from) / sp * 10000.0));
+    struct UnlockGuard {
+        pthread_mutex_t &m;
+        explicit UnlockGuard(pthread_mutex_t &mu) : m(mu) { pthread_mutex_unlock(&m); }
+        ~UnlockGuard() { pthread_mutex_lock(&m); }
+    };
+    {
+        tt::ScopedLock l(d->lock);
+        for (;;) {
+            double from = d->pos_ms, to = d->to_ms, sp = d->speed();
+            size_t i = 0;
+            /* chase: controller, program and pitch state and SysEx before the start, without notes */
+            for (; i < d->events.size() && d->events[i].ms < from && !d->stop_req; i++) {
+                const MidiEv &e = d->events[i];
+                UnlockGuard u(d->lock);
+                if (e.kind == 0 && (e.msg & 0xF0) != 0x90 && (e.msg & 0xF0) != 0x80 && (e.msg & 0xF0) != 0xA0) mshort(mo, e.msg);
                 else if (e.kind == 1) mlong(e.sysex);
             }
-            i++;
+            uint64_t t0 = tt_monotonic_100ns();
+            d->started_at = t0;
+            bool was_muted = d->muted;
+            auto now_ms = [&] { return from + (double)(tt_monotonic_100ns() - t0) / 10000.0 * sp; };
+            for (; i < d->events.size() && d->events[i].ms <= to && !d->stop_req; ) {
+                if (d->muted != was_muted) { was_muted = d->muted; if (was_muted) { UnlockGuard u(d->lock); notes_off(); } }   /* set audio all off: at once */
+                const MidiEv &e = d->events[i];
+                double now = now_ms();
+                if (e.ms > now) {
+                    cond_wait_us(&d->cv, &d->lock, (int64_t)(std::min(e.ms - now, 20.0) * 1000.0 / sp) + 1);
+                    continue;
+                }
+                if (!d->muted || e.kind != 0 || (e.msg & 0xF0) != 0x90) {
+                    uint64_t when = t0 + (uint64_t)((e.ms - from) / sp * 10000.0);
+                    UnlockGuard u(d->lock);
+                    /* stamped with its due time: the timer's wake-up jitter does not reach the output */
+                    if (e.kind == 0) tt_midi_short_at(mo, e.msg, when);
+                    else if (e.kind == 1) mlong(e.sysex);
+                }
+                i++;
+            }
+            /* wait out the end position (the last notes' time) */
+            while (!d->stop_req) {
+                double now = now_ms();
+                if (now >= to) break;
+                cond_wait_us(&d->cv, &d->lock, (int64_t)((to - now) * 1000.0 / sp) + 1);
+            }
+            if (d->stop_req || !d->repeat) break;
+            d->pos_ms = d->from_ms;
         }
-        /* wait out the end position (the last notes' time) */
-        while (!d->stop_req) {
-            double now = now_ms();
-            if (now >= to) break;
-            cond_wait_us(&d->cv, &d->lock, (int64_t)((to - now) * 1000.0 / sp) + 1);
-        }
-        if (d->stop_req || !d->repeat) break;
-        d->pos_ms = d->from_ms;
     }
-    pthread_mutex_unlock(&d->lock);
     ((UINT (WINAPI *)(HANDLE))wapi("midiOutReset"))(mo);
     ((UINT (WINAPI *)(HANDLE))wapi("midiOutClose"))(mo);
     d->out = nullptr;
@@ -1935,7 +1945,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 CmdUnlock u(cx.lk);
                 tt::ScopedLock l(d->lock);
                 while (!d->closed && d->play_gen == gen && d->running && !tt_process_only_exiter())
-                    pthread_cond_wait(&d->cv, &d->lock);
+                    tt_cond_wait_look(&d->cv, &d->lock);
             }
             bool is_closed, last_waiter, superseded;
             {
@@ -2060,7 +2070,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 CmdUnlock u(cx.lk);
                 tt::ScopedLock l(d->lock);
                 while (!d->closed && d->play_gen == my_gen && d->running && !tt_process_only_exiter())
-                    pthread_cond_wait(&d->cv, &d->lock);
+                    tt_cond_wait_look(&d->cv, &d->lock);
             }
             bool is_closed, last_waiter, superseded;
             {

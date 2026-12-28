@@ -1004,12 +1004,14 @@ static WINAPI MMRESULT tt_waveOutRestart(HANDLE h)
 /* stop, return every queued header (WHDR_DONE, WOM_DONE) and set the position back to 0 */
 static WINAPI MMRESULT tt_waveOutReset(HANDLE h)
 {
-    std::vector<WAVEHDR_ *> done;
+    auto *done = new (std::nothrow) std::vector<WAVEHDR_ *>();
+    if (!done) return MMSYSERR_NOMEM;
+    tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::vector<WAVEHDR_ *> *>(p); }, /*at_end=*/true);
     CbInfo cb;
     {
         WaveOutUse u(h);
         wave_out *w = u.get();
-        if (!w) return MMSYSERR_INVALHANDLE;
+        if (!w) { done_undo.end(); delete done; return MMSYSERR_INVALHANDLE; }
         cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
         tt::ScopedLock cl_guard(w->ctrl_lock);
         IAudioClient_ *cl = nullptr;
@@ -1021,7 +1023,7 @@ static WINAPI MMRESULT tt_waveOutReset(HANDLE h)
         if (cl) { cl->Stop(); cl->Reset(); }
         {
             tt::ScopedLock l(w->lock);
-            for (auto &q : w->queue) { hdr_done(q.hdr); done.push_back(q.hdr); }
+            for (auto &q : w->queue) { hdr_done(q.hdr); done->push_back(q.hdr); }
             w->queue.clear(); w->pending.clear();
             w->cur = 0; w->cur_off = 0; w->copied_bytes = 0; w->held = 0; w->loop_start = (size_t)-1; w->break_loop = false;
             w->dec_pos = w->dec_frames = 0;
@@ -1029,7 +1031,9 @@ static WINAPI MMRESULT tt_waveOutReset(HANDLE h)
         }
         if (cl) cl->Start();
     }
-    for (auto *hd : done) fire_cb(cb, WOM_DONE, (DWORD_PTR)hd);
+    for (auto *hd : *done) fire_cb(cb, WOM_DONE, (DWORD_PTR)hd);
+    done_undo.end();
+    delete done;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_waveOutBreakLoop(HANDLE h)
@@ -1650,48 +1654,54 @@ static WINAPI MMRESULT tt_waveInStart(HANDLE h)
 /* stops recording; the header being filled is returned with what it holds, empty ones stay queued */
 static WINAPI MMRESULT tt_waveInStop(HANDLE h)
 {
-    std::vector<WAVEHDR_ *> done;
+    auto *done = new (std::nothrow) std::vector<WAVEHDR_ *>();
+    if (!done) return MMSYSERR_NOMEM;
+    tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::vector<WAVEHDR_ *> *>(p); }, /*at_end=*/true);
     CbInfo cb;
     {
         WaveInUse u(h);
         wave_in *w = u.get();
-        if (!w) return MMSYSERR_INVALHANDLE;
+        if (!w) { done_undo.end(); delete done; return MMSYSERR_INVALHANDLE; }
         cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
         tt::ScopedLock cl_guard(w->ctrl_lock);
         IAudioClient_ *cl = nullptr;
         {
             tt::ScopedLock l(w->lock);
             if (w->started) {
-                in_pump(w, done);
+                in_pump(w, *done);
                 w->started = false;
                 cl = w->client;
             }
             if (!w->queue.empty()) hdr_refresh(w->queue.front());
-            if (!w->queue.empty() && w->queue.front().rec) { WAVEHDR_ *f = w->queue.front().hdr; w->queue.pop_front(); in_complete(f, done); }
+            if (!w->queue.empty() && w->queue.front().rec) { WAVEHDR_ *f = w->queue.front().hdr; w->queue.pop_front(); in_complete(f, *done); }
         }
         if (cl) cl->Stop();
     }
-    for (auto *hd : done) fire_cb(cb, WIM_DATA, (DWORD_PTR)hd);
+    for (auto *hd : *done) fire_cb(cb, WIM_DATA, (DWORD_PTR)hd);
+    done_undo.end();
+    delete done;
     return MMSYSERR_NOERROR;
 }
 /* stops recording, returns every queued header and sets the position back to 0 */
 static WINAPI MMRESULT tt_waveInReset(HANDLE h)
 {
-    std::vector<WAVEHDR_ *> done;
+    auto *done = new (std::nothrow) std::vector<WAVEHDR_ *>();
+    if (!done) return MMSYSERR_NOMEM;
+    tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::vector<WAVEHDR_ *> *>(p); }, /*at_end=*/true);
     CbInfo cb;
     {
         WaveInUse u(h);
         wave_in *w = u.get();
-        if (!w) return MMSYSERR_INVALHANDLE;
+        if (!w) { done_undo.end(); delete done; return MMSYSERR_INVALHANDLE; }
         cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
         tt::ScopedLock cl_guard(w->ctrl_lock);
         IAudioClient_ *cl = nullptr;
         bool need_stop = false;
         {
             tt::ScopedLock l(w->lock);
-            if (w->started) { in_pump(w, done); w->started = false; need_stop = true; }
+            if (w->started) { in_pump(w, *done); w->started = false; need_stop = true; }
             cl = w->client;
-            for (auto &q : w->queue) in_complete(q.hdr, done);
+            for (auto &q : w->queue) in_complete(q.hdr, *done);
             w->queue.clear();
             w->bytes = 0;
         }
@@ -1700,7 +1710,9 @@ static WINAPI MMRESULT tt_waveInReset(HANDLE h)
             cl->Reset();
         }
     }
-    for (auto *hd : done) fire_cb(cb, WIM_DATA, (DWORD_PTR)hd);
+    for (auto *hd : *done) fire_cb(cb, WIM_DATA, (DWORD_PTR)hd);
+    done_undo.end();
+    delete done;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_waveInGetPosition(HANDLE h, MMTIME_ *t, UINT size)
@@ -2729,31 +2741,35 @@ static WINAPI MMRESULT tt_mixerGetLineControlsW(HANDLE obj, MIXERLINECONTROLSW_ 
     if (query > 2) return MMSYSERR_INVALFLAG;
     if (!lc) return MMSYSERR_INVALPARAM;
     tt_guest_touch(lc, sizeof *lc);
-    if (lc->cbStruct < sizeof *lc || !lc->pamxctrl || lc->cbmxctrl < sizeof(MIXERCONTROLW_)) return MMSYSERR_INVALPARAM;
+    MIXERLINECONTROLSW_ s;
+    if (!tt_peek_copy(&s, lc, sizeof s)) return MMSYSERR_INVALPARAM;
+    if (s.cbStruct < sizeof s || !s.pamxctrl || s.cbmxctrl < sizeof(MIXERCONTROLW_)) return MMSYSERR_INVALPARAM;
     UINT m;
     if (MMRESULT r = mixer_id(obj, flags & ~0xFu, &m)) return r;
     switch (query) {
     case 0: {  /* MIXER_GETLINECONTROLSF_ALL */
-        if (lc->dwLineID != LINE_DEST && lc->dwLineID != LINE_SRC) return MIXERR_INVALLINE;
-        if (lc->cControls != 2) return MMSYSERR_INVALPARAM;
+        if (s.dwLineID != LINE_DEST && s.dwLineID != LINE_SRC) return MIXERR_INVALLINE;
+        if (s.cControls != 2) return MMSYSERR_INVALPARAM;
         size_t span = 0;
-        if (__builtin_add_overflow((size_t)lc->cbmxctrl, sizeof(MIXERCONTROLW_), &span) || !tt_mem_writable(lc->pamxctrl, span))
+        if (__builtin_add_overflow((size_t)s.cbmxctrl, sizeof(MIXERCONTROLW_), &span) || !tt_mem_writable(s.pamxctrl, span))
             return MMSYSERR_INVALPARAM;
-        for (int i = 0; i < 2; i++) fill_control(lc->dwLineID, i, (MIXERCONTROLW_ *)((BYTE *)lc->pamxctrl + (size_t)i * lc->cbmxctrl));
+        for (int i = 0; i < 2; i++) fill_control(s.dwLineID, i, (MIXERCONTROLW_ *)((BYTE *)s.pamxctrl + (size_t)i * s.cbmxctrl));
         return MMSYSERR_NOERROR;
     }
-    case 1:   /* MIXER_GETLINECONTROLSF_ONEBYID: returns the line it belongs to */
-        if (lc->dwControlID > 3) return MIXERR_INVALCONTROL;
-        if (!tt_mem_writable(lc->pamxctrl, sizeof(MIXERCONTROLW_))) return MMSYSERR_INVALPARAM;
-        lc->dwLineID = lc->dwControlID < 2 ? LINE_DEST : LINE_SRC;
-        fill_control(lc->dwLineID, lc->dwControlID & 1, lc->pamxctrl);
+    case 1: {  /* MIXER_GETLINECONTROLSF_ONEBYID: returns the line it belongs to */
+        if (s.dwControlID > 3) return MIXERR_INVALCONTROL;
+        if (!tt_mem_writable(s.pamxctrl, sizeof(MIXERCONTROLW_))) return MMSYSERR_INVALPARAM;
+        DWORD line_id = s.dwControlID < 2 ? LINE_DEST : LINE_SRC;
+        lc->dwLineID = line_id;
+        fill_control(line_id, s.dwControlID & 1, s.pamxctrl);
         lc->cControls = 1;
         return MMSYSERR_NOERROR;
+    }
     default:  /* MIXER_GETLINECONTROLSF_ONEBYTYPE */
-        if (lc->dwLineID != LINE_DEST && lc->dwLineID != LINE_SRC) return MIXERR_INVALLINE;
-        if (lc->dwControlID != CT_VOLUME && lc->dwControlID != CT_MUTE) return MIXERR_INVALCONTROL;
-        if (!tt_mem_writable(lc->pamxctrl, sizeof(MIXERCONTROLW_))) return MMSYSERR_INVALPARAM;
-        fill_control(lc->dwLineID, lc->dwControlID == CT_MUTE, lc->pamxctrl);
+        if (s.dwLineID != LINE_DEST && s.dwLineID != LINE_SRC) return MIXERR_INVALLINE;
+        if (s.dwControlID != CT_VOLUME && s.dwControlID != CT_MUTE) return MIXERR_INVALCONTROL;
+        if (!tt_mem_writable(s.pamxctrl, sizeof(MIXERCONTROLW_))) return MMSYSERR_INVALPARAM;
+        fill_control(s.dwLineID, s.dwControlID == CT_MUTE, s.pamxctrl);
         return MMSYSERR_NOERROR;
     }
 }
@@ -2762,21 +2778,23 @@ static WINAPI MMRESULT tt_mixerGetLineControlsA(HANDLE obj, MIXERLINECONTROLSA_ 
     if ((flags & ~(0xF | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) || (flags & 0xF) > 2) return MMSYSERR_INVALFLAG;
     if (!a) return MMSYSERR_INVALPARAM;
     tt_guest_touch(a, sizeof *a);
-    if (a->cbStruct != sizeof *a || a->cbmxctrl != sizeof(MIXERCONTROLA_) || !a->pamxctrl) return MMSYSERR_INVALPARAM;
+    MIXERLINECONTROLSA_ sa;
+    if (!tt_peek_copy(&sa, a, sizeof sa)) return MMSYSERR_INVALPARAM;
+    if (sa.cbStruct != sizeof sa || sa.cbmxctrl != sizeof(MIXERCONTROLA_) || !sa.pamxctrl) return MMSYSERR_INVALPARAM;
     /* ONEBYTYPE and ONEBYID answer one control whatever cControls says (Wine: a game relies on it) */
     DWORD query = flags & 0xF;
-    DWORD n = query == 1 || query == 2 ? 1 : a->cControls;
+    DWORD n = query == 1 || query == 2 ? 1 : sa.cControls;
     if (n > 2) n = 3;   /* still a wrong count for ALL: the W call rejects it */
     MIXERCONTROLW_ wc[3];
-    MIXERLINECONTROLSW_ w = { sizeof w, a->dwLineID, a->dwControlID, n, sizeof(MIXERCONTROLW_), wc };
+    MIXERLINECONTROLSW_ w = { sizeof w, sa.dwLineID, sa.dwControlID, n, sizeof(MIXERCONTROLW_), wc };
     if (MMRESULT r = tt_mixerGetLineControlsW(obj, &w, flags)) return r;
     DWORD out_n = query == 0 ? w.cControls : 1;
     size_t need = 0;
-    if (__builtin_mul_overflow((size_t)out_n, sizeof(MIXERCONTROLA_), &need) || !tt_mem_writable(a->pamxctrl, need))
+    if (__builtin_mul_overflow((size_t)out_n, sizeof(MIXERCONTROLA_), &need) || !tt_mem_writable(sa.pamxctrl, need))
         return MMSYSERR_INVALPARAM;
     a->dwLineID = w.dwLineID;
     for (DWORD i = 0; i < out_n; i++) {
-        MIXERCONTROLA_ &c = a->pamxctrl[i];
+        MIXERCONTROLA_ &c = sa.pamxctrl[i];
         c.cbStruct = sizeof c; c.dwControlID = wc[i].dwControlID; c.dwControlType = wc[i].dwControlType;
         c.fdwControl = wc[i].fdwControl; c.cMultipleItems = wc[i].cMultipleItems;
         w_to_a(c.szShortName, wc[i].szShortName, 16);

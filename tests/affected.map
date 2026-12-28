@@ -19340,3 +19340,17 @@ src/wininet.cpp                      ^test_h23_s5_rem_1440\b
 src/mf_ext_asf.cpp                   ^test_h23_s5_rem_1440\b
 src/wmvcore.cpp                      ^test_h23_s5_rem_1440\b
 tests/test_h23_s5_rem_1440.c         ^test_h23_s5_rem_1440\b
+src/winmm_midi.cpp                   ^test_h23_s6_sat_1440\b
+src/winmm_timer.cpp                  ^test_h23_s6_sat_1440\b
+src/winmm_mci.cpp                    ^test_h23_s6_sat_1440\b
+src/winmm_wave.cpp                   ^test_h23_s6_sat_1440\b
+src/fwpuclnt.cpp                     ^test_h23_s6_sat_1440\b
+src/msvcrt_scanf.cpp                 ^test_h23_s6_sat_1440\b
+src/setupapi_inf.cpp                 ^test_h23_s6_sat_1440\b
+src/p2_launcher_ui_classes.cpp       ^test_h23_s6_sat_1440\b
+src/p4_satellites.cpp                ^test_h23_s6_sat_1440\b
+src/p4_tail_w4.cpp                   ^test_h23_s6_sat_1440\b
+src/vcruntime.cpp                    ^test_h23_s6_sat_1440\b
+src/audio.cpp                        ^test_h23_s6_sat_1440\b
+src/p4_com_classes.cpp               ^test_h23_s6_sat_1440\b
+tests/test_h23_s6_sat_1440.c         ^test_h23_s6_sat_1440\b

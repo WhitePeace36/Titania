@@ -2224,44 +2224,55 @@ static inline UINT call_file_cb(file_cb cb, void *ctx, UINT n, UINT_PTR p1, UINT
 
 BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
 {
-    auto q = queue_of(h);
-    if (!q) { set_error(ERR_INVALID_HANDLE); return FALSE; }
-    if (!file_cb_readable(cb, ctx)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    std::vector<Op> del_ops, ren_ops, copy_ops;
+    struct CommitState {
+        std::vector<Op> del_ops, ren_ops, copy_ops;
+        ustr s, t, cur_srcp;
+    };
+    CommitState *st = nullptr;
+    tt::UnwindUndo st_undo(nullptr, [](void *p) { delete static_cast<CommitState *>(p); }, /*at_end=*/true);
     {
+        auto q = queue_of(h);
+        if (!q) { set_error(ERR_INVALID_HANDLE); return FALSE; }
+        if (!file_cb_readable(cb, ctx)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
         tt::ScopedLock ql(q->mu);
         if (q->copies.empty() && q->deletes.empty() && q->renames.empty()) return TRUE;
-        del_ops = q->deletes;
-        ren_ops = q->renames;
-        copy_ops = q->copies;
+        st = new (std::nothrow) CommitState();
+        if (!st) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        st_undo.held(st);
+        st->del_ops = q->deletes;
+        st->ren_ops = q->renames;
+        st->copy_ops = q->copies;
         std::unordered_map<const Media *, MediaPtr<Media>> mclone;
-        for (Op &op : copy_ops) {
+        for (Op &op : st->copy_ops) {
             if (!op.media) continue;
             auto &slot = mclone[op.media.get()];
             if (!slot) {
                 slot.reset(new (std::nothrow) Media(*op.media));
-                if (!slot) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                if (!slot) { set_error(ERROR_NOT_ENOUGH_MEMORY); st_undo.end(); delete st; return FALSE; }
             }
             op.media = slot;
         }
     }
-    if (!call_file_cb(cb, ctx, SPFILENOTIFY_STARTQUEUE, (UINT_PTR)owner, 0)) return FALSE;
+    if (!call_file_cb(cb, ctx, SPFILENOTIFY_STARTQUEUE, (UINT_PTR)owner, 0)) {
+        st_undo.end();
+        delete st;
+        return FALSE;
+    }
     BOOL result = FALSE;
     DWORD fail_err = 0;
-    ustr s, t;
     FILEPATHS_W paths;
-    auto fill = [&](const ustr &src, const ustr &dst) { s = src; t = dst; paths = { wc(t), src.empty() ? nullptr : wc(s), 0, 0 }; };
+    auto fill = [&](const ustr &src, const ustr &dst) { st->s = src; st->t = dst; paths = { wc(st->t), src.empty() ? nullptr : wc(st->s), 0, 0 }; };
     UINT r;
-    if (!del_ops.empty()) {
+    if (!st->del_ops.empty()) {
         set_error(0);
-        if (!call_file_cb(cb, ctx, SPFILENOTIFY_STARTSUBQUEUE, FILEOP_DELETE, del_ops.size())) goto done;
-        for (const Op &op : del_ops) {
+        if (!call_file_cb(cb, ctx, SPFILENOTIFY_STARTSUBQUEUE, FILEOP_DELETE, st->del_ops.size())) goto done;
+        for (const Op &op : st->del_ops) {
             fill(ustr(), op_target(op));
             set_error(0);
             r = call_file_cb(cb, ctx, SPFILENOTIFY_STARTDELETE, (UINT_PTR)&paths, FILEOP_DELETE);
             if (r == FILEOP_ABORT) goto done;
             while (r == FILEOP_DOIT) {
-                if (guarded_delete(t)) break;
+                if (guarded_delete(st->t)) break;
                 DWORD e = last_error();
                 paths.Win32Error = e;
                 set_error(e);
@@ -2272,26 +2283,26 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
         }
         call_file_cb(cb, ctx, SPFILENOTIFY_ENDSUBQUEUE, FILEOP_DELETE, 0);
     }
-    if (!ren_ops.empty()) {
+    if (!st->ren_ops.empty()) {
         set_error(0);
-        if (!call_file_cb(cb, ctx, SPFILENOTIFY_STARTSUBQUEUE, FILEOP_RENAME, ren_ops.size())) goto done;
-        for (const Op &op : ren_ops) {
+        if (!call_file_cb(cb, ctx, SPFILENOTIFY_STARTSUBQUEUE, FILEOP_RENAME, st->ren_ops.size())) goto done;
+        for (const Op &op : st->ren_ops) {
             fill(join(op.src_path, op.src_file), op_target(op));
             set_error(0);
             r = call_file_cb(cb, ctx, SPFILENOTIFY_STARTRENAME, (UINT_PTR)&paths, FILEOP_RENAME);
             if (r == FILEOP_ABORT) goto done;
             while (r == FILEOP_DOIT) {
-                if (!in_drive_c(s, true) || !in_drive_c(t, true)) set_error(ERR_ACCESS_DENIED);
+                if (!in_drive_c(st->s, true) || !in_drive_c(st->t, true)) set_error(ERR_ACCESS_DENIED);
                 else {
-                    char *us = tt_win_to_unix(u8(s).c_str());
-                    char *ut = tt_win_to_unix(u8(t).c_str());
+                    char *us = tt_win_to_unix(u8(st->s).c_str());
+                    char *ut = tt_win_to_unix(u8(st->t).c_str());
                     struct stat ss{}, ts{};
                     bool can_unlink_dst = us && ut && !lstat(us, &ss) &&
                                           (lstat(ut, &ts) != 0 || ss.st_dev != ts.st_dev || ss.st_ino != ts.st_ino);
                     free(us);
                     free(ut);
-                    if (can_unlink_dst) prepare_overwrite(t, false);
-                    if (k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>("MoveFileW")(wc(s), wc(t))) break;
+                    if (can_unlink_dst) prepare_overwrite(st->t, false);
+                    if (k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>("MoveFileW")(wc(st->s), wc(st->t))) break;
                 }
                 DWORD e = last_error();
                 paths.Win32Error = e;
@@ -2303,20 +2314,20 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
         }
         call_file_cb(cb, ctx, SPFILENOTIFY_ENDSUBQUEUE, FILEOP_RENAME, 0);
     }
-    if (!copy_ops.empty()) {
+    if (!st->copy_ops.empty()) {
         set_error(0);
-        if (!call_file_cb(cb, ctx, SPFILENOTIFY_STARTSUBQUEUE, FILEOP_COPY, copy_ops.size())) goto done;
-        for (Op &op : copy_ops) {
+        if (!call_file_cb(cb, ctx, SPFILENOTIFY_STARTSUBQUEUE, FILEOP_COPY, st->copy_ops.size())) goto done;
+        for (Op &op : st->copy_ops) {
             /* the first file of a medium: the callback is asked for it (NEEDMEDIA), and may name another root */
             if (!op.media->resolved) {
-                ustr cur_srcp = join(op.media->root, op.src_path);
+                st->cur_srcp = join(op.media->root, op.src_path);
                 for (int tries = 0; tries < 8; tries++) {
                     WCHAR newpath[MAX_PATH_] = { 0 };
                     SOURCE_MEDIA_W sm = {
                         nullptr,
                         op.media->tag.empty() ? nullptr : wc(op.media->tag),
                         op.media->desc.empty() ? nullptr : wc(op.media->desc),
-                        wc(cur_srcp),
+                        wc(st->cur_srcp),
                         wc(op.src_file),
                         op.style & 0xC400
                     };
@@ -2338,7 +2349,7 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
                             op.src_path.clear();
                         }
                         op.media->root = new_root;
-                        cur_srcp = np;
+                        st->cur_srcp = np;
                         bool found = exists(join(np, op.src_file));
                         if (!found && op.media->tag.size() > 4 && ieq(op.media->tag.substr(op.media->tag.size() - 4), u".cab"))
                             found = exists(join(np, op.media->tag)) || exists(join(op.media->root, op.media->tag));
@@ -2357,13 +2368,13 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
             if (r == FILEOP_SKIP) continue;
             while (r == FILEOP_DOIT || r == FILEOP_NEWPATH) {
                 DWORD e;
-                if (!in_drive_c(t, true)) e = ERR_ACCESS_DENIED;
+                if (!in_drive_c(st->t, true)) e = ERR_ACCESS_DENIED;
                 else {
                     make_dirs(op.dst_path);
-                    if (do_copy(s, t, op.style)) break;
+                    if (do_copy(st->s, st->t, op.style)) break;
                     e = last_error();
                 }
-                if ((e == ERR_FILE_NOT_FOUND || e == ERR_PATH_NOT_FOUND) && from_cabinet(op.media.get(), op.src_path, op.src_file, t)) { op.media->cabinet = true; break; }
+                if ((e == ERR_FILE_NOT_FOUND || e == ERR_PATH_NOT_FOUND) && from_cabinet(op.media.get(), op.src_path, op.src_file, st->t)) { op.media->cabinet = true; break; }
                 paths.Win32Error = e;
                 set_error(e);
                 WCHAR newpath[MAX_PATH_] = { 0 };
@@ -2382,6 +2393,8 @@ done:
         call_file_cb(cb, ctx, SPFILENOTIFY_ENDQUEUE, (UINT_PTR)result, 0);
         if (!result) set_error(e ? e : ERR_CANCELLED);
     }
+    st_undo.end();
+    delete st;
     return result;
 }
 
@@ -8643,9 +8656,12 @@ WINAPI BOOL tt_LookUpStringInTable(const STRING_TO_DATA_ *table, const WCHAR *st
     if (!table || !str || !data_out || !tt_mem_writable(data_out, sizeof(*data_out))) return FALSE;
     ustr target;
     if (!probe_wstr_in(str, target)) return FALSE;
-    for (size_t i = 0; i < 4096; i++) {
+    for (size_t i = 0; ; i++) {
         STRING_TO_DATA_ ent{};
-        if (!tt_mem_readable(&table[i], sizeof(ent)) || !tt_peek_copy(&ent, &table[i], sizeof(ent))) return FALSE;
+        size_t off = 0;
+        if (!tt::checked_mul(i, sizeof(ent), &off) || (uintptr_t)table > UINTPTR_MAX - off) return FALSE;
+        const STRING_TO_DATA_ *p = &table[i];
+        if (!tt_mem_readable(p, sizeof(ent)) || !tt_peek_copy(&ent, p, sizeof(ent))) return FALSE;
         if (!ent.String) return FALSE;
         ustr cur;
         if (!probe_wstr_in(ent.String, cur)) return FALSE;

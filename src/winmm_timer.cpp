@@ -22,6 +22,8 @@
 #include "titania.h"
 #include "mmcss.h"
 #include "util/code_ptr.h"
+#include "util/io_threads.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -34,7 +36,6 @@ constexpr UINT MAX_TIMERS = 16, MIN_DELAY = 1, MAX_DELAY = 1000000;   /* timeGet
 typedef void (WINAPI *timecb_t)(UINT id, UINT msg, DWORD_PTR user, DWORD_PTR dw1, DWORD_PTR dw2);
 
 int64_t mono_ns() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec; }
-timespec ns_to_ts(int64_t ns) { timespec t; t.tv_sec = (time_t)(ns / 1000000000LL); t.tv_nsec = (long)(ns % 1000000000LL); return t; }
 
 struct MmTimer {
     UINT id = 0;   /* 0: free */
@@ -115,14 +116,20 @@ DWORD WINAPI timer_thread(void *)
     /* the test hook (TITANIA_TEST_HOOKS=1): TITANIA_TEST_TIMER_CALL_MS ms between the check of a callback and its call, and before an event is signalled */
     const char *hooks = getenv("TITANIA_TEST_HOOKS"), *hold = getenv("TITANIA_TEST_TIMER_CALL_MS");
     const int hold_ms = hooks && hooks[0] == '1' && hold ? atoi(hold) : 0;
-    pthread_mutex_lock(&lock);
+    struct UnlockGuard {
+        pthread_mutex_t &m;
+        explicit UnlockGuard(pthread_mutex_t &mu) : m(mu) { pthread_mutex_unlock(&m); }
+        ~UnlockGuard() { pthread_mutex_lock(&m); }
+    };
+    tt::ScopedLock l(lock);
     for (;;) {
+        if (tt_process_only_exiter()) break;
         MmTimer *next = nullptr;
         for (MmTimer &t : timers)
             if (t.id && !t.firing && (!next || t.due_ns < next->due_ns)) next = &t;
-        if (!next) { pthread_cond_wait(&wake, &lock); continue; }
+        if (!next) { tt_cond_wait_look(&wake, &lock); continue; }
         int64_t now = mono_ns();
-        if (now < next->due_ns) { timespec ts = ns_to_ts(next->due_ns); pthread_cond_clockwait(&wake, &lock, CLOCK_MONOTONIC, &ts); continue; }   /* re-evaluated: timers may have changed */
+        if (now < next->due_ns) { tt_cond_wait_look(&wake, &lock, next->due_ns); continue; }   /* re-evaluated: timers may have changed */
         MmTimer t = *next;
         if (t.flags & TIME_PERIODIC) {
             int64_t period_ns = (int64_t)t.delay * 1000000LL;
@@ -141,44 +148,57 @@ DWORD WINAPI timer_thread(void *)
         bool fn = !(t.flags & (TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE));
         bool sync = t.flags & TIME_KILL_SYNCHRONOUS;   /* (an event's signal, too: bug, it came after the kill, also to the next event with that handle value) */
         if (sync) sync_id = t.id;
-        pthread_mutex_unlock(&lock);
         bool bad_cb = false;
-        if (__builtin_expect(hold_ms, 0) && !fn) usleep(hold_ms * 1000);
-        if (t.flags & TIME_CALLBACK_EVENT_SET) set_event((HANDLE)t.func);
-        else if (t.flags & TIME_CALLBACK_EVENT_PULSE) pulse_event((HANDLE)t.func);
-        else {
-            const uint64_t *vg = vm_gen_ptr();
-            uint64_t gen = vg ? __atomic_load_n(vg, __ATOMIC_ACQUIRE) : 0;
-            CbCache &cc = cb_cache[t.id % MAX_TIMERS];
-            bool exec_ok;
-            if (vg && cc.id == t.id && cc.func == t.func && cc.gen == gen) {
-                exec_ok = cc.ok;
-            } else {
-                exec_ok = tt_code_executable(t.func);
-                if (vg) { cc.id = t.id; cc.func = t.func; cc.gen = gen; cc.ok = exec_ok; }
+        {
+            UnlockGuard u(lock);
+            if (__builtin_expect(hold_ms, 0) && !fn) usleep(hold_ms * 1000);
+            if (t.flags & TIME_CALLBACK_EVENT_SET) set_event((HANDLE)t.func);
+            else if (t.flags & TIME_CALLBACK_EVENT_PULSE) pulse_event((HANDLE)t.func);
+            else {
+                const uint64_t *vg = vm_gen_ptr();
+                uint64_t gen = vg ? __atomic_load_n(vg, __ATOMIC_ACQUIRE) : 0;
+                CbCache &cc = cb_cache[t.id % MAX_TIMERS];
+                bool exec_ok;
+                if (vg && cc.id == t.id && cc.func == t.func && cc.gen == gen) {
+                    exec_ok = cc.ok;
+                } else {
+                    exec_ok = tt_code_executable(t.func);
+                    if (vg) { cc.id = t.id; cc.func = t.func; cc.gen = gen; cc.ok = exec_ok; }
+                }
+                if (__builtin_expect(hold_ms, 0)) usleep(hold_ms * 1000);
+                bad_cb = !exec_ok || !tt_seh_guard(call_timer, &t, call_page_gone, &t, nullptr);
             }
-            if (__builtin_expect(hold_ms, 0)) usleep(hold_ms * 1000);
-            bad_cb = !exec_ok || !tt_seh_guard(call_timer, &t, call_page_gone, &t, nullptr);
         }
-        pthread_mutex_lock(&lock);
         if (sync) { sync_id = 0; pthread_cond_broadcast(&sync_done); }
         if (bad_cb && next->id == t.id) {
             UINT p = next->period;
             next->id = 0; next->period = 0; next->firing = false;
-            pthread_mutex_unlock(&lock);
+            UnlockGuard u(lock);
             period_ref(p, false);
-            pthread_mutex_lock(&lock);
-        } else if (!(t.flags & TIME_PERIODIC) && !fn) { pthread_mutex_unlock(&lock); period_ref(t.period, false); pthread_mutex_lock(&lock); }
-        else if (!(t.flags & TIME_PERIODIC) && next->id == t.id) {   /* not killed by its callback (which released it) */
+        } else if (!(t.flags & TIME_PERIODIC) && !fn) {
+            UnlockGuard u(lock);
+            period_ref(t.period, false);
+        } else if (!(t.flags & TIME_PERIODIC) && next->id == t.id) {   /* not killed by its callback (which released it) */
             UINT p = next->period;
             next->id = 0; next->period = 0; next->firing = false;
-            pthread_mutex_unlock(&lock);
+            UnlockGuard u(lock);
             period_ref(p, false);
-            pthread_mutex_lock(&lock);
         }
     }
     return 0;
 }
+
+struct OptLock {
+    bool held = false;
+    explicit OptLock(bool try_only)
+    {
+        held = try_only ? (pthread_mutex_trylock(&lock) == 0) : (pthread_mutex_lock(&lock), true);
+    }
+    ~OptLock() { if (held) pthread_mutex_unlock(&lock); }
+    explicit operator bool() const { return held; }
+    OptLock(const OptLock &) = delete;
+    OptLock &operator=(const OptLock &) = delete;
+};
 
 }   // namespace
 
@@ -198,24 +218,27 @@ static WINAPI UINT tt_timeSetEvent(UINT delay, UINT resolution, void *func, DWOR
     UINT id = 0;
     HANDLE started = nullptr;
     {
-        if (down) { if (pthread_mutex_trylock(&lock) != 0) { period_ref(req_period, false); return 0; } } else pthread_mutex_lock(&lock);   /* a frozen thread may hold it */
-        UINT i = 0;
-        while (i < MAX_TIMERS && timers[i].id) i++;
-        if (i == MAX_TIMERS) { pthread_mutex_unlock(&lock); period_ref(req_period, false); return 0; }   /* Windows' limit (Wine's tests: the 17th fails) */
-        /* fresh 16-bit IDs (bug: they outgrew a WORD after ~4096 timers); i stays id % 16 */
-        do id = (WORD)(MAX_TIMERS * ++created + i); while (!id);
-        MmTimer &t = timers[i];
-        t.id = id; t.delay = delay; t.flags = flags; t.func = func; t.user = user; t.firing = false;
-        t.period = req_period;
-        t.due_ns = mono_ns() + (int64_t)delay * 1000000LL;
-        if (!thread) {
-            DWORD err;   /* (not CreateThread: no hook of the program on ntdll!NtCreateThreadEx may run under the lock) */
-            thread = started = tt_thread_create_internal(0, timer_thread, nullptr, 0, &thread_id, &err);
-            if (!thread) { t.id = 0; t.period = 0; pthread_mutex_unlock(&lock); period_ref(req_period, false); return 0; }
+        OptLock l(down);
+        if (l) {   /* a frozen thread may hold it */
+            UINT i = 0;
+            while (i < MAX_TIMERS && timers[i].id) i++;
+            if (i < MAX_TIMERS) {   /* Windows' limit (Wine's tests: the 17th fails) */
+                /* fresh 16-bit IDs (bug: they outgrew a WORD after ~4096 timers); i stays id % 16 */
+                do id = (WORD)(MAX_TIMERS * ++created + i); while (!id);
+                MmTimer &t = timers[i];
+                t.id = id; t.delay = delay; t.flags = flags; t.func = func; t.user = user; t.firing = false;
+                t.period = req_period;
+                t.due_ns = mono_ns() + (int64_t)delay * 1000000LL;
+                if (!thread) {
+                    DWORD err;   /* (not CreateThread: no hook of the program on ntdll!NtCreateThreadEx may run under the lock) */
+                    thread = started = tt_thread_create_internal(0, timer_thread, nullptr, 0, &thread_id, &err);
+                    if (!thread) { t.id = 0; t.period = 0; id = 0; }
+                }
+            }
         }
-        pthread_mutex_unlock(&lock);
-        if (started) k32<BOOL (WINAPI *)(HANDLE, int)>("SetThreadPriority")(started, 15 /* THREAD_PRIORITY_TIME_CRITICAL */);
     }
+    if (!id) { period_ref(req_period, false); return 0; }
+    if (started) k32<BOOL (WINAPI *)(HANDLE, int)>("SetThreadPriority")(started, 15 /* THREAD_PRIORITY_TIME_CRITICAL */);
     pthread_cond_signal(&wake);
     tt_set_last_error(0);
     return id;
@@ -227,12 +250,12 @@ static WINAPI UINT tt_timeKillEvent(UINT id)
     UINT flags, period;
     bool down = shutting_down();
     {
-        if (down) { if (pthread_mutex_trylock(&lock) != 0) return TIMERR_NOCANDO; } else pthread_mutex_lock(&lock);
+        OptLock l(down);
+        if (!l) return TIMERR_NOCANDO;
         MmTimer &t = timers[id % MAX_TIMERS];
-        if (!id || t.id != id) { pthread_mutex_unlock(&lock); return TIMERR_NOCANDO; }
+        if (!id || t.id != id) return TIMERR_NOCANDO;
         flags = t.flags; period = t.period;
         t.id = 0; t.period = 0; t.firing = false;
-        pthread_mutex_unlock(&lock);
     }
     pthread_cond_signal(&wake);
     /* during shutdown the timer thread is frozen, maybe inside a callback: no wait
@@ -241,7 +264,8 @@ static WINAPI UINT tt_timeKillEvent(UINT id)
     period_ref(period, false);
     if (flags & TIME_KILL_SYNCHRONOUS) {
         tt::ScopedLock l(lock);
-        if ((DWORD)tt_ensure_thread()->tid != thread_id) while (sync_id == id) pthread_cond_wait(&sync_done, &lock);
+        if ((DWORD)tt_ensure_thread()->tid != thread_id)
+            while (sync_id == id && !tt_process_only_exiter()) tt_cond_wait_look(&sync_done, &lock);
     }
     return TIMERR_NOERROR;
 }

@@ -17,6 +17,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
+#include "util/io_threads.h"
 #include "com.h"
 #include <new>
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
@@ -3033,7 +3034,7 @@ void drain_sub_locked(FwpEngine &eng, const FwpSubPtr &sub)
         for (const ActiveSubCb *r : sub->active_cbs)
             if (r->tid != self) { busy = true; break; }
         if (!busy) break;
-        pthread_cond_wait(&eng.sub_cv, &eng.lock);
+        tt_cond_wait_look(&eng.sub_cv, &eng.lock);
     }
 }
 
