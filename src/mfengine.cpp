@@ -27,6 +27,7 @@
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
 #include "util/call_refs.h"
+#include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include "util/com_box.h"
@@ -1063,26 +1064,43 @@ public:
         IMFSourceResolver_ *res = nullptr;
         HRESULT hr = mfapi<HRESULT (WINAPI *)(IMFSourceResolver_ **)>("mfplat", "MFCreateSourceResolver")(&res);
         if (hr < 0) return hr;
+        tt::CallRefs refs;
+        refs.hold(res);
         DWORD type = 0; tt::IUnknown *unk = nullptr;
         const DWORD flags = 1 /* MF_RESOLUTION_MEDIASOURCE */;
         hr = bs ? res->CreateObjectFromByteStream(bs, url.empty() ? nullptr : (const WCHAR *)url.c_str(), flags, nullptr, &type, &unk)
                 : res->CreateObjectFromURL((const WCHAR *)url.c_str(), flags, nullptr, &type, &unk);
-        res->Release();
-        if (hr < 0) return hr;
+        refs.undo(res);
+        if (hr < 0 || !unk) return hr < 0 ? hr : E_FAIL;
+        refs.hold(unk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+        if (!tt_probe_com_iface(unk, 3, true)) return E_NOINTERFACE;
         IMFMediaSource_ *src = nullptr;
-        hr = unk->QueryInterface(StackGuid(IID_IMFMediaSource), (void **)&src);
-        unk->Release();
-        if (hr < 0) return hr;
+        { tt::AppCall app; hr = unk->QueryInterface(StackGuid(IID_IMFMediaSource), (void **)&src); }
+        refs.undo(unk);
+        if (hr < 0 || !src) return hr < 0 ? hr : E_NOINTERFACE;
+        refs.hold(src, [](void *p) { tt::com_release_safe(static_cast<IMFMediaSource_ *>(p)); });
+        if (!tt_probe_com_slots(src, { 8, 12 })) return E_NOINTERFACE;
         IMFPresentationDescriptor_ *pd = nullptr;
-        hr = src->CreatePresentationDescriptor(&pd);
-        if (hr < 0) { src->Shutdown(); src->Release(); return hr; }
+        { tt::AppCall app; hr = src->CreatePresentationDescriptor(&pd); }
+        if (hr < 0 || !pd) {
+            { tt::AppCall app; src->Shutdown(); }
+            return hr < 0 ? hr : E_FAIL;
+        }
+        refs.hold(pd, [](void *p) { tt::com_release_safe(static_cast<IMFPresentationDescriptor_ *>(p)); });
+        if (!tt_probe_com_slots(pd, { 33, 34 })) {
+            { tt::AppCall app; src->Shutdown(); }
+            return E_NOINTERFACE;
+        }
         auto *src_ref = new (std::nothrow) tt_mf_ifaces::ComRef<IMFMediaSource_>(src, false);
         auto *pd_ref = new (std::nothrow) tt_mf_ifaces::ComRef<IMFPresentationDescriptor_>(pd, false);
         if (!src_ref || !pd_ref) {
-            if (src_ref) { src_ref->ptr->Shutdown(); src_ref->drop(); } else { src->Shutdown(); src->Release(); }
-            if (pd_ref) pd_ref->drop(); else pd->Release();
+            if (src_ref) { refs.give(src); { tt::AppCall app; src_ref->ptr->Shutdown(); } src_ref->drop(); }
+            else { tt::AppCall app; src->Shutdown(); }
+            if (pd_ref) { refs.give(pd); pd_ref->drop(); }
             return E_OUTOFMEMORY;
         }
+        refs.give(src);
+        refs.give(pd);
         {
             tt::ScopedLock l(lock_);
             source_ = src_ref; pd_ = pd_ref;
@@ -2432,8 +2450,14 @@ public:
         UINT stride = 0, size = 0; BYTE *p = nullptr;
         { tt::AppCall app; hr = lk->GetStride(&stride); }
         if (hr >= 0) { tt::AppCall app; hr = lk->GetDataPointer(&size, &p); }
-        if (hr >= 0 && (!p || stride < w * 4 || (h > 0 && ((size_t)size < (size_t)stride * (h - 1) + w * 4 || !tt_mem_writable(p, (size_t)stride * (h - 1) + w * 4))))) hr = E_FAIL;
-        if (hr >= 0) for (UINT y = 0; y < h; y++) memcpy(p + (size_t)y * stride, praw + (size_t)y * w * 4, (size_t)w * 4);
+        uint64_t row_bytes = 0, rows_span = 0, need = 0;
+        bool ok_dim = tt::checked_mul((uint64_t)w, (uint64_t)4, &row_bytes);
+        if (ok_dim && h > 0)
+            ok_dim = tt::checked_mul((uint64_t)stride, (uint64_t)(h - 1), &rows_span) &&
+                     tt::checked_add(rows_span, row_bytes, &need) &&
+                     need <= size && need <= SIZE_MAX;
+        if (hr >= 0 && (!p || !ok_dim || (uint64_t)stride < row_bytes || (h > 0 && !tt_mem_writable(p, (size_t)need)))) hr = E_FAIL;
+        if (hr >= 0) for (UINT y = 0; y < h; y++) memcpy(p + (size_t)y * stride, praw + (size_t)y * (size_t)row_bytes, (size_t)row_bytes);
         refs.undo(lk);
         pic_undo.end();
         pic.attach(praw, pn, pcap);

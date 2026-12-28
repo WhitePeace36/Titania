@@ -14,6 +14,7 @@
 #include "mf_ffmpeg.h"
 #include "util/ascii.h"
 #include "util/asf_bitrate.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/dib.h"
 #include "util/disp_table.h"
@@ -1941,8 +1942,11 @@ static bool reg_read_prop_hkcr(const std::u16string &subkey, const std::u16strin
         return false;
     DWORD type = 0, cb = 0;
     LONG rc = fn_query(hk, (const WCHAR *)val_name.c_str(), nullptr, &type, nullptr, &cb);
-    if (rc != 0 || cb > 65536u) { fn_close(hk); return false; }
-    std::vector<BYTE> raw(cb ? cb : 2u, 0);
+    if (rc != 0) { fn_close(hk); return false; }
+    std::vector<BYTE> raw;
+    size_t need = cb ? (size_t)cb : 2u;
+    if (!tt::try_vec_grow(raw, need)) { fn_close(hk); return false; }
+    raw.resize(need, 0);
     if (cb > 0 && fn_query(hk, (const WCHAR *)val_name.c_str(), nullptr, &type, raw.data(), &cb) != 0) {
         fn_close(hk);
         return false;
@@ -6232,11 +6236,15 @@ public:
                 pthread_mutex_unlock(&mpeg_mu_);
             }
             for (int drained = 0; draining && drained < 256; ++drained) {
-                MpegBuf img;
-                tt::UnwindUndo img_undo(&img, [](void *x) {
-                    auto *b = static_cast<MpegBuf *>(x);
-                    free(b->p); b->p = nullptr; b->n = 0;
-                });
+                struct BoxMpegBuf {
+                    MpegBuf *p;
+                    tt::UnwindUndo u;
+                    BoxMpegBuf() : p(new (std::nothrow) MpegBuf()),
+                        u(p, [](void *x) { delete static_cast<MpegBuf *>(x); }, false) {}
+                    ~BoxMpegBuf() { u.end(); delete p; }
+                } img_box;
+                if (!img_box.p) break;
+                MpegBuf &img = *img_box.p;
                 bool have_frame = false, converted = false;
                 ULONG out_sample_sz = 0;
                 {
@@ -14800,22 +14808,37 @@ public:
     HRESULT gate(unsigned gen, bool input) { tt::ScopedLock l(lock_); return gate_locked(gen, input); }
     static void snap_over(void *self)
     {
+        if (!self) return;
         DmoWrapperFilter *f = static_cast<DmoWrapperFilter *>(self);
         tt::ScopedLock l(f->lock_);
         if (--f->snap_inflight_ == 0) f->cond_broadcast();
+    }
+    static void eos_unwound(void *self)
+    {
+        if (!self) return;
+        DmoWrapperFilter *f = static_cast<DmoWrapperFilter *>(self);
+        tt::ScopedLock l(f->lock_);
+        f->eos_ = false;
     }
     /* Lock order: state_lock_ -> stream_lock_ -> lock_.
      * Copies raw output pin pointers under lock_ while bumping snap_inflight_,
      * acquires COM refs outside lock_ (avoiding re-entrancy deadlocks), then
      * decrements snap_inflight_ and wakes any DmoOutPin::Disconnect() draining
      * before it releases detached pin/allocator refs. `refs` holds the references. */
-    std::vector<OutPinSnap> snap_outputs(tt::CallRefs &refs, DWORD *out_count)
+    bool snap_outputs(tt::CallRefs &refs, tt::BoxVec<OutPinSnap> &out_box, DWORD *out_count)
     {
-        std::vector<OutPinSnap> res;
+        if (!out_box.v) { if (out_count) *out_count = 0; return false; }
+        auto &res = *out_box.v;
+        res.clear();
         DWORD nout = 0;
+        tt::CallEntry u(snap_over);
         {
-            tt::ScopedLock l(lock_);
-            snap_inflight_++;
+            tt::UnwindLock l(lock_);
+            {
+                tt::NoStop ns;
+                snap_inflight_++;
+                u.held(this);
+            }
             for (ds::BasePin *p : pins_) {
                 if (p->dir_ == PINDIR_OUTPUT) {
                     auto *op = static_cast<ds::OutputPin *>(p);
@@ -14823,27 +14846,34 @@ public:
                 }
             }
         }
-        {
-            auto rel_com = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
-            tt_unwind_entry u(this, snap_over);
-            for (auto &s : res) {
-                if (s.peer) {
-                    if (tt::com_addref_safe(s.peer)) refs.hold(s.peer, rel_com);
-                    else s.peer = nullptr;
-                }
-                if (s.input) {
-                    if (tt::com_addref_safe(s.input)) refs.hold(s.input, rel_com);
-                    else s.input = nullptr;
-                }
-                if (s.alloc) {
-                    if (tt::com_addref_safe(s.alloc)) refs.hold(s.alloc, rel_com);
-                    else s.alloc = nullptr;
-                }
+        auto rel_com = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
+        for (auto &s : res) {
+            if (s.peer) {
+                if (tt::com_addref_safe(s.peer)) refs.hold(s.peer, rel_com);
+                else s.peer = nullptr;
+            }
+            if (s.input) {
+                if (tt::com_addref_safe(s.input)) refs.hold(s.input, rel_com);
+                else s.input = nullptr;
+            }
+            if (s.alloc) {
+                if (tt::com_addref_safe(s.alloc)) refs.hold(s.alloc, rel_com);
+                else s.alloc = nullptr;
             }
         }
-        snap_over(this);
+        {
+            tt::UnwindLock l(lock_);
+            bool wake;
+            {
+                tt::NoStop ns;
+                wake = (--snap_inflight_ == 0);
+                u.held(nullptr);
+            }
+            if (wake) cond_broadcast();
+        }
+        u.pop();
         if (out_count) *out_count = nout;
-        return res;
+        return true;
     }
 
     /* Helper called with state_lock_ held by Pause() and Run(). */
@@ -14864,7 +14894,12 @@ public:
         /* Commit output allocators before exposing State_Paused so an immediate
          * Receive() sees committed output allocators; roll back on failure. */
         tt::CallRefs refs;
-        std::vector<OutPinSnap> outs = snap_outputs(refs, nullptr);
+        tt::BoxVec<OutPinSnap> outs_box;
+        if (!snap_outputs(refs, outs_box, nullptr)) {
+            with_dmo({ 19 }, [](IMediaObject_ *mo) { mo->FreeStreamingResources(); return S_OK; });
+            return E_OUTOFMEMORY;
+        }
+        auto &outs = *outs_box.v;
         size_t committed = 0;
         HRESULT commit_hr = S_OK;
         for (; committed < outs.size(); ++committed) {
@@ -14909,8 +14944,10 @@ public:
             cond_broadcast();
         }
         tt::CallRefs refs;
-        std::vector<OutPinSnap> outs = snap_outputs(refs, nullptr);
-        for (auto &s : outs) if (s.alloc && tt_probe_com_slots(s.alloc, { 6 })) { tt::AppCall app; s.alloc->Decommit(); }
+        tt::BoxVec<OutPinSnap> outs_box;
+        if (snap_outputs(refs, outs_box, nullptr)) {
+            for (auto &s : *outs_box.v) if (s.alloc && tt_probe_com_slots(s.alloc, { 6 })) { tt::AppCall app; s.alloc->Decommit(); }
+        }
 
         /* A Receive in progress ends at its next gate(). Only the DMO's calls are waited for (stream_lock_), not a
          * downstream Receive: that one can be waiting for this Stop. */
@@ -14964,9 +15001,16 @@ public:
         for (int iter = 0; iter < 64; ++iter) {
             if (HRESULT ghr = gate(gen, false); ghr != S_OK) return ghr;
             tt::CallRefs refs;   /* the samples and their wrappers */
-            std::vector<IMediaSample_ *> samples(nout, nullptr);
-            std::vector<DmoSampleBuffer *> wrappers(nout, nullptr);
-            std::vector<DMO_OUTPUT_DATA_BUFFER_> bufs(nout);
+            tt::BoxVec<IMediaSample_ *> samples_box;
+            tt::BoxVec<DmoSampleBuffer *> wrappers_box;
+            tt::BoxVec<DMO_OUTPUT_DATA_BUFFER_> bufs_box;
+            if (!samples_box.v || !wrappers_box.v || !bufs_box.v) return E_OUTOFMEMORY;
+            auto &samples = *samples_box.v;
+            auto &wrappers = *wrappers_box.v;
+            auto &bufs = *bufs_box.v;
+            samples.assign(nout, nullptr);
+            wrappers.assign(nout, nullptr);
+            bufs.resize(nout);
             memset(bufs.data(), 0, nout * sizeof(DMO_OUTPUT_DATA_BUFFER_));
 
             auto rel_com = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
@@ -15064,7 +15108,9 @@ public:
             }
         }
         tt::CallRefs refs;
-        std::vector<OutPinSnap> outs = snap_outputs(refs, &nout);
+        tt::BoxVec<OutPinSnap> outs_box;
+        if (!snap_outputs(refs, outs_box, &nout)) return E_OUTOFMEMORY;
+        const auto &outs = *outs_box.v;
 
         HRESULT hr = S_OK;
         DmoSampleBuffer *in_buf = nullptr;
@@ -15120,8 +15166,10 @@ public:
             flushing_ = true;
         }
         tt::CallRefs refs;
-        std::vector<OutPinSnap> outs = snap_outputs(refs, nullptr);
-        for (auto &s : outs) if (s.peer && tt_probe_com_slots(s.peer, { 15 })) { tt::AppCall app; s.peer->BeginFlush(); }
+        tt::BoxVec<OutPinSnap> outs_box;
+        if (snap_outputs(refs, outs_box, nullptr)) {
+            for (auto &s : *outs_box.v) if (s.peer && tt_probe_com_slots(s.peer, { 15 })) { tt::AppCall app; s.peer->BeginFlush(); }
+        }
         return S_OK;
     }
     HRESULT end_flush(ds::InputPin *) override
@@ -15136,40 +15184,54 @@ public:
             with_dmo({ 16 }, [](IMediaObject_ *mo) { return mo->Flush(); });
         }
         tt::CallRefs refs;
-        std::vector<OutPinSnap> outs = snap_outputs(refs, nullptr);
-        for (auto &s : outs) if (s.peer && tt_probe_com_slots(s.peer, { 16 })) { tt::AppCall app; s.peer->EndFlush(); }
+        tt::BoxVec<OutPinSnap> outs_box;
+        if (snap_outputs(refs, outs_box, nullptr)) {
+            for (auto &s : *outs_box.v) if (s.peer && tt_probe_com_slots(s.peer, { 16 })) { tt::AppCall app; s.peer->EndFlush(); }
+        }
         return S_OK;
     }
     HRESULT new_segment(ds::InputPin *, REFERENCE_TIME start, REFERENCE_TIME stop, double rate) override
     {
         tt::CallRefs refs;
-        std::vector<OutPinSnap> outs = snap_outputs(refs, nullptr);
-        for (auto &s : outs) if (s.peer && tt_probe_com_slots(s.peer, { 17 })) { tt::AppCall app; s.peer->NewSegment(start, stop, rate); }
+        tt::BoxVec<OutPinSnap> outs_box;
+        if (snap_outputs(refs, outs_box, nullptr)) {
+            for (auto &s : *outs_box.v) if (s.peer && tt_probe_com_slots(s.peer, { 17 })) { tt::AppCall app; s.peer->NewSegment(start, stop, rate); }
+        }
         return S_OK;
     }
     HRESULT end_of_stream(ds::InputPin *pin) override
     {
         DWORD in_idx = 0, nout = 0;
         unsigned gen;
+        tt::CallRefs refs;
+        tt::CallEntry not_ended(eos_unwound);
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             gen = stop_gen_;
             if (HRESULT ghr = gate_locked(gen, false); ghr != S_OK) return ghr;
             if (eos_) return S_OK;
-            eos_ = true;
+            {
+                tt::NoStop ns;
+                eos_ = true;
+                not_ended.held(this);
+            }
             for (ds::BasePin *p : pins_) {
                 if (p == pin) break;
                 if (p->dir_ == PINDIR_INPUT) in_idx++;
             }
         }
-        /* raised on the way: this end of stream has not happened */
-        tt_unwind_entry not_ended(this, [](void *self) {
-            DmoWrapperFilter *f = static_cast<DmoWrapperFilter *>(self);
-            tt::ScopedLock l(f->lock_);
-            f->eos_ = false;
-        });
-        tt::CallRefs refs;
-        std::vector<OutPinSnap> outs = snap_outputs(refs, &nout);
+        tt::BoxVec<OutPinSnap> outs_box;
+        if (!snap_outputs(refs, outs_box, &nout)) {
+            {
+                tt::UnwindLock l(lock_);
+                tt::NoStop ns;
+                eos_ = false;
+                not_ended.held(nullptr);
+            }
+            not_ended.pop();
+            return E_OUTOFMEMORY;
+        }
+        const auto &outs = *outs_box.v;
         bool active = false;
         {
             tt::UnwindLock stl(stream_lock_);
@@ -15183,6 +15245,7 @@ public:
             if (active) with_dmo({ 16 }, [](IMediaObject_ *mo) { return mo->Flush(); });
         }
         if (active) for (auto &s : outs) if (s.peer && tt_probe_com_slots(s.peer, { 14 })) { tt::AppCall app; s.peer->EndOfStream(); }
+        not_ended.pop();
         return S_OK;
     }
     /* Calls fn(mo) with a live IMediaObject_ whether aggregated or non-aggregated. */
@@ -15489,10 +15552,12 @@ HRESULT WINAPI DmoWrapperInitTearOff::Init(const GUID &clsid, const GUID &catego
     HRESULT hr = co_create_agg_via_ole32(c, owner_->controlling_unknown(), IID_IUnknown, (void **)&inner_unk);
     if (hr >= 0 && inner_unk) {
         refs.hold(inner_unk, rel_com);
+        if (!tt_probe_com_slots(inner_unk, { 0 })) return E_NOINTERFACE;
         IMediaObject_ *tmp_mo = nullptr;
         { tt::AppCall app; hr = inner_unk->QueryInterface(StackGuid(IID_IMediaObject_), (void **)&tmp_mo); }
         if (hr < 0 || !tmp_mo) return hr < 0 ? hr : E_NOINTERFACE;
         refs.hold(tmp_mo, rel_com);
+        if (!tt_probe_com_slots(tmp_mo, { 3 })) return E_NOINTERFACE;
         { tt::AppCall app; tmp_mo->GetStreamCount(&nin, &nout); }
         /* Release temporary interface pointer immediately (balances outer AddRef from aggregated QI
          * while owner_ is alive; destroy() then only needs inner_unk_->Release()). */
@@ -15501,6 +15566,7 @@ HRESULT WINAPI DmoWrapperInitTearOff::Init(const GUID &clsid, const GUID &catego
         hr = co_create_agg_via_ole32(c, nullptr, IID_IMediaObject_, (void **)&raw_mo);
         if (hr < 0 || !raw_mo) return hr < 0 ? hr : E_FAIL;
         refs.hold(raw_mo, rel_com);
+        if (!tt_probe_com_slots(raw_mo, { 3 })) return E_NOINTERFACE;
         HRESULT qhr;
         { tt::AppCall app; qhr = raw_mo->QueryInterface(StackGuid(IID_IWMResizerProps_), (void **)&raw_rp); }
         if (qhr >= 0 && raw_rp) refs.hold(raw_rp, rel_com);

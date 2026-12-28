@@ -19245,3 +19245,12 @@ src/richedit.cpp                      ^test_h23_sys_c2_1440\b
 src/powrprof.cpp                      ^test_h23_sys_c2_1440\b
 src/wldap32.cpp                       ^test_h23_sys_c2_1440\b
 tests/test_h23_sys_c2_1440.c          ^test_h23_sys_c2_1440\b
+# test_h23_s5_p0_1440: Bug Hunt 23 Slice 5 P0/P1/P2 media fixes
+src/mfengine.cpp                      ^test_h23_s5_p0_1440\b
+src/mfsource.cpp                      ^test_h23_s5_p0_1440\b
+src/dshow_classes.cpp                 ^test_h23_s5_p0_1440\b
+src/p2_web_ext.cpp                    ^test_h23_s5_p0_1440\b
+src/dshow_base.cpp                    ^test_h23_s5_p0_1440\b
+src/mftransform.cpp                   ^test_h23_s5_p0_1440\b
+src/mfwriter.cpp                      ^test_h23_s5_p0_1440\b
+tests/test_h23_s5_p0_1440.c           ^test_h23_s5_p0_1440\b

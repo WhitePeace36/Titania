@@ -612,6 +612,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                             IMF2DBuffer_ **out_b2, BYTE **scan0, LONG *pitch, bool *out_has_bounds, BYTE **out_start, DWORD *out_cap)
     {
         *out_b2 = nullptr; *scan0 = nullptr; *pitch = 0; *out_has_bounds = false; *out_start = nullptr; *out_cap = 0;
+        if (!tt_probe_com_iface(b, 8, true)) return false;
         IMF2DBuffer2_ *b22 = nullptr;
         GUID iid_2d2 = IID_IMF2DBuffer2;
         HRESULT qhr;
@@ -864,7 +865,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         video_next_ts_ = 0;
         if (wmv_last_frame_) av.av_frame_unref(wmv_last_frame_);
     }
-    void release_raw(tt::CallRefs &refs) { if (raw_) { refs.hold(raw_); raw_ = nullptr; } }
+    void release_raw(tt::CallRefs &refs) { if (raw_) { refs.hold(raw_, guest_rel_unk); raw_ = nullptr; } }
     void close_decoder(tt::CallRefs &refs) { reset_stream(refs); if (dec_) av.avcodec_free_context(&dec_); }
 
     HRESULT open_decoder(IMFMediaType_ *t)
@@ -969,11 +970,14 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     {
         *locked = nullptr;
         IMFMediaBuffer_ *b = nullptr;
-        if (s->ConvertToContiguousBuffer(&b) < 0 || !b) return false;
-        refs.hold(b);
+        HRESULT chr;
+        { tt::AppCall app; chr = s->ConvertToContiguousBuffer(&b); }
+        if (chr < 0 || !b) return false;
+        if (!tt_probe_com_iface(b, 8, true)) { tt::com_release_safe(b); return false; }
+        refs.hold(b, guest_rel_unk);
         GUID sub, k_sub = MF_MT_SUBTYPE; in_->GetGUID(k_sub, &sub);
         LONGLONG ts = 0, dur = 0;
-        s->GetSampleTime(&ts); s->GetSampleDuration(&dur);
+        { tt::AppCall app; s->GetSampleTime(&ts); s->GetSampleDuration(&dur); }
         f->pts = ts; f->best_effort_timestamp = ts; f->duration = dur;
         if (info_->video) {
             bool swap;
@@ -984,8 +988,10 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             f->width = (int)(fs >> 32); f->height = (int)(UINT)fs;
             if (ck != CY_NONE) {
                 BYTE *p = nullptr; DWORD len = 0, max_len = 0;
-                if (b->Lock(&p, &max_len, &len) < 0) return false;
-                refs.locked(b);
+                HRESULT lhr;
+                { tt::AppCall app; lhr = b->Lock(&p, &max_len, &len); }
+                if (lhr < 0) return false;
+                refs.hold(b, guest_unlock_buf);
                 size_t avail = (len == 0 && is_videoproc()) ? max_len : len;
                 /* here and below: memory that is not readable fails the call before FFmpeg starts on it */
                 bool ok = tt_mem_readable(p, avail) && custom_yuv_unpack(ck, p, avail, f->width, f->height, &custom_in_buf_, f);
@@ -1031,8 +1037,10 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                 refs.undo(b2);
             }
             BYTE *p = nullptr; DWORD len = 0, max_len = 0;
-            if (b->Lock(&p, &max_len, &len) < 0) return false;
-            refs.locked(b);
+            HRESULT lhr;
+            { tt::AppCall app; lhr = b->Lock(&p, &max_len, &len); }
+            if (lhr < 0) return false;
+            refs.hold(b, guest_unlock_buf);
             *locked = b;
             DWORD need = (DWORD)av.av_image_get_buffer_size(pix, f->width, f->height, 1);
             if (need > len && !(is_videoproc() && len == 0 && need <= max_len)) return false;
@@ -1050,8 +1058,10 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             return true;
         }
         BYTE *p = nullptr; DWORD len = 0;
-        if (b->Lock(&p, nullptr, &len) < 0) return false;
-        refs.locked(b);
+        HRESULT lhr;
+        { tt::AppCall app; lhr = b->Lock(&p, nullptr, &len); }
+        if (lhr < 0) return false;
+        refs.hold(b, guest_unlock_buf);
         *locked = b;
         UINT32 bits = 16, ch = 1, rate = 0, align = 0;
         in_->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits); in_->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
@@ -1179,12 +1189,19 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     {
         if (!raw_ || !dec_) return false;
         IMFMediaBuffer_ *b = nullptr;
-        if (raw_->ConvertToContiguousBuffer(&b) < 0 || !b) { release_raw(refs); mp3_pos_ = 0; return false; }
-        refs.hold(b);
+        HRESULT chr;
+        { tt::AppCall app; chr = raw_->ConvertToContiguousBuffer(&b); }
+        if (chr < 0 || !b || !tt_probe_com_iface(b, 8, true)) {
+            if (chr >= 0 && b) tt::com_release_safe(b);
+            release_raw(refs); mp3_pos_ = 0; return false;
+        }
+        refs.hold(b, guest_rel_unk);
         BYTE *p = nullptr; DWORD len = 0;
         bool sent = false;
-        if (b->Lock(&p, nullptr, &len) >= 0) {
-            refs.locked(b);
+        HRESULT lhr;
+        { tt::AppCall app; lhr = b->Lock(&p, nullptr, &len); }
+        if (lhr >= 0) {
+            refs.hold(b, guest_unlock_buf);
             if (!tt_mem_readable(p, len)) mp3_pos_ = len;   /* dropped */
             if (mp3_pos_ < len) {
                 size_t pos = mp3_pos_;
@@ -1202,7 +1219,9 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                 if (pkt && av.av_new_packet(pkt, (int)chunk) >= 0) {
                     memcpy(pkt->data, p + pos, chunk);
                     LONGLONG ts = 0;
-                    pkt->pts = (mp3_pos_ == 0 && raw_->GetSampleTime(&ts) >= 0) ? ts : AV_NOPTS_VALUE;
+                    HRESULT thr = E_FAIL;
+                    if (mp3_pos_ == 0) { tt::AppCall app; thr = raw_->GetSampleTime(&ts); }
+                    pkt->pts = thr >= 0 ? ts : AV_NOPTS_VALUE;
                     int r = av.avcodec_send_packet(dec_, pkt);
                     av.av_packet_unref(pkt);
                     if (r != AVERROR(EAGAIN)) {
@@ -1224,19 +1243,28 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     {
         if (!raw_ || !dec_) return false;
         IMFMediaBuffer_ *b = nullptr;
-        if (raw_->ConvertToContiguousBuffer(&b) < 0 || !b) { release_raw(refs); return false; }
-        refs.hold(b);
+        HRESULT chr;
+        { tt::AppCall app; chr = raw_->ConvertToContiguousBuffer(&b); }
+        if (chr < 0 || !b || !tt_probe_com_iface(b, 8, true)) {
+            if (chr >= 0 && b) tt::com_release_safe(b);
+            release_raw(refs); return false;
+        }
+        refs.hold(b, guest_rel_unk);
         BYTE *p = nullptr; DWORD len = 0;
         bool sent = false;
-        if (b->Lock(&p, nullptr, &len) >= 0) {
-            refs.locked(b);
+        HRESULT lhr;
+        { tt::AppCall app; lhr = b->Lock(&p, nullptr, &len); }
+        if (lhr >= 0) {
+            refs.hold(b, guest_unlock_buf);
             AVPacket *pkt = ensure_pkt();
             if (!tt_mem_readable(p, len)) sent = true;   /* dropped */
             else if (pkt && av.av_new_packet(pkt, (int)len) >= 0) {
                 if (len) memcpy(pkt->data, p, len);
                 LONGLONG ts = 0, dur = 0;
-                pkt->pts = raw_->GetSampleTime(&ts) >= 0 ? ts : AV_NOPTS_VALUE;
-                if (raw_->GetSampleDuration(&dur) >= 0) pkt->duration = dur;
+                HRESULT thr, dhr;
+                { tt::AppCall app; thr = raw_->GetSampleTime(&ts); dhr = raw_->GetSampleDuration(&dur); }
+                pkt->pts = thr >= 0 ? ts : AV_NOPTS_VALUE;
+                if (dhr >= 0) pkt->duration = dur;
                 int r = av.avcodec_send_packet(dec_, pkt);
                 av.av_packet_unref(pkt);
                 sent = (r != AVERROR(EAGAIN));
@@ -1430,17 +1458,29 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     static uint64_t sw_row_bytes(AVPixelFormat pix, int w)
     {
         if (w <= 0) return 0;
-        if (sw_is_422(pix)) return (uint64_t)((w + 1) / 2) * 4ull;
+        uint64_t uw = (uint64_t)w;
+        if (sw_is_422(pix)) return ((uw + 1ull) / 2ull) * 4ull;
         int bpp = sw_pix_bpp(pix);
-        return bpp > 0 ? (uint64_t)w * (uint64_t)bpp : 0;
+        return bpp > 0 ? uw * (uint64_t)bpp : 0;
     }
     static uint64_t sw_pix_bytes(AVPixelFormat pix, int w, int h)
     {
         if (w <= 0 || h <= 0) return 0;
+        uint64_t uw = (uint64_t)w, uh = (uint64_t)h, out = 0;
         uint64_t rb = sw_row_bytes(pix, w);
-        if (rb > 0) return rb * (uint64_t)h;
-        if (pix == AV_PIX_FMT_NV12) return (uint64_t)w * (uint64_t)h + (uint64_t)((w + 1) & ~1) * (uint64_t)((h + 1) / 2);
-        if (pix == AV_PIX_FMT_YUV420P) return (uint64_t)w * (uint64_t)h + 2ull * (uint64_t)((w + 1) / 2) * (uint64_t)((h + 1) / 2);
+        if (rb > 0) return tt::checked_mul(rb, uh, &out) ? out : 0;
+        if (pix == AV_PIX_FMT_NV12) {
+            uint64_t y = 0, uv = 0;
+            if (!tt::checked_mul(uw, uh, &y) || !tt::checked_mul((uw + 1ull) & ~1ull, (uh + 1ull) / 2ull, &uv) ||
+                !tt::checked_add(y, uv, &out)) return 0;
+            return out;
+        }
+        if (pix == AV_PIX_FMT_YUV420P) {
+            uint64_t y = 0, u = 0, uv = 0;
+            if (!tt::checked_mul(uw, uh, &y) || !tt::checked_mul((uw + 1ull) / 2ull, (uh + 1ull) / 2ull, &u) ||
+                !tt::checked_mul(u, 2ull, &uv) || !tt::checked_add(y, uv, &out)) return 0;
+            return out;
+        }
         return 0;
     }
     static inline uint8_t sw_clamp(int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
@@ -1466,21 +1506,26 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         if (in_->GetGUID(k_sub, &isub) < 0 || in_->GetUINT64(k_fs, &ifs) < 0) return E_INVALIDARG;
         int iw = (int)(UINT32)(ifs >> 32), ih = (int)(UINT32)ifs;
         int ow = conv_.w, oh = conv_.h;
-        if (iw <= 0 || ih <= 0 || iw > 16384 || ih > 16384 || ow <= 0 || oh <= 0 || ow > 16384 || oh > 16384)
+        if (iw <= 0 || ih <= 0 || ow <= 0 || oh <= 0 ||
+            iw >= INT32_MAX || ih >= INT32_MAX || ow >= INT32_MAX || oh >= INT32_MAX)
             return E_INVALIDARG;
         bool in_swap = false;
         AVPixelFormat in_pix = tt_av_pixel_format(isub, &in_swap);
         AVPixelFormat out_pix = conv_.pix;
         uint64_t in_need = sw_pix_bytes(in_pix, iw, ih);
         uint64_t out_need = sw_pix_bytes(out_pix, ow, oh);
-        if (!in_need || !out_need || in_need > SIZE_MAX || out_need > UINT32_MAX || out_need > SIZE_MAX) return E_NOTIMPL;
+        if (!in_need || !out_need || in_need > SIZE_MAX || out_need > UINT32_MAX || out_need > SIZE_MAX ||
+            sw_row_bytes(in_pix, iw) > INT32_MAX || sw_row_bytes(out_pix, ow) > INT32_MAX) return E_NOTIMPL;
 
         LONGLONG dur = 0;
-        bool has_dur = raw_->GetSampleDuration(&dur) >= 0;
+        bool has_dur;
+        { tt::AppCall app; has_dur = raw_->GetSampleDuration(&dur) >= 0; }
         IMFMediaBuffer_ *ib = nullptr;
-        HRESULT hr = raw_->ConvertToContiguousBuffer(&ib);
+        HRESULT hr;
+        { tt::AppCall app; hr = raw_->ConvertToContiguousBuffer(&ib); }
         if (hr < 0 || !ib) return hr < 0 ? hr : E_FAIL;
-        refs.hold(ib);
+        if (!tt_probe_com_iface(ib, 8, true)) { tt::com_release_safe(ib); return E_INVALIDARG; }
+        refs.hold(ib, guest_rel_unk);
 
         int in_bpp = sw_pix_bpp(in_pix), out_bpp = sw_pix_bpp(out_pix);
         IMF2DBuffer_ *ib2 = nullptr;
@@ -1489,12 +1534,19 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         bool ok_in = false;
         if (lock_2d_buf(ib, 1 /* LOCK_READ */, refs, &ib2, &sp, &spitch, &has_bounds, &bstart, &bcap)) {
             uint64_t abs_sp = (spitch != 0 && spitch != (LONG)0x80000000L) ? (spitch > 0 ? (uint64_t)spitch : (uint64_t)(-(int64_t)spitch)) : 0;
-            uint64_t rb = in_bpp > 0 ? sw_row_bytes(in_pix, iw) : (uint64_t)((iw + 1) & ~1);
+            uint64_t rb = in_bpp > 0 ? sw_row_bytes(in_pix, iw) : (((uint64_t)iw + 1ull) & ~1ull);
             uint64_t pspan = 0;
-            if (in_pix == AV_PIX_FMT_NV12) pspan = abs_sp * (uint64_t)(ih + (ih + 1) / 2);
-            else if (in_pix == AV_PIX_FMT_YUV420P) pspan = abs_sp * (uint64_t)ih + (abs_sp / 2) * (uint64_t)((ih + 1) / 2) * 2ull;
+            bool pspan_ok = true;
+            if (in_pix == AV_PIX_FMT_NV12)
+                pspan_ok = tt::checked_mul(abs_sp, (uint64_t)ih + ((uint64_t)ih + 1ull) / 2ull, &pspan);
+            else if (in_pix == AV_PIX_FMT_YUV420P) {
+                uint64_t py = 0, puv = 0;
+                pspan_ok = tt::checked_mul(abs_sp, (uint64_t)ih, &py) &&
+                           tt::checked_mul(abs_sp / 2ull, (((uint64_t)ih + 1ull) / 2ull) * 2ull, &puv) &&
+                           tt::checked_add(py, puv, &pspan);
+            }
             const BYTE *lo = nullptr; uint64_t span = 0;
-            if (buf_2d_bounds_ok(sp, spitch, ih, rb, pspan, has_bounds, bstart, bcap, &lo, &span) && tt_mem_readable(lo, (size_t)span)) {
+            if (pspan_ok && buf_2d_bounds_ok(sp, spitch, ih, rb, pspan, has_bounds, bstart, bcap, &lo, &span) && tt_mem_readable(lo, (size_t)span)) {
                 locked = ib2;
                 s_uvpitch = (in_pix == AV_PIX_FMT_NV12) ? spitch : (in_pix == AV_PIX_FMT_YUV420P ? spitch / 2 : 0);
                 ok_in = true;
@@ -1504,8 +1556,10 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         }
         if (!ok_in) {
             DWORD slen = 0, smax = 0;
-            if (ib->Lock(&sp, &smax, &slen) < 0) return E_FAIL;
-            refs.locked(ib);
+            HRESULT lhr;
+            { tt::AppCall app; lhr = ib->Lock(&sp, &smax, &slen); }
+            if (lhr < 0) return E_FAIL;
+            refs.hold(ib, guest_unlock_buf);
             if (!sp) { refs.undo(ib); return E_FAIL; }
             locked = ib;
             DWORD avail = slen ? slen : smax;
@@ -1520,7 +1574,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                 else spitch = row;
             } else {
                 spitch = (LONG)iw;
-                s_uvpitch = (in_pix == AV_PIX_FMT_NV12) ? (LONG)((iw + 1) & ~1) : (LONG)((iw + 1) / 2);
+                s_uvpitch = (in_pix == AV_PIX_FMT_NV12) ? (LONG)(((size_t)iw + 1u) & ~(size_t)1u) : (LONG)(((size_t)iw + 1u) / 2u);
             }
         }
 
@@ -1561,14 +1615,14 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                 size_t rb = (size_t)sw_row_bytes(in_pix, iw);
                 for (int y = 0; y < ih; ++y) memcpy(dp + (size_t)y * rb, sp + (ptrdiff_t)y * spitch, rb);
             } else if (in_pix == AV_PIX_FMT_NV12) {
-                int ch = (ih + 1) / 2;
-                size_t uv_rb = (size_t)((iw + 1) & ~1);
+                int ch = (int)(((size_t)ih + 1u) / 2u);
+                size_t uv_rb = ((size_t)iw + 1u) & ~(size_t)1u;
                 for (int y = 0; y < ih; ++y) memcpy(dp + (size_t)y * (size_t)iw, sp + (ptrdiff_t)y * spitch, (size_t)iw);
                 BYTE *duv = dp + (size_t)iw * (size_t)ih;
                 const BYTE *suv = sp + (ptrdiff_t)ih * spitch;
                 for (int y = 0; y < ch; ++y) memcpy(duv + (size_t)y * uv_rb, suv + (ptrdiff_t)y * s_uvpitch, uv_rb);
             } else if (in_pix == AV_PIX_FMT_YUV420P) {
-                int cw = (iw + 1) / 2, ch = (ih + 1) / 2;
+                int cw = (int)(((size_t)iw + 1u) / 2u), ch = (int)(((size_t)ih + 1u) / 2u);
                 for (int y = 0; y < ih; ++y) memcpy(dp + (size_t)y * (size_t)iw, sp + (ptrdiff_t)y * spitch, (size_t)iw);
                 BYTE *d1 = dp + (size_t)iw * (size_t)ih, *d2 = d1 + (size_t)cw * (size_t)ch;
                 const BYTE *s1 = sp + (ptrdiff_t)ih * spitch, *s2 = s1 + (ptrdiff_t)ch * s_uvpitch;
@@ -1693,8 +1747,8 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                     }
                 }
             } else if (out_pix == AV_PIX_FMT_NV12 || out_pix == AV_PIX_FMT_YUV420P) {
-                int cw = (ow + 1) / 2, ch = (oh + 1) / 2;
-                size_t uv_rb = (size_t)((ow + 1) & ~1);
+                int cw = (int)(((size_t)ow + 1u) / 2u), ch = (int)(((size_t)oh + 1u) / 2u);
+                size_t uv_rb = ((size_t)ow + 1u) & ~(size_t)1u;
                 BYTE *duv = dp + (size_t)ow * (size_t)oh;
                 BYTE *du = conv_.swap_uv ? (duv + (size_t)cw * (size_t)ch) : duv;
                 BYTE *dv = conv_.swap_uv ? duv : (duv + (size_t)cw * (size_t)ch);
@@ -3136,7 +3190,7 @@ public:
         tt::CallRefs refs;
         pin_self(refs);
         { tt::AppCall app; sample->AddRef(); }
-        refs.hold(sample);
+        refs.hold(sample, guest_rel_unk);
         IMFMediaBuffer_ *b = nullptr;
         HRESULT hr = S_OK;
         {
@@ -3155,11 +3209,11 @@ public:
                     else {
                         HRESULT chr;
                         { tt::AppCall app; chr = sample->ConvertToContiguousBuffer(&b); }
-                        if (chr < 0 || !b || !tt_probe_com_iface(b, 6, true)) {
+                        if (chr < 0 || !b || !tt_probe_com_iface(b, 8, true)) {
                             if (chr >= 0 && b) tt::com_release_safe(b);
                             hr = E_INVALIDARG;
                         } else {
-                            refs.hold(b);
+                            refs.hold(b, guest_rel_unk);
                             DWORD len = 0;
                             { tt::AppCall app; b->GetCurrentLength(&len); }
                             UINT32 wma_ba = 0;
@@ -3175,18 +3229,18 @@ public:
                 } else {
                     HRESULT chr;
                     { tt::AppCall app; chr = sample->ConvertToContiguousBuffer(&b); }
-                    if (chr < 0 || !b || !tt_probe_com_iface(b, 5, true)) {
+                    if (chr < 0 || !b || !tt_probe_com_iface(b, 8, true)) {
                         if (chr >= 0 && b) tt::com_release_safe(b);
                         hr = E_INVALIDARG;
                     } else {
-                        refs.hold(b);
+                        refs.hold(b, guest_rel_unk);
                         BYTE *p = nullptr; DWORD len = 0;
                         HRESULT lhr;
                         { tt::AppCall app; lhr = b->Lock(&p, nullptr, &len); }
                         if (lhr < 0) {
                             hr = E_FAIL;
                         } else {
-                            refs.locked(b);
+                            refs.hold(b, guest_unlock_buf);
                             if (len == 0) {
                                 /* Never send a 0-byte packet to avcodec_send_packet (FFmpeg treats it as EOF).
                                  * For WMV, a 0-byte packet is a skip frame that repeats the last decoded frame. */
@@ -5526,18 +5580,22 @@ static HRESULT register_local(tt::IUnknown *factory, const GUID &clsid, const GU
         return E_INVALIDARG;
     size_t nlen = 0;
     if (name && !tt_safe_wcsnlen(name, 4096, &nlen)) return E_INVALIDARG;
+    MftBox *box = nullptr;
+    if (factory) {
+        box = new (std::nothrow) MftBox(factory);
+        if (!box) return E_OUTOFMEMORY;
+        tt::UnwindUndo box_u(box, [](void *p) { delete static_cast<MftBox *>(p); });
+        { tt::AppCall app; factory->AddRef(); }
+        box_u.end();
+    }
     Candidate c;
     c.clsid = clsid; c.category = category; c.flags = flags ? flags : 1;
     if (name) { char *s = tt_w2u(name, (int)nlen); if (s) { c.name = s; free(s); } }
     if (nin) c.in.assign(in, in + nin);
     if (nout) c.out.assign(out, out + nout);
-    if (factory) {
-        c.factory = new (std::nothrow) MftBox(factory);
-        if (!c.factory) return E_OUTOFMEMORY;
-        { tt::AppCall app; factory->AddRef(); }
-    }
+    c.factory = box;
     tt::ScopedLock l(local_lock);
-    local_mfts.push_back(c);
+    local_mfts.push_back(std::move(c));
     return S_OK;
 }
 /* removes the local registrations match() selects; HRESULT_FROM_WIN32(ERROR_NOT_FOUND) when there is none */

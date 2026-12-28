@@ -15,6 +15,7 @@
 #include "oleauto.h"
 #include "com_moniker.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
@@ -1537,60 +1538,86 @@ static bool read_local_html_file(const std::u16string &url_or_path, std::u16stri
 
 static void mshtml_dispex_set_prop(tt::IUnknown *win_unk, const char16_t *name, const VARIANT *val)
 {
-    if (!win_unk || !val) return;
+    if (!win_unk || !val || !tt_probe_com_slots(win_unk, { 0 })) return;
     static constexpr GUID kIID_DispEx = { 0xA6EF9860, 0xC720, 0x11D0, { 0x93,0x37,0x00,0xA0,0xC9,0x0D,0xCA,0xA9 } };
     tt::IUnknown *dex = nullptr;
-    if (win_unk->QueryInterface(kIID_DispEx, reinterpret_cast<void **>(&dex)) < 0 || !dex) return;
+    HRESULT qhr;
+    { tt::AppCall app; qhr = win_unk->QueryInterface(kIID_DispEx, reinterpret_cast<void **>(&dex)); }
+    if (qhr < 0 || !dex) return;
     tt::CallRefs refs;
-    refs.hold(dex);
+    refs.hold(dex, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+    if (!tt_probe_com_slots(dex, { 7, 8 })) return;
     void **vt = *reinterpret_cast<void ***>(dex);
     using fn_gd = HRESULT (WINAPI *)(tt::IUnknown *, BSTR, DWORD, LONG *);
     using fn_inv = HRESULT (WINAPI *)(tt::IUnknown *, LONG, DWORD, WORD, DISPPARAMS *, VARIANT *, void *, void *);
     BSTR bn = tt_SysAllocString(reinterpret_cast<const WCHAR *>(name));
     if (!bn) return;
+    refs.hold(bn, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
     LONG id = -1;
-    HRESULT hr = reinterpret_cast<fn_gd>(vt[7])(dex, bn, 0x00000002u /* fdexNameEnsure */, &id);
-    tt_SysFreeString(bn);
+    HRESULT hr;
+    { tt::AppCall app; hr = reinterpret_cast<fn_gd>(vt[7])(dex, bn, 0x00000002u /* fdexNameEnsure */, &id); }
+    refs.undo(bn);
     if (hr >= 0) {
-        VARIANT arg{}; tt_VariantInit(&arg);
-        if (tt_VariantCopy(&arg, val) >= 0) {
-            tt::UnwindUndo arg_u(&arg, [](void *p) { tt_VariantClear(static_cast<VARIANT *>(p)); });
+        VARIANT *arg = new (std::nothrow) VARIANT{};
+        if (!arg) return;
+        tt_VariantInit(arg);
+        tt::UnwindUndo arg_u(arg, [](void *p) {
+            VARIANT *v = static_cast<VARIANT *>(p);
+            tt_VariantClear(v);
+            delete v;
+        });
+        if (tt_VariantCopy(arg, val) >= 0) {
             LONG named = -3 /* DISPID_PROPERTYPUT */;
             DISPPARAMS dp{};
-            dp.rgvarg = &arg;
+            dp.rgvarg = arg;
             dp.rgdispidNamedArgs = &named;
             dp.cArgs = 1;
             dp.cNamedArgs = 1;
-            reinterpret_cast<fn_inv>(vt[8])(dex, id, 0x0409, 4 /* DISPATCH_PROPERTYPUT */, &dp, nullptr, nullptr, nullptr);
-            arg_u.end();
-            tt_VariantClear(&arg);
+            { tt::AppCall app; reinterpret_cast<fn_inv>(vt[8])(dex, id, 0x0409, 4 /* DISPATCH_PROPERTYPUT */, &dp, nullptr, nullptr, nullptr); }
         }
+        arg_u.end();
+        tt_VariantClear(arg);
+        delete arg;
     }
 }
 
 static void mshtml_dispex_get_prop(tt::IUnknown *win_unk, const char16_t *name, VARIANT *out)
 {
-    if (!win_unk || !out) return;
+    if (!win_unk || !out || !tt_probe_com_slots(win_unk, { 0 })) return;
     static constexpr GUID kIID_DispEx = { 0xA6EF9860, 0xC720, 0x11D0, { 0x93,0x37,0x00,0xA0,0xC9,0x0D,0xCA,0xA9 } };
     tt::IUnknown *dex = nullptr;
-    if (win_unk->QueryInterface(kIID_DispEx, reinterpret_cast<void **>(&dex)) < 0 || !dex) return;
+    HRESULT qhr;
+    { tt::AppCall app; qhr = win_unk->QueryInterface(kIID_DispEx, reinterpret_cast<void **>(&dex)); }
+    if (qhr < 0 || !dex) return;
     tt::CallRefs refs;
-    refs.hold(dex);
+    refs.hold(dex, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+    if (!tt_probe_com_slots(dex, { 7, 8 })) return;
     void **vt = *reinterpret_cast<void ***>(dex);
     using fn_gd = HRESULT (WINAPI *)(tt::IUnknown *, BSTR, DWORD, LONG *);
     using fn_inv = HRESULT (WINAPI *)(tt::IUnknown *, LONG, DWORD, WORD, DISPPARAMS *, VARIANT *, void *, void *);
     BSTR bn = tt_SysAllocString(reinterpret_cast<const WCHAR *>(name));
     if (!bn) return;
+    refs.hold(bn, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
     LONG id = -1;
-    HRESULT hr = reinterpret_cast<fn_gd>(vt[7])(dex, bn, 0x00000001u /* fdexNameCaseInsensitive */, &id);
-    tt_SysFreeString(bn);
+    HRESULT hr;
+    { tt::AppCall app; hr = reinterpret_cast<fn_gd>(vt[7])(dex, bn, 0x00000001u /* fdexNameCaseInsensitive */, &id); }
+    refs.undo(bn);
     if (hr >= 0) {
+        VARIANT *res = new (std::nothrow) VARIANT{};
+        if (!res) return;
+        tt_VariantInit(res);
+        tt::UnwindUndo res_u(res, [](void *p) {
+            VARIANT *v = static_cast<VARIANT *>(p);
+            tt_VariantClear(v);
+            delete v;
+        });
         DISPPARAMS dp{};
-        VARIANT res{}; tt_VariantInit(&res);
-        if (reinterpret_cast<fn_inv>(vt[8])(dex, id, 0x0409, 2 /* DISPATCH_PROPERTYGET */, &dp, &res, nullptr, nullptr) >= 0) {
-            tt_VariantCopy(out, &res);
-            tt_VariantClear(&res);
-        }
+        HRESULT ihr;
+        { tt::AppCall app; ihr = reinterpret_cast<fn_inv>(vt[8])(dex, id, 0x0409, 2 /* DISPATCH_PROPERTYGET */, &dp, res, nullptr, nullptr); }
+        if (ihr >= 0) tt_VariantCopy(out, res);
+        res_u.end();
+        tt_VariantClear(res);
+        delete res;
     }
 }
 

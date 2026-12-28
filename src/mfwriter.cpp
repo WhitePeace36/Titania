@@ -20,6 +20,7 @@
  */
 #include "mf_ffmpeg.h"
 #include "mf_d3d.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -1152,17 +1153,24 @@ public:
                 break;
             case OP_FINALIZE: {
                 hr = err < 0 ? err : finish();
-                std::vector<IMFSample_ *> drop;
-                pthread_mutex_lock(&lock_);
-                final_hr_ = hr;
-                state_ = FINALIZED;
-                for (auto &o : ops_) if (o.sample) { drop.push_back(o.sample); o.sample = nullptr; }
-                ops_.clear();
-                exited_ = true;   /* worker_thunk's internal ref keeps the writer alive until after OnFinalize */
-                worker_undo.end();
-                pthread_cond_broadcast(&cond_);
-                pthread_mutex_unlock(&lock_);
-                for (auto *sp : drop) { tt::AppCall app; sp->Release(); }
+                {
+                    tt::BoxVec<IMFSample_ *> drop_box;
+                    pthread_mutex_lock(&lock_);
+                    final_hr_ = hr;
+                    state_ = FINALIZED;
+                    for (auto &o : ops_) if (o.sample) {
+                        if (drop_box.v) drop_box.v->push_back(o.sample);
+                        o.sample = nullptr;
+                    }
+                    ops_.clear();
+                    exited_ = true;   /* worker_thunk's internal ref keeps the writer alive until after OnFinalize */
+                    worker_undo.end();
+                    pthread_cond_broadcast(&cond_);
+                    pthread_mutex_unlock(&lock_);
+                    if (drop_box.v) {
+                        for (auto *sp : *drop_box.v) tt::com_release_safe(sp);
+                    }
+                }
                 if (callback_) { tt::AppCall app; callback_->OnFinalize(hr); }
                 return;
             }
@@ -1178,22 +1186,38 @@ public:
         }
     }
 
+    static void guest_rel_unk(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+    static void guest_unlock_buf(void *p) { tt::AppCall app; static_cast<IMFMediaBuffer_ *>(p)->Unlock(); }
+    static void guest_unlock_2d(void *p) { tt::AppCall app; static_cast<IMF2DBuffer_ *>(p)->Unlock2D(); }
+
     /* the samples of one buffer, locked as a 2D image where it is one */
     HRESULT process_sample(Stream *s, IMFSample_ *smp)
     {
         LONGLONG t = 0, d = 0;
-        smp->GetSampleTime(&t);
-        if (smp->GetSampleDuration(&d) < 0) d = 0;
+        {
+            tt::AppCall app;
+            smp->GetSampleTime(&t);
+            if (smp->GetSampleDuration(&d) < 0) d = 0;
+        }
         if (s->mode == Stream::PASS || s->mode == Stream::NONE) return pass(s, smp, t, d);
         UINT disc = 0;
-        if (!s->video && smp->GetUINT32(StackGuid(MFSampleExtension_Discontinuity), &disc) >= 0 && disc) s->resync = true;
+        if (!s->video) {
+            HRESULT dhr;
+            { tt::AppCall app; dhr = smp->GetUINT32(StackGuid(MFSampleExtension_Discontinuity), &disc); }
+            if (dhr >= 0 && disc) s->resync = true;
+        }
         tt::CallRefs refs;
         IMFMediaBuffer_ *b = nullptr;
         DWORD n = 0;
-        smp->GetBufferCount(&n);
-        HRESULT hr = n == 1 ? smp->GetBufferByIndex(0, &b) : smp->ConvertToContiguousBuffer(&b);
+        HRESULT hr;
+        {
+            tt::AppCall app;
+            smp->GetBufferCount(&n);
+            hr = n == 1 ? smp->GetBufferByIndex(0, &b) : smp->ConvertToContiguousBuffer(&b);
+        }
         if (hr < 0 || !b) return hr < 0 ? hr : E_FAIL;
-        refs.hold(b);
+        if (!tt_probe_com_iface(b, 8, true)) { tt::com_release_safe(b); return E_INVALIDARG; }
+        refs.hold(b, guest_rel_unk);
         if (s->video) hr = video_sample(s, b, t, d);
         else hr = audio_sample(s, b, t, d);
         refs.undo(b);
@@ -1203,29 +1227,36 @@ public:
     HRESULT pass(Stream *s, IMFSample_ *smp, LONGLONG t, LONGLONG d)
     {
         if (s->sink) {
-            smp->AddRef();
+            { tt::AppCall app; smp->AddRef(); }
             { tt::ScopedLock l(lock_); s->out.push_back(smp); }
             return deliver(s, false);
         }
         tt::CallRefs refs;
         IMFMediaBuffer_ *b = nullptr;
-        HRESULT hr = smp->ConvertToContiguousBuffer(&b);
+        HRESULT hr;
+        { tt::AppCall app; hr = smp->ConvertToContiguousBuffer(&b); }
         if (hr < 0 || !b) return hr < 0 ? hr : E_FAIL;
-        refs.hold(b);
+        if (!tt_probe_com_iface(b, 8, true)) { tt::com_release_safe(b); return E_INVALIDARG; }
+        refs.hold(b, guest_rel_unk);
         BYTE *p = nullptr; DWORD len = 0;
-        if ((hr = b->Lock(&p, nullptr, &len)) < 0) return hr;
-        refs.locked(b);
+        { tt::AppCall app; hr = b->Lock(&p, nullptr, &len); }
+        if (hr < 0) return hr;
+        refs.hold(b, guest_unlock_buf);
         if (len && (!p || !tt_mem_readable(p, len))) return E_POINTER;
         AVPacket *pkt = av.av_packet_alloc();
         tt::UnwindUndo pkt_undo(pkt, [](void *x) { AVPacket *q = (AVPacket *)x; av.av_packet_free(&q); }, /*at_end=*/true);
         if (pkt && av.av_new_packet(pkt, (int)len) >= 0) {
             if (len) memcpy(pkt->data, p, len);
             UINT clean = 0;
-            if (!s->video || (smp->GetUINT32(StackGuid(MFSampleExtension_CleanPoint), &clean) >= 0 && clean)) pkt->flags |= AV_PKT_FLAG_KEY;
+            HRESULT chr = E_FAIL;
+            if (s->video) { tt::AppCall app; chr = smp->GetUINT32(StackGuid(MFSampleExtension_CleanPoint), &clean); }
+            if (!s->video || (chr >= 0 && clean)) pkt->flags |= AV_PKT_FLAG_KEY;
             /* B-frames: the encoder's decode time (hardware MFTs set it), increasing; never after the PTS */
             UINT64 dt = 0;
+            HRESULT dthr;
+            { tt::AppCall app; dthr = smp->GetUINT64(StackGuid(MFSampleExtension_DecodeTimestamp), &dt); }
             pkt->pts = av.av_rescale_q(t, TB_100NS, s->st->time_base);
-            pkt->dts = smp->GetUINT64(StackGuid(MFSampleExtension_DecodeTimestamp), &dt) >= 0 ? av.av_rescale_q((LONGLONG)dt, TB_100NS, s->st->time_base) : pkt->pts;
+            pkt->dts = dthr >= 0 ? av.av_rescale_q((LONGLONG)dt, TB_100NS, s->st->time_base) : pkt->pts;
             if (s->last_dts != AV_NOPTS_VALUE && pkt->dts <= s->last_dts) pkt->dts = s->last_dts + 1;
             if (pkt->pts < pkt->dts) pkt->pts = pkt->dts;
             s->last_dts = pkt->dts;
@@ -1252,13 +1283,19 @@ public:
         tt::CallRefs refs;
         IMF2DBuffer_ *b2 = nullptr;
         BYTE *scan0 = nullptr; LONG pitch = 0;
-        HRESULT qhr = b->QueryInterface(StackGuid(IID_IMF2DBuffer), (void **)&b2);
+        HRESULT qhr;
+        { tt::AppCall app; qhr = b->QueryInterface(StackGuid(IID_IMF2DBuffer), (void **)&b2); }
         if (qhr < 0) b2 = nullptr;
-        if (b2) refs.hold(b2);
-        bool locked2d = b2 && b2->Lock2D(&scan0, &pitch) >= 0;
+        if (b2) {
+            if (!tt_probe_com_iface(b2, 10, true)) { tt::com_release_safe(b2); b2 = nullptr; }
+            else refs.hold(b2, guest_rel_unk);
+        }
+        HRESULT l2hr = E_FAIL;
+        if (b2) { tt::AppCall app; l2hr = b2->Lock2D(&scan0, &pitch); }
+        bool locked2d = b2 && l2hr >= 0;
         HRESULT hr;
         if (locked2d) {   /* a buffer of another frame size (an allocator for another type) */
-            refs.locked2d(b2);
+            refs.hold(b2, guest_unlock_2d);
             int lines[4];
             DWORD clen = 0;
             av.av_image_fill_linesizes(lines, s->in_pix, s->in_w);
@@ -1266,15 +1303,18 @@ public:
             uint64_t want = (uint64_t)lines[0] * s->in_h;
             if (planar) want = want * 3 / 2;
             int64_t abs_pitch = pitch < 0 ? -(int64_t)pitch : (int64_t)pitch;
-            if (b2->GetContiguousLength(&clen) < 0 || clen < want ||
+            HRESULT gchr;
+            { tt::AppCall app; gchr = b2->GetContiguousLength(&clen); }
+            if (gchr < 0 || clen < want ||
                 pitch == 0 || pitch == (LONG)INT32_MIN || (planar && pitch < 0) ||
                 abs_pitch < lines[0])
                 return E_INVALIDARG;
         }
         if (!locked2d) {
-            BYTE *p; DWORD len = 0;
-            if ((hr = b->Lock(&p, nullptr, &len)) < 0) return hr;
-            refs.locked(b);
+            BYTE *p = nullptr; DWORD len = 0;
+            { tt::AppCall app; hr = b->Lock(&p, nullptr, &len); }
+            if (hr < 0) return hr;
+            refs.hold(b, guest_unlock_buf);
             int lines[4];
             av.av_image_fill_linesizes(lines, s->in_pix, s->in_w);
             if (s->in_stride == (LONG)INT32_MIN) return E_INVALIDARG;
@@ -1284,7 +1324,7 @@ public:
             int need = av.av_image_get_buffer_size(s->in_pix, s->in_w, s->in_h, 1);
             /* what fill_planes reads at this stride: the chroma planes of 4:2:0 too */
             uint64_t rows = (uint64_t)s->in_h + (s->in_pix == AV_PIX_FMT_NV12 || s->in_pix == AV_PIX_FMT_YUV420P ? (s->in_h + 1) / 2 : 0);
-            if (stride < lines[0] || need < 0 || (DWORD)need > len || (uint64_t)stride * rows > len) return E_INVALIDARG;
+            if (!p || stride < lines[0] || need < 0 || (DWORD)need > len || (uint64_t)stride * rows > len || !tt_mem_readable(p, len)) return E_INVALIDARG;
             scan0 = p; pitch = stride;
             if (s->in_stride < 0 && s->in_pix != AV_PIX_FMT_NV12 && s->in_pix != AV_PIX_FMT_YUV420P) { scan0 = p + (size_t)stride * (s->in_h - 1); pitch = -stride; }
         }
@@ -1337,9 +1377,10 @@ public:
     {
         tt::CallRefs refs;
         BYTE *p = nullptr; DWORD len = 0;
-        HRESULT hr = b->Lock(&p, nullptr, &len);
+        HRESULT hr;
+        { tt::AppCall app; hr = b->Lock(&p, nullptr, &len); }
         if (hr < 0) return hr;
-        refs.locked(b);
+        refs.hold(b, guest_unlock_buf);
         if (len && (!p || !tt_mem_readable(p, len))) return E_POINTER;
         int n = (int)(len / (DWORD)s->in_block);
         if (s->mode == Stream::CONVERT) {
@@ -1606,23 +1647,27 @@ public:
         { tt::AppCall app; qhr = sink_->QueryInterface(StackGuid(IID_IMFFinalizableMediaSink), (void **)&fin); }
         if (qhr >= 0 && fin) {
             tt::CallRefs refs;
-            refs.hold(fin, [](void *p) { tt::com_release_safe(static_cast<IMFFinalizableMediaSink_ *>(p)); });
-            FinalizeWait *wait = new (std::nothrow) FinalizeWait;
-            if (!wait) {
-                if (hr >= 0) hr = E_OUTOFMEMORY;
+            refs.hold(fin, guest_rel_unk);
+            if (!tt_probe_com_slots(fin, { 12, 13 })) {
+                if (hr >= 0) hr = E_INVALIDARG;
             } else {
-                refs.hold(wait);
-                HRESULT r;
-                { tt::AppCall app; r = fin->BeginFinalize(wait, nullptr); }
-                if (r >= 0) {
-                    pthread_mutex_lock(&wait->lock_);
-                    while (!wait->result_ && !tt_process_only_exiter()) tt_cond_wait_look(&wait->cond_, &wait->lock_);
-                    IMFAsyncResult_ *res = wait->result_;
-                    pthread_mutex_unlock(&wait->lock_);
-                    if (res) { tt::AppCall app; r = fin->EndFinalize(res); }
-                    else r = (HRESULT)0x80004004u /* E_ABORT */;
+                FinalizeWait *wait = new (std::nothrow) FinalizeWait;
+                if (!wait) {
+                    if (hr >= 0) hr = E_OUTOFMEMORY;
+                } else {
+                    refs.hold(wait);
+                    HRESULT r;
+                    { tt::AppCall app; r = fin->BeginFinalize(wait, nullptr); }
+                    if (r >= 0) {
+                        pthread_mutex_lock(&wait->lock_);
+                        while (!wait->result_ && !tt_process_only_exiter()) tt_cond_wait_look(&wait->cond_, &wait->lock_);
+                        IMFAsyncResult_ *res = wait->result_;
+                        pthread_mutex_unlock(&wait->lock_);
+                        if (res) { tt::AppCall app; r = fin->EndFinalize(res); }
+                        else r = (HRESULT)0x80004004u /* E_ABORT */;
+                    }
+                    if (r < 0 && hr >= 0) hr = r;
                 }
-                if (r < 0 && hr >= 0) hr = r;
             }
         }
         if (clock_) clock_->Stop();

@@ -950,12 +950,7 @@ ULONG PinQualityControl::AddRef() { return pin_->AddRef(); }
 ULONG PinQualityControl::Release() { return pin_->Release(); }
 HRESULT PinQualityControl::SetSink(IQualityControl_ *piqc)
 {
-    if (piqc) {
-        if (!tt_mem_readable(piqc, sizeof(void *))) return E_POINTER;
-        void *vt = nullptr;
-        memcpy(&vt, piqc, sizeof(vt));
-        if (!vt || !tt_mem_readable(vt, sizeof(void *) * 5)) return E_POINTER;
-    }
+    if (piqc && (!tt_probe_com_iface(piqc, 5, false) || !tt_probe_com_slots(piqc, { 3 }))) return E_POINTER;
     __atomic_store_n(&pin_->qc_sink_, piqc, __ATOMIC_RELEASE);
     return S_OK;
 }
@@ -973,24 +968,35 @@ HRESULT BasePin::qc_notify(IBaseFilter_ *, Quality_ q)
             if (p->dir_ == PINDIR_INPUT) { in_pin = p; break; }
         }
         if (in_pin) {
-            if (auto *sink = __atomic_load_n(&in_pin->qc_sink_, __ATOMIC_ACQUIRE))
+            if (auto *sink = __atomic_load_n(&in_pin->qc_sink_, __ATOMIC_ACQUIRE)) {
+                if (!tt_probe_com_slots(sink, { 3 })) return E_POINTER;
+                tt::AppCall app;
                 return sink->Notify(filter_, q);
+            }
             IPin_ *peer = nullptr;
             if (in_pin->ConnectedTo(&peer) >= 0 && peer) {
+                tt::CallRefs refs;
+                refs.hold(peer, [](void *p) { tt::com_release_safe(static_cast<IPin_ *>(p)); });
+                if (!tt_probe_com_slots(peer, { 0 })) return E_POINTER;
                 IQualityControl_ *up = nullptr;
-                HRESULT hr = peer->QueryInterface(StackGuid(IID_IQualityControl), (void **)&up);
-                peer->Release();
+                HRESULT hr;
+                { tt::AppCall app; hr = peer->QueryInterface(StackGuid(IID_IQualityControl), (void **)&up); }
+                if (hr >= 0 && up) refs.hold(up, [](void *p) { tt::com_release_safe(static_cast<IQualityControl_ *>(p)); });
+                refs.undo(peer);
                 if (hr >= 0 && up) {
-                    hr = up->Notify(filter_, q);
-                    up->Release();
+                    if (!tt_probe_com_slots(up, { 3 })) return E_POINTER;
+                    { tt::AppCall app; hr = up->Notify(filter_, q); }
                     return hr;
                 }
             }
         }
         return VFW_E_NOT_FOUND;
     }
-    if (auto *sink = __atomic_load_n(&qc_sink_, __ATOMIC_ACQUIRE))
+    if (auto *sink = __atomic_load_n(&qc_sink_, __ATOMIC_ACQUIRE)) {
+        if (!tt_probe_com_slots(sink, { 3 })) return E_POINTER;
+        tt::AppCall app;
         return sink->Notify(filter_, q);
+    }
     return S_OK;
 }
 
@@ -1118,8 +1124,19 @@ HRESULT BasePin::QueryInternalConnections(IPin_ **, ULONG *n) { if (n) *n = 0; r
 /* the peer raised in the middle of the connection: the pin is not connected */
 static void connect_unwound(void *self)
 {
-    if (tt_unwind_ending) return;   /* (Release is the program's) */
+    if (!self) return;
     BasePin *p = (BasePin *)self;
+    if (tt_unwind_ending) {
+        tt::ScopedLock l(p->filter_->lock_);
+        p->peer_ = nullptr;
+        (void)slot_take(&p->peer_).detach();
+        memset(&p->mt_, 0, sizeof p->mt_);
+        if (p->dir_ == PINDIR_OUTPUT) {
+            ((OutputPin *)p)->input_ = nullptr;
+            ((OutputPin *)p)->alloc_ = nullptr;
+        }
+        return;   /* (Release/Decommit are the program's) */
+    }
     DShowBox *drop = nullptr;
     AM_MEDIA_TYPE old_mt = {};
     IMemInputPin_ *input = nullptr;
@@ -1174,47 +1191,51 @@ HRESULT OutputPin::try_connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
     auto pbox = slot_make(receiver);
     if (!pbox) return E_OUTOFMEMORY;
     refs.give(receiver);
+    tt::CallEntry u(connect_unwound);
     DShowRef prev;
     HRESULT pre_hr = S_OK;
     {
-        tt::ScopedLock l(filter_->lock_);
+        tt::UnwindLock l(filter_->lock_);
         if (peer_) pre_hr = VFW_E_ALREADY_CONNECTED;
         else if (filter_->state_ != State_Stopped) pre_hr = VFW_E_NOT_STOPPED;
         else {
+            tt::NoStop ns;
             refs.give(mt_local);
             mt_ = *mt_local;
             peer_ = receiver;
             prev = slot_swap(&peer_, std::move(pbox));
+            u.held(static_cast<BasePin *>(this));
         }
     }
-    if (pre_hr < 0) { pbox.reset(); return pre_hr; }
+    if (pre_hr < 0) { u.pop(); pbox.reset(); return pre_hr; }
     delete mt_local;
     prev.reset();
     HRESULT hr;
-    {
-        tt_unwind_entry u(static_cast<BasePin *>(this), connect_unwound);
-        { tt::AppCall app; hr = receiver->ReceiveConnection(this, mt_arg); }
-        if (hr >= 0) {
-            hr = on_connect(receiver);
-            if (hr < 0) { tt::AppCall app; receiver->Disconnect(); }
-        }
+    { tt::AppCall app; hr = receiver->ReceiveConnection(this, mt_arg); }
+    if (hr >= 0) {
+        hr = on_connect(receiver);
+        if (hr < 0) { tt::AppCall app; receiver->Disconnect(); }
     }
     if (hr < 0) {
         DShowRef drop;
         AM_MEDIA_TYPE old_mt = {};
         {
-            tt::ScopedLock l(filter_->lock_);
+            tt::UnwindLock l(filter_->lock_);
+            tt::NoStop ns;
             if (peer_ == receiver) {
                 peer_ = nullptr;
                 drop = slot_take(&peer_);
                 old_mt = mt_; memset(&mt_, 0, sizeof mt_);
             }
+            u.held(nullptr);
         }
+        u.pop();
         if (old_mt.pUnk) weak_drain(&mt_);
         mt_free(&old_mt);
         drop.reset();
         return hr;
     }
+    u.pop();
     return S_OK;
 }
 HRESULT OutputPin::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
@@ -1490,17 +1511,28 @@ HRESULT InputPin::ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt)
             if (chk != S_OK) hr = chk < 0 ? chk : VFW_E_TYPE_NOT_ACCEPTED;
             else if (auto pbox = slot_make(connector); !pbox) hr = E_OUTOFMEMORY;
             else {
-                refs.give(connector);
-                refs.give(mt_local);
-                mt_ = *mt_local;
+                tt::CallEntry u(connect_unwound);
+                {
+                    tt::NoStop ns;
+                    refs.give(connector);
+                    refs.give(mt_local);
+                    mt_ = *mt_local;
+                    peer_ = connector;
+                    drop = slot_swap(&peer_, std::move(pbox));
+                    u.held(static_cast<BasePin *>(this));
+                }
                 delete mt_local;
-                peer_ = connector;
-                drop = slot_swap(&peer_, std::move(pbox));
-                { tt_unwind_entry u(static_cast<BasePin *>(this), connect_unwound); hr = on_connect(connector); }
+                hr = on_connect(connector);
                 if (hr < 0) {
-                    peer_ = nullptr;
-                    failed = slot_take(&peer_);
-                    old_mt = mt_; memset(&mt_, 0, sizeof mt_);
+                    tt::NoStop ns;
+                    if (peer_ == connector) {
+                        peer_ = nullptr;
+                        failed = slot_take(&peer_);
+                        old_mt = mt_; memset(&mt_, 0, sizeof mt_);
+                    }
+                    u.pop();
+                } else {
+                    u.pop();
                 }
             }
         }
