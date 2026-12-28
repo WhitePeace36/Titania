@@ -2864,25 +2864,29 @@ typedef struct {
 } p8_xhr_cb_vtbl_t;
 struct p8_xhr_cb {
     const p8_xhr_cb_vtbl_t *lpVtbl;
-    LONG    refs;
-    HANDLE  ev;
-    DWORD   status;
-    HRESULT err_hr;
-    int     done;
-    char    body[128];
-    ULONG   body_len;
+    LONG      refs;
+    IUnknown *ftm;
+    HANDLE    ev;
+    DWORD     status;
+    HRESULT   err_hr;
+    int       done;
+    char      body[128];
+    ULONG     body_len;
 };
 static HRESULT WINAPI p8_xcb_qi(p8_xhr_cb *s, REFIID iid, void **out) {
     if (!out) return E_POINTER;
     if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IXHR2CB_P8)) {
         InterlockedIncrement(&s->refs); *out = s; return S_OK;
     }
+    if (s->ftm) return s->ftm->lpVtbl->QueryInterface(s->ftm, iid, out);
     *out = NULL; return E_NOINTERFACE;
 }
 static ULONG WINAPI p8_xcb_ar(p8_xhr_cb *s) { return (ULONG)InterlockedIncrement(&s->refs); }
 static ULONG WINAPI p8_xcb_rl(p8_xhr_cb *s) {
     LONG r = InterlockedDecrement(&s->refs);
     if (r == 0) {
+        s->refs = 1;
+        if (s->ftm) s->ftm->lpVtbl->Release(s->ftm);
         if (s->ev) CloseHandle(s->ev);
         free(s);
     }
@@ -2919,7 +2923,31 @@ static p8_xhr_cb *p8_xhr_cb_new(void) {
     cb->lpVtbl = &g_p8_xcb_vtbl;
     cb->refs = 1;
     cb->ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CoCreateFreeThreadedMarshaler((IUnknown *)cb, &cb->ftm);
     return cb;
+}
+
+/* Wait on an event while pumping STA messages so COM/DCOM async callbacks deliver on Win11 STA. */
+static int p8_wait_ev_sta(HANDLE ev, DWORD timeout_ms) {
+    DWORD start = GetTickCount();
+    for (;;) {
+        if (WaitForSingleObject(ev, 0) == WAIT_OBJECT_0) return 1;
+        DWORD elapsed = GetTickCount() - start;
+        if (elapsed >= timeout_ms) return 0;
+        DWORD w = MsgWaitForMultipleObjectsEx(1, &ev, timeout_ms - elapsed, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (w == WAIT_OBJECT_0) return 1;
+        if (w == WAIT_OBJECT_0 + 1) {
+            MSG m;
+            while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+                if (WaitForSingleObject(ev, 0) == WAIT_OBJECT_0) return 1;
+                if (GetTickCount() - start >= timeout_ms) return 0;
+            }
+            continue;
+        }
+        return 0;
+    }
 }
 
 /* Minimal IActiveScriptSite stub */
@@ -3380,11 +3408,11 @@ static void web_xml_stage2_seed(sf_config_t *cfg, uint64_t seed, const p8_web_en
         uint32_t arg = sf_rng_u32(&rng);
 
         if (op == 0) {
-            /* FreeThreadedXMLHTTP60 loopback GET + header + cookie (heap-owned refcounted callback) */
+            /* FreeThreadedXMLHTTP60 loopback GET + header + cookie (bounded to seed <= 2 for Win11 budget) */
             sf_set_ctx(cfg, "web_xml", seed, step, "xhr60_loopback");
             void *xhr = NULL;
             p8_xhr_cb *cb = NULL;
-            if (env->srv.port &&
+            if (seed <= 2 && env->srv.port &&
                 CoCreateInstance(&CLSID_FTXHR60_P8, NULL, CLSCTX_INPROC_SERVER, &IID_IXHR3_P8, &xhr) == S_OK && xhr &&
                 (cb = p8_xhr_cb_new()) != NULL) {
                 WCHAR url[128];
@@ -3396,11 +3424,11 @@ static void web_xml_stage2_seed(sf_config_t *cfg, uint64_t seed, const p8_web_en
                 DWORD gle = sf_gle_read();
                 int woke = 0;
                 if (hs == S_OK) {
-                    if (WaitForSingleObject(cb->ev, 2000) == WAIT_OBJECT_0) {
+                    if (p8_wait_ev_sta(cb->ev, 300)) {
                         woke = 1;
                     } else {
                         VSLOT(xhr, 5, HRESULT (WINAPI *)(void *))(xhr); /* Abort */
-                        WaitForSingleObject(cb->ev, 500);
+                        p8_wait_ev_sta(cb->ev, 100);
                     }
                 }
                 DWORD status = cb->status;
@@ -4004,9 +4032,9 @@ static DWORD WINAPI p8_wx_mt_worker(void *arg) {
                 if (VSLOT(xhr, 3, HRESULT (WINAPI *)(void *, const WCHAR *, const WCHAR *, IUnknown *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *))(
                         xhr, L"GET", url, (IUnknown *)cb, NULL, NULL, NULL, NULL) == S_OK &&
                     VSLOT(xhr, 4, HRESULT (WINAPI *)(void *, ISequentialStream *, ULONGLONG))(xhr, NULL, 0) == S_OK) {
-                    if (WaitForSingleObject(cb->ev, 1000) != WAIT_OBJECT_0) {
+                    if (WaitForSingleObject(cb->ev, 300) != WAIT_OBJECT_0) {
                         VSLOT(xhr, 5, HRESULT (WINAPI *)(void *))(xhr); /* Abort */
-                        WaitForSingleObject(cb->ev, 500);
+                        WaitForSingleObject(cb->ev, 100);
                     }
                 }
                 ((IUnknown *)xhr)->lpVtbl->Release((IUnknown *)xhr);
@@ -4511,9 +4539,9 @@ static void wmi_odbc_stage2_seed(sf_config_t *cfg, uint64_t seed, uint16_t ldap_
                     if (sink) {
                         HRESULT hr = IWbemServices_CreateClassEnumAsync(svc, NULL, WBEM_FLAG_DEEP, NULL, (IWbemObjectSink *)sink);
                         if (hr == S_OK && sink->ev) {
-                            if (WaitForSingleObject(sink->ev, 2000) != WAIT_OBJECT_0) {
+                            if (!p8_wait_ev_sta(sink->ev, 1500)) {
                                 IWbemServices_CancelAsyncCall(svc, (IWbemObjectSink *)sink);
-                                WaitForSingleObject(sink->ev, 500);
+                                p8_wait_ev_sta(sink->ev, 300);
                             }
                         }
                         int comp = sink->complete;

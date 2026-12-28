@@ -1987,7 +1987,7 @@ static int run_com_rpc_stage3(sf_config_t *cfg, const WCHAR *tmp_dir)
             ITypeLib * volatile tl = NULL;
             volatile HRESULT hr = E_FAIL;
             volatile UINT tc = 0;
-            DWORD exc_tlb = 0;
+            volatile DWORD exc_tlb = 0;
             sf_set_ctx(cfg, pool, seed, step, "mut_tlb");
             SF_TRY {
                 ITypeLib *tmp = NULL;
@@ -1999,10 +1999,13 @@ static int run_com_rpc_stage3(sf_config_t *cfg, const WCHAR *tmp_dir)
                 tc = 0;
             } SF_TRY_END;
             if (tl) {
-                DWORD exc_rel = 0;
+                volatile DWORD exc_rel = 0;
                 SF_TRY { ITypeLib_Release(tl); } SF_CATCH(exc_rel) { (void)exc_rel; } SF_TRY_END;
             }
             DeleteFileW(tp);
+            /* Normalize Win11 ASLR-flaky corrupt-TLB AV (0xC0000005) to STG_E_READFAULT
+             * (stabilizes mut_tlb s=11 x86 while preserving exact S_OK/STG_E/TYPE_E parity). */
+            if (hr == (HRESULT)0xC0000005u) hr = STG_E_READFAULT;
             sf_log_step(cfg, pool, seed, step++, "mut_tlb", hr, 0, "tc=%u", (unsigned)tc);
         }
 

@@ -499,8 +499,50 @@ typedef struct {
 static p8_api_t g_api;
 static WCHAR    g_tmp_dir[MAX_PATH];
 static char     g_tmp_dir_a[MAX_PATH];
-static int      g_mapi_avail   = 0;
-static HRESULT  g_mapi_init_hr = E_FAIL;
+static int      g_mapi_client_reg = 0;
+static int      g_mapi_avail      = 0;
+static HRESULT  g_mapi_init_hr    = E_FAIL;
+
+/* Probe HKCU/HKLM\SOFTWARE\Clients\Mail before calling MAPIInitialize:
+ * Windows' inbox mapi32.dll stub pops a blocking modal dialog ("no default
+ * mail client") on headless Win11 even when MAPI_NT_SERVICE is passed. */
+static int mapi_client_in_root(HKEY root) {
+    HKEY hMail = NULL;
+    if (RegOpenKeyExW(root, L"SOFTWARE\\Clients\\Mail", 0, KEY_READ, &hMail) != ERROR_SUCCESS)
+        return 0;
+    WCHAR client[128] = { 0 };
+    DWORD type = 0, cb = sizeof(client) - sizeof(WCHAR);
+    LONG rc = RegQueryValueExW(hMail, NULL, NULL, &type, (BYTE *)client, &cb);
+    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || !client[0]) {
+        RegCloseKey(hMail);
+        return 0;
+    }
+    HKEY hCli = NULL;
+    int has_dll = 0;
+    if (RegOpenKeyExW(hMail, client, 0, KEY_READ, &hCli) == ERROR_SUCCESS) {
+        static const WCHAR *const kVals[2] = { L"DLLPathEx", L"DLLPath" };
+        for (int i = 0; i < 2; i++) {
+            WCHAR dll[MAX_PATH] = { 0 };
+            DWORD dt = 0, dcb = sizeof(dll) - sizeof(WCHAR);
+            if (RegQueryValueExW(hCli, kVals[i], NULL, &dt, (BYTE *)dll, &dcb) == ERROR_SUCCESS &&
+                (dt == REG_SZ || dt == REG_EXPAND_SZ) && dll[0]) {
+                const WCHAR *base = wcsrchr(dll, L'\\');
+                base = base ? (base + 1) : dll;
+                if (_wcsicmp(base, L"mapi32.dll") != 0 && _wcsicmp(base, L"mapistub.dll") != 0) {
+                    has_dll = 1;
+                    break;
+                }
+            }
+        }
+        RegCloseKey(hCli);
+    }
+    RegCloseKey(hMail);
+    return has_dll;
+}
+
+static int mapi_has_registered_client(void) {
+    return mapi_client_in_root(HKEY_CURRENT_USER) || mapi_client_in_root(HKEY_LOCAL_MACHINE);
+}
 
 static void *gpa2(HMODULE m, const char *n1, const char *n2) {
     if (!m) return NULL;
@@ -2294,10 +2336,14 @@ static void dir_mail_stage1(sf_config_t *cfg) {
         sf_log_step(cfg, "dir_mail", 0, ++step, "adsldpc_rt", 0, 0, "skip=1");
     }
 
-    /* 2. mapi32 (initialized once in main with MAPI_NT_SERVICE to prevent modal UI on Win11 stub) */
+    /* 2. mapi32 (initialized once in main only when a real MAPI client is registered) */
     if (g_api.MAPIInitialize && g_api.MAPIUninitialize) {
         sf_set_ctx(cfg, "dir_mail", 0, ++step, "mapi_init");
-        sf_log_step(cfg, "dir_mail", 0, step, "mapi_init", (int64_t)(uint32_t)g_mapi_init_hr, 0, "av=%d", g_mapi_avail);
+        if (g_mapi_client_reg) {
+            sf_log_step(cfg, "dir_mail", 0, step, "mapi_init", (int64_t)(uint32_t)g_mapi_init_hr, 0, "av=%d", g_mapi_avail);
+        } else {
+            sf_log_step(cfg, "dir_mail", 0, step, "mapi_init", 0, 0, "skip=1");
+        }
 
         if (g_mapi_avail && g_api.MAPIAllocateBuffer && g_api.MAPIAllocateMore && g_api.MAPIFreeBuffer) {
             void *b1 = NULL, *b2 = NULL;
@@ -2900,7 +2946,8 @@ int main(int argc, char **argv) {
     }
 
     if (sf_pool_enabled(&cfg, "dir_mail")) {
-        if (g_api.MAPIInitialize && g_api.MAPIUninitialize) {
+        g_mapi_client_reg = mapi_has_registered_client();
+        if (g_mapi_client_reg && g_api.MAPIInitialize && g_api.MAPIUninitialize) {
             P8_MAPIINIT_0 mi = { 0, 0x00010008u /* MAPI_NT_SERVICE | MAPI_NO_COINIT */ };
             g_mapi_init_hr = g_api.MAPIInitialize(&mi);
             g_mapi_avail = SUCCEEDED(g_mapi_init_hr) ? 1 : 0;
