@@ -3,6 +3,7 @@
  */
 #include "titania.h"
 #include "util/guest_copy.h"
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <list>
@@ -38,6 +39,12 @@ struct SYSTEMTIME_ {
     WORD wSecond;
     WORD wMilliseconds;
 };
+
+struct ASYNC_DEVICE_NAME_ {
+    WCHAR DeviceName[129]; /* +0x000 (DEVICENAME_LENGTH + 1) */
+    WCHAR ModemName[129];  /* +0x102 */
+};
+static_assert(offsetof(ASYNC_DEVICE_NAME_, ModemName) == 0x102);
 
 pthread_mutex_t g_util_lock = PTHREAD_MUTEX_INITIALIZER;
 std::list<std::string> g_sid_user_lru;
@@ -121,33 +128,47 @@ static DWORD util_reg_read_str(HKEY root, const WCHAR *subkey, const WCHAR *valN
 
 /* ================================================================== Time & Date Helpers */
 
-static WINAPI ULONG tt_CalculateDiffTime(ULONG FirstTime, ULONG SecondTime)
+static WINAPI ULONG64 tt_CalculateDiffTime(ULONG64 FirstTime, ULONG64 SecondTime)
 {
-    return (SecondTime >= FirstTime) ? (SecondTime - FirstTime) : 0u;
+    /* Win11 26100 utildll!CalculateDiffTime (@16): unsigned 100ns diff divided by 10^7 seconds. */
+    return (SecondTime - FirstTime) / 10000000ULL;
 }
 
-static WINAPI ULONG tt_CalculateElapsedTime(const FILETIME_ *pStartTime, const FILETIME_ *pEndTime,
-                                            ELAPSEDTIME_ *pElapsedTime)
+static WINAPI void tt_CalculateElapsedTime(const FILETIME_ *pStartTime, ELAPSEDTIME_ *pElapsedTime)
 {
-    if (!pStartTime || !pEndTime || !pElapsedTime ||
-        !tt_mem_readable(pStartTime, sizeof(FILETIME_)) ||
-        !tt_mem_readable(pEndTime, sizeof(FILETIME_)) ||
-        !tt_mem_writable(pElapsedTime, sizeof(ELAPSEDTIME_))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    uint64_t t1 = ((uint64_t)pStartTime->dwHighDateTime << 32) | pStartTime->dwLowDateTime;
-    uint64_t t2 = ((uint64_t)pEndTime->dwHighDateTime << 32) | pEndTime->dwLowDateTime;
-    uint64_t secs = (t2 > t1) ? ((t2 - t1) / 10000000ULL) : 0ULL;
-    uint64_t rem = secs;
-    uint64_t days = rem / 86400ULL;
-    rem %= 86400ULL;
-    pElapsedTime->days = (days > 0xFFFFULL) ? 0xFFFFu : (USHORT)days;
-    pElapsedTime->hours = (USHORT)(rem / 3600ULL);
-    rem %= 3600ULL;
-    pElapsedTime->minutes = (USHORT)(rem / 60ULL);
-    pElapsedTime->seconds = (USHORT)(rem % 60ULL);
-    return (secs > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (ULONG)secs;
+    /* Win11 26100 utildll!CalculateElapsedTime (@8): 2-arg void; zeroes *pElapsedTime and
+     * computes elapsed time from *pStartTime (converted to local FILETIME) to current local time. */
+    if (!pElapsedTime) return;
+    ELAPSEDTIME_ out{};
+    if (!tt_poke_copy(pElapsedTime, &out, sizeof(out))) return;
+    FILETIME_ startFt{};
+    if (!pStartTime || !tt_peek_copy(&startFt, pStartTime, sizeof(startFt))) return;
+    if (startFt.dwLowDateTime == 0 && startFt.dwHighDateTime == 0) return;
+
+    typedef void (WINAPI *glt_t)(SYSTEMTIME_ *);
+    typedef BOOL (WINAPI *ft2loc_t)(const FILETIME_ *, FILETIME_ *);
+    typedef BOOL (WINAPI *st2ft_t)(const SYSTEMTIME_ *, FILETIME_ *);
+    static void *s_glt, *s_ft2loc, *s_st2ft;
+    auto glt = (glt_t)tt_cached_builtin(&s_glt, "kernel32", "GetLocalTime");
+    auto ft2loc = (ft2loc_t)tt_cached_builtin(&s_ft2loc, "kernel32", "FileTimeToLocalFileTime");
+    auto st2ft = (st2ft_t)tt_cached_builtin(&s_st2ft, "kernel32", "SystemTimeToFileTime");
+    if (!glt || !ft2loc || !st2ft) return;
+
+    SYSTEMTIME_ st{};
+    glt(&st);
+    FILETIME_ localStart{}, localNow{};
+    if (!ft2loc(&startFt, &localStart) || !st2ft(&st, &localNow)) return;
+
+    ULONG64 tStart = ((ULONG64)localStart.dwHighDateTime << 32) | localStart.dwLowDateTime;
+    ULONG64 tNow = ((ULONG64)localNow.dwHighDateTime << 32) | localNow.dwLowDateTime;
+    uint32_t secs = (uint32_t)tt_CalculateDiffTime(tStart, tNow);
+    out.days = (USHORT)(secs / 86400u);
+    secs %= 86400u;
+    out.hours = (USHORT)(secs / 3600u);
+    secs %= 3600u;
+    out.minutes = (USHORT)(secs / 60u);
+    out.seconds = (USHORT)(secs % 60u);
+    tt_poke_copy(pElapsedTime, &out, sizeof(out));
 }
 
 static WINAPI INT tt_CompareElapsedTime(const ELAPSEDTIME_ *pTime1, const ELAPSEDTIME_ *pTime2, BOOL bCompareSeconds)
@@ -618,66 +639,91 @@ static WINAPI BOOL tt_EnumerateMultiUserServers(const WCHAR *pDomainName, void *
 
 /* ================================================================== Async, Modem & Network Device Helpers */
 
-static WINAPI BOOL tt_FormDecoratedAsyncDeviceName(WCHAR *pDecoratedName, const WCHAR *pDeviceName, const WCHAR *pPortName)
+static WINAPI LONG tt_FormDecoratedAsyncDeviceName(WCHAR *pOut, DWORD cchOut, const ASYNC_DEVICE_NAME_ *pDev)
 {
-    size_t dlen = 0, plen = 0;
-    if (!pDecoratedName || !pDeviceName || !pPortName ||
-        !tt_safe_wcsnlen(pDeviceName, 128, &dlen) || !tt_safe_wcsnlen(pPortName, 64, &plen)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+    /* Win11 26100 utildll!FormDecoratedAsyncDeviceName (@12):
+     * StringCchPrintfW(pOut, cchOut, L"%s - %s", pDev->DeviceName, pDev->ModemName) if ModemName[0] != 0,
+     * else StringCchCopyW(pOut, cchOut, pDev->DeviceName). STRSAFE_MAX_CCH == 0x7FFFFFFF. */
+    if (!pOut || !pDev || cchOut == 0 || cchOut > 0x7FFFFFFFu)
+        return (LONG)0x80070057u /* STRSAFE_E_INVALID_PARAMETER */;
+
+    const WCHAR *pModem = (const WCHAR *)((const BYTE *)pDev + 0x102);
+    uint16_t modem0 = 0;
+    if (!tt_peek_u16(pModem, &modem0))
+        return (LONG)0x80070057u;
+
+    size_t maxChars = (size_t)cchOut - 1u;
+    std::u16string out;
+    bool truncated = false;
+    auto append_guest = [&](const WCHAR *src) -> bool {
+        for (size_t i = 0; ; i++) {
+            uint16_t ch = 0;
+            if (!tt_peek_u16(src + i, &ch)) return false;
+            if (ch == 0) return true;
+            if (out.size() < maxChars) {
+                out.push_back((char16_t)ch);
+            } else {
+                truncated = true;
+                return true;
+            }
+        }
+    };
+    auto append_lit = [&](const char16_t *lit, size_t n) {
+        for (size_t i = 0; i < n; i++) {
+            if (out.size() < maxChars) out.push_back(lit[i]);
+            else { truncated = true; break; }
+        }
+    };
+
+    if (!append_guest(pDev->DeviceName))
+        return (LONG)0x80070057u;
+    if (modem0 != 0) {
+        append_lit(u" - ", 3);
+        if (!truncated && !append_guest(pModem))
+            return (LONG)0x80070057u;
     }
-    size_t total = dlen + plen + 4; /* " (" + ")" + NUL */
-    if (!tt_mem_writable(pDecoratedName, total * sizeof(WCHAR))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    size_t pos = 0;
-    if (dlen) { memcpy(pDecoratedName + pos, pDeviceName, dlen * sizeof(WCHAR)); pos += dlen; }
-    pDecoratedName[pos++] = ' ';
-    pDecoratedName[pos++] = '(';
-    if (plen) { memcpy(pDecoratedName + pos, pPortName, plen * sizeof(WCHAR)); pos += plen; }
-    pDecoratedName[pos++] = ')';
-    pDecoratedName[pos] = 0;
-    return TRUE;
+
+    out.push_back(0);
+    if (!tt_poke_copy(pOut, out.data(), out.size() * sizeof(WCHAR)))
+        return (LONG)0x80070057u;
+    return truncated ? (LONG)0x8007007Au /* STRSAFE_E_INSUFFICIENT_BUFFER */ : (LONG)0;
 }
 
-static WINAPI BOOL tt_ParseDecoratedAsyncDeviceName(const WCHAR *pDecoratedName, WCHAR *pDeviceName, WCHAR *pPortName)
+static WINAPI void tt_ParseDecoratedAsyncDeviceName(const WCHAR *pDecorated, ASYNC_DEVICE_NAME_ *pDev)
 {
-    size_t len = 0;
-    if (!pDecoratedName || !tt_safe_wcsnlen(pDecoratedName, 256, &len) || len == 0) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+    /* Win11 26100 utildll!ParseDecoratedAsyncDeviceName (@8):
+     * Copies up to first ' ' into pDev->DeviceName (+0x000), skips ' ' + separator token + ' ',
+     * copies remainder into pDev->ModemName (+0x102), NUL-terminating both. */
+    if (!pDecorated || !pDev) return;
+
+    std::u16string src;
+    for (size_t i = 0; ; i++) {
+        uint16_t ch = 0;
+        if (!tt_peek_u16(pDecorated + i, &ch)) return;
+        if (ch == 0) break;
+        src.push_back((char16_t)ch);
     }
-    /* Look for trailing " (<port>)" */
-    const WCHAR *openp = nullptr;
-    for (size_t i = len; i > 0; i--) {
-        if (pDecoratedName[i - 1] == '(') { openp = pDecoratedName + (i - 1); break; }
+
+    size_t pos = 0, n = src.size();
+    while (pos < n && src[pos] != u' ') pos++;
+    /* Clamp DeviceName at 128 WCHARs + NUL so hostile inputs never clobber ModemName at +0x102. */
+    size_t devCopy = (pos < 128) ? pos : 128;
+    WCHAR devBuf[129];
+    if (devCopy) memcpy(devBuf, src.data(), devCopy * sizeof(WCHAR));
+    devBuf[devCopy] = 0;
+    if (!tt_poke_copy(pDev->DeviceName, devBuf, (devCopy + 1) * sizeof(WCHAR))) return;
+
+    if (pos < n) {
+        pos++; /* skip first ' ' */
+        while (pos < n && src[pos] != u' ') pos++;
     }
-    if (!openp || pDecoratedName[len - 1] != ')') {
-        tt_set_last_error(ERROR_INVALID_DATA);
-        return FALSE;
+    std::u16string modem;
+    if (pos < n) {
+        pos++; /* skip second ' ' */
+        modem.assign(src.data() + pos, n - pos);
     }
-    size_t dlen = (size_t)(openp - pDecoratedName);
-    while (dlen > 0 && pDecoratedName[dlen - 1] == ' ') dlen--;
-    const WCHAR *pstart = openp + 1;
-    size_t plen = (size_t)((pDecoratedName + len - 1) - pstart);
-    if (pDeviceName) {
-        if (!tt_mem_writable(pDeviceName, (dlen + 1) * sizeof(WCHAR))) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return FALSE;
-        }
-        if (dlen) memcpy(pDeviceName, pDecoratedName, dlen * sizeof(WCHAR));
-        pDeviceName[dlen] = 0;
-    }
-    if (pPortName) {
-        if (!tt_mem_writable(pPortName, (plen + 1) * sizeof(WCHAR))) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return FALSE;
-        }
-        if (plen) memcpy(pPortName, pstart, plen * sizeof(WCHAR));
-        pPortName[plen] = 0;
-    }
-    return TRUE;
+    modem.push_back(0);
+    tt_poke_copy((BYTE *)pDev + 0x102, modem.data(), modem.size() * sizeof(WCHAR));
 }
 
 static WINAPI BOOL tt_GetAssociatedPortName(const WCHAR *pDeviceName, WCHAR *pPortName, ULONG cchPortName)
@@ -688,15 +734,22 @@ static WINAPI BOOL tt_GetAssociatedPortName(const WCHAR *pDeviceName, WCHAR *pPo
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    WCHAR port[257] = {};
-    if (tt_ParseDecoratedAsyncDeviceName(pDeviceName, nullptr, port)) {
-        size_t plen = tt_wcslen(port);
-        if (plen + 1 > cchPortName) {
-            tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
-            return FALSE;
+    if (len > 0 && pDeviceName[len - 1] == ')') {
+        const WCHAR *openp = nullptr;
+        for (size_t i = len; i > 0; i--) {
+            if (pDeviceName[i - 1] == '(') { openp = pDeviceName + (i - 1); break; }
         }
-        memcpy(pPortName, port, (plen + 1) * sizeof(WCHAR));
-        return TRUE;
+        if (openp) {
+            const WCHAR *pstart = openp + 1;
+            size_t plen = (size_t)((pDeviceName + len - 1) - pstart);
+            if (plen + 1 > cchPortName) {
+                tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                return FALSE;
+            }
+            if (plen) memmove(pPortName, pstart, plen * sizeof(WCHAR));
+            pPortName[plen] = 0;
+            return TRUE;
+        }
     }
     pPortName[0] = 0;
     tt_set_last_error(ERROR_FILE_NOT_FOUND);

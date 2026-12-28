@@ -673,8 +673,9 @@ static void test_utildll(void)
     for (size_t i = 0; i < sizeof(all_exports) / sizeof(all_exports[0]); i++)
         must_proc(m, "utildll", all_exports[i]);
 
-    typedef ULONG (WINAPI *pDiff)(ULONG, ULONG);
-    typedef ULONG (WINAPI *pCalcEl)(const FILETIME *, const FILETIME *, ELAPSED_T *);
+    typedef struct { WCHAR DeviceName[129]; WCHAR ModemName[129]; } ASYNC_DEV_T;
+    typedef ULONG64 (WINAPI *pDiff)(ULONG64, ULONG64);
+    typedef void  (WINAPI *pCalcEl)(const FILETIME *, ELAPSED_T *);
     typedef INT   (WINAPI *pCmpEl)(const ELAPSED_T *, const ELAPSED_T *, BOOL);
     typedef USHORT (WINAPI *pElStr)(const ELAPSED_T *, BOOL, WCHAR *, USHORT);
     typedef USHORT (WINAPI *pCurDT)(WCHAR *, USHORT);
@@ -690,8 +691,8 @@ static void test_utildll(void)
     typedef void  (WINAPI *pCachedSid)(const void *, WCHAR *, ULONG *);
     typedef BOOL  (WINAPI *pInitAnon)(void **);
     typedef BOOL  (WINAPI *pHaveAnon)(void *);
-    typedef BOOL  (WINAPI *pFormDec)(WCHAR *, const WCHAR *, const WCHAR *);
-    typedef BOOL  (WINAPI *pParseDec)(const WCHAR *, WCHAR *, WCHAR *);
+    typedef HRESULT (WINAPI *pFormDec)(WCHAR *, DWORD, const ASYNC_DEV_T *);
+    typedef void  (WINAPI *pParseDec)(const WCHAR *, ASYNC_DEV_T *);
     typedef BOOL  (WINAPI *pPortName)(const WCHAR *, WCHAR *, ULONG);
     typedef DWORD (WINAPI *pEnumDev)(void **, DWORD *);
 
@@ -717,16 +718,21 @@ static void test_utildll(void)
     pPortName fPortName = (pPortName)must_proc(m, "utildll", "GetAssociatedPortName");
     pEnumDev fEnumAsync = (pEnumDev)must_proc(m, "utildll", "AsyncDeviceEnumerate");
 
-    CHECK(fDiff(100, 250) == 150 && fDiff(300, 100) == 0, "CalculateDiffTime");
+    CHECK(fDiff(100ULL, 250ULL) == 0ULL &&
+          fDiff(1000000000ULL, 2500000000ULL) == 150ULL &&
+          fDiff(250ULL, 100ULL) == 0x1ad7f29abcaULL, "CalculateDiffTime");
 
-    /* 1 day + 2h + 3m + 4s = 93784 seconds */
-    uint64_t t1 = 133000000000000000ULL;
-    uint64_t t2 = t1 + 93784ULL * 10000000ULL;
-    FILETIME ft1 = { (DWORD)t1, (DWORD)(t1 >> 32) };
-    FILETIME ft2 = { (DWORD)t2, (DWORD)(t2 >> 32) };
-    ELAPSED_T e1 = {0}, e2 = { 1, 2, 3, 59 };
-    CHECK(fCalcEl(&ft1, &ft2, &e1) == 93784 && e1.days == 1 && e1.hours == 2 && e1.minutes == 3 && e1.seconds == 4,
+    /* 1 day + 2h + 3m + 4s = 93784 seconds ago from now */
+    FILETIME ftNow = {0};
+    GetSystemTimeAsFileTime(&ftNow);
+    uint64_t now64 = ((uint64_t)ftNow.dwHighDateTime << 32) | ftNow.dwLowDateTime;
+    uint64_t start64 = now64 - 93784ULL * 10000000ULL;
+    FILETIME ft1 = { (DWORD)start64, (DWORD)(start64 >> 32) };
+    ELAPSED_T e1 = { 99, 99, 99, 99 }, e2 = { 1, 2, 3, 59 };
+    fCalcEl(&ft1, &e1);
+    CHECK(e1.days == 1 && e1.hours == 2 && e1.minutes == 3 && e1.seconds >= 3 && e1.seconds <= 6,
           "CalculateElapsedTime (%u+%u:%u:%u)", e1.days, e1.hours, e1.minutes, e1.seconds);
+    e1.seconds = 4; /* pin deterministic formatting/comparison checks below */
     CHECK(fCmpEl(&e1, &e2, FALSE) == 0 && fCmpEl(&e1, &e2, TRUE) == -55, "CompareElapsedTime");
 
     WCHAR tbuf[64] = {0};
@@ -769,11 +775,15 @@ static void test_utildll(void)
     CHECK(!fHaveAnon(anonList) && GetLastError() == ERROR_SUCCESS, "HaveAnonymousUsersChanged(valid)");
     CHECK(!fHaveAnon((void *)(ULONG_PTR)0x9999) && GetLastError() == ERROR_INVALID_HANDLE, "HaveAnonymousUsersChanged(bad)");
 
-    WCHAR dec[128] = {0}, dev[64] = {0}, port[64] = {0};
-    CHECK(fFormDec(dec, L"HayesModem", L"COM3") && wcscmp(dec, L"HayesModem (COM3)") == 0, "FormDecoratedAsyncDeviceName");
-    CHECK(fParseDec(dec, dev, port) && wcscmp(dev, L"HayesModem") == 0 && wcscmp(port, L"COM3") == 0, "ParseDecoratedAsyncDeviceName");
+    WCHAR dec[256] = {0}, port[64] = {0};
+    ASYNC_DEV_T devIn = {{0}, {0}}, devOut = {{0}, {0}};
+    wcscpy(devIn.DeviceName, L"COM3");
+    wcscpy(devIn.ModemName, L"HayesModem");
+    CHECK(fFormDec(dec, 256, &devIn) == S_OK && wcscmp(dec, L"COM3 - HayesModem") == 0, "FormDecoratedAsyncDeviceName");
+    fParseDec(dec, &devOut);
+    CHECK(wcscmp(devOut.DeviceName, L"COM3") == 0 && wcscmp(devOut.ModemName, L"HayesModem") == 0, "ParseDecoratedAsyncDeviceName");
     port[0] = 0;
-    CHECK(fPortName(dec, port, 64) && wcscmp(port, L"COM3") == 0, "GetAssociatedPortName");
+    CHECK(fPortName(L"HayesModem (COM3)", port, 64) && wcscmp(port, L"COM3") == 0, "GetAssociatedPortName");
     CHECK(!fPortName(L"NoPortHere", port, 64) && GetLastError() == ERROR_FILE_NOT_FOUND, "GetAssociatedPortName(none)");
     /* Long (>128 WCHAR) port regression test: no stack buffer overflow */
     WCHAR longDec[240], longPort[240];

@@ -19114,3 +19114,6 @@ src/winrt_net.cpp                     ^test_undoc_u3_1440\b
 src/rasapi32.cpp                      ^test_undoc_u3_1440\b
 src/wevtapi.cpp                       ^test_undoc_u3_1440\b
 tests/test_undoc_u3_1440.c            ^test_undoc_u3_1440\b
+# test_undoc_u4_1440: Undoc Wave U4 Win11 26100 utildll ABI parity (#14, #15)
+src/utildll.cpp                       ^test_undoc_u4_1440\b
+tests/test_undoc_u4_1440.c            ^test_undoc_u4_1440\b
