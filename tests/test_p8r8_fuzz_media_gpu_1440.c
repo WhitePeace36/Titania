@@ -2427,20 +2427,20 @@ static void dx_leg_stage3a(sf_config_t *cfg) {
         }
     }
 
-    if (hpt && g_api.PTCloseProvider) g_api.PTCloseProvider(hpt);
+    if (hpt && g_api.PTCloseProvider) {
+        volatile DWORD seh_cl = 0;
+        SF_TRY { g_api.PTCloseProvider(hpt); } SF_CATCH(seh_cl) {} SF_TRY_END;
+        (void)seh_cl;
+    }
 }
 
 static DWORD WINAPI dx_leg_mt_worker(void *arg) {
-    DWORD idx = (DWORD)(uintptr_t)arg;
+    (void)arg;
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     DWORD t0 = GetTickCount();
-    /* Omit PTOpenProvider from tight MTA stress: Print Spooler COM/RPC deadlocks on Win11. */
+    /* Omit PTOpenProvider and DirectDrawCreateClipper from concurrent MTA stress: both deadlock on headless Win11. */
     for (int it = 0; it < 64 && (DWORD)(GetTickCount() - t0) < 100u; it++) {
-        if ((idx == 0 || (idx == 2 && (it & 1) == 0)) && g_api.DirectDrawCreateClipper) {
-            IDirectDrawClipper *c = NULL;
-            if (SUCCEEDED(g_api.DirectDrawCreateClipper(0, &c, NULL)) && c)
-                IDirectDrawClipper_Release(c);
-        } else if (g_api.DXVA2CreateDirect3DDeviceManager9) {
+        if (g_api.DXVA2CreateDirect3DDeviceManager9) {
             UINT tok = 0; IDirect3DDeviceManager9 *dm = NULL;
             if (SUCCEEDED(g_api.DXVA2CreateDirect3DDeviceManager9(&tok, &dm)) && dm)
                 IDirect3DDeviceManager9_Release(dm);

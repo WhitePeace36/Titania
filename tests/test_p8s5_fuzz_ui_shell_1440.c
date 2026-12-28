@@ -1709,6 +1709,10 @@ static void shell_shlw_stage1(sf_config_t *cfg) {
             DWORD nn = pExpW(NULL, L"%SystemRoot%", wbuf, 256);
             sf_log_step(cfg, P, 0, st++, "shexp_user_nulltok", nn > 0, 0, "h=%016llx",
                         (unsigned long long)hash_wstr_lower(wbuf));
+        } else {
+            sf_log_step(cfg, P, 0, st++, "shexp_user_w", 0, 0, "skip=1");
+            sf_log_step(cfg, P, 0, st++, "shexp_user_badtok", 0, 0, "skip=1");
+            sf_log_step(cfg, P, 0, st++, "shexp_user_nulltok", 0, 0, "skip=1");
         }
         if (pExpA) {
             char abuf[256] = { 0 };
@@ -1717,6 +1721,8 @@ static void shell_shlw_stage1(sf_config_t *cfg) {
             DWORD reqa = pExpA(hTok, "%SystemRoot%\\p8s5\\%NO_SUCH_P8S5%", sma, 4);
             sf_log_step(cfg, P, 0, st++, "shexp_user_a", na, 0, "req_eq=%d,h=%016llx",
                         reqa == na, (unsigned long long)hash_astr_lower(abuf));
+        } else {
+            sf_log_step(cfg, P, 0, st++, "shexp_user_a", 0, 0, "skip=1");
         }
         if (hTok) CloseHandle(hTok);
 
@@ -1750,7 +1756,11 @@ static void shell_shlw_stage1(sf_config_t *cfg) {
                 sf_log_step(cfg, P, 0, st++, "wrapstm_ops", hr_rev, 0, "lk=0x%lx,ulk=0x%lx",
                             (unsigned long)hr_lk, (unsigned long)hr_ulk);
                 IStream_Release(ws);
+            } else {
+                sf_log_step(cfg, P, 0, st++, "wrapstm_ops", hr, 0, "skip=1");
             }
+        } else {
+            sf_log_step(cfg, P, 0, st++, "wrapstm_ops", 0, 0, "skip=1");
         }
     }
 

@@ -942,35 +942,56 @@ static void app_msi_stage1(sf_config_t *cfg) {
                     r_sum, r_sp, r_gp, pt, r_pc, pcnt, r_per,
                     (unsigned long long)sf_hash_bytes(sbuf, (r_gp == ERROR_SUCCESS && slen <= 64) ? (size_t)slen * sizeof(WCHAR) : 0));
 
-        /* View SQL + Export/Import + UIPreview + OpenPackageEx + ExtractPatchXML */
-        UINT r_cr = 1, r_ins = 1, r_sel = 1;
-        volatile UINT r_exp = 1, r_imp = 1, r_prev = 1, r_pdlg = 1;
-        volatile DWORD seh_io = 0, seh_pr = 0;
-        int is_pers = -1, fetched = 0;
+        /* View SQL + Export/Import + OpenPackageEx + ExtractPatchXML (omit headless MsiEnableUIPreview/PreviewDialogW!) */
+        volatile UINT r_cr = 1, r_ins = 1, r_sel = 1;
+        volatile UINT r_exp = 1, r_imp = 1;
+        volatile DWORD seh_v = 0, seh_io = 0;
+        volatile int is_pers = -1, fetched = 0;
         if (r_db == ERROR_SUCCESS && hdb) {
-            DWORD hv = 0;
-            r_cr = g_api.MsiDatabaseOpenViewW(hdb,
-                L"CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` LONGCHAR NOT NULL PRIMARY KEY `Property`)", &hv);
-            if (r_cr == ERROR_SUCCESS) { r_cr = g_api.MsiViewExecute(hv, 0); g_api.MsiViewClose(hv); g_api.MsiCloseHandle(hv); }
-            hv = 0;
-            r_ins = g_api.MsiDatabaseOpenViewW(hdb,
-                L"INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductName', 'TitaniaFuzz')", &hv);
-            if (r_ins == ERROR_SUCCESS) { r_ins = g_api.MsiViewExecute(hv, 0); g_api.MsiViewClose(hv); g_api.MsiCloseHandle(hv); }
-            hv = 0;
-            r_sel = g_api.MsiDatabaseOpenViewW(hdb, L"SELECT `Property`, `Value` FROM `Property`", &hv);
-            if (r_sel == ERROR_SUCCESS) {
-                if (g_api.MsiViewExecute(hv, 0) == ERROR_SUCCESS) {
-                    DWORD hr = 0;
-                    if (g_api.MsiViewFetch(hv, &hr) == ERROR_SUCCESS && hr) {
-                        fetched = 1;
-                        g_api.MsiCloseHandle(hr);
-                    }
+            volatile DWORD hv_open = 0, hr_open = 0;
+            SF_TRY {
+                DWORD hv = 0;
+                r_cr = g_api.MsiDatabaseOpenViewW(hdb,
+                    L"CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` LONGCHAR NOT NULL PRIMARY KEY `Property`)", &hv);
+                hv_open = hv;
+                if (r_cr == ERROR_SUCCESS && hv) {
+                    r_cr = g_api.MsiViewExecute(hv, 0);
+                    g_api.MsiViewClose(hv);
+                    g_api.MsiCloseHandle(hv);
+                    hv_open = 0;
                 }
-                g_api.MsiViewClose(hv);
-                g_api.MsiCloseHandle(hv);
-            }
-            if (g_api.MsiDatabaseIsTablePersistentW)
-                is_pers = g_api.MsiDatabaseIsTablePersistentW(hdb, L"Property");
+                hv = 0;
+                r_ins = g_api.MsiDatabaseOpenViewW(hdb,
+                    L"INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductName', 'TitaniaFuzz')", &hv);
+                hv_open = hv;
+                if (r_ins == ERROR_SUCCESS && hv) {
+                    r_ins = g_api.MsiViewExecute(hv, 0);
+                    g_api.MsiViewClose(hv);
+                    g_api.MsiCloseHandle(hv);
+                    hv_open = 0;
+                }
+                hv = 0;
+                r_sel = g_api.MsiDatabaseOpenViewW(hdb, L"SELECT `Property`, `Value` FROM `Property`", &hv);
+                hv_open = hv;
+                if (r_sel == ERROR_SUCCESS && hv) {
+                    if (g_api.MsiViewExecute(hv, 0) == ERROR_SUCCESS) {
+                        DWORD hr = 0;
+                        if (g_api.MsiViewFetch(hv, &hr) == ERROR_SUCCESS && hr) {
+                            hr_open = hr;
+                            fetched = 1;
+                            g_api.MsiCloseHandle(hr);
+                            hr_open = 0;
+                        }
+                    }
+                    g_api.MsiViewClose(hv);
+                    g_api.MsiCloseHandle(hv);
+                    hv_open = 0;
+                }
+                if (g_api.MsiDatabaseIsTablePersistentW)
+                    is_pers = g_api.MsiDatabaseIsTablePersistentW(hdb, L"Property");
+            } SF_CATCH(seh_v) {} SF_TRY_END;
+            if (hr_open) { g_api.MsiCloseHandle(hr_open); hr_open = 0; }
+            if (hv_open) { g_api.MsiViewClose(hv_open); g_api.MsiCloseHandle(hv_open); hv_open = 0; }
 
             WCHAR idt_path[MAX_PATH], imp_db_path[MAX_PATH];
             _snwprintf(idt_path, MAX_PATH, L"%ls\\Property.idt", g_tmp_root);
@@ -991,55 +1012,61 @@ static void app_msi_stage1(sf_config_t *cfg) {
             DeleteFileW(idt_path);
             DeleteFileW(imp_db_path);
 
-            volatile DWORD hpr = 0;
-            if (g_api.MsiEnableUIPreview && g_api.MsiPreviewDialogW) {
-                SF_TRY {
-                    DWORD lhpr = 0;
-                    r_prev = g_api.MsiEnableUIPreview(hdb, &lhpr);
-                    hpr = lhpr;
-                    if (r_prev == ERROR_SUCCESS && lhpr)
-                        r_pdlg = g_api.MsiPreviewDialogW(lhpr, L"NonExistentDlg_1440");
-                } SF_CATCH(seh_pr) {} SF_TRY_END;
-            }
-            if (hpr) { g_api.MsiCloseHandle(hpr); hpr = 0; }
-            g_api.MsiDatabaseCommit(hdb);
-            g_api.MsiCloseHandle(hdb);
+            volatile DWORD seh_cl = 0;
+            SF_TRY {
+                g_api.MsiDatabaseCommit(hdb);
+                g_api.MsiCloseHandle(hdb);
+            } SF_CATCH(seh_cl) {} SF_TRY_END;
+            if (seh_cl && !seh_v) seh_v = seh_cl;
+            hdb = 0;
         }
         sf_log_step(cfg, P, 0, step++, "msi_view_ext", (int64_t)r_sel, 0,
-                    "cr=%u,ins=%u,f=%d,p=%d,exp=%u,imp=%u,pr=%u,pd=%u,seh=%08lx/%08lx",
-                    r_cr, r_ins, fetched, is_pers, (unsigned)r_exp, (unsigned)r_imp,
-                    (unsigned)r_prev, (unsigned)r_pdlg, (unsigned long)seh_io, (unsigned long)seh_pr);
+                    "cr=%u,ins=%u,f=%d,p=%d,exp=%u,imp=%u,seh=%08lx/%08lx",
+                    (unsigned)r_cr, (unsigned)r_ins, (int)fetched, (int)is_pers,
+                    (unsigned)r_exp, (unsigned)r_imp,
+                    (unsigned long)seh_v, (unsigned long)seh_io);
 
-        /* Package open + Property + EvaluateCondition + ExtractPatchXMLDataW */
+        /* Package open + Property + EvaluateCondition + ExtractPatchXMLDataW (suppress UI on headless CI) */
         if (g_api.MsiOpenPackageExW && g_api.MsiGetPropertyW &&
             g_api.MsiSetPropertyW && g_api.MsiEvaluateConditionW) {
-            DWORD hpkg = 0;
-            /* MSIOPENPACKAGEFLAGS_IGNOREMACHINESTATE = 1 */
-            UINT r_op = g_api.MsiOpenPackageExW(db_path, 1u, &hpkg);
-            UINT r_sp2 = 0, r_gp2 = 0;
-            int cond1 = -1, cond2 = -1, has_adb = 0;
+            typedef UINT (WINAPI *fn_setui)(UINT, HWND *);
+            fn_setui pSetUI = g_api.hMsi ? (fn_setui)(void *)GetProcAddress(g_api.hMsi, "MsiSetInternalUI") : NULL;
+            if (pSetUI) pSetUI(2u /* INSTALLUILEVEL_NONE */, NULL);
+            volatile DWORD hpkg = 0;
+            volatile UINT r_op = 1, r_sp2 = 0, r_gp2 = 0;
+            volatile int cond1 = -1, cond2 = -1, has_adb = 0;
+            volatile DWORD seh_pkg = 0;
             WCHAR pval[64] = {0};
-            DWORD plen = 64;
-            if (r_op == ERROR_SUCCESS && hpkg) {
-                if (g_api.MsiGetActiveDatabase) {
-                    DWORD adb = g_api.MsiGetActiveDatabase(hpkg);
-                    if (adb) { has_adb = 1; g_api.MsiCloseHandle(adb); }
+            volatile DWORD plen_out = 0;
+            SF_TRY {
+                DWORD lhpkg = 0;
+                /* MSIOPENPACKAGEFLAGS_IGNOREMACHINESTATE = 1 */
+                r_op = g_api.MsiOpenPackageExW(db_path, 1u, &lhpkg);
+                hpkg = lhpkg;
+                if (r_op == ERROR_SUCCESS && lhpkg) {
+                    if (g_api.MsiGetActiveDatabase) {
+                        DWORD adb = g_api.MsiGetActiveDatabase(lhpkg);
+                        if (adb) { has_adb = 1; g_api.MsiCloseHandle(adb); }
+                    }
+                    r_sp2 = g_api.MsiSetPropertyW(lhpkg, L"FUZZKEY", L"42");
+                    DWORD lplen = 64;
+                    r_gp2 = g_api.MsiGetPropertyW(lhpkg, L"FUZZKEY", pval, &lplen);
+                    plen_out = lplen;
+                    cond1 = g_api.MsiEvaluateConditionW(lhpkg, L"FUZZKEY = \"42\"");
+                    cond2 = g_api.MsiEvaluateConditionW(lhpkg, L"FUZZKEY = \"99\"");
                 }
-                r_sp2 = g_api.MsiSetPropertyW(hpkg, L"FUZZKEY", L"42");
-                r_gp2 = g_api.MsiGetPropertyW(hpkg, L"FUZZKEY", pval, &plen);
-                cond1 = g_api.MsiEvaluateConditionW(hpkg, L"FUZZKEY = \"42\"");
-                cond2 = g_api.MsiEvaluateConditionW(hpkg, L"FUZZKEY = \"99\"");
-                g_api.MsiCloseHandle(hpkg);
-            }
+            } SF_CATCH(seh_pkg) {} SF_TRY_END;
+            if (hpkg) { g_api.MsiCloseHandle(hpkg); hpkg = 0; }
             UINT r_xp = 0;
             if (g_api.MsiExtractPatchXMLDataW) {
                 DWORD xc = 0;
                 r_xp = g_api.MsiExtractPatchXMLDataW(L"Z:\\no_such_1440\\x.msp", 0, NULL, &xc);
             }
             sf_log_step(cfg, P, 0, step++, "msi_pkg_ops", (int64_t)r_op, 0,
-                        "adb=%d,sp=%u,gp=%u,c1=%d,c2=%d,xp=%u,h=%016llx",
-                        has_adb, r_sp2, r_gp2, cond1, cond2, r_xp,
-                        (unsigned long long)sf_hash_bytes(pval, (r_gp2 == ERROR_SUCCESS && plen <= 64) ? (size_t)plen * sizeof(WCHAR) : 0));
+                        "adb=%d,sp=%u,gp=%u,c1=%d,c2=%d,xp=%u,seh=%08lx,h=%016llx",
+                        (int)has_adb, (unsigned)r_sp2, (unsigned)r_gp2, (int)cond1, (int)cond2, r_xp,
+                        (unsigned long)seh_pkg,
+                        (unsigned long long)sf_hash_bytes(pval, (r_gp2 == ERROR_SUCCESS && plen_out <= 64) ? (size_t)plen_out * sizeof(WCHAR) : 0));
         } else {
             sf_log_step(cfg, P, 0, step++, "msi_pkg_ops", 0, 0, "skip=1");
         }

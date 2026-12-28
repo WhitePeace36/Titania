@@ -705,7 +705,8 @@ static const GUID kAuditSubSecState = {
 static void adv_audit_stage1(sf_config_t *cfg, const WCHAR *plain_file) {
     const char *P = "adv_audit";
     uint32_t step = 0;
-    DWORD gle, exc;
+    DWORD gle;
+    volatile DWORD exc;
 
     /* 1a. OperationStart / OperationEnd (advapi32_etw_elf_reg) */
     if (g_api.pOpStart && g_api.pOpEnd) {
@@ -1336,16 +1337,15 @@ typedef struct { volatile LONG stop; LONG iters; } P8MtCtx;
 
 static DWORD WINAPI adv_mt_worker(LPVOID arg) {
     P8MtCtx *c = (P8MtCtx *)arg;
-    /* Keep mt_stress fast and in-process: SLOpen/Amsi* block on Windows RPC services. */
+    /* Keep mt_stress fast and in-process: SLOpen/Amsi/SaferCreateLevel deadlock or block on Win11. */
     for (int it = 0; it < 64 && !InterlockedCompareExchange(&c->stop, 0, 0); it++) {
-        if (g_api.pSaferCreate && g_api.pSaferClose) {
-            void *h = NULL;
-            if (g_api.pSaferCreate(SAFER_SCOPEID_MACHINE, SAFER_LEVELID_NORMALUSER, SAFER_LEVEL_OPEN, &h, NULL) && h)
-                g_api.pSaferClose(h);
-        }
         if (g_api.pShaInit && g_api.pShaUpd && g_api.pShaFin) {
             P8_SHA_CTX sc; BYTE sd[20]; memset(&sc, 0, sizeof(sc));
             g_api.pShaInit(&sc); g_api.pShaUpd(&sc, (const BYTE *)"mt_sha", 6); g_api.pShaFin(&sc, sd);
+        }
+        if (g_api.pMd4Init && g_api.pMd4Upd && g_api.pMd4Fin) {
+            P8_MD4_CTX mc; memset(&mc, 0, sizeof(mc));
+            g_api.pMd4Init(&mc); g_api.pMd4Upd(&mc, (const BYTE *)"mt_md4", 6); g_api.pMd4Fin(&mc);
         }
         InterlockedIncrement(&c->iters);
     }
@@ -1381,7 +1381,8 @@ static HANDLE make_imp_token(void) {
 static void sec_acl_stage1(sf_config_t *cfg, const WCHAR *sec_file, HANDLE hImpTok) {
     const char *P = "sec_acl";
     uint32_t step = 0;
-    DWORD gle, exc;
+    DWORD gle;
+    volatile DWORD exc;
 
     /* 2a. MapGenericMask, AreAll/AnyAccessesGranted, Query/SetSecurityAccessMask */
     {
@@ -1769,7 +1770,7 @@ static void sec_acl_stage3a(sf_config_t *cfg) {
         memset(sdBuf + len, 0, sizeof(sdBuf) - len);
 
         volatile BOOL v1 = 0, v2 = 0, s2s = 0;
-        DWORD exc = 0;
+        volatile DWORD exc = 0;
         SF_TRY {
             if (g_api.pValidRelSd)
                 v1 = g_api.pValidRelSd(sdBuf, (ULONG)len, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION);
@@ -1798,7 +1799,7 @@ static void sec_acl_stage3a(sf_config_t *cfg) {
         memset(aclBuf + alen, 0, sizeof(aclBuf) - alen);
         if (((PACL)aclBuf)->AclSize > sizeof(aclBuf))
             ((PACL)aclBuf)->AclSize = (WORD)sizeof(aclBuf);
-        volatile BOOL av = 0; DWORD aex = 0;
+        volatile BOOL av = 0; volatile DWORD aex = 0;
         SF_TRY { av = IsValidAcl((PACL)aclBuf); } SF_CATCH(aex) { av = 0; } SF_TRY_END;
         sf_log_step(cfg, P, seed, step++, "mut_acl", av ? 1 : 0, 0, "l=%u,seh=%08lx",
                     (unsigned)alen, (unsigned long)aex);
@@ -1957,7 +1958,8 @@ static const char kXmlDsigSeed[] =
 static void crypt_asn_stage1(sf_config_t *cfg, PCCERT_CONTEXT cert) {
     const char *P = "crypt_asn";
     uint32_t step = 0;
-    DWORD gle, exc;
+    DWORD gle;
+    volatile DWORD exc;
 
     /* 3a. crypt_asn1: CryptEncodeObjectEx / CryptDecodeObjectEx / CryptFindOIDInfo / CertStrToNameW */
     {
@@ -2302,7 +2304,7 @@ static void crypt_asn_stage1(sf_config_t *cfg, PCCERT_CONTEXT cert) {
 
         /* Zero-UI PVK boundary + unencrypted PVK header build -> PvkPrivateKeyLoadFromMemory roundtrip
          * (PvkPrivateKeySaveToMemory with valid hProv pops a modal password dialog on Win11!) */
-        volatile BOOL sv_null = 0; DWORD sv_exc = 0;
+        volatile BOOL sv_null = 0; volatile DWORD sv_exc = 0;
         SF_TRY { sv_null = g_api.pPvkSaveMem(0, AT_SIGNATURE, NULL, NULL, 0, NULL, NULL); }
         SF_CATCH(sv_exc) { sv_null = 0; } SF_TRY_END;
 
@@ -2520,7 +2522,7 @@ static void crypt_asn_stage3a(sf_config_t *cfg) {
             size_t len = sf_mutate_blob(&r, buf, sizeof(kCmsSeed), 96);
             memset(buf + len, 0, sizeof(buf) - len);
             HCRYPTMSG hm = CryptMsgOpenToDecode(PKCS_7_ASN_ENCODING, 0, 0, 0, NULL, NULL);
-            volatile BOOL u = 0; DWORD exc = 0;
+            volatile BOOL u = 0; volatile DWORD exc = 0;
             SF_TRY { u = hm ? CryptMsgUpdate(hm, buf, (DWORD)len, TRUE) : FALSE; }
             SF_CATCH(exc) { u = 0; } SF_TRY_END;
             if (hm) CryptMsgClose(hm);

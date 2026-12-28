@@ -1319,41 +1319,34 @@ static void net_dhcp_stage2_seed(sf_config_t *cfg, uint64_t seed) {
             sf_log_step(cfg, "net_dhcp", seed, step, "wsa_event", (int64_t)wr, 0, "s=%u", es);
             break;
         }
-        case 5: { /* jsproxy fast boundary/teardown lifecycle (avoid repeated JScript engine churn) */
+        case 5: { /* jsproxy fast local invalid-arg probe (init/deinit already tested in Stage 1 + 3A) */
             sf_set_ctx(cfg, "net_dhcp", seed, step, "jsp_cycle");
-            if (!g_api.InternetInitializeAutoProxyDll || !g_api.InternetGetProxyInfo || !g_api.InternetDeInitializeAutoProxyDll) {
+            if (!g_api.InternetGetProxyInfo) {
                 sf_log_step(cfg, "net_dhcp", seed, step, "jsp_cycle", 0, 0, "skip=1");
                 break;
             }
             volatile BOOL ok = FALSE;
             volatile DWORD exc = 0;
             uint32_t sub = arg % 3u;
-            if (sub == 0) {
-                P8_AUTOPROXY_SCRIPT_BUFFER sb;
-                sb.dwStructSize = 4; /* invalid size -> fast local validation */
-                sb.lpszScriptBuffer = (char *)K_PAC_DIRECT;
-                sb.dwScriptBufferSize = (DWORD)strlen(K_PAC_DIRECT);
-                SF_TRY { ok = g_api.InternetInitializeAutoProxyDll(0, NULL, NULL, NULL, &sb); }
-                SF_CATCH(exc) { ok = -1; } SF_TRY_END;
-            } else if (sub == 1) {
-                char *volatile px = NULL;
-                DWORD plen = 0;
-                char hbuf[] = "a.test";
-                SF_TRY {
-                    char *lpx = NULL;
+            char *volatile px = NULL;
+            DWORD plen = 0;
+            char hbuf[] = "a.test";
+            SF_TRY {
+                char *lpx = NULL;
+                if (sub == 0)
                     ok = g_api.InternetGetProxyInfo(NULL, 0, hbuf, 6, &lpx, &plen);
-                    px = lpx;
-                } SF_CATCH(exc) { ok = -1; } SF_TRY_END;
-                if (px) GlobalFree(px);
-            } else {
-                SF_TRY { ok = g_api.InternetDeInitializeAutoProxyDll(NULL, 0); }
-                SF_CATCH(exc) { ok = -1; } SF_TRY_END;
-            }
+                else if (sub == 1)
+                    ok = g_api.InternetGetProxyInfo("http://a.test/", 14, NULL, 0, &lpx, &plen);
+                else
+                    ok = g_api.InternetGetProxyInfo(NULL, 0, NULL, 0, NULL, NULL);
+                px = lpx;
+            } SF_CATCH(exc) { ok = -1; } SF_TRY_END;
+            if (px) GlobalFree(px);
             sf_log_step(cfg, "net_dhcp", seed, step, "jsp_cycle", ok ? 1 : 0, 0,
                         "sub=%u,seh=%08lx", (unsigned)sub, (unsigned long)exc);
             break;
         }
-        default: { /* dhcp + fast local/invalid-arg netapi name validation (zero NetBIOS/DNS waits) */
+        default: { /* dhcp + fast local/invalid-arg netapi name validation (zero NetBIOS/DNS RPC waits) */
             sf_set_ctx(cfg, "net_dhcp", seed, step, "dhcp_netval");
             DWORD r1 = 0, r2 = 0, r3 = 0;
             if (g_api.DhcpCApiInitialize && g_api.DhcpCApiCleanup) {
@@ -1362,9 +1355,9 @@ static void net_dhcp_stage2_seed(sf_config_t *cfg, uint64_t seed) {
                 if (r1 == 0) g_api.DhcpCApiCleanup();
             }
             if (g_api.NetValidateName) {
+                /* Avoid ty=1 (~2s Win11 NetBIOS/RPC wait even on BAD*NAME); keep fast local ty=99 check. */
                 static const WCHAR *const kBadNms[4] = { L"BAD*NAME", L"BAD/HOST", L"BAD:NAME", L"NODE01" };
-                DWORD ty = ((arg & 3u) == 3u) ? 99u : 1u; /* invalid syntax or invalid type -> fast local check */
-                r2 = g_api.NetValidateName(NULL, kBadNms[arg & 3u], NULL, NULL, ty);
+                r2 = g_api.NetValidateName(NULL, kBadNms[arg & 3u], NULL, NULL, 99u);
             }
             if (g_api.NetpwNameValidate) {
                 static const WCHAR *const kPwNms[4] = { L"NODE01", L"BAD*NAME", L"USER_42", L"BAD/USER" };
@@ -1475,7 +1468,7 @@ static DWORD WINAPI net_dhcp_mt_worker(LPVOID arg) {
             }
         }
         if (g_api.NetValidateName)
-            g_api.NetValidateName(NULL, L"BAD/HOST", NULL, NULL, (v & 1u) ? 1u : 99u);
+            g_api.NetValidateName(NULL, L"BAD/HOST", NULL, NULL, 99u);
         if (g_api.DhcpCApiInitialize && g_api.DhcpCApiCleanup) {
             DWORD dv = 0;
             if (g_api.DhcpCApiInitialize(&dv) == 0) g_api.DhcpCApiCleanup();
@@ -2714,20 +2707,26 @@ static void dir_mail_stage3a(sf_config_t *cfg) {
             volatile DWORD exc = 0, rv = 0, rd = 0, rl = 0, rs = 0, rb = 0, rt = 0;
             DWORD dv = 0, bsz = 0;
             LONG lv = 0;
-            WCHAR *szp = NULL;
-            BYTE *bp = NULL;
-            P8_RU_PARAMS pout = { 0, NULL };
+            WCHAR *volatile szp = NULL;
+            BYTE *volatile bp = NULL;
+            WCHAR *volatile pout_host = NULL;
             SF_TRY {
+                WCHAR *lszp = NULL;
+                BYTE *lbp = NULL;
+                P8_RU_PARAMS pout = { 0, NULL };
                 rv = g_api.ResUtilVerifyPrivatePropertyList(buf, (DWORD)len);
                 rd = g_api.ResUtilFindDwordProperty(buf, (DWORD)len, L"Port", &dv);
                 rl = g_api.ResUtilFindLongProperty(buf, (DWORD)len, L"Port", &lv);
-                rs = g_api.ResUtilFindSzProperty(buf, (DWORD)len, L"Host", &szp);
-                rb = g_api.ResUtilFindBinaryProperty(buf, (DWORD)len, L"Bin", &bp, &bsz);
+                rs = g_api.ResUtilFindSzProperty(buf, (DWORD)len, L"Host", &lszp);
+                szp = lszp;
+                rb = g_api.ResUtilFindBinaryProperty(buf, (DWORD)len, L"Bin", &lbp, &bsz);
+                bp = lbp;
                 rt = g_api.ResUtilVerifyPropertyTable(K_RU_TBL, NULL, TRUE, buf, (DWORD)len, (BYTE *)&pout);
+                pout_host = pout.pszHost;
             } SF_CATCH(exc) { rv = (DWORD)-1; } SF_TRY_END;
             if (szp) LocalFree(szp);
             if (bp) LocalFree(bp);
-            if (pout.pszHost) LocalFree(pout.pszHost);
+            if (pout_host) LocalFree(pout_host);
             sf_log_step(cfg, "dir_mail", cfg->seed_start + s, step, "clusprop_mut", (int64_t)rv, 0,
                         "d=%lu,l=%lu,s=%lu,b=%lu,t=%lu,seh=%08lx",
                         (unsigned long)rd, (unsigned long)rl, (unsigned long)rs,
@@ -2747,14 +2746,20 @@ static void dir_mail_stage3a(sf_config_t *cfg) {
 
             sf_set_ctx(cfg, "dir_mail", cfg->seed_start + s, ++step, "ads_dec_mut");
             if (g_api.ADsDecodeBinaryData && g_api.FreeADsMem) {
-                BYTE *d1 = NULL, *d2 = NULL;
-                ULONG l1 = 0, l2 = 0;
+                BYTE *volatile d1 = NULL;
+                BYTE *volatile d2 = NULL;
+                volatile ULONG l1 = 0;
                 volatile DWORD exc = 0;
                 volatile HRESULT h1 = E_FAIL, h2 = E_FAIL;
                 SF_TRY {
-                    h1 = g_api.ADsDecodeBinaryData(wenc, &d1, &l1);
-                    if (g_api.LdpcDecodeBinaryData && g_api.LdpcFreeADsMem)
-                        h2 = g_api.LdpcDecodeBinaryData(wenc, &d2, &l2);
+                    BYTE *ld1 = NULL, *ld2 = NULL;
+                    ULONG ll1 = 0, ll2 = 0;
+                    h1 = g_api.ADsDecodeBinaryData(wenc, &ld1, &ll1);
+                    d1 = ld1; l1 = ll1;
+                    if (g_api.LdpcDecodeBinaryData && g_api.LdpcFreeADsMem) {
+                        h2 = g_api.LdpcDecodeBinaryData(wenc, &ld2, &ll2);
+                        d2 = ld2;
+                    }
                 } SF_CATCH(exc) { h1 = E_FAIL; } SF_TRY_END;
                 uint64_t hd = (SUCCEEDED(h1) && d1) ? sf_hash_bytes(d1, l1) : 0;
                 if (d1) g_api.FreeADsMem(d1);

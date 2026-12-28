@@ -1599,11 +1599,12 @@ static void rtl_ds_stage1(sf_config_t *cfg) {
         BOOLEAN tfb = g_api.RtlTimeFieldsToTime(&tf, &ft2);
         ULONG rseed = 0x12345u;
         ULONG rval = g_api.RtlRandomEx ? g_api.RtlRandomEx(&rseed) : 0;
+        int r_ok = (g_api.RtlRandomEx && (rval != 0 || rseed != 0x12345u)) ? 1 : 0;
         sf_log_step(cfg, pool, 0, step++, "rtl_core_util", (int64_t)crc, 0,
-                    "sh=%08lx,hv=%lx,g1=%08lx,gh=%016llx,tb=%d,s=%lu,tf=%d,eq=%d,r=%lx",
+                    "sh=%08lx,hv=%lx,g1=%08lx,gh=%016llx,tb=%d,s=%lu,tf=%d,eq=%d,r_ok=%d",
                     (unsigned long)(uint32_t)sh, (unsigned long)hv, (unsigned long)(uint32_t)sg1,
                     (unsigned long long)gh, (int)tb, (unsigned long)sec_back, (int)tfb,
-                    ft.QuadPart == ft2.QuadPart ? 1 : 0, (unsigned long)rval);
+                    ft.QuadPart == ft2.QuadPart ? 1 : 0, r_ok);
     } else {
         sf_log_step(cfg, pool, 0, step++, "rtl_core_util", 0, 0, "skip=1");
     }
@@ -1852,8 +1853,8 @@ static void rtl_ds_stage2_seed(sf_config_t *cfg, uint64_t seed) {
         uint32_t op = sf_rng_u32(&r) % 10u;
         if (op == 0) {
             sf_set_ctx(cfg, pool, seed, step, "avl_ins");
-            if (!has_avl) { sf_log_step(cfg, pool, seed, step, "avl_ins", 0, 0, "skip=1"); continue; }
             uint32_t k = sf_rng_u32(&r) % 16u;
+            if (!has_avl) { sf_log_step(cfg, pool, seed, step, "avl_ins", 0, 0, "skip=1"); continue; }
             P8_TBL_ELEM e = { k, k * 13u + 1u };
             BOOLEAN nw = FALSE;
             P8_TBL_ELEM *ins = (P8_TBL_ELEM *)g_api.RtlInsertElementGenericTableAvl(&avl, &e, sizeof(e), &nw);
@@ -1862,18 +1863,19 @@ static void rtl_ds_stage2_seed(sf_config_t *cfg, uint64_t seed) {
                         ins ? ins->val : 0u);
         } else if (op == 1) {
             sf_set_ctx(cfg, pool, seed, step, "avl_del");
-            if (!has_avl) { sf_log_step(cfg, pool, seed, step, "avl_del", 0, 0, "skip=1"); continue; }
             uint32_t k = sf_rng_u32(&r) % 16u;
+            if (!has_avl) { sf_log_step(cfg, pool, seed, step, "avl_del", 0, 0, "skip=1"); continue; }
             P8_TBL_ELEM e = { k, 0 };
             BOOLEAN ok = g_api.RtlDeleteElementGenericTableAvl(&avl, &e);
             sf_log_step(cfg, pool, seed, step, "avl_del", (int64_t)ok, 0,
                         "cnt=%lu", (unsigned long)g_api.RtlNumberGenericTableElementsAvl(&avl));
         } else if (op == 2) {
             sf_set_ctx(cfg, pool, seed, step, "gt_op");
-            if (!has_gt) { sf_log_step(cfg, pool, seed, step, "gt_op", 0, 0, "skip=1"); continue; }
             uint32_t k = sf_rng_u32(&r) % 16u;
+            int do_ins = sf_rng_pct(&r, 60);
+            if (!has_gt) { sf_log_step(cfg, pool, seed, step, "gt_op", 0, 0, "skip=1"); continue; }
             P8_TBL_ELEM e = { k, k * 5u };
-            if (sf_rng_pct(&r, 60)) {
+            if (do_ins) {
                 BOOLEAN nw = FALSE;
                 g_api.RtlInsertElementGenericTable(&gt, &e, sizeof(e), &nw);
                 sf_log_step(cfg, pool, seed, step, "gt_op", (int64_t)nw, 0,
@@ -1885,22 +1887,24 @@ static void rtl_ds_stage2_seed(sf_config_t *cfg, uint64_t seed) {
             }
         } else if (op == 3) {
             sf_set_ctx(cfg, pool, seed, step, "rl_add");
-            if (!has_rl) { sf_log_step(cfg, pool, seed, step, "rl_add", 0, 0, "skip=1"); continue; }
             int idx = (int)(sf_rng_u32(&r) & 1u);
             ULONGLONG st = (ULONGLONG)(sf_rng_u32(&r) % 64u) * 0x100ULL;
             ULONGLONG len = (ULONGLONG)(1u + (sf_rng_u32(&r) % 8u)) * 0x100ULL;
             ULONG fl = sf_rng_u32(&r) % 3u;
             void *own = (void *)(uintptr_t)(0x1000u + (sf_rng_u32(&r) & 3u) * 0x100u);
-            P8_NTSTATUS nt = g_api.RtlAddRange(&rl[idx], st, st + len - 1u, (UCHAR)(sf_rng_u32(&r) & 7u), fl, NULL, own);
+            UCHAR attr = (UCHAR)(sf_rng_u32(&r) & 7u);
+            if (!has_rl) { sf_log_step(cfg, pool, seed, step, "rl_add", 0, 0, "skip=1"); continue; }
+            P8_NTSTATUS nt = g_api.RtlAddRange(&rl[idx], st, st + len - 1u, attr, fl, NULL, own);
             sf_log_step(cfg, pool, seed, step, "rl_add", (int64_t)(uint32_t)nt, 0,
                         "cnt=%lu,h=%016llx", (unsigned long)rl[idx].Count, (unsigned long long)hash_range_list(&rl[idx]));
         } else if (op == 4) {
             sf_set_ctx(cfg, pool, seed, step, "rl_del_find");
-            if (!has_rl) { sf_log_step(cfg, pool, seed, step, "rl_del_find", 0, 0, "skip=1"); continue; }
             int idx = (int)(sf_rng_u32(&r) & 1u);
-            if (sf_rng_pct(&r, 50)) {
-                ULONGLONG st = (ULONGLONG)(sf_rng_u32(&r) % 64u) * 0x100ULL;
-                void *own = (void *)(uintptr_t)(0x1000u + (sf_rng_u32(&r) & 3u) * 0x100u);
+            int do_del = sf_rng_pct(&r, 50);
+            ULONGLONG st = do_del ? ((ULONGLONG)(sf_rng_u32(&r) % 64u) * 0x100ULL) : 0ULL;
+            void *own = do_del ? (void *)(uintptr_t)(0x1000u + (sf_rng_u32(&r) & 3u) * 0x100u) : NULL;
+            if (!has_rl) { sf_log_step(cfg, pool, seed, step, "rl_del_find", 0, 0, "skip=1"); continue; }
+            if (do_del) {
                 P8_NTSTATUS nt = g_api.RtlDeleteRange(&rl[idx], st, st + 0x3FFULL, own);
                 sf_log_step(cfg, pool, seed, step, "rl_del_find", (int64_t)(uint32_t)nt, 0,
                             "cnt=%lu", (unsigned long)rl[idx].Count);
@@ -1912,10 +1916,11 @@ static void rtl_ds_stage2_seed(sf_config_t *cfg, uint64_t seed) {
             }
         } else if (op == 5) {
             sf_set_ctx(cfg, pool, seed, step, "rl_copy_inv");
+            int do_inv = sf_rng_pct(&r, 50);
             if (!has_rl) { sf_log_step(cfg, pool, seed, step, "rl_copy_inv", 0, 0, "skip=1"); continue; }
             P8_RTL_RANGE_LIST tmp;
             g_api.RtlInitializeRangeList(&tmp);
-            P8_NTSTATUS nt = sf_rng_pct(&r, 50)
+            P8_NTSTATUS nt = do_inv
                 ? g_api.RtlInvertRangeList(&tmp, &rl[0])
                 : g_api.RtlCopyRangeList(&tmp, &rl[0]);
             sf_log_step(cfg, pool, seed, step, "rl_copy_inv", (int64_t)(uint32_t)nt, 0,
@@ -1923,11 +1928,12 @@ static void rtl_ds_stage2_seed(sf_config_t *cfg, uint64_t seed) {
             g_api.RtlFreeRangeList(&tmp);
         } else if (op == 6) {
             sf_set_ctx(cfg, pool, seed, step, "bitmap_op");
-            if (!has_bm) { sf_log_step(cfg, pool, seed, step, "bitmap_op", 0, 0, "skip=1"); continue; }
             ULONG pos = sf_rng_u32(&r) % 256u;
             uint32_t sub = sf_rng_u32(&r) % 3u;
+            ULONG nbits = (sub == 0) ? (1u + (sf_rng_u32(&r) % 12u)) : 0u;
+            if (!has_bm) { sf_log_step(cfg, pool, seed, step, "bitmap_op", 0, 0, "skip=1"); continue; }
             ULONG res = 0;
-            if (sub == 0) res = g_api.RtlFindClearBitsAndSet(&bm, 1u + (sf_rng_u32(&r) % 12u), pos);
+            if (sub == 0) res = g_api.RtlFindClearBitsAndSet(&bm, nbits, pos);
             else if (sub == 1) g_api.RtlSetBit(&bm, pos);
             else g_api.RtlClearBit(&bm, pos);
             sf_log_step(cfg, pool, seed, step, "bitmap_op", (int64_t)res, 0,
@@ -1935,11 +1941,12 @@ static void rtl_ds_stage2_seed(sf_config_t *cfg, uint64_t seed) {
                         (unsigned long long)sf_hash_bytes(bm_buf, sizeof(bm_buf)));
         } else if (op == 7) {
             sf_set_ctx(cfg, pool, seed, step, "atom_op");
-            if (!atom_tbl) { sf_log_step(cfg, pool, seed, step, "atom_op", 0, 0, "skip=1"); continue; }
             uint32_t slot = sf_rng_u32(&r) % 6u;
+            int do_add = sf_rng_pct(&r, 60);
+            if (!atom_tbl) { sf_log_step(cfg, pool, seed, step, "atom_op", 0, 0, "skip=1"); continue; }
             WCHAR name[24];
             _snwprintf(name, 24, L"Atm_%u", (unsigned)slot);
-            if (sf_rng_pct(&r, 60)) {
+            if (do_add) {
                 USHORT a = 0;
                 P8_NTSTATUS nt = g_api.RtlAddAtomToAtomTable(atom_tbl, name, &a);
                 if (nt == 0) atoms[slot] = a;
@@ -1952,16 +1959,20 @@ static void rtl_ds_stage2_seed(sf_config_t *cfg, uint64_t seed) {
             }
         } else if (op == 8) {
             sf_set_ctx(cfg, pool, seed, step, "env_op");
+            uint32_t ki = sf_rng_u32(&r) % 4u;
+            uint32_t vi = sf_rng_u32(&r) % 100u;
+            int do_set = sf_rng_pct(&r, 55);
+            int has_val = do_set ? sf_rng_pct(&r, 80) : 0;
             if (!env || !g_api.RtlSetEnvironmentVariable || !g_api.RtlQueryEnvironmentVariable_U) {
                 sf_log_step(cfg, pool, seed, step, "env_op", 0, 0, "skip=1"); continue;
             }
             WCHAR kn[16], vn[16], qb[32];
-            _snwprintf(kn, 16, L"K%u", (unsigned)(sf_rng_u32(&r) % 4u));
-            _snwprintf(vn, 16, L"V%u", (unsigned)(sf_rng_u32(&r) % 100u));
+            _snwprintf(kn, 16, L"K%u", (unsigned)ki);
+            _snwprintf(vn, 16, L"V%u", (unsigned)vi);
             P8_UNICODE_STRING uk, uv, uq;
             p8_init_us(&uk, kn); p8_init_us(&uv, vn);
-            if (sf_rng_pct(&r, 55)) {
-                P8_NTSTATUS nt = g_api.RtlSetEnvironmentVariable(&env, &uk, sf_rng_pct(&r, 80) ? &uv : NULL);
+            if (do_set) {
+                P8_NTSTATUS nt = g_api.RtlSetEnvironmentVariable(&env, &uk, has_val ? &uv : NULL);
                 sf_log_step(cfg, pool, seed, step, "env_op", (int64_t)(uint32_t)nt, 0, "set=1");
             } else {
                 memset(qb, 0, sizeof(qb));
@@ -1972,11 +1983,13 @@ static void rtl_ds_stage2_seed(sf_config_t *cfg, uint64_t seed) {
             }
         } else {
             sf_set_ctx(cfg, pool, seed, step, "mstream_op");
+            uint32_t sub = sf_rng_u32(&r) % 3u;
+            ULONG rd_len = (sub == 0) ? (1u + (sf_rng_u32(&r) % 16u)) : 0u;
+            int64_t off = (sub == 1) ? ((int64_t)(sf_rng_u32(&r) % 80u) - 16) : 0;
+            DWORD org = (sub == 1) ? (sf_rng_u32(&r) % 3u) : 0u;
             if (!g_api.RtlInitMemoryStream) { sf_log_step(cfg, pool, seed, step, "mstream_op", 0, 0, "skip=1"); continue; }
             P8_ISTREAM *stm = (P8_ISTREAM *)&ms;
-            uint32_t sub = sf_rng_u32(&r) % 3u;
             if (sub == 0) {
-                ULONG rd_len = 1u + (sf_rng_u32(&r) % 16u);
                 BYTE out[16]; memset(out, 0, sizeof(out));
                 volatile ULONG got = 0;
                 volatile HRESULT hr = E_FAIL;
@@ -1995,8 +2008,6 @@ static void rtl_ds_stage2_seed(sf_config_t *cfg, uint64_t seed) {
                             (unsigned long long)sf_hash_bytes(out, got <= sizeof(out) ? got : 0),
                             (unsigned long)exc);
             } else if (sub == 1) {
-                int64_t off = (int64_t)(sf_rng_u32(&r) % 80u) - 16;
-                DWORD org = sf_rng_u32(&r) % 3u;
                 volatile uint64_t np = 0;
                 volatile HRESULT hr = E_FAIL;
                 volatile DWORD exc = 0;
@@ -2605,13 +2616,13 @@ static void nt_obj_stage2_seed(sf_config_t *cfg, uint64_t seed) {
                         "h=%016llx", (unsigned long long)(st == 0 ? sf_hash_bytes(tb, qs.Length) : 0ULL));
         } else if (op == 2) {
             sf_set_ctx(cfg, pool, seed, step, "sec_create");
+            LARGE_INTEGER msz;
+            msz.QuadPart = (LONGLONG)(1u + (sf_rng_u32(&r) % 4u)) * 4096LL;
             if (!g_api.NtCreateSection || !g_api.NtClose) {
                 sf_log_step(cfg, pool, seed, step, "sec_create", 0, 0, "skip=1"); continue;
             }
             if (views[sl] && g_api.NtUnmapViewOfSection) { g_api.NtUnmapViewOfSection(GetCurrentProcess(), views[sl]); views[sl] = NULL; }
             if (secs[sl]) { g_api.NtClose(secs[sl]); secs[sl] = NULL; }
-            LARGE_INTEGER msz;
-            msz.QuadPart = (LONGLONG)(1u + (sf_rng_u32(&r) % 4u)) * 4096LL;
             P8_NTSTATUS st = g_api.NtCreateSection(&secs[sl], SECTION_ALL_ACCESS, NULL, &msz, PAGE_READWRITE, SEC_COMMIT, NULL);
             sf_log_step(cfg, pool, seed, step, "sec_create", (int64_t)(uint32_t)st, 0, "sl=%d", sl);
         } else if (op == 3) {
@@ -2645,11 +2656,12 @@ static void nt_obj_stage2_seed(sf_config_t *cfg, uint64_t seed) {
             sf_log_step(cfg, pool, seed, step, "tmr2_create", (int64_t)(uint32_t)st, 0, "sl=%d", sl);
         } else if (op == 5) {
             sf_set_ctx(cfg, pool, seed, step, "tmr2_set_can");
+            int do_set = sf_rng_pct(&r, 60);
             if (!g_api.NtSetTimer2 || !g_api.NtCancelTimer2) {
                 sf_log_step(cfg, pool, seed, step, "tmr2_set_can", 0, 0, "skip=1"); continue;
             }
             HANDLE h = tmr2[sl] ? tmr2[sl] : (HANDLE)(uintptr_t)0x7FFC;
-            if (sf_rng_pct(&r, 60)) {
+            if (do_set) {
                 LONGLONG due = -500000000LL;
                 LONGLONG per = 0;
                 P8_T2_SET_PARAMS sp = { 0, 0, 0 };
@@ -2662,29 +2674,29 @@ static void nt_obj_stage2_seed(sf_config_t *cfg, uint64_t seed) {
             }
         } else if (op == 6) {
             sf_set_ctx(cfg, pool, seed, step, "wf_create");
+            ULONG mx = 1u + (sf_rng_u32(&r) % 8u);
             if (!iocp || !g_api.NtCreateWorkerFactory || !g_api.NtClose) {
                 sf_log_step(cfg, pool, seed, step, "wf_create", 0, 0, "skip=1"); continue;
             }
             if (wfs[sl]) { g_api.NtClose(wfs[sl]); wfs[sl] = NULL; }
-            ULONG mx = 1u + (sf_rng_u32(&r) % 8u);
             P8_NTSTATUS st = g_api.NtCreateWorkerFactory(&wfs[sl], 0x000F003Fu, NULL, iocp,
                                                          GetCurrentProcess(), (PVOID)(uintptr_t)p8_idle_thread,
                                                          NULL, mx, 0, 0);
             sf_log_step(cfg, pool, seed, step, "wf_create", (int64_t)(uint32_t)st, 0, "mx=%lu", (unsigned long)mx);
         } else if (op == 7) {
             sf_set_ctx(cfg, pool, seed, step, "wf_ctl");
+            uint32_t sub = sf_rng_u32(&r) % 3u;
+            ULONG nv = (sub == 1) ? (2u + (sf_rng_u32(&r) % 6u)) : 0u;
             if (!g_api.NtQueryInformationWorkerFactory || !g_api.NtSetInformationWorkerFactory || !g_api.NtShutdownWorkerFactory) {
                 sf_log_step(cfg, pool, seed, step, "wf_ctl", 0, 0, "skip=1"); continue;
             }
             HANDLE h = wfs[sl] ? wfs[sl] : (HANDLE)(uintptr_t)0x7FE0;
-            uint32_t sub = sf_rng_u32(&r) % 3u;
             if (sub == 0) {
                 P8_WF_BASIC_INFO bi; memset(&bi, 0, sizeof(bi)); ULONG rl = 0;
                 P8_NTSTATUS st = g_api.NtQueryInformationWorkerFactory(h, 7, &bi, sizeof(bi), &rl);
                 sf_log_step(cfg, pool, seed, step, "wf_ctl", (int64_t)(uint32_t)st, 0,
                             "sh=%d,mx=%lu", (int)bi.Shutdown, (unsigned long)bi.ThreadMaximum);
             } else if (sub == 1) {
-                ULONG nv = 2u + (sf_rng_u32(&r) % 6u);
                 P8_NTSTATUS st = g_api.NtSetInformationWorkerFactory(h, 5, &nv, sizeof(nv));
                 sf_log_step(cfg, pool, seed, step, "wf_ctl", (int64_t)(uint32_t)st, 0, "setmax=%lu", (unsigned long)nv);
             } else {
@@ -3211,11 +3223,11 @@ static void ktm_txf_stage2_seed(sf_config_t *cfg, uint64_t seed) {
             sf_log_step(cfg, pool, seed, step, "tx_file", hf != INVALID_HANDLE_VALUE ? 1 : 0, gle, "sl=%d", sl);
         } else if (op == 2) {
             sf_set_ctx(cfg, pool, seed, step, "tx_finish");
+            int do_cm = sf_rng_pct(&r, 50);
             if (!g_api.CommitTransaction || !g_api.RollbackTransaction) {
                 sf_log_step(cfg, pool, seed, step, "tx_finish", 0, 0, "skip=1"); continue;
             }
             if (txs[sl] == INVALID_HANDLE_VALUE) { sf_log_step(cfg, pool, seed, step, "tx_finish", 0, 0, "empty=1"); continue; }
-            int do_cm = sf_rng_pct(&r, 50);
             sf_gle_arm();
             BOOL ok = do_cm ? g_api.CommitTransaction(txs[sl]) : g_api.RollbackTransaction(txs[sl]);
             DWORD gle = sf_gle_read();
@@ -3230,22 +3242,22 @@ static void ktm_txf_stage2_seed(sf_config_t *cfg, uint64_t seed) {
             sf_log_step(cfg, pool, seed, step, "tx_query", ok ? 1 : 0, sf_gle_read(), "oc=%lu", (unsigned long)oc);
         } else if (op == 4) {
             sf_set_ctx(cfg, pool, seed, step, "wnf_create");
+            ULONG maxsz = 32u + (sf_rng_u32(&r) % 256u);
             if (!g_api.NtCreateWnfStateName || !g_api.NtDeleteWnfStateName || !sd_len) {
                 sf_log_step(cfg, pool, seed, step, "wnf_create", 0, 0, "skip=1"); continue;
             }
             if (wnfs[sl]) { g_api.NtDeleteWnfStateName(&wnfs[sl]); wnfs[sl] = 0; }
-            ULONG maxsz = 32u + (sf_rng_u32(&r) % 256u);
             P8_NTSTATUS st = g_api.NtCreateWnfStateName(&wnfs[sl], 3, 3, FALSE, NULL, maxsz, sd_buf);
             sf_log_step(cfg, pool, seed, step, "wnf_create", (int64_t)(uint32_t)st, 0, "sl=%d", sl);
         } else if (op == 5) {
             sf_set_ctx(cfg, pool, seed, step, "wnf_upd_qry");
+            BYTE pay[24];
+            ULONG plen = 1u + (sf_rng_u32(&r) % 24u);
+            for (ULONG i = 0; i < plen; i++) pay[i] = (BYTE)(sf_rng_u32(&r) & 0xFFu);
             if (!g_api.NtUpdateWnfStateData || !g_api.NtQueryWnfStateData) {
                 sf_log_step(cfg, pool, seed, step, "wnf_upd_qry", 0, 0, "skip=1"); continue;
             }
             if (!wnfs[sl]) { sf_log_step(cfg, pool, seed, step, "wnf_upd_qry", 0, 0, "empty=1"); continue; }
-            BYTE pay[24];
-            ULONG plen = 1u + (sf_rng_u32(&r) % 24u);
-            for (ULONG i = 0; i < plen; i++) pay[i] = (BYTE)(sf_rng_u32(&r) & 0xFFu);
             P8_NTSTATUS su = g_api.NtUpdateWnfStateData(&wnfs[sl], pay, plen, NULL, NULL, 0, 0);
             BYTE qb[64]; ULONG qsz = sizeof(qb), stamp = 0;
             P8_NTSTATUS sq = g_api.NtQueryWnfStateData(&wnfs[sl], NULL, NULL, &stamp, qb, &qsz);
@@ -3254,14 +3266,14 @@ static void ktm_txf_stage2_seed(sf_config_t *cfg, uint64_t seed) {
                         (unsigned long long)(sq == 0 ? sf_hash_bytes(qb, qsz <= 64 ? qsz : 0) : 0ULL));
         } else if (op == 6) {
             sf_set_ctx(cfg, pool, seed, step, "ioring_read");
+            UINT32 off = (sf_rng_u32(&r) % 192u);
+            UINT32 nrd = 1u + (sf_rng_u32(&r) % 64u);
             if (!ring || !g_api.BuildIoRingReadFile || !g_api.SubmitIoRing || !g_api.PopIoRingCompletion) {
                 sf_log_step(cfg, pool, seed, step, "ioring_read", 0, 0, "skip=1"); continue;
             }
             HANDLE hf = CreateFileW(srcf, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                     NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
             BYTE rbuf[64]; memset(rbuf, 0, sizeof(rbuf));
-            UINT32 off = (sf_rng_u32(&r) % 192u);
-            UINT32 nrd = 1u + (sf_rng_u32(&r) % 64u);
             HRESULT hr_b = E_FAIL, hr_s = E_FAIL, hr_p = E_FAIL;
             P8_IORING_CQE cqe; memset(&cqe, 0, sizeof(cqe));
             if (hf != INVALID_HANDLE_VALUE) {
@@ -3282,13 +3294,14 @@ static void ktm_txf_stage2_seed(sf_config_t *cfg, uint64_t seed) {
                         (unsigned long long)sf_hash_bytes(rbuf, cqe.Information <= 64 ? (size_t)cqe.Information : 0));
         } else {
             sf_set_ctx(cfg, pool, seed, step, "ov_uring_read");
+            DWORD ov_off = sf_rng_u32(&r) % 192u;
             HANDLE hf = CreateFileW(srcf, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                     NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, NULL);
             BYTE rbuf[64]; memset(rbuf, 0, sizeof(rbuf));
             DWORD got = 0;
             if (hf != INVALID_HANDLE_VALUE) {
                 OVERLAPPED ov; memset(&ov, 0, sizeof(ov));
-                ov.Offset = sf_rng_u32(&r) % 192u;
+                ov.Offset = ov_off;
                 ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
                 if (!ReadFile(hf, rbuf, 32, &got, &ov) && GetLastError() == ERROR_IO_PENDING)
                     GetOverlappedResult(hf, &ov, &got, TRUE);

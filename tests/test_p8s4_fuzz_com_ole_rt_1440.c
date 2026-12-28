@@ -2452,19 +2452,6 @@ static IDataObjectVtbl g_p8do_vtbl = {
     p8do_qi, p8do_ar, p8do_rl, p8do_gd, p8do_gdh, p8do_qgd, p8do_gcf, p8do_sd, p8do_ef, p8do_da, p8do_du, p8do_ea
 };
 
-typedef struct { IDropSource iface; LONG refs; } P8CancelDropSrc;
-static HRESULT WINAPI p8ds_qi(IDropSource *s, REFIID r, void **o)
-{
-    if (!o) return E_POINTER;
-    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IDropSource)) { InterlockedIncrement(&((P8CancelDropSrc *)s)->refs); *o = s; return S_OK; }
-    *o = NULL; return E_NOINTERFACE;
-}
-static ULONG WINAPI p8ds_ar(IDropSource *s) { return (ULONG)InterlockedIncrement(&((P8CancelDropSrc *)s)->refs); }
-static ULONG WINAPI p8ds_rl(IDropSource *s) { return (ULONG)InterlockedDecrement(&((P8CancelDropSrc *)s)->refs); }
-static HRESULT WINAPI p8ds_qcd(IDropSource *s, BOOL esc, DWORD ks) { (void)s;(void)esc;(void)ks; return DRAGDROP_S_CANCEL; }
-static HRESULT WINAPI p8ds_gf(IDropSource *s, DWORD eff) { (void)s;(void)eff; return DRAGDROP_S_USEDEFAULTCURSORS; }
-static IDropSourceVtbl g_p8ds_vtbl = { p8ds_qi, p8ds_ar, p8ds_rl, p8ds_qcd, p8ds_gf };
-
 typedef struct { IDropTarget iface; LONG refs; } P8DropTgt;
 static HRESULT WINAPI p8dt_qi(IDropTarget *s, REFIID r, void **o)
 {
@@ -3077,19 +3064,19 @@ static int run_ole_prop_stage2_seed(sf_config_t *cfg, uint64_t seed, const WCHAR
         } else {
             sf_set_ctx(cfg, pool, seed, step, "oledrag_cancel");
             HWND hw = CreateWindowW(L"STATIC", L"p8d", WS_POPUP, 0, 0, 16, 16, NULL, NULL, NULL, NULL);
-            HRESULT hr_reg = E_FAIL, hr_dd = E_FAIL, hr_rev = E_FAIL;
+            HRESULT hr_reg = E_FAIL, hr_dup = E_FAIL, hr_dd = E_FAIL, hr_rev = E_FAIL;
             if (hw) {
                 P8DropTgt dt = { { &g_p8dt_vtbl }, 1 };
                 hr_reg = RegisterDragDrop(hw, &dt.iface);
-                P8DataObj dobj = { { &g_p8do_vtbl }, 1, S_OK };
-                P8CancelDropSrc dsrc = { { &g_p8ds_vtbl }, 1 };
+                hr_dup = RegisterDragDrop(hw, &dt.iface);
+                /* Avoid modal DoDragDrop capture loop on headless Win11 CI; test non-modal invalid-arg boundary. */
                 DWORD eff = 0;
-                hr_dd = DoDragDrop(&dobj.iface, &dsrc.iface, DROPEFFECT_COPY, &eff);
+                hr_dd = DoDragDrop(NULL, NULL, DROPEFFECT_COPY, &eff);
                 hr_rev = RevokeDragDrop(hw);
                 DestroyWindow(hw);
             }
-            sf_log_step(cfg, pool, seed, step, "oledrag_cancel", hr_dd, 0, "reg=0x%lx,rev=0x%lx",
-                        (unsigned long)hr_reg, (unsigned long)hr_rev);
+            sf_log_step(cfg, pool, seed, step, "oledrag_cancel", hr_dd, 0, "reg=0x%lx,dup=0x%lx,rev=0x%lx",
+                        (unsigned long)hr_reg, (unsigned long)hr_dup, (unsigned long)hr_rev);
         }
     }
 
@@ -3226,7 +3213,7 @@ static int run_ole_prop_stage3(sf_config_t *cfg)
             memcpy(buf, ser_seed, ser_len);
             size_t ml = sf_mutate_blob(&rng, buf, ser_len, sizeof buf);
             P8PropStore *ps = NULL;
-            HRESULT hr = E_FAIL; DWORD cnt = 0;
+            HRESULT hr = E_FAIL; volatile DWORD cnt = 0;
             if (pCM(&kIID_IPropertyStore, (void **)&ps) == S_OK && ps) {
                 P8SerPS *sps = NULL;
                 if (ps->lpVtbl->QI(ps, &kIID_IPersistSerPropStg, (void **)&sps) == S_OK && sps) {
@@ -3234,8 +3221,9 @@ static int run_ole_prop_stage3(sf_config_t *cfg)
                     volatile HRESULT h_sp = E_FAIL;
                     DWORD exc_sp = 0;
                     SF_TRY {
+                        DWORD lcnt = 0;
                         h_sp = sps->lpVtbl->SetPropertyStorage(sps, buf, (DWORD)ml);
-                        if (SUCCEEDED(h_sp)) ps->lpVtbl->GetCount(ps, &cnt);
+                        if (SUCCEEDED(h_sp)) { ps->lpVtbl->GetCount(ps, &lcnt); cnt = lcnt; }
                     } SF_CATCH(exc_sp) { h_sp = (HRESULT)exc_sp; cnt = 0; } SF_TRY_END;
                     hr = h_sp;
                     sps->lpVtbl->Release(sps);

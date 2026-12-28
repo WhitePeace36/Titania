@@ -1801,6 +1801,54 @@ static void http_net_stage1(sf_config_t *cfg) {
         if (bad) g_api.WsFreeListener(bad);
         sf_log_step(cfg, "http_net", 0, step, "ws_np_badtype", (int64_t)(uint32_t)h1, gle, "h2=0x%lx", (unsigned long)h2);
     }
+
+    /* 12. RAS >8192-line .pbk boundary probe (run ONCE in Stage 1 so Stage 2 stays fast on Win11) */
+    sf_set_ctx(cfg, "http_net", 0, ++step, "ras_pbk_big");
+    if (g_api.RasGetEntryPropertiesW && g_api.RasSetEntryPropertiesW && g_api.RasEnumEntriesW) {
+        WCHAR bdir[MAX_PATH];
+        if (sf_make_temp_dir(bdir, MAX_PATH, L"p8ras1")) {
+            WCHAR bpbk[MAX_PATH];
+            _snwprintf(bpbk, MAX_PATH, L"%ls\\big.pbk", bdir);
+            HANDLE hf = CreateFileW(bpbk, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) {
+                DWORD wr = 0;
+                const char hdr[] = "[BigEntry]\r\nEncoding=1\r\nType=2\r\n";
+                WriteFile(hf, hdr, (DWORD)(sizeof(hdr) - 1), &wr, NULL);
+                char chunk[4096];
+                size_t pos = 0;
+                for (int i = 0; i < 8300; i++) {
+                    int n = snprintf(chunk + pos, sizeof(chunk) - pos, "K%04d=V%04d\r\n", i, i);
+                    pos += (size_t)n;
+                    if (pos > sizeof(chunk) - 48) { WriteFile(hf, chunk, (DWORD)pos, &wr, NULL); pos = 0; }
+                }
+                if (pos) WriteFile(hf, chunk, (DWORD)pos, &wr, NULL);
+                const char tail[] = "MEDIA=rastapi\r\nPort=VPN1-0\r\nDevice=WAN Miniport (IKEv2)\r\nDEVICE=vpn\r\nPhoneNumber=10.0.0.1\r\n";
+                WriteFile(hf, tail, (DWORD)(sizeof(tail) - 1), &wr, NULL);
+                CloseHandle(hf);
+            }
+            P8_RASENTRYW_V4 e;
+            memset(&e, 0, sizeof(e));
+            e.dwSize = sizeof(e);
+            DWORD cb = sizeof(e);
+            sf_gle_arm();
+            DWORD grc = g_api.RasGetEntryPropertiesW(bpbk, L"BigEntry", &e, &cb, NULL, NULL);
+            DWORD gle = sf_gle_read();
+            wcscpy(e.szLocalPhoneNumber, L"10.0.1.2");
+            DWORD src = (grc == 0) ? g_api.RasSetEntryPropertiesW(bpbk, L"BigEntry", &e, sizeof(e), NULL, 0) : grc;
+            P8_RASENTRYNAMEW en[4];
+            memset(en, 0, sizeof(en));
+            en[0].dwSize = sizeof(en[0]);
+            DWORD ecb = sizeof(en), ecnt = 0;
+            DWORD erc = g_api.RasEnumEntriesW(NULL, bpbk, en, &ecb, &ecnt);
+            sf_rm_tree(bdir);
+            sf_log_step(cfg, "http_net", 0, step, "ras_pbk_big", (int64_t)grc, gle,
+                        "s=%lu,e=%lu,n=%lu", (unsigned long)src, (unsigned long)erc, (unsigned long)ecnt);
+        } else {
+            sf_log_step(cfg, "http_net", 0, step, "ras_pbk_big", 0, 0, "skip=1");
+        }
+    } else {
+        sf_log_step(cfg, "http_net", 0, step, "ras_pbk_big", 0, 0, "skip=1");
+    }
 }
 
 /* ---- Stage 2 helpers for http_net ---- */
@@ -2259,9 +2307,10 @@ static void http_net_stage2_seed(sf_config_t *cfg, uint64_t seed, const p8_hn_en
             if (ls != INVALID_SOCKET) closesocket(ls);
             sf_log_step(cfg, "http_net", seed, step, "ws2_cf_defer", ok_both, 0, "e1=%d,e2=%d", d1_err, d2_err);
         } else if (op == 5) {
-            /* webservices net.pipe:// WsOpenListener + WsOpenChannel roundtrip */
+            /* webservices net.pipe:// WsOpenListener + WsOpenChannel roundtrip (bounded to keep Win11 CI < 20s) */
             sf_set_ctx(cfg, "http_net", seed, step, "ws_netpipe");
-            if (g_api.WsCreateListener && g_api.WsOpenListener && g_api.WsCloseListener && g_api.WsFreeListener &&
+            if (seed <= 4 && step <= 8 &&
+                g_api.WsCreateListener && g_api.WsOpenListener && g_api.WsCloseListener && g_api.WsFreeListener &&
                 g_api.WsCreateChannel && g_api.WsCreateChannelForListener && g_api.WsAcceptChannel &&
                 g_api.WsOpenChannel && g_api.WsCloseChannel && g_api.WsShutdownSessionChannel &&
                 g_api.WsFreeChannel && g_api.WsCreateMessageForChannel && g_api.WsFreeMessage &&
@@ -2344,12 +2393,12 @@ static void http_net_stage2_seed(sf_config_t *cfg, uint64_t seed, const p8_hn_en
                 sf_log_step(cfg, "http_net", seed, step, "ws_netpipe", 0, 0, "skip=1");
             }
         } else if (op == 6) {
-            /* RAS >8192-line .pbk (first hit on seed 1-2) + RasGet/SetEntryPropertiesW + RasEnumEntriesW */
+            /* RAS small 12-line .pbk in Stage 2 (>8192-line probe runs once in Stage 1 ras_pbk_big) */
             sf_set_ctx(cfg, "http_net", seed, step, "ras_pbk_ops");
             if (g_api.RasGetEntryPropertiesW && g_api.RasSetEntryPropertiesW && g_api.RasEnumEntriesW) {
                 if (!pbk_big_done) {
                     pbk_big_done = 1;
-                    int lines = (seed <= 2) ? 8300 : 12;
+                    int lines = 12;
                     HANDLE hf = CreateFileW(pbk_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
                     if (hf != INVALID_HANDLE_VALUE) {
                         DWORD wr = 0;
