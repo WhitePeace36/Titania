@@ -475,13 +475,18 @@ typedef struct {
 } RASENTRYW_S149_;
 #pragma pack(pop)
 
+static void WINAPI s149_ras_notif_cb(void *ctx)
+{
+    if (ctx) SetEvent((HANDLE)ctx);
+}
+
 static void test_rasapi32_abi(const WCHAR *tdir)
 {
     HMODULE hr = LoadLibraryW(L"rasapi32.dll");
     CHECK(hr != NULL, "LoadLibraryW(rasapi32.dll)");
     if (!hr) return;
 
-    typedef DWORD (WINAPI *pReg)(const WCHAR *, const WCHAR *, HANDLE, DWORD, void *, HANDLE *);
+    typedef DWORD (WINAPI *pReg)(const WCHAR *, const WCHAR *, DWORD, void *, void *, HANDLE *);
     typedef DWORD (WINAPI *pUnreg)(HANDLE);
     typedef DWORD (WINAPI *pSet)(const WCHAR *, const WCHAR *, void *, DWORD, BYTE *, DWORD);
     void *rawReg = (void *)GetProcAddress(hr, "RasRegisterEntryChangeNotification");
@@ -509,8 +514,8 @@ static void test_rasapi32_abi(const WCHAR *tdir)
 
     /* All S150-RP-34 NULL-arg6 / NULL-arg shapes return ERROR_INVALID_PARAMETER (87) */
     ULONG_PTR dummy[4] = {0};
-    CHECK(fReg(NULL, NULL, NULL, 0, NULL, NULL) == ERROR_INVALID_PARAMETER, "Reg(all NULL) -> 87");
-    CHECK(fReg(L"s149_no.pbk", (const WCHAR *)dummy, (HANDLE)dummy, 0, NULL, NULL) == ERROR_INVALID_PARAMETER, "Reg(NULL phNotif) -> 87");
+    CHECK(fReg(NULL, NULL, 0, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER, "Reg(all NULL) -> 87");
+    CHECK(fReg(L"s149_no.pbk", (const WCHAR *)dummy, 0, (void *)s149_ras_notif_cb, NULL, NULL) == ERROR_INVALID_PARAMETER, "Reg(NULL phNotif) -> 87");
     CHECK(fUnr(NULL) == ERROR_INVALID_PARAMETER, "Unreg(NULL) -> 87");
     CHECK(fUnr((HANDLE)(uintptr_t)0xDEADBEEFu) == ERROR_INVALID_HANDLE, "Unreg(bogus) -> 6");
 
@@ -519,7 +524,7 @@ static void test_rasapi32_abi(const WCHAR *tdir)
     _snwprintf(pbk, MAX_PATH, L"%ls\\s149_abi.pbk", tdir);
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     HANDLE hNotif = NULL;
-    CHECK(ev && fReg(pbk, NULL, ev, 0, NULL, &hNotif) == 0 && hNotif != NULL,
+    CHECK(ev && fReg(pbk, NULL, 0, (void *)s149_ras_notif_cb, ev, &hNotif) == 0 && hNotif != NULL,
           "RasRegisterEntryChangeNotification(@24) ok");
     if (ev && hNotif) {
         CHECK(WaitForSingleObject(ev, 50) == WAIT_TIMEOUT, "event initially unsignaled");

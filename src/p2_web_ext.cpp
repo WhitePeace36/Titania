@@ -1074,54 +1074,76 @@ static WINAPI HRESULT tt_iertutil_PrivateCoInternetCanonicalizeIUri(void *uri, D
     tt_SysFreeString(raw);
     return hr;
 }
-static WINAPI HRESULT tt_iertutil_UriFromHostAndScheme(DWORD scheme, const WCHAR *host, DWORD hlen, DWORD port, DWORD flags, void **out)
+static WINAPI HRESULT tt_iertutil_UriFromHostAndScheme(const WCHAR *pszHost, DWORD cchHost,
+                                                       DWORD a3, DWORD dwScheme,
+                                                       const WCHAR *pszScheme, DWORD cchScheme,
+                                                       DWORD dwFlags, void **ppUri)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
-    *out = nullptr;
-    if (!host) return E_INVALIDARG_;
+    (void)a3;
+    if (!ppUri || !tt_mem_writable(ppUri, sizeof(*ppUri))) return E_INVALIDARG_;
+    *ppUri = nullptr;
+    if (!pszHost) return E_INVALIDARG_;
     std::u16string hs;
-    if (hlen > 0) {
+    if (cchHost > 0) {
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)hlen, sizeof(WCHAR), &bytes) || !tt_mem_readable(host, bytes)) return E_INVALIDARG_;
-        if (!tt::try_str_reserve(hs, hlen)) return E_OUTOFMEMORY_;
-        hs.resize(hlen);
-        if (!tt_peek_copy(hs.data(), host, bytes)) return E_INVALIDARG_;
+        if (!tt::checked_mul((size_t)cchHost, sizeof(WCHAR), &bytes) || !tt_mem_readable(pszHost, bytes))
+            return E_INVALIDARG_;
+        if (!tt::try_str_reserve(hs, cchHost)) return E_OUTOFMEMORY_;
+        hs.resize(cchHost);
+        if (!tt_peek_copy(hs.data(), pszHost, bytes)) return E_INVALIDARG_;
+        size_t nul = hs.find(u'\0');
+        if (nul != std::u16string::npos) hs.resize(nul);
     } else {
-        if (!read_guest_wstr_web(host, hs)) return E_INVALIDARG_;
+        if (!read_guest_wstr_web(pszHost, hs)) return E_INVALIDARG_;
     }
     if (hs.empty()) return E_INVALIDARG_;
-    const char16_t *sc = nullptr;
-    switch (scheme) {
-    case 1: sc = u"ftp"; break;
-    case 2: sc = u"http"; break;
-    case 3: sc = u"gopher"; break;
-    case 4: sc = u"mailto"; break;
-    case 5: sc = u"news"; break;
-    case 6: sc = u"nntp"; break;
-    case 7: sc = u"telnet"; break;
-    case 8: sc = u"wais"; break;
-    case 9: sc = u"file"; break;
-    case 11: sc = u"https"; break;
-    default: return E_INVALIDARG_;
+
+    std::u16string sc;
+    if (pszScheme) {
+        if (cchScheme > 0) {
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)cchScheme, sizeof(WCHAR), &bytes) || !tt_mem_readable(pszScheme, bytes))
+                return E_INVALIDARG_;
+            if (!tt::try_str_reserve(sc, cchScheme)) return E_OUTOFMEMORY_;
+            sc.resize(cchScheme);
+            if (!tt_peek_copy(sc.data(), pszScheme, bytes)) return E_INVALIDARG_;
+            size_t nul = sc.find(u'\0');
+            if (nul != std::u16string::npos) sc.resize(nul);
+        } else {
+            if (!read_guest_wstr_web(pszScheme, sc)) return E_INVALIDARG_;
+        }
+        while (!sc.empty() && sc.back() == u':') sc.pop_back();
     }
-    size_t sc_len = std::char_traits<char16_t>::length(sc);
+    if (sc.empty()) {
+        const char16_t *known = nullptr;
+        switch (dwScheme) {
+        case 1:  known = u"ftp"; break;
+        case 2:  known = u"http"; break;
+        case 3:  known = u"gopher"; break;
+        case 4:  known = u"mailto"; break;
+        case 5:  known = u"news"; break;
+        case 6:  known = u"nntp"; break;
+        case 7:  known = u"telnet"; break;
+        case 8:  known = u"wais"; break;
+        case 9:  known = u"file"; break;
+        case 11: known = u"https"; break;
+        default: return E_INVALIDARG_;
+        }
+        sc = known;
+    }
+
     size_t need = 0;
-    if (!tt::checked_add(sc_len + 3u, hs.size(), &need) || !tt::checked_add(need, 24u, &need))
+    if (!tt::checked_add(sc.size() + 3u, hs.size(), &need) || !tt::checked_add(need, 2u, &need))
         return E_OUTOFMEMORY_;
     std::u16string uri;
     if (!tt::try_str_reserve(uri, need)) return E_OUTOFMEMORY_;
-    uri.append(sc, sc_len);
+    uri.append(sc);
     uri.append(u"://", 3);
     uri.append(hs);
-    if (port > 0 && port <= 65535u) {
-        char pbuf[16];
-        snprintf(pbuf, sizeof(pbuf), ":%u", (unsigned)port);
-        for (const char *p = pbuf; *p; p++) uri.push_back((char16_t)*p);
-    }
     uri.push_back(u'/');
     using fn_cu = HRESULT (WINAPI *)(const WCHAR *, DWORD, ULONG_PTR, void **);
     auto pCU = api_web<fn_cu>("urlmon", "CreateUri");
-    return pCU ? pCU(reinterpret_cast<const WCHAR *>(uri.c_str()), flags, 0, out) : E_NOTIMPL;
+    return pCU ? pCU(reinterpret_cast<const WCHAR *>(uri.c_str()), dwFlags, 0, ppUri) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_iertutil_IUriBuilderInternalCreateDomain(void *b, DWORD, WCHAR **out)
 {
@@ -1178,75 +1200,81 @@ static WINAPI HRESULT tt_iertutil_ResetIERegistrySettings(void) { return S_OK; }
 static WINAPI void *tt_iertutil_IEGetFrameUtilExports(void) { return nullptr; }
 static WINAPI void *tt_iertutil_IEGetTabWindowExports(void) { return nullptr; }
 static WINAPI HMODULE tt_iertutil_IEGetProcessModule(void) { return nullptr; }
-struct FastMimeEntry { const char16_t *mime; DWORD id; const char16_t *ext; };
-static const FastMimeEntry kFastMimeTable[] = {
-    { u"text/plain",                1,  u".txt"  },
-    { u"text/html",                 2,  u".htm"  },
-    { u"text/xml",                  3,  u".xml"  },
-    { u"text/css",                  4,  u".css"  },
-    { u"text/javascript",           5,  u".js"   },
-    { u"application/javascript",    5,  u".js"   },
-    { u"application/x-javascript",  5,  u".js"   },
-    { u"application/json",          6,  u".json" },
-    { u"application/xml",           7,  u".xml"  },
-    { u"application/xhtml+xml",     8,  u".xhtml"},
-    { u"application/octet-stream",  9,  u".bin"  },
-    { u"application/pdf",           10, u".pdf"  },
-    { u"application/zip",           11, u".zip"  },
-    { u"application/x-gzip",        12, u".gz"   },
-    { u"image/gif",                 13, u".gif"  },
-    { u"image/jpeg",                14, u".jpg"  },
-    { u"image/pjpeg",               14, u".jpg"  },
-    { u"image/png",                 15, u".png"  },
-    { u"image/x-png",               15, u".png"  },
-    { u"image/bmp",                 16, u".bmp"  },
-    { u"image/x-icon",              17, u".ico"  },
-    { u"image/tiff",                18, u".tif"  },
-    { u"image/svg+xml",             19, u".svg"  },
-    { u"image/webp",                20, u".webp" },
-    { u"audio/mpeg",                21, u".mp3"  },
-    { u"audio/wav",                 22, u".wav"  },
-    { u"audio/x-wav",               22, u".wav"  },
-    { u"video/mp4",                 23, u".mp4"  },
-    { u"video/mpeg",                24, u".mpg"  },
-    { u"video/x-msvideo",           25, u".avi"  },
-    { u"video/webm",                26, u".webm" },
+/* Win11 26100 iertutil 15-entry static FastMime table (application/octet-stream is intentionally absent) */
+struct FastMimeEntry {
+    const char *mime_a;
+    const char16_t *mime_w;
+    DWORD cch_mime;
+    const char *ext_a;
+    DWORD cb_ext_a;  /* bytes including NUL */
+    DWORD cch_ext_a; /* chars excluding NUL */
 };
-static const FastMimeEntry *lookup_fast_mime(const WCHAR *mime)
+#define TT_FASTMIME(m, e) { m, u"" m, (DWORD)(sizeof(m) - 1), e, (DWORD)sizeof(e), (DWORD)(sizeof(e) - 1) }
+static const FastMimeEntry kFastMimeTable[] = {
+    TT_FASTMIME("text/html",                ".htm"),
+    TT_FASTMIME("text/plain",               ".txt"),
+    TT_FASTMIME("text/richtext",            ".rtx"),
+    TT_FASTMIME("text/xml",                 ".xml"),
+    TT_FASTMIME("text/css",                 ".css"),
+    TT_FASTMIME("text/javascript",          ".js"),
+    TT_FASTMIME("image/gif",                ".gif"),
+    TT_FASTMIME("image/jpeg",               ".jpg"),
+    TT_FASTMIME("image/pjpeg",              ".jpg"),
+    TT_FASTMIME("image/png",                ".png"),
+    TT_FASTMIME("image/x-png",              ".png"),
+    TT_FASTMIME("image/bmp",                ".bmp"),
+    TT_FASTMIME("image/tiff",               ".tif"),
+    TT_FASTMIME("image/x-icon",             ".ico"),
+    TT_FASTMIME("application/x-javascript", ".js"),
+};
+#undef TT_FASTMIME
+static WINAPI const WCHAR *tt_iertutil_FastMimeLookupKnownType(const WCHAR *pszMime)
 {
-    if (!mime) return nullptr;
-    std::u16string s;
-    if (!read_guest_wstr_web(mime, s) || s.empty()) return nullptr;
-    size_t semi = s.find(u';');
-    if (semi != std::u16string::npos) s.resize(semi);
-    while (!s.empty() && (s.back() == u' ' || s.back() == u'\t')) s.pop_back();
+    if (!pszMime) return nullptr;
     for (const auto &e : kFastMimeTable) {
-        if (tt_u16_ieq(s, e.mime)) return &e;
+        if (reinterpret_cast<const WCHAR *>(e.mime_w) == pszMime) return pszMime;
+    }
+    char16_t buf[32];
+    DWORD len = 0;
+    while (len < 32u) {
+        char16_t ch = 0;
+        if (!tt_peek_copy(&ch, &pszMime[len], sizeof(ch))) return nullptr;
+        if (ch == 0 || ch == u';') break;
+        buf[len++] = ch;
+    }
+    if (len == 0 || len >= 32u) return nullptr;
+    for (const auto &e : kFastMimeTable) {
+        if (e.cch_mime == len && memcmp(buf, e.mime_w, (size_t)len * sizeof(char16_t)) == 0)
+            return reinterpret_cast<const WCHAR *>(e.mime_w);
     }
     return nullptr;
 }
-static WINAPI HRESULT tt_iertutil_FastMimeLookupKnownType(const WCHAR *mime, DWORD *out)
+static WINAPI BOOL tt_iertutil_FastMimeGetFileExtension(const char *pszMimeA, DWORD cchMime,
+                                                        char *pszExtOut, DWORD cchExtOut,
+                                                        DWORD *pcchExtOut)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
-    *out = 0;
-    const FastMimeEntry *e = lookup_fast_mime(mime);
-    if (!e) return E_FAIL_;
-    *out = e->id;
-    return S_OK;
-}
-static WINAPI HRESULT tt_iertutil_FastMimeGetFileExtension(const WCHAR *mime, WCHAR *ext, DWORD cch)
-{
-    if (!ext || cch == 0) return E_INVALIDARG_;
-    size_t bytes = 0;
-    if (!tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) || !tt_mem_writable(ext, bytes)) return E_INVALIDARG_;
-    ext[0] = 0;
-    const FastMimeEntry *e = lookup_fast_mime(mime);
-    if (!e) return E_FAIL_;
-    size_t len = 0;
-    while (e->ext[len]) len++;
-    if (len + 1 > (size_t)cch) return E_NOT_SUFFICIENT_BUF_;
-    memcpy(ext, e->ext, (len + 1) * sizeof(WCHAR));
-    return S_OK;
+    if (!pszMimeA || cchMime == 0) return FALSE;
+    char buf[32];
+    DWORD len = 0;
+    while (len < cchMime && len < 32u) {
+        char ch = 0;
+        if (!tt_peek_copy(&ch, &pszMimeA[len], sizeof(ch))) return FALSE;
+        if (ch == ';') break;
+        buf[len++] = ch;
+    }
+    if (len == 0 || len >= 32u) return FALSE;
+    for (const auto &e : kFastMimeTable) {
+        if (e.cch_mime == len && memcmp(buf, e.mime_a, len) == 0) {
+            if (cchExtOut < e.cb_ext_a) return FALSE;
+            if (!pszExtOut || !pcchExtOut) return FALSE;
+            if (!tt_mem_writable(pcchExtOut, sizeof(DWORD)) || !tt_mem_writable(pszExtOut, e.cb_ext_a))
+                return FALSE;
+            *pcchExtOut = e.cch_ext_a;
+            memcpy(pszExtOut, e.ext_a, e.cb_ext_a);
+            return TRUE;
+        }
+    }
+    return FALSE;
 }
 static int g_iertutil_mime_filter = 1;
 static WINAPI BOOL tt_iertutil_FastMimeGetIsMimeFilterEnabled(void) { return __atomic_load_n(&g_iertutil_mime_filter, __ATOMIC_RELAXED) != 0; }
@@ -2073,21 +2101,37 @@ static WINAPI HRESULT tt_Bcp47FromHkl(void *hkl, void **out)
     return tt_Bcp47FromLcid(lcid, out);
 }
 
-static WINAPI HRESULT tt_Bcp47BufferFromLcid(DWORD lcid, WCHAR *buf, DWORD *cch)
+static void bcp47_minimize_tag(std::u16string &tag)
 {
-    if (!cch || !tt_mem_writable(cch, sizeof(*cch))) return E_POINTER;
+    /* Win11 Bcp47BufferFromLcid strips redundant default region for single-region languages (e.g. ja-JP -> ja). */
+    static const struct { const char16_t *full; const char16_t *min; } kMin[] = {
+        { u"ja-JP", u"ja" }, { u"ko-KR", u"ko" }, { u"th-TH", u"th" }, { u"vi-VN", u"vi" },
+        { u"he-IL", u"he" }, { u"el-GR", u"el" }, { u"fi-FI", u"fi" }, { u"pl-PL", u"pl" },
+        { u"cs-CZ", u"cs" }, { u"hu-HU", u"hu" }, { u"tr-TR", u"tr" }, { u"uk-UA", u"uk" },
+        { u"bg-BG", u"bg" }, { u"sk-SK", u"sk" }, { u"sl-SI", u"sl" }, { u"et-EE", u"et" },
+        { u"lv-LV", u"lv" }, { u"lt-LT", u"lt" }, { u"is-IS", u"is" }, { u"id-ID", u"id" },
+        { u"da-DK", u"da" }, { u"ru-RU", u"ru" },
+    };
+    for (const auto &m : kMin) {
+        if (tag == m.full) { tag = m.min; return; }
+    }
+}
+
+static WINAPI HRESULT tt_Bcp47BufferFromLcid(DWORD lcid, WCHAR *buf, DWORD cchBuf)
+{
+    if (lcid == 0 || lcid == 0x7Fu || lcid == 0x1400u) return E_INVALIDARG_;
+    DWORD saved_gle = tt_get_last_error();
     std::u16string tag;
     if (!bcp47_lcid_to_tag(lcid, tag)) return E_INVALIDARG_;
-    DWORD need = (DWORD)(tag.size() + 1);
-    if (!buf || *cch < need) {
-        *cch = need;
-        return E_NOT_SUFFICIENT_BUF_;
-    }
-    if (!tt_mem_writable(buf, (size_t)need * sizeof(WCHAR))) return E_POINTER;
-    memcpy(buf, tag.data(), tag.size() * sizeof(WCHAR));
-    buf[tag.size()] = 0;
-    *cch = need;
-    return S_OK;
+    tt_set_last_error(saved_gle);
+    bcp47_minimize_tag(tag);
+    if (cchBuf == 0 || cchBuf > 0x7FFFFFFFu /* STRSAFE_MAX_CCH */) return E_INVALIDARG_;
+    DWORD to_write = (cchBuf <= (DWORD)tag.size()) ? cchBuf : (DWORD)(tag.size() + 1);
+    if (!buf || !tt_mem_writable(buf, (size_t)to_write * sizeof(WCHAR))) return E_INVALIDARG_;
+    size_t copy_n = (size_t)(to_write - 1);
+    if (copy_n > 0) memcpy(buf, tag.data(), copy_n * sizeof(WCHAR));
+    buf[copy_n] = 0;
+    return (cchBuf <= (DWORD)tag.size()) ? E_NOT_SUFFICIENT_BUF_ : S_OK;
 }
 
 static WINAPI HRESULT tt_LcidFromBcp47(void *tag, DWORD *lcid)

@@ -355,7 +355,7 @@ static void test_rasapi32(void)
     typedef DWORD (WINAPI *fn_3p)(void *, void *, void *);
     typedef DWORD (WINAPI *fn_4p)(void *, void *, void *, void *);
     typedef DWORD (WINAPI *fn_nqm)(DWORD);
-    typedef DWORD (WINAPI *fn_reg_chg)(LPCWSTR, LPCWSTR, HANDLE, DWORD, void *, HANDLE *);
+    typedef DWORD (WINAPI *fn_reg_chg)(LPCWSTR, LPCWSTR, DWORD, void *, void *, HANDLE *);
     typedef DWORD (WINAPI *fn_unreg_chg)(HANDLE);
     typedef DWORD (WINAPI *fn_script_init)(void *, void *, void *, void *, void *, void *);
     typedef DWORD (WINAPI *fn_script_send)(void *, const BYTE *, DWORD);
@@ -483,11 +483,9 @@ static void test_rasapi32(void)
 
     /* NQM & change notifications */
     CHECK(pNqm(2) == 0 && pNqm(99) == ERROR_INVALID_PARAMETER, "RasNQMStateEnteredNotification");
-    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     HANDLE hNotif = NULL;
-    CHECK(pRegChg(NULL, NULL, NULL, 0, NULL, NULL) == ERROR_INVALID_PARAMETER && pUnregChg(NULL) == ERROR_INVALID_PARAMETER, "Ras*EntryChangeNotification NULL");
-    CHECK(pRegChg(NULL, NULL, ev, 0, NULL, &hNotif) == 0 && hNotif != NULL && pUnregChg(hNotif) == 0, "Ras*EntryChangeNotification round-trip");
-    CloseHandle(ev);
+    CHECK(pRegChg(NULL, NULL, 0, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER && pUnregChg(NULL) == ERROR_INVALID_PARAMETER, "Ras*EntryChangeNotification NULL");
+    CHECK(pRegChg(L"", NULL, 0, (void *)(uintptr_t)1, NULL, &hNotif) == 0 && hNotif != NULL && pUnregChg(hNotif) == 0, "Ras*EntryChangeNotification round-trip");
 
     /* RasScript* */
     void *sh = (void *)(uintptr_t)1;

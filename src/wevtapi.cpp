@@ -4949,33 +4949,31 @@ static WINAPI BOOL tt_EvtIntRetractConfig(HANDLE session, const WCHAR *manifest_
     return tt_EvtIntAssertConfig(session, manifest_path, flags);
 }
 
-static WINAPI BOOL tt_EvtIntCreateBinXMLFromCustomXML(const WCHAR *xml, DWORD flags, DWORD buf_size, BYTE *buf, DWORD *buf_used)
+/* Win11 26100 ABI: @32 (8 args), returns Win32 DWORD error code without modifying GLE */
+static WINAPI DWORD tt_EvtIntCreateBinXMLFromCustomXML(
+    const WCHAR *xml, const void *a2, DWORD a3, void *a4,
+    DWORD buf_size, BYTE *buf, DWORD *buf_used, DWORD *err_info)
 {
-    (void)flags;
-    if (!xml || !buf_used || (buf_size > 0 && !buf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_writable(buf_used, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    (void)a2; (void)a3; (void)a4;
+    if (!xml || !buf_used || (buf_size > 0 && !buf)) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(buf_used, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if (err_info && !tt_mem_writable(err_info, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     std::u16string s;
     DWORD err = 0;
-    if (!read_guest_wstr(xml, 65536, s, &err)) { tt_set_last_error(err); return FALSE; }
+    if (!read_guest_wstr(xml, 65536, s, &err)) return err ? err : ERROR_INVALID_PARAMETER;
     std::vector<uint8_t> bin;
     if (!encode_custom_xml_to_binxml(s, bin)) {
         *buf_used = 0;
-        tt_set_last_error(ERROR_EVT_MALFORMED_XML_TEXT_);
-        return FALSE;
+        if (err_info) *err_info = 0;
+        return ERROR_EVT_MALFORMED_XML_TEXT_;
     }
     DWORD need = (DWORD)bin.size();
     *buf_used = need;
-    if (buf_size < need) {
-        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    if (need > 0 && !tt_mem_writable(buf, need)) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return FALSE;
-    }
+    if (err_info) *err_info = 0;
+    if (buf_size < need) return ERROR_INSUFFICIENT_BUFFER;
+    if (need > 0 && !tt_mem_writable(buf, need)) return ERROR_NOACCESS;
     if (need > 0) memcpy(buf, bin.data(), need);
-    tt_set_last_error(ERROR_SUCCESS);
-    return TRUE;
+    return ERROR_SUCCESS;
 }
 
 static WINAPI HANDLE tt_EvtIntCreateLocalLogfile(const WCHAR *path, DWORD flags)

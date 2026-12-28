@@ -1212,6 +1212,11 @@ typedef struct {
 } RASENTRYW_V4_;
 #pragma pack(pop)
 
+static void WINAPI w4_ras_notif_cb(void *ctx)
+{
+    if (ctx) SetEvent((HANDLE)ctx);
+}
+
 static void test_rasapi32(const WCHAR *tdir)
 {
     HMODULE hr = LoadLibraryW(L"rasapi32.dll");
@@ -1220,7 +1225,7 @@ static void test_rasapi32(const WCHAR *tdir)
 
     typedef DWORD (WINAPI *pGetProps)(const WCHAR *, const WCHAR *, void *, DWORD *, BYTE *, DWORD *);
     typedef DWORD (WINAPI *pSetProps)(const WCHAR *, const WCHAR *, void *, DWORD, BYTE *, DWORD);
-    typedef DWORD (WINAPI *pRegNotif)(const WCHAR *, const WCHAR *, HANDLE, DWORD, void *, HANDLE *);
+    typedef DWORD (WINAPI *pRegNotif)(const WCHAR *, const WCHAR *, DWORD, void *, void *, HANDLE *);
     typedef DWORD (WINAPI *pUnregNotif)(HANDLE);
     pGetProps fGet = (pGetProps)(void *)GetProcAddress(hr, "RasGetEntryPropertiesW");
     pSetProps fSet = (pSetProps)(void *)GetProcAddress(hr, "RasSetEntryPropertiesW");
@@ -1283,7 +1288,7 @@ static void test_rasapi32(const WCHAR *tdir)
     _snwprintf(watch_pbk, MAX_PATH, L"%ls\\watch1440.pbk", tdir);
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     HANDLE hNotif = NULL;
-    CHECK(fReg(watch_pbk, NULL, ev, 0, NULL, &hNotif) == 0 && hNotif != NULL, "RasRegisterEntryChangeNotification");
+    CHECK(fReg(watch_pbk, NULL, 0, (void *)w4_ras_notif_cb, ev, &hNotif) == 0 && hNotif != NULL, "RasRegisterEntryChangeNotification");
     CHECK(WaitForSingleObject(ev, 50) == WAIT_TIMEOUT, "event initially unsignaled");
 
     /* Local write via RasSetEntryPropertiesW signals event */

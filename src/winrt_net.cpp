@@ -2484,9 +2484,14 @@ static WINAPI HRESULT tt_RefreshTeredoClientState(void)
     return S_OK;
 }
 
-static WINAPI HRESULT tt_TeredoExtAcquireTeredoConsumerHandle(HANDLE *out_handle)
+static constexpr HRESULT HRESULT_RPC_X_NULL_REF_POINTER_ = (HRESULT)0x800706F4u;
+static constexpr HRESULT HRESULT_RPC_X_ENUM_VALUE_OUT_OF_RANGE_ = (HRESULT)0x800706F5u;
+
+static WINAPI HRESULT tt_TeredoExtAcquireTeredoConsumerHandle(DWORD consumerType, HANDLE *out_handle)
 {
-    if (!out_handle || !tt_mem_writable(out_handle, sizeof(*out_handle))) return E_POINTER;
+    if (!out_handle) return HRESULT_RPC_X_NULL_REF_POINTER_;
+    if (consumerType > 2u) return HRESULT_RPC_X_ENUM_VALUE_OUT_OF_RANGE_;
+    if (!tt_mem_writable(out_handle, sizeof(*out_handle))) return E_POINTER;
     *out_handle = nullptr;
     uintptr_t h = 0;
     {
@@ -2501,7 +2506,7 @@ static WINAPI HRESULT tt_TeredoExtAcquireTeredoConsumerHandle(HANDLE *out_handle
 
 static WINAPI HRESULT tt_TeredoExtReleaseTeredoConsumerHandle(HANDLE handle)
 {
-    if (!handle) return E_INVALIDARG;
+    if (!handle) return HRESULT_RPC_X_NULL_REF_POINTER_;
     tt::ScopedLock l(teredo_lock);
     for (auto it = teredo_handles.begin(); it != teredo_handles.end(); ++it) {
         if (*it == (uintptr_t)handle) {

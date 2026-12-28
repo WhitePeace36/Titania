@@ -65,7 +65,7 @@ static void test_wevtapi(void)
     typedef HANDLE (WINAPI *evt_sub_t)(HANDLE, HANDLE, LPCWSTR, LPCWSTR, HANDLE, void *, void *, DWORD);
     typedef HANDLE (WINAPI *evt_create_local_t)(LPCWSTR, DWORD);
     typedef BOOL   (WINAPI *evt_write_xml_t)(HANDLE, LPCWSTR, DWORD);
-    typedef BOOL   (WINAPI *evt_binxml_t)(LPCWSTR, DWORD, DWORD, BYTE *, DWORD *);
+    typedef DWORD  (WINAPI *evt_binxml_t)(LPCWSTR, const void *, DWORD, void *, DWORD, BYTE *, DWORD *, DWORD *);
     typedef BOOL   (WINAPI *evt_render_t)(HANDLE, HANDLE, DWORD, DWORD, void *, DWORD *, DWORD *);
 
     evt_query_t pQuery = (evt_query_t)(void *)GetProcAddress(hwevt, "EvtQuery");
@@ -226,20 +226,21 @@ static void test_wevtapi(void)
     }
     DeleteFileW(evtx_path);
 
-    /* EvtIntCreateBinXMLFromCustomXML (+ Finding #13 mismatched tag rejection & multiline attr) */
-    DWORD b_used = 0;
+    /* EvtIntCreateBinXMLFromCustomXML (Win11 26100 @32 8-arg returning DWORD error without clobbering GLE) */
+    DWORD b_used = 0, b_err = 0;
     const WCHAR *bad_xml = L"<Event><System></Wrong></Event>";
-    SetLastError(0);
-    CHECK(!pBinXml(bad_xml, 0, 0, NULL, &b_used) && GetLastError() == 15008 /* ERROR_EVT_MALFORMED_XML_TEXT */,
+    SetLastError(0x55aa1234u);
+    CHECK(pBinXml(bad_xml, NULL, 0, NULL, 0, NULL, &b_used, &b_err) == 15008u /* ERROR_EVT_MALFORMED_XML_TEXT */ &&
+          GetLastError() == 0x55aa1234u,
           "EvtIntCreateBinXMLFromCustomXML rejects mismatched tag gle=%lu", (unsigned long)GetLastError());
     const WCHAR *custom_xml = L"<Event\r\n  xmlns\n  ='http://x'><System><EventID>42</EventID></System><EventData><Data Name='k'>v</Data></EventData></Event>";
     b_used = 0;
-    CHECK(!pBinXml(custom_xml, 0, 0, NULL, &b_used) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && b_used >= 16,
-          "EvtIntCreateBinXMLFromCustomXML size query used=%lu gle=%lu", (unsigned long)b_used, (unsigned long)GetLastError());
+    CHECK(pBinXml(custom_xml, NULL, 0, NULL, 0, NULL, &b_used, &b_err) == ERROR_INSUFFICIENT_BUFFER && b_used >= 16,
+          "EvtIntCreateBinXMLFromCustomXML size query used=%lu", (unsigned long)b_used);
     if (b_used > 0 && b_used < 65536) {
         BYTE *b = (BYTE *)calloc(1, b_used);
         DWORD b_used2 = 0;
-        CHECK(pBinXml(custom_xml, 0, b_used, b, &b_used2) && b_used2 == b_used &&
+        CHECK(pBinXml(custom_xml, NULL, 0, NULL, b_used, b, &b_used2, &b_err) == ERROR_SUCCESS && b_used2 == b_used &&
               b[0] == 0x0F && b[1] == 0x01 && b[2] == 0x01 && b[3] == 0x00,
               "EvtIntCreateBinXMLFromCustomXML encode used=%lu hdr=%02x%02x%02x%02x",
               (unsigned long)b_used2, b[0], b[1], b[2], b[3]);

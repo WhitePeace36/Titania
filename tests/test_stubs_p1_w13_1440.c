@@ -1596,10 +1596,10 @@ static void test_web_ext_w13(void)
         typedef const WCHAR *(WINAPI *fn_gpn)(DWORD);
         typedef BOOL (WINAPI *fn_gpfn)(const WCHAR *, DWORD *);
         typedef HRESULT (WINAPI *fn_canon)(void *, DWORD, void **);
-        typedef HRESULT (WINAPI *fn_uhs)(DWORD, const WCHAR *, DWORD, DWORD, DWORD, void **);
+        typedef HRESULT (WINAPI *fn_uhs)(const WCHAR *, DWORD, DWORD, DWORD, const WCHAR *, DWORD, DWORD, void **);
         typedef HRESULT (WINAPI *fn_ubd)(void *, DWORD, WCHAR **);
-        typedef HRESULT (WINAPI *fn_fml)(const WCHAR *, DWORD *);
-        typedef HRESULT (WINAPI *fn_fme)(const WCHAR *, WCHAR *, DWORD);
+        typedef const WCHAR *(WINAPI *fn_fml)(const WCHAR *);
+        typedef BOOL (WINAPI *fn_fme)(const char *, DWORD, char *, DWORD, DWORD *);
 
         fn_gpn pGpn = (fn_gpn)(void *)GetProcAddress(hiert, "GetPropertyName");
         fn_gpfn pGpfn = (fn_gpfn)(void *)GetProcAddress(hiert, "GetPropertyFromName");
@@ -1621,7 +1621,7 @@ static void test_web_ext_w13(void)
 
         if (pUhs && pCanon) {
             void *u = NULL;
-            HRESULT hr = pUhs(2 /* URL_SCHEME_HTTP */, L"sub.example.com", 15, 8080, 0, &u);
+            HRESULT hr = pUhs(L"sub.example.com:8080", 20, 0, 2 /* URL_SCHEME_HTTP */, L"http", 4, 0, &u);
             CHECK(hr == S_OK && u != NULL, "UriFromHostAndScheme hr=0x%08lx u=%p", (unsigned long)hr, u);
             if (u) {
                 BSTR abs = NULL;
@@ -1655,14 +1655,18 @@ static void test_web_ext_w13(void)
         }
 
         if (pFml && pFme) {
-            DWORD kid = 0;
-            CHECK(pFml(L"text/html", &kid) == S_OK && kid != 0, "FastMimeLookupKnownType(text/html)");
-            CHECK(pFml(L"image/png", &kid) == S_OK && kid != 0, "FastMimeLookupKnownType(image/png)");
-            CHECK(FAILED(pFml(L"application/x-not-a-known-w13-mime", &kid)), "FastMimeLookupKnownType(unknown)");
-            WCHAR ext[32] = { 0 };
-            CHECK(pFme(L"image/png", ext, 32) == S_OK && _wcsicmp(ext, L".png") == 0, "FastMimeGetFileExtension(png)=%ls", ext);
-            CHECK(pFme(L"text/html", ext, 32) == S_OK && (_wcsicmp(ext, L".htm") == 0 || _wcsicmp(ext, L".html") == 0),
-                  "FastMimeGetFileExtension(html)=%ls", ext);
+            const WCHAR *m1 = pFml(L"text/html");
+            const WCHAR *m2 = pFml(L"image/png");
+            CHECK(m1 != NULL && wcscmp(m1, L"text/html") == 0, "FastMimeLookupKnownType(text/html)");
+            CHECK(m2 != NULL && wcscmp(m2, L"image/png") == 0, "FastMimeLookupKnownType(image/png)");
+            CHECK(pFml(L"application/x-not-a-known-w13-mime") == NULL, "FastMimeLookupKnownType(unknown)");
+            char ext[32] = { 0 };
+            DWORD ext_len = 0;
+            CHECK(pFme("image/png", 9, ext, sizeof(ext), &ext_len) == TRUE && ext_len == 4 && strcmp(ext, ".png") == 0,
+                  "FastMimeGetFileExtension(png)=%s len=%lu", ext, (unsigned long)ext_len);
+            ext_len = 0;
+            CHECK(pFme("text/html", 9, ext, sizeof(ext), &ext_len) == TRUE && ext_len == 4 && strcmp(ext, ".htm") == 0,
+                  "FastMimeGetFileExtension(html)=%s len=%lu", ext, (unsigned long)ext_len);
         }
         FreeLibrary(hiert);
     }

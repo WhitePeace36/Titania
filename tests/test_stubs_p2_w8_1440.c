@@ -40,7 +40,7 @@ static void test_winrt_net(void)
     CHECK(hm != NULL, "LoadLibraryW(windows.networking.connectivity.dll)");
     if (hm) {
         typedef HRESULT (WINAPI *fn_void)(void);
-        typedef HRESULT (WINAPI *fn_acq)(HANDLE *);
+        typedef HRESULT (WINAPI *fn_acq)(DWORD, HANDLE *);
         typedef HRESULT (WINAPI *fn_rel)(HANDLE);
         fn_void pFix = (fn_void)GetProcAddress(hm, "FixDisabledComponentsForTeredo");
         fn_void pRef = (fn_void)GetProcAddress(hm, "RefreshTeredoClientState");
@@ -50,7 +50,7 @@ static void test_winrt_net(void)
         CHECK(pRef && pRef() == S_OK, "RefreshTeredoClientState");
         if (pAcq && pRel) {
             HANDLE th = NULL;
-            CHECK(pAcq(&th) == S_OK && th != NULL, "TeredoExtAcquireTeredoConsumerHandle");
+            CHECK(pAcq(0, &th) == S_OK && th != NULL, "TeredoExtAcquireTeredoConsumerHandle");
             CHECK(pRel(th) == S_OK && pRel(th) == E_INVALIDARG, "TeredoExtReleaseTeredoConsumerHandle");
         }
         FreeLibrary(hm);

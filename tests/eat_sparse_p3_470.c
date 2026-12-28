@@ -710,7 +710,7 @@ static void test_bcp47langs(void)
 
     HRESULT (WINAPI *pWellFormed)(void *, BOOL *) = (void *)GetProcAddress(m, "Bcp47IsWellFormed");
     HRESULT (WINAPI *pNorm)(void *, void **) = (void *)GetProcAddress(m, "Bcp47Normalize");
-    HRESULT (WINAPI *pBufLcid)(DWORD, WCHAR *, DWORD *) = (void *)GetProcAddress(m, "Bcp47BufferFromLcid");
+    HRESULT (WINAPI *pBufLcid)(DWORD, WCHAR *, DWORD) = (void *)GetProcAddress(m, "Bcp47BufferFromLcid");
     HRESULT (WINAPI *pDir)(void *, DWORD *) = (void *)GetProcAddress(m, "Bcp47GetDirectionality");
     HRESULT (WINAPI *pDist)(void *, void *, double *) = (void *)GetProcAddress(m, "Bcp47GetDistance");
     HRESULT (WINAPI *pRegion)(void *, void **) = (void *)GetProcAddress(m, "Bcp47GetUnIsoRegionCode");
@@ -719,10 +719,10 @@ static void test_bcp47langs(void)
     HRESULT (WINAPI *pClrOvr)(void) = (void *)GetProcAddress(m, "ClearApplicationLanguageOverride");
     BOOL (WINAPI *pTrans)(DWORD) = (void *)GetProcAddress(m, "IsTransientLcid");
 
-    DWORD cch = 0;
     WCHAR lbuf[32] = {0};
-    CHECK(pBufLcid(0x0409, NULL, &cch) == (HRESULT)0x8007007A && cch >= 6, "Bcp47BufferFromLcid size query failed");
-    CHECK(pBufLcid(0x0409, lbuf, &cch) == S_OK && wcsncmp(lbuf, L"en-", 3) == 0, "Bcp47BufferFromLcid fill failed");
+    CHECK(pBufLcid(0x0409, lbuf, 5) == (HRESULT)0x8007007A && wcscmp(lbuf, L"en-U") == 0, "Bcp47BufferFromLcid short buffer failed");
+    CHECK(pBufLcid(0x0409, lbuf, 32) == S_OK && wcscmp(lbuf, L"en-US") == 0, "Bcp47BufferFromLcid fill failed");
+    CHECK(pBufLcid(0x0411, lbuf, 32) == S_OK && wcscmp(lbuf, L"ja") == 0, "Bcp47BufferFromLcid minimal ja failed");
     CHECK(pTrans(0x1000) == TRUE && pTrans(0x0409) == FALSE, "IsTransientLcid failed");
 
     if (pCreateStr && pRawStr && pDelStr) {
@@ -939,13 +939,13 @@ static void test_winrt_net(void)
         HRESULT (WINAPI *pStream)(BOOL) = (void *)GetProcAddress(cm, "SetHostNameMediaStreamingMode");
         HRESULT (WINAPI *pFix)(void) = (void *)GetProcAddress(cm, "FixDisabledComponentsForTeredo");
         HRESULT (WINAPI *pRef)(void) = (void *)GetProcAddress(cm, "RefreshTeredoClientState");
-        HRESULT (WINAPI *pAcq)(HANDLE *) = (void *)GetProcAddress(cm, "TeredoExtAcquireTeredoConsumerHandle");
+        HRESULT (WINAPI *pAcq)(DWORD, HANDLE *) = (void *)GetProcAddress(cm, "TeredoExtAcquireTeredoConsumerHandle");
         HRESULT (WINAPI *pRel)(HANDLE) = (void *)GetProcAddress(cm, "TeredoExtReleaseTeredoConsumerHandle");
 
         CHECK(pStream(TRUE) == S_OK && pStream(FALSE) == S_OK, "SetHostNameMediaStreamingMode failed");
         CHECK(pFix() == S_OK && pRef() == S_OK, "Teredo fix/refresh failed");
         HANDLE th = NULL;
-        CHECK(pAcq(&th) == S_OK && th != NULL, "TeredoExtAcquireTeredoConsumerHandle failed");
+        CHECK(pAcq(0, &th) == S_OK && th != NULL, "TeredoExtAcquireTeredoConsumerHandle failed");
         CHECK(pRel(th) == S_OK && pRel(th) == E_INVALIDARG, "TeredoExtReleaseTeredoConsumerHandle lifecycle failed");
     }
 }
