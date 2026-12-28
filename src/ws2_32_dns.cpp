@@ -9,6 +9,7 @@
 #include "util/rwlock.h"
 #include "util/io_threads.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
+extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 #include <array>
 #include <limits>
 #include <new>
@@ -1280,35 +1281,25 @@ static void *gai_lookup(void *p)   /* native thread: no TEB */
 static WINAPI DWORD gai_thread(void *p)
 {
     gai_req *q = (gai_req *)p;
-    timespec end = {};
-    bool has_deadline = q->timeout_ms >= 0;
-    if (has_deadline) {
-        clock_gettime(CLOCK_MONOTONIC, &end);
-        int64_t ns = (int64_t)end.tv_nsec + (q->timeout_ms % 1000) * 1000000LL;
-        int64_t add_sec = (q->timeout_ms / 1000) + (ns / 1000000000LL);
-        if (end.tv_sec < 0 || add_sec > (int64_t)std::numeric_limits<time_t>::max() - (int64_t)end.tv_sec) {
-            /* Timeout exceeds representable time_t (e.g. i386 32-bit time_t): wait unbounded */
-            has_deadline = false;
-        } else {
-            end.tv_sec += (time_t)add_sec;
-            end.tv_nsec = (long)(ns % 1000000000LL);
+    int64_t deadline_ns = -1;
+    if (q->timeout_ms >= 0) {
+        tt_host_time t = tt_host_clock(CLOCK_MONOTONIC);
+        int64_t now_ns = t.sec * 1000000000LL + t.nsec;
+        uint64_t add_ns = (uint64_t)q->timeout_ms * 1000000ULL;
+        if (now_ns >= 0 && add_ns <= (uint64_t)(std::numeric_limits<int64_t>::max() - now_ns))
+            deadline_ns = now_ns + (int64_t)add_ns;
+    }
+    int r = 0; ws_addrinfoexw *res = nullptr;
+    {
+        tt::ScopedLock lk(q->m);
+        for (;;) {
+            if (q->looked_up) { r = q->err; res = q->res; break; }
+            if (q->cancelled || tt_process_is_terminating()) { r = 10111; /* WSA_E_CANCELLED */ q->abandoned = true; break; }
+            if (!tt_cond_wait_look(&q->c, &q->m, deadline_ns)) {
+                if (!q->looked_up && !q->cancelled) { r = WSAETIMEDOUT; q->abandoned = true; break; }
+            }
         }
     }
-    pthread_mutex_lock(&q->m);
-    int r = 0; ws_addrinfoexw *res = nullptr;
-    for (;;) {
-        if (q->looked_up) { r = q->err; res = q->res; break; }
-        if (q->cancelled) { r = 10111; /* WSA_E_CANCELLED */ q->abandoned = true; break; }
-        if (has_deadline) {
-            /* the deadline is CLOCK_MONOTONIC: so must the wait be (bug: pthread_cond_timedwait on a
-             * default condition variable took it as CLOCK_REALTIME, a moment in 1970, so every timeout
-             * expired at once and a lookup that had not finished by then failed with WSAETIMEDOUT) */
-            int cr = pthread_cond_clockwait(&q->c, &q->m, CLOCK_MONOTONIC, &end);
-            if (cr == ETIMEDOUT && !q->looked_up && !q->cancelled) { r = WSAETIMEDOUT; q->abandoned = true; break; }
-            if (cr == EINVAL) has_deadline = false;
-        } else pthread_cond_wait(&q->c, &q->m);
-    }
-    pthread_mutex_unlock(&q->m);
     { tt::ScopedLock l(gai_lock); for (size_t i = 0; i < gai_pending.size(); i++) if (gai_pending[i] == q) { gai_pending.erase(gai_pending.begin() + (long)i); break; } }
     /* Fault-safe guest writes + completion fence: GetAddrInfoExCancel waits for ov_done before
      * returning 0 so the caller can safely free/unmap result and ov immediately after cancel. */

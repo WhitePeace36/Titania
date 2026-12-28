@@ -12,6 +12,7 @@
  */
 #include "com_moniker.h"
 #include "ole32_storage.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -1005,6 +1006,7 @@ public:
     HRESULT WINAPI GetTimeOfLastChange(IBindCtx *bc, IMoniker *left, void *t) override
     {
         if (!bc || !t) return E_INVALIDARG;
+        if (!tt_mem_writable(t, 8)) return E_POINTER;
         tt::CallRefs refs;
         AddRef();
         refs.hold(static_cast<IMoniker *>(this));
@@ -1583,8 +1585,9 @@ public:
         tt::CallRefs refs;
         AddRef();
         refs.hold(static_cast<IMoniker *>(this));
-        std::vector<IMoniker *> kept;
-        kept.reserve(parts.size());
+        tt::BoxVec<IMoniker *> kept_b;
+        if (!kept_b.v || (!parts.empty() && !tt::try_vec_grow(*kept_b.v, parts.size()))) return E_OUTOFMEMORY;
+        auto &kept = *kept_b.v;
         for (size_t i = 0; i < parts.size(); i++) {
             IMoniker *m = parts[forward ? i : parts.size() - 1 - i];
             if (tt_probe_com_iface(m, 3, true)) {
@@ -1603,15 +1606,21 @@ public:
     HRESULT WINAPI IsEqual(IMoniker *other) override
     {
         if (!other) return E_INVALIDARG;
-        auto o = ours<CompositeMoniker>(other);
-        if (!o || o->parts.size() != parts.size()) return S_FALSE;
         tt::CallRefs self;
+        CompositeMoniker *op = nullptr;
+        {
+            auto o = ours<CompositeMoniker>(other);
+            if (!o || o->parts.size() != parts.size()) return S_FALSE;
+            op = o.get();
+            op->AddRef();
+            self.hold(static_cast<IMoniker *>(op));
+        }
         AddRef();
         self.hold(static_cast<IMoniker *>(this));
         for (size_t i = 0; i < parts.size(); i++) {
             if (!tt_probe_com_iface(parts[i], 14, true)) return S_FALSE;
             HRESULT eq = S_FALSE;
-            { tt::AppCall app; eq = parts[i]->IsEqual(o->parts[i]); }
+            { tt::AppCall app; eq = parts[i]->IsEqual(op->parts[i]); }
             if (eq != S_OK) return S_FALSE;
         }
         return S_OK;
@@ -1655,10 +1664,23 @@ public:
         tt::CallRefs cp_refs;
         AddRef();
         cp_refs.hold(static_cast<IMoniker *>(this));
-        std::vector<IMoniker *> b;
-        tt::ComPtr<CompositeMoniker> oc = ours<CompositeMoniker>(other);
-        if (oc) {
-            b = oc->parts;
+        tt::BoxVec<IMoniker *> b_box, prefix_box;
+        if (!b_box.v || !prefix_box.v) return E_OUTOFMEMORY;
+        auto &b = *b_box.v;
+        auto &prefix = *prefix_box.v;
+        bool matched_ours = false;
+        {
+            tt::ComPtr<CompositeMoniker> oc = ours<CompositeMoniker>(other);
+            if (oc) {
+                matched_ours = true;
+                CompositeMoniker *oc_p = oc.get();
+                oc_p->AddRef();
+                cp_refs.hold(static_cast<IMoniker *>(oc_p));
+                if (!oc_p->parts.empty() && !tt::try_vec_grow(b, oc_p->parts.size())) return E_OUTOFMEMORY;
+                b = oc_p->parts;
+            }
+        }
+        if (matched_ours) {
         } else if (sys_of(other) == MKSYS_GENERICCOMPOSITE) {
             IEnumMoniker *em = nullptr;
             HRESULT ehr = E_FAIL;
@@ -1669,22 +1691,25 @@ public:
                     IMoniker *item = nullptr;
                     ULONG got = 0;
                     for (;;) {
-                        if (b.size() >= 256) break;
                         HRESULT nhr = S_FALSE;
                         { tt::AppCall app; nhr = em->Next(1, &item, &got); }
                         if (nhr != S_OK || got != 1 || !item) break;
                         cp_refs.hold(item, rel_moniker_safe);
+                        if (!tt::try_vec_grow(b, b.size() + 1)) return E_OUTOFMEMORY;
                         b.push_back(item);
                         item = nullptr;
                     }
                 }
                 cp_refs.undo(em);
             }
-            if (b.empty()) b.push_back(other);
+            if (b.empty()) {
+                if (!tt::try_vec_grow(b, 1)) return E_OUTOFMEMORY;
+                b.push_back(other);
+            }
         } else {
+            if (!tt::try_vec_grow(b, 1)) return E_OUTOFMEMORY;
             b.push_back(other);
         }
-        std::vector<IMoniker *> prefix;
         bool all_a = true, all_b = true;
         size_t i = 0;
         moniker_cp_depth++;
@@ -1696,6 +1721,7 @@ public:
             { tt::AppCall app; hr = parts[i]->CommonPrefixWith(b[i], &cp); }
             if (hr < 0 || !cp) { all_a = false; all_b = false; break; }
             cp_refs.hold(cp, rel_moniker_safe);
+            if (!tt::try_vec_grow(prefix, prefix.size() + 1)) { cp_u.end(); moniker_cp_depth--; return E_OUTOFMEMORY; }
             prefix.push_back(cp);
             if (hr == MK_S_US) continue;
             if (hr == MK_S_ME) { all_a = (i + 1 == parts.size()); all_b = false; break; }
@@ -1728,7 +1754,10 @@ public:
     HRESULT WINAPI GetTimeOfLastChange(IBindCtx *bc, IMoniker *left, void *t) override
     {
         if (!bc || !t) return E_INVALIDARG;
+        if (!tt_mem_writable(t, 8)) return E_POINTER;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         if (left) {
             if (!tt_probe_com_iface(left, 12, true)) return E_INVALIDARG;
             IMoniker *full = nullptr;

@@ -3161,7 +3161,7 @@ public:
     {
         if (cNames == 0) return S_OK;
         size_t nb = 0, ib = 0;
-        if (cNames > 1024 || !tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &nb) ||
+        if (!tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &nb) ||
             !tt::checked_mul((size_t)cNames, sizeof(MEMBERID), &ib))
             return E_INVALIDARG_;
         if (!rgszNames || !tt_mem_readable(rgszNames, nb) || !pMemId || !tt_mem_writable(pMemId, ib)) return E_POINTER_;

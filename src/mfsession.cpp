@@ -4786,20 +4786,29 @@ public:
             }
             if (do_shutdown) {
                 finish_shutdown_unlocked();
-                std::deque<EventItem> leftover_ev;
-                std::deque<Command> leftover_cmd;
+                tt::CallRefs drain_refs;
                 {
-                    tt::ScopedLock lk(lock_);
-                    shutdown_done_ = true;
-                    leftover_ev.swap(pending_events_);
-                    leftover_cmd.swap(commands_);
-                    draining_ = false;
-                    drain_tid_set_ = false;
-                    drain_undo.end();
-                    pthread_cond_broadcast(&drain_cond_);
+                    std::deque<EventItem> leftover_ev;
+                    std::deque<Command> leftover_cmd;
+                    {
+                        tt::ScopedLock lk(lock_);
+                        shutdown_done_ = true;
+                        leftover_ev.swap(pending_events_);
+                        leftover_cmd.swap(commands_);
+                        draining_ = false;
+                        drain_tid_set_ = false;
+                        drain_undo.end();
+                        pthread_cond_broadcast(&drain_cond_);
+                    }
+                    for (auto &x : leftover_ev) {
+                        if (x.l) drain_refs.hold(x.l, [](void *p) { static_cast<EventListener *>(p)->Release(); });
+                        if (x.e) drain_refs.hold(x.e, [](void *p) { tt::com_release_safe(static_cast<IMFMediaEvent_ *>(p)); });
+                    }
+                    for (auto &x : leftover_cmd) {
+                        if (x.topo) drain_refs.hold(x.topo, [](void *p) { tt::com_release_safe(static_cast<IMFTopology_ *>(p)); });
+                        prop_clear(&x.pos);
+                    }
                 }
-                for (auto &x : leftover_ev) { if (x.e) { tt::AppCall app; x.e->Release(); } x.l->Release(); }
-                for (auto &x : leftover_cmd) { if (x.topo) { tt::AppCall app; x.topo->Release(); } prop_clear(&x.pos); }
                 return;
             }
             if (have_ev) {
@@ -5534,20 +5543,29 @@ public:
         }
         if (run_here) {
             finish_shutdown_unlocked();
-            std::deque<EventItem> leftover_ev;
-            std::deque<Command> leftover_cmd;
+            tt::CallRefs drain_refs;
             {
-                tt::ScopedLock l(lock_);
-                shutdown_done_ = true;
-                leftover_ev.swap(pending_events_);
-                leftover_cmd.swap(commands_);
-                draining_ = false;
-                drain_tid_set_ = false;
-                drain_undo.end();
-                pthread_cond_broadcast(&drain_cond_);
+                std::deque<EventItem> leftover_ev;
+                std::deque<Command> leftover_cmd;
+                {
+                    tt::ScopedLock l(lock_);
+                    shutdown_done_ = true;
+                    leftover_ev.swap(pending_events_);
+                    leftover_cmd.swap(commands_);
+                    draining_ = false;
+                    drain_tid_set_ = false;
+                    drain_undo.end();
+                    pthread_cond_broadcast(&drain_cond_);
+                }
+                for (auto &x : leftover_ev) {
+                    if (x.l) drain_refs.hold(x.l, [](void *p) { static_cast<EventListener *>(p)->Release(); });
+                    if (x.e) drain_refs.hold(x.e, [](void *p) { tt::com_release_safe(static_cast<IMFMediaEvent_ *>(p)); });
+                }
+                for (auto &x : leftover_cmd) {
+                    if (x.topo) drain_refs.hold(x.topo, [](void *p) { tt::com_release_safe(static_cast<IMFTopology_ *>(p)); });
+                    prop_clear(&x.pos);
+                }
             }
-            for (auto &x : leftover_ev) { if (x.e) { tt::AppCall app; x.e->Release(); } x.l->Release(); }
-            for (auto &x : leftover_cmd) { if (x.topo) { tt::AppCall app; x.topo->Release(); } prop_clear(&x.pos); }
         }
         if (clk) { clk->shutdown(); clk_undo.end(); clk->Release(); }
         return S_OK;

@@ -30,7 +30,9 @@
 #include "util/filetime.h"
 #include "util/flock_ns.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/random.h"
+#include "util/try_alloc.h"
 #include "nls.h"
 #include <dirent.h>
 #include <memory>
@@ -1385,11 +1387,21 @@ template <class C> static BOOL cred_read_domain(CRED_TARGET_INFO_<C> *ti, DWORD 
     memcpy(&info, ti, sizeof info);
     std::vector<DWORD> types;
     if (info.CredTypeCount > 0) {
-        if (info.CredTypeCount > 64 || !info.CredTypes || !tt_mem_readable(info.CredTypes, info.CredTypeCount * sizeof(DWORD))) {
+        size_t tbytes = 0;
+        if (!info.CredTypes || !tt::checked_mul((size_t)info.CredTypeCount, sizeof(DWORD), &tbytes) ||
+            !tt_mem_readable(info.CredTypes, tbytes)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        types.assign(info.CredTypes, info.CredTypes + info.CredTypeCount);
+        if (!tt::try_vec_grow(types, info.CredTypeCount)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        types.resize(info.CredTypeCount);
+        if (!tt_peek_copy(types.data(), info.CredTypes, tbytes)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
     }
     std::vector<wstr> targets;
     auto add_target = [&](const C *s) {

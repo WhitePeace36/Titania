@@ -19,6 +19,7 @@
  * IUnknown identity, and strict guest pointer probing.
  */
 #include "titania.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
@@ -28643,70 +28644,80 @@ public:
             return Close();
         }
         if (ss == 0 /* UNINITIALIZED */) {
-            ComBox<IActiveScriptSite_> old_site;
-            ComBox<IInternetHostSecurityManager_> old_sm;
-            ComBox<ScriptDispatchObj> old_gd;
-            ComBox<ScriptDispatchObj> next_gd;
-            std::vector<ScriptNamedItem> dropped_items;
-            std::vector<ComBox<IUnknown>> dropped_unks;
-            std::vector<ComBox<ScriptDispatchObj>> dropped_cds;
+            IActiveScriptSite_ *old_site_p = nullptr;
             LONG prev_state = 0;
-            pthread_mutex_lock(&mu_);
-            prev_state = state_;
-            if (prev_state == 4 /* CLOSED */) { pthread_mutex_unlock(&mu_); return E_UNEXPECTED_; }
-            if (prev_state == 0 /* UNINITIALIZED */) { pthread_mutex_unlock(&mu_); return S_OK; }
-            pthread_mutex_unlock(&mu_);
+            {
+                tt::CallRefs drop_refs;
+                {
+                    ComBox<IActiveScriptSite_> old_site;
+                    ComBox<IInternetHostSecurityManager_> old_sm;
+                    ComBox<ScriptDispatchObj> old_gd;
+                    ComBox<ScriptDispatchObj> next_gd;
+                    std::vector<ScriptNamedItem> dropped_items;
+                    std::vector<ComBox<IUnknown>> dropped_unks;
+                    std::vector<ComBox<ScriptDispatchObj>> dropped_cds;
+                    pthread_mutex_lock(&mu_);
+                    prev_state = state_;
+                    if (prev_state == 4 /* CLOSED */) { pthread_mutex_unlock(&mu_); return E_UNEXPECTED_; }
+                    if (prev_state == 0 /* UNINITIALIZED */) { pthread_mutex_unlock(&mu_); return S_OK; }
+                    pthread_mutex_unlock(&mu_);
 
-            next_gd = build_global_builtins();
-            if (!next_gd) return E_OUTOFMEMORY;
+                    next_gd = build_global_builtins();
+                    if (!next_gd) return E_OUTOFMEMORY;
 
-            pthread_mutex_lock(&mu_);
-            prev_state = state_;
-            if (prev_state == 4 /* CLOSED */) { pthread_mutex_unlock(&mu_); next_gd.reset(); return E_UNEXPECTED_; }
-            if (prev_state == 0 /* UNINITIALIZED */) { pthread_mutex_unlock(&mu_); next_gd.reset(); return S_OK; }
-            state_ = 0; /* SCRIPTSTATE_UNINITIALIZED */
-            old_gd.swap(global_disp_);
-            global_disp_ = next_gd;
-            for (auto &ps : persistent_scripts_) {
-                if (ps.detached_on_uninit) ps.detached = true;
-            }
-            pending_scripts_ = persistent_scripts_;
-            pthread_mutex_lock(&rt_->mu);
-            rt_->global_scope = next_gd;
-            __atomic_store_n(&rt_->uninitialized, true, __ATOMIC_RELEASE);
-            __atomic_store_n(&rt_->script_interrupted, 0u, __ATOMIC_RELEASE);
-            rt_->interrupt_has_custom_ei = false;
-            rt_->option_explicit = false;
-            rt_->vbs_global_decls.clear();
-            rt_->vbs_classes.clear();
-            old_site.swap(rt_->site);
-            old_sm.swap(rt_->secmgr);
-            std::vector<ScriptNamedItem> kept;
-            for (auto &ni : rt_->named_items) {
-                if (ni.flags & 0x40u /* SCRIPTITEM_PERSISTENT */) {
-                    if (ni.unk) { ComBox<IUnknown> u; u.swap(ni.unk); dropped_unks.push_back(std::move(u)); }
-                    if (ni.code_disp) { ComBox<ScriptDispatchObj> cd; cd.swap(ni.code_disp); dropped_cds.push_back(std::move(cd)); }
-                    ni.dispid_cache.clear();
-                    ni.ctx_bound = false;
-                    kept.push_back(std::move(ni));
-                } else {
-                    dropped_items.push_back(std::move(ni));
+                    pthread_mutex_lock(&mu_);
+                    prev_state = state_;
+                    if (prev_state == 4 /* CLOSED */) { pthread_mutex_unlock(&mu_); next_gd.reset(); return E_UNEXPECTED_; }
+                    if (prev_state == 0 /* UNINITIALIZED */) { pthread_mutex_unlock(&mu_); next_gd.reset(); return S_OK; }
+                    state_ = 0; /* SCRIPTSTATE_UNINITIALIZED */
+                    old_gd.swap(global_disp_);
+                    global_disp_ = next_gd;
+                    for (auto &ps : persistent_scripts_) {
+                        if (ps.detached_on_uninit) ps.detached = true;
+                    }
+                    pending_scripts_ = persistent_scripts_;
+                    pthread_mutex_lock(&rt_->mu);
+                    rt_->global_scope = next_gd;
+                    __atomic_store_n(&rt_->uninitialized, true, __ATOMIC_RELEASE);
+                    __atomic_store_n(&rt_->script_interrupted, 0u, __ATOMIC_RELEASE);
+                    rt_->interrupt_has_custom_ei = false;
+                    rt_->option_explicit = false;
+                    rt_->vbs_global_decls.clear();
+                    rt_->vbs_classes.clear();
+                    old_site.swap(rt_->site);
+                    old_sm.swap(rt_->secmgr);
+                    std::vector<ScriptNamedItem> kept;
+                    for (auto &ni : rt_->named_items) {
+                        if (ni.flags & 0x40u /* SCRIPTITEM_PERSISTENT */) {
+                            if (ni.unk) { ComBox<IUnknown> u; u.swap(ni.unk); dropped_unks.push_back(std::move(u)); }
+                            if (ni.code_disp) { ComBox<ScriptDispatchObj> cd; cd.swap(ni.code_disp); dropped_cds.push_back(std::move(cd)); }
+                            ni.dispid_cache.clear();
+                            ni.ctx_bound = false;
+                            kept.push_back(std::move(ni));
+                        } else {
+                            dropped_items.push_back(std::move(ni));
+                        }
+                    }
+                    rt_->named_items.swap(kept);
+                    pthread_mutex_unlock(&rt_->mu);
+                    pthread_mutex_unlock(&mu_);
+
+                    old_site_p = pin_box(refs, old_site);
+                    pin_box(drop_refs, old_sm);
+                    for (auto &cd : dropped_cds) if (cd) cd->ptr->clear_props();
+                    dropped_cds.clear();
+                    for (auto &u : dropped_unks) pin_box(drop_refs, u);
+                    dropped_unks.clear();
+                    for (auto &it : dropped_items) {
+                        if (it.unk) pin_box(drop_refs, it.unk);
+                        if (it.code_disp) it.code_disp->ptr->clear_props();
+                    }
+                    dropped_items.clear();
+                    old_gd.reset();
+                    if (!rt_->is_vbscript) script_collect_garbage(rt_);
+                    next_gd.reset();
                 }
             }
-            rt_->named_items.swap(kept);
-            pthread_mutex_unlock(&rt_->mu);
-            pthread_mutex_unlock(&mu_);
-
-            auto *old_site_p = pin_box(refs, old_site);
-            old_sm.reset();
-            for (auto &cd : dropped_cds) if (cd) cd->ptr->clear_props();
-            dropped_cds.clear();
-            dropped_unks.clear();
-            for (auto &it : dropped_items) if (it.code_disp) it.code_disp->ptr->clear_props();
-            dropped_items.clear();
-            old_gd.reset();
-            if (!rt_->is_vbscript) script_collect_garbage(rt_);
-            next_gd.reset();
             if (old_site_p && probe_com_vtable(old_site_p, 11)) {
                 tt::AppCall app;
                 if (prev_state == 2 /* CONNECTED */) old_site_p->OnStateChange(3 /* DISCONNECTED */);
@@ -28896,36 +28907,43 @@ public:
                 refs.undo(live);
             }
         }
-        ComBox<IActiveScriptSite_> old;
-        ComBox<IInternetHostSecurityManager_> old_sm;
-        ComBox<ScriptDispatchObj> gd;
-        std::vector<ScriptNamedItem> old_items;
+        IActiveScriptSite_ *old_p = nullptr;
         LONG prev_state = 0;
-        pthread_mutex_lock(&mu_);
-        prev_state = state_;
-        state_ = 4; /* SCRIPTSTATE_CLOSED */
-        gd = global_disp_;
-        persistent_scripts_.clear();
-        pending_scripts_.clear();
-        pthread_mutex_unlock(&mu_);
-        pthread_mutex_lock(&rt_->mu);
-        __atomic_store_n(&rt_->closed, true, __ATOMIC_RELEASE);
-        __atomic_store_n(&rt_->script_interrupted, 0u, __ATOMIC_RELEASE);
-        rt_->interrupt_has_custom_ei = false;
-        rt_->option_explicit = false;
-        rt_->vbs_global_decls.clear();
-        old.swap(rt_->site);
-        old_sm.swap(rt_->secmgr);
-        old_items.swap(rt_->named_items);
-        pthread_mutex_unlock(&rt_->mu);
-        auto *old_p = pin_box(refs, old);
-        old_sm.reset();
-        for (auto &it : old_items) {
-            if (it.code_disp) it.code_disp->ptr->clear_props();
+        {
+            tt::CallRefs drop_refs;
+            {
+                ComBox<IActiveScriptSite_> old;
+                ComBox<IInternetHostSecurityManager_> old_sm;
+                ComBox<ScriptDispatchObj> gd;
+                std::vector<ScriptNamedItem> old_items;
+                pthread_mutex_lock(&mu_);
+                prev_state = state_;
+                state_ = 4; /* SCRIPTSTATE_CLOSED */
+                gd = global_disp_;
+                persistent_scripts_.clear();
+                pending_scripts_.clear();
+                pthread_mutex_unlock(&mu_);
+                pthread_mutex_lock(&rt_->mu);
+                __atomic_store_n(&rt_->closed, true, __ATOMIC_RELEASE);
+                __atomic_store_n(&rt_->script_interrupted, 0u, __ATOMIC_RELEASE);
+                rt_->interrupt_has_custom_ei = false;
+                rt_->option_explicit = false;
+                rt_->vbs_global_decls.clear();
+                old.swap(rt_->site);
+                old_sm.swap(rt_->secmgr);
+                old_items.swap(rt_->named_items);
+                pthread_mutex_unlock(&rt_->mu);
+                old_p = pin_box(refs, old);
+                pin_box(drop_refs, old_sm);
+                for (auto &it : old_items) {
+                    if (it.unk) pin_box(drop_refs, it.unk);
+                    if (it.code_disp) it.code_disp->ptr->clear_props();
+                }
+                old_items.clear();
+                clear_runtime_protos();
+                if (gd && rt_->is_vbscript) gd->ptr->clear_tree();
+            }
         }
-        old_items.clear();
-        clear_runtime_protos();
-        if (gd && rt_->is_vbscript) gd->ptr->clear_tree();
         if (old_p && probe_com_vtable(old_p, 11)) {
             tt::AppCall app;
             if (prev_state == 2 /* CONNECTED */) old_p->OnStateChange(3 /* DISCONNECTED */);
@@ -29885,8 +29903,9 @@ public:
             return E_POINTER;
         SelfPinS<ScriptProcEnum> self_pin(this);
         tt::CallRefs refs;
-        std::vector<VARIANT> out;
-        out.reserve(std::min<ULONG>(celt, count_));
+        tt::BoxVec<VARIANT> out_b;
+        if (!out_b.v) return E_OUTOFMEMORY;
+        auto &out = *out_b.v;
         for (ULONG i = 0; i < celt; ++i) {
             UINT idx = 0;
             pthread_mutex_lock(&mu_);
@@ -29912,20 +29931,20 @@ public:
             memcpy(&fd_snap, fd, sizeof(fd_snap));
             BSTR fn_bstr = nullptr;
             UINT got = 0;
-            std::u16string fn_nm;
             HRESULT nhr = E_FAIL;
             { tt::AppCall app; nhr = ti_->GetNames(fd_snap.memid, &fn_bstr, 1, &got); }
-            if (SUCCEEDED(nhr) && got > 0 && fn_bstr) {
-                safe_read_wstr(fn_bstr, &fn_nm, true);
-                tt_SysFreeString(fn_bstr);
-            }
+            if (fn_bstr) refs.hold(fn_bstr, [](void *x) { tt_SysFreeString((BSTR)x); });
             LONG nargs = (LONG)fd_snap.cParams + (LONG)fd_snap.cParamsOpt;
             bool hret = fd_snap.elemdescFunc.tdesc.vt != 24 /* VT_VOID */;
             if (fg) refs.undo(fg);
             else { tt::AppCall app; ti_->ReleaseFuncDesc(fd); }
+            std::u16string fn_nm;
+            if (SUCCEEDED(nhr) && got > 0 && fn_bstr) safe_read_wstr(fn_bstr, &fn_nm, true);
+            if (fn_bstr) refs.undo(fn_bstr);
             auto *po = col_->get_or_create_proc(fn_nm, nargs, hret);
             if (!po) return E_OUTOFMEMORY; /* refs releases all previously created po */
             refs.hold(po, release_com_safe);
+            if (!tt::try_vec_grow(out, out.size() + 1)) return E_OUTOFMEMORY;
             VARIANT v; tt_VariantInit(&v);
             v.vt = VT_DISPATCH;
             v.pdispVal = po;

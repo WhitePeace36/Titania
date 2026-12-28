@@ -5,7 +5,9 @@
 #include "video_device_handles.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/io_threads.h"
 #include "util/plain_lock.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <new>
@@ -189,8 +191,9 @@ HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **o
                 if (busy()) {
                     if (!block) { early = E_VIDEO_DEVICE_LOCKED; }
                     else {
-                        while (busy()) pthread_cond_wait(&unlocked_, &lock_);
-                        if (!device_) early = E_NOT_INITIALIZED;
+                        while (busy() && !tt_process_only_exiter()) tt_cond_wait_look(&unlocked_, &lock_);
+                        if (busy()) early = E_VIDEO_DEVICE_LOCKED;
+                        else if (!device_) early = E_NOT_INITIALIZED;
                         else {
                             s = handle(h);   /* the handle may have been closed (or the device reset) meanwhile */
                             if (!s || !(s->flags & H_OPEN)) early = E_HANDLE_INVALID;

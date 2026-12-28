@@ -832,10 +832,8 @@ void cond_wait_us(pthread_cond_t *cv, pthread_mutex_t *m, int64_t us)
     if (us > 1000000000LL) us = 1000000000LL;
     timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    ts.tv_sec += (time_t)(us / 1000000LL);
-    ts.tv_nsec += (long)((us % 1000000LL) * 1000LL);
-    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-    pthread_cond_clockwait(cv, m, CLOCK_MONOTONIC, &ts);
+    int64_t deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + us * 1000LL;
+    tt_cond_wait_look(cv, m, deadline_ns);
 }
 
 void post_notify(HWND h, WPARAM status, UINT id)
@@ -1238,7 +1236,7 @@ void midi_play(Device *d)
             d->started_at = t0;
             bool was_muted = d->muted;
             auto now_ms = [&] { return from + (double)(tt_monotonic_100ns() - t0) / 10000.0 * sp; };
-            for (; i < d->events.size() && d->events[i].ms <= to && !d->stop_req; ) {
+            for (; i < d->events.size() && d->events[i].ms <= to && !d->stop_req && !tt_process_only_exiter(); ) {
                 if (d->muted != was_muted) { was_muted = d->muted; if (was_muted) { UnlockGuard u(d->lock); notes_off(); } }   /* set audio all off: at once */
                 const MidiEv &e = d->events[i];
                 double now = now_ms();
@@ -1256,12 +1254,12 @@ void midi_play(Device *d)
                 i++;
             }
             /* wait out the end position (the last notes' time) */
-            while (!d->stop_req) {
+            while (!d->stop_req && !tt_process_only_exiter()) {
                 double now = now_ms();
                 if (now >= to) break;
                 cond_wait_us(&d->cv, &d->lock, (int64_t)((to - now) * 1000.0 / sp) + 1);
             }
-            if (d->stop_req || !d->repeat) break;
+            if (d->stop_req || !d->repeat || tt_process_only_exiter()) break;
             d->pos_ms = d->from_ms;
         }
     }
@@ -1557,9 +1555,16 @@ MCIERROR start_player(Device *d)
     d->thread = tt_thread_create_native((void *)player, d, &err);
     if (!d->thread) {
         d->running = false;
-        if (d->pcm()) { ((UINT (WINAPI *)(HANDLE))wapi("waveOutClose"))(d->out); K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(d->out_event); }
-        else ((UINT (WINAPI *)(HANDLE))wapi("midiOutClose"))(d->out);
+        bool is_pcm = d->pcm();
+        HANDLE out = d->out, out_ev = d->out_event;
         d->out = d->out_event = nullptr;
+        l.unlock();
+        if (is_pcm) {
+            if (out) ((UINT (WINAPI *)(HANDLE))wapi("waveOutClose"))(out);
+            if (out_ev) K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(out_ev);
+        } else {
+            if (out) ((UINT (WINAPI *)(HANDLE))wapi("midiOutClose"))(out);
+        }
         return MCIERR_OUT_OF_MEMORY;
     }
     return 0;

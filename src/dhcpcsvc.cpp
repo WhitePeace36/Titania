@@ -1127,7 +1127,6 @@ DWORD do_v6_request_prefix(const WCHAR *adapter_w, const DHCPV6CAPI_CLASSID_ *cl
         return DHCP_ERR_INVALID_PARAMETER;
     DWORD n_prefixes = snap.nPrefixes;
     DHCPV6Prefix_ *prefix_arr = snap.prefixArray;
-    if (n_prefixes > 64) return DHCP_ERR_INVALID_PARAMETER;
     if (n_prefixes > 0) {
         size_t pbytes = 0;
         if (!prefix_arr ||
@@ -1173,6 +1172,7 @@ DWORD do_v6_request_prefix(const WCHAR *adapter_w, const DHCPV6CAPI_CLASSID_ *cl
         p.status = DHCPV6_STATUS_NO_ERROR;
         if (!tt_poke_copy(&prefix_arr[k], &p, sizeof p))
             return DHCP_ERR_INVALID_PARAMETER;
+        if (!tt::try_vec_grow(stored, stored.size() + 1)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
         stored.push_back(p);
     }
 
@@ -1769,7 +1769,6 @@ static WINAPI DWORD tt_DhcpRegisterOptions(
 {
     if (!Handle || !tt_mem_writable(Handle, sizeof(HANDLE)))
         return DHCP_ERR_INVALID_PARAMETER;
-    if (OptionListSize > 256) return DHCP_ERR_INVALID_PARAMETER;
     if (OptionListSize > 0 && (!OptionList || !tt_mem_readable(OptionList, OptionListSize)))
         return DHCP_ERR_INVALID_PARAMETER;
 
@@ -1785,11 +1784,12 @@ static WINAPI DWORD tt_DhcpRegisterOptions(
         }
     }
 
+    std::vector<ULONG> ids;
+    if (OptionListSize > 0 && !tt::try_vec_grow(ids, OptionListSize))
+        return DHCP_ERR_NOT_ENOUGH_MEMORY;
+    for (DWORD k = 0; k < OptionListSize; k++) ids.push_back(OptionList[k]);
     HANDLE ev = k32_create_event(TRUE, FALSE);
     if (!ev) return DHCP_ERR_NOT_ENOUGH_MEMORY;
-    std::vector<ULONG> ids;
-    ids.reserve(OptionListSize);
-    for (DWORD k = 0; k < OptionListSize; k++) ids.push_back(OptionList[k]);
 
     {
         tt::ScopedLock l(g_state_lock);
@@ -1814,7 +1814,6 @@ static WINAPI DWORD tt_DhcpRequestOptions(
         return DHCP_ERR_INVALID_PARAMETER;
     if (LastUpdated && !tt_mem_writable(LastUpdated, sizeof(DWORD))) return DHCP_ERR_INVALID_PARAMETER;
     if (Flags && !tt_mem_writable(Flags, sizeof(DWORD))) return DHCP_ERR_INVALID_PARAMETER;
-    if (OptionListSize > 256) return DHCP_ERR_INVALID_PARAMETER;
     if (OptionListSize > 0 && (!OptionList || !tt_mem_readable(OptionList, OptionListSize)))
         return DHCP_ERR_INVALID_PARAMETER;
 
@@ -1837,6 +1836,9 @@ static WINAPI DWORD tt_DhcpRequestOptions(
         if (!resolve_dhcp4_option(*ifc, res, opt, false, val))
             return DHCP_ERR_NOT_ENOUGH_MEMORY;
         if (!val.empty() && val.size() <= 255) {
+            size_t add = 2u + val.size();
+            if (add > SIZE_MAX - out.size() || !tt::try_vec_grow(out, out.size() + add))
+                return DHCP_ERR_NOT_ENOUGH_MEMORY;
             out.push_back(opt);
             out.push_back((BYTE)val.size());
             out.insert(out.end(), val.begin(), val.end());
@@ -2325,13 +2327,16 @@ static WINAPI DWORD tt_McastRenewAddress(
     std::vector<BYTE> uid(req_id.ClientUID, req_id.ClientUID + req_id.ClientUIDLength);
 
     WORD cnt = renew_req.AddrCount;
-    if (cnt == 0 || cnt > 256) return DHCP_ERR_INVALID_PARAMETER;
+    if (cnt == 0) return DHCP_ERR_INVALID_PARAMETER;
     size_t addr_sz = is_v4 ? 4u : 16u;
     size_t buf_bytes = (size_t)cnt * addr_sz;
     if (!renew_req.pAddrBuf || !tt_mem_readable(renew_req.pAddrBuf, buf_bytes) ||
         !renew_resp.pAddrBuf || !tt_mem_writable(renew_resp.pAddrBuf, buf_bytes))
         return DHCP_ERR_INVALID_PARAMETER;
-    std::vector<BYTE> req_addrs(renew_req.pAddrBuf, renew_req.pAddrBuf + buf_bytes);
+    std::vector<BYTE> req_addrs;
+    if (!tt::try_vec_grow(req_addrs, buf_bytes)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
+    req_addrs.resize(buf_bytes);
+    if (!tt_peek_copy(req_addrs.data(), renew_req.pAddrBuf, buf_bytes)) return DHCP_ERR_INVALID_PARAMETER;
 
     LONG now = (LONG)time(nullptr);
     DWORD dur = renew_req.LeaseDuration ? renew_req.LeaseDuration : 3600u;

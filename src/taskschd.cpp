@@ -16,6 +16,7 @@
 #include "fingerprint.h"
 #include "com.h"
 #include "oleauto.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -1400,7 +1401,9 @@ struct EventTrigger final : TriggerT<EventTrigger, IEventTrigger_> {
         tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *x) {
             static_cast<EventTrigger *>(x)->Release();
         });
-        std::vector<std::pair<std::string, std::string>> pairs;
+        tt::BoxVec<std::pair<std::string, std::string>> pairs_b;
+        if (!pairs_b.v) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
+        auto &pairs = *pairs_b.v;
         LONG cnt = 0;
         HRESULT hr;
         { tt::AppCall app; hr = coll->get_Count(&cnt); }

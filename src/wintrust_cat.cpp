@@ -6359,7 +6359,9 @@ static WINAPI const void *tt_WTHelperCertFindIssuerCertificate(const void *pChil
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    if (chStores > 256 || (chStores > 0 && (!pahStores || !tt_mem_readable(pahStores, chStores * sizeof(void *))))) {
+    size_t sbytes = 0;
+    if (chStores > 0 && (!pahStores || !tt::checked_mul((size_t)chStores, sizeof(void *), &sbytes) ||
+                         !tt_mem_readable(pahStores, sbytes))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }

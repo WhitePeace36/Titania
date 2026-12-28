@@ -15,6 +15,8 @@
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
+extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 #include "util/random.h"
 #include "util/url_pct.h"
 #include "util/wipe.h"
@@ -1195,28 +1197,25 @@ struct HostSlots {
     /* returns 1: acquired, 0: cancelled, -1: timed out */
     int acquire(const std::string &origin, DWORD limit, tt_http_req *r, long wait_ms)
     {
-        timespec dl{};
-        bool bounded = wait_ms > 0;
-        if (bounded) {
-            clock_gettime(CLOCK_MONOTONIC, &dl);
-            dl.tv_sec += wait_ms / 1000;
-            dl.tv_nsec += (wait_ms % 1000) * 1000000L;
-            if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+        int64_t deadline_ns = -1;
+        if (wait_ms > 0) {
+            tt_host_time t = tt_host_clock(CLOCK_MONOTONIC);
+            int64_t now_ns = t.sec * 1000000000LL + t.nsec;
+            uint64_t add_ns = (uint64_t)wait_ms * 1000000ULL;
+            if (now_ns >= 0 && add_ns <= (uint64_t)(INT64_MAX - now_ns))
+                deadline_ns = now_ns + (int64_t)add_ns;
         }
-        pthread_mutex_lock(&mu);
+        tt::ScopedLock lk(mu);
         for (;;) {
-            pthread_mutex_lock(&r->mu);
-            bool c = r->cancel;
-            pthread_mutex_unlock(&r->mu);
-            if (c) { pthread_mutex_unlock(&mu); return 0; }
+            bool c;
+            { tt::ScopedLock rl(r->mu); c = r->cancel; }
+            if (c || tt_process_only_exiter()) return 0;
             DWORD &cnt = active[origin];
-            if (cnt < limit) { cnt++; pthread_mutex_unlock(&mu); return 1; }
-            int wr = bounded ? pthread_cond_clockwait(&cv, &mu, CLOCK_MONOTONIC, &dl) : pthread_cond_wait(&cv, &mu);
-            if (wr == ETIMEDOUT) {
-                pthread_mutex_unlock(&mu);
-                pthread_mutex_lock(&r->mu);
+            if (cnt < limit) { cnt++; return 1; }
+            if (!tt_cond_wait_look(&cv, &mu, deadline_ns)) {
+                lk.unlock();
+                tt::ScopedLock rl(r->mu);
                 r->timed_out = true;
-                pthread_mutex_unlock(&r->mu);
                 return -1;
             }
         }
@@ -2669,9 +2668,10 @@ static int ws_pull(tt_ws_conn *c)
 tt_ws_conn *tt_ws_take(tt_http_req *r)
 {
     if (!tt_http_is_started(r)) return nullptr;
-    pthread_mutex_lock(&r->mu);
-    while (!r->done) pthread_cond_wait(&r->cv, &r->mu);   /* the transfer thread ends right after the handshake */
-    pthread_mutex_unlock(&r->mu);
+    {
+        tt::ScopedLock lk(r->mu);
+        while (!r->done && !tt_process_only_exiter()) tt_cond_wait_look(&r->cv, &r->mu);   /* the transfer thread ends right after the handshake */
+    }
     tt_http_stop(r);
     pthread_mutex_lock(&r->mu);
     CURL *h = (CURL *)r->ws_curl; curl_slist *hl = (curl_slist *)r->ws_hdrs; CURLM *wm = (CURLM *)r->ws_multi; tt_http_share *sh = r->ws_share; tt_http_share_box *bx = r->ws_box;
@@ -3173,14 +3173,14 @@ static int wait_for_room(tt_http_req *r, size_t c, long send_ms, uint64_t &begin
         const bool answered = r->headers_done && r->status >= 300 && !r->done;
         if (!wait || answered) return 1;
         if (c <= TT_HTTP_UPLOAD_WAIT && unsent(r) <= TT_HTTP_UPLOAD_WAIT - c) return 1;
-        if (r->cancel) { *why = TT_HTTP_CANCELLED; return -1; }
+        if (r->cancel || tt_process_only_exiter()) { *why = TT_HTTP_CANCELLED; return -1; }
         if (r->timed_out) { *why = TT_HTTP_TIMEOUT; return -1; }
         if (r->done) {
             if (r->err == TT_HTTP_OK || r->status) return 0;
             *why = r->err;
             return -1;
         }
-        if (!send_ms) { pthread_cond_wait(&r->cv, &r->mu); continue; }
+        if (!send_ms) { tt_cond_wait_look(&r->cv, &r->mu); continue; }
         const uint64_t now = now_ms(), step = std::max(send_ms / 4, 1l);
         if (!begin) begin = now;
         const uint64_t end = std::max(begin, r->up_moved) + (uint64_t)send_ms;
@@ -3193,8 +3193,8 @@ static int wait_for_room(tt_http_req *r, size_t c, long send_ms, uint64_t &begin
             continue;
         }
         const uint64_t until = last ? ask : std::min(ask, end);
-        timespec ts = { (time_t)(until / 1000), (long)(until % 1000) * 1000000 };
-        pthread_cond_clockwait(&r->cv, &r->mu, CLOCK_MONOTONIC, &ts);
+        int64_t until_ns = until <= (uint64_t)(INT64_MAX / 1000000LL) ? (int64_t)(until * 1000000ULL) : -1;
+        tt_cond_wait_look(&r->cv, &r->mu, until_ns);
     }
 }
 bool tt_http_write(tt_http_req *r, const void *p, size_t n, long send_ms, tt_http_err *why)
@@ -3211,27 +3211,28 @@ bool tt_http_write(tt_http_req *r, const void *p, size_t n, long send_ms, tt_htt
     for (size_t off = 0, c; off < n; off += c) {
         c = std::min(n - off, csz);
         if (!tt_peek_copy(chunk.get(), (const char *)p + off, c)) return false;
-        pthread_mutex_lock(&r->mu);
-        int room = wait_for_room(r, c, send_ms, begin, why);
-        if (room > 0) {
-            drop_sent(r);
-            if (!r->up.append(chunk.get(), c)) room = -1;
-            else pthread_cond_broadcast(&r->cv);
+        int room;
+        {
+            tt::ScopedLock lk(r->mu);
+            room = wait_for_room(r, c, send_ms, begin, why);
+            if (room > 0) {
+                drop_sent(r);
+                if (!r->up.append(chunk.get(), c)) room = -1;
+                else pthread_cond_broadcast(&r->cv);
+            }
         }
-        pthread_mutex_unlock(&r->mu);
         if (room <= 0) return !room;
     }
     return true;
 }
 bool tt_http_wait_sent(tt_http_req *r, uint64_t bytes)
 {
-    pthread_mutex_lock(&r->mu);
-    while (!r->done && !r->headers_done && !(bytes ? r->up_sent >= bytes : r->sent))
-        pthread_cond_wait(&r->cv, &r->mu);
+    tt::ScopedLock lk(r->mu);
+    while (!r->done && !r->headers_done && !(bytes ? r->up_sent >= bytes : r->sent) && !tt_process_only_exiter())
+        tt_cond_wait_look(&r->cv, &r->mu);
     /* a transfer that went out (on_prereq noted the peer, or a response came) and failed since: the response fails, not the send */
     bool out = !r->cancel && (r->status || !r->conn_info.remote_ip.empty()) && r->up_sent >= bytes;
     bool ok = r->err == TT_HTTP_OK || !r->done || out;
-    pthread_mutex_unlock(&r->mu);
     return ok;
 }
 void tt_http_send_go(tt_http_req *r)
@@ -3277,21 +3278,19 @@ bool tt_http_decompressed(tt_http_req *r)
 }
 bool tt_http_wait_headers(tt_http_req *r)
 {
-    pthread_mutex_lock(&r->mu);
-    while (!r->headers_done && !r->done) pthread_cond_wait(&r->cv, &r->mu);
+    tt::ScopedLock lk(r->mu);
+    while (!r->headers_done && !r->done && !tt_process_only_exiter()) tt_cond_wait_look(&r->cv, &r->mu);
     bool ok = r->headers_done && (r->err == TT_HTTP_OK || !r->done || r->status);
     if (r->done && r->err != TT_HTTP_OK && !r->status) ok = false;
-    pthread_mutex_unlock(&r->mu);
     return ok;
 }
 size_t tt_http_avail(tt_http_req *r, bool wait)
 {
-    pthread_mutex_lock(&r->mu);
-    while (wait && r->body.size() == r->body_pos && !r->done) pthread_cond_wait(&r->cv, &r->mu);
+    tt::ScopedLock lk(r->mu);
+    while (wait && r->body.size() == r->body_pos && !r->done && !tt_process_only_exiter()) tt_cond_wait_look(&r->cv, &r->mu);
     size_t avail = r->body.size() - r->body_pos;
     uint64_t read_off = r->received - avail;
     size_t n = chunk_track().clamp_avail(r, read_off, avail);
-    pthread_mutex_unlock(&r->mu);
     return n;
 }
 bool tt_http_try_avail(tt_http_req *r, size_t *out, tt_http_err *err)
@@ -3320,50 +3319,45 @@ static long http_read_impl(tt_http_req *r, void *p, size_t n, bool fill, bool no
     bool failed = false;
     while (got < n) {
         size_t k = 0;
-        pthread_mutex_lock(&r->mu);
-        if (nonblock && !got && r->body.size() == r->body_pos && !r->done) {
-            pthread_mutex_unlock(&r->mu);
-            return -2;
-        }
-        while (r->body.size() == r->body_pos && !r->done && (fill || !got)) pthread_cond_wait(&r->cv, &r->mu);
-        if (r->cancel || r->err == TT_HTTP_CANCELLED) {
-            if (r->cancel && r->err == TT_HTTP_OK) r->err = TT_HTTP_CANCELLED;
-            pthread_mutex_unlock(&r->mu);
-            return -1;
-        }
-        size_t avail = r->body.size() - r->body_pos;
-        if (!avail) {
-            failed = !got && r->done && r->err != TT_HTTP_OK;
-            pthread_mutex_unlock(&r->mu);
-            break;
-        }
-        uint64_t read_off = r->received - avail;
-        bool has_boundary = false;
-        size_t limit = fill ? avail : chunk_track().clamp_avail(r, read_off, avail, &has_boundary);
-        k = limit;
-        if (k > n - got) k = n - got;
-        if (k > 16384) k = 16384;
-        bool hit_boundary = has_boundary && (k == limit);
         char *dst = small;
-        if (k > sizeof(small)) {
-            if (!heap_chunk) {
-                size_t alloc_sz = (n - got) < 16384 ? (n - got) : 16384;
-                if (alloc_sz < k) alloc_sz = k;
-                heap_chunk.reset(new (std::nothrow) char[alloc_sz]);
-                if (!heap_chunk) {
-                    pthread_mutex_unlock(&r->mu);
-                    return -1;
-                }
+        bool more = false;
+        {
+            tt::ScopedLock lk(r->mu);
+            if (nonblock && !got && r->body.size() == r->body_pos && !r->done) return -2;
+            while (r->body.size() == r->body_pos && !r->done && (fill || !got) && !tt_process_only_exiter())
+                tt_cond_wait_look(&r->cv, &r->mu);
+            if (r->cancel || r->err == TT_HTTP_CANCELLED || tt_process_only_exiter()) {
+                if (r->cancel && r->err == TT_HTTP_OK) r->err = TT_HTTP_CANCELLED;
+                return -1;
             }
-            dst = heap_chunk.get();
+            size_t avail = r->body.size() - r->body_pos;
+            if (!avail) {
+                failed = !got && r->done && r->err != TT_HTTP_OK;
+                break;
+            }
+            uint64_t read_off = r->received - avail;
+            bool has_boundary = false;
+            size_t limit = fill ? avail : chunk_track().clamp_avail(r, read_off, avail, &has_boundary);
+            k = limit;
+            if (k > n - got) k = n - got;
+            if (k > 16384) k = 16384;
+            bool hit_boundary = has_boundary && (k == limit);
+            if (k > sizeof(small)) {
+                if (!heap_chunk) {
+                    size_t alloc_sz = (n - got) < 16384 ? (n - got) : 16384;
+                    if (alloc_sz < k) alloc_sz = k;
+                    heap_chunk.reset(new (std::nothrow) char[alloc_sz]);
+                    if (!heap_chunk) return -1;
+                }
+                dst = heap_chunk.get();
+            }
+            memcpy(dst, r->body.data() + r->body_pos, k);
+            r->body_pos += k;
+            if (r->paused && r->body.size() - r->body_pos < BODY_MAX / 2 && r->multi && cu.multi_wakeup)
+                cu.multi_wakeup((CURLM *)r->multi);
+            pthread_cond_broadcast(&r->cv);
+            more = !hit_boundary && (r->body.size() > r->body_pos);
         }
-        memcpy(dst, r->body.data() + r->body_pos, k);
-        r->body_pos += k;
-        if (r->paused && r->body.size() - r->body_pos < BODY_MAX / 2 && r->multi && cu.multi_wakeup)
-            cu.multi_wakeup((CURLM *)r->multi);
-        pthread_cond_broadcast(&r->cv);
-        bool more = !hit_boundary && (r->body.size() > r->body_pos);
-        pthread_mutex_unlock(&r->mu);
         if (!tt_mem_writable((char *)p + got, k) || !tt_poke_copy((char *)p + got, dst, k)) return -1;
         got += k;
         if (!fill && !more) break;
@@ -3404,15 +3398,15 @@ void tt_http_cancel_plain(tt_http_req *r)
 }
 void tt_http_stop(tt_http_req *r)
 {
-    pthread_mutex_lock(&r->mu);
-    if (!r->started || r->joined) { pthread_mutex_unlock(&r->mu); return; }
-    if (!r->done) cancel_locked(r);
-    pthread_cond_broadcast(&r->cv);
-    pthread_mutex_unlock(&r->mu);
+    {
+        tt::ScopedLock lk(r->mu);
+        if (!r->started || r->joined) return;
+        if (!r->done) cancel_locked(r);
+        pthread_cond_broadcast(&r->cv);
+    }
     host_slots().wake();
-    pthread_mutex_lock(&r->mu);
-    while (!r->joined) pthread_cond_wait(&r->cv, &r->mu);
-    pthread_mutex_unlock(&r->mu);
+    tt::ScopedLock lk(r->mu);
+    while (!r->joined && !tt_process_only_exiter()) tt_cond_wait_look(&r->cv, &r->mu);
 }
 uint64_t tt_http_content_length(tt_http_req *r)
 {
@@ -3718,24 +3712,23 @@ static WINAPI DWORD cb_worker_main(void *)
     CbPool &p = cb_pool();
     for (;;) {
         tt_http_worker *w = nullptr;
-        pthread_mutex_lock(&p.mu);
-        struct timespec ts{};
-        bool have_ts = false;
-        while (p.q.empty()) {
-            if (p.idle >= CbPool::MAX_IDLE) { p.total--; pthread_mutex_unlock(&p.mu); return 0; }
-            if (!have_ts) {
-                clock_gettime(CLOCK_MONOTONIC, &ts);
-                ts.tv_sec += CbPool::IDLE_SEC;
-                have_ts = true;
+        {
+            tt::ScopedLock lk(p.mu);
+            int64_t deadline_ns = -1;
+            while (p.q.empty()) {
+                if (p.idle >= CbPool::MAX_IDLE || tt_process_is_terminating()) { p.total--; return 0; }
+                if (deadline_ns < 0) {
+                    tt_host_time t = tt_host_clock(CLOCK_MONOTONIC);
+                    deadline_ns = (t.sec + CbPool::IDLE_SEC) * 1000000000LL + t.nsec;
+                }
+                p.idle++;
+                bool waited = tt_cond_wait_look(&p.cv, &p.mu, deadline_ns);
+                if (p.claimed > 0) p.claimed--; else p.idle--;
+                if (!waited && p.q.empty()) { p.total--; return 0; }
             }
-            p.idle++;
-            int rc = pthread_cond_clockwait(&p.cv, &p.mu, CLOCK_MONOTONIC, &ts);
-            if (p.claimed > 0) p.claimed--; else p.idle--;
-            if (rc == ETIMEDOUT && p.q.empty()) { p.total--; pthread_mutex_unlock(&p.mu); return 0; }
+            w = p.q.front();
+            p.q.pop_front();
         }
-        w = p.q.front();
-        p.q.pop_front();
-        pthread_mutex_unlock(&p.mu);
 
         pthread_mutex_lock(&w->mu);
         for (;;) {
@@ -3877,16 +3870,17 @@ bool tt_http_worker::post(std::function<void()> f)
 }
 void tt_http_worker::finish(std::function<void()> last)
 {
-    pthread_mutex_lock(&mu);
-    if (!running) { pthread_mutex_unlock(&mu); last(); return; }
-    if (!active && q.empty()) {
+    {
+        tt::ScopedLock lk(mu);
+        if (!running) { lk.unlock(); last(); return; }
+        if (!active && q.empty()) {
+            quit = true;
+            while (running && !tt_process_only_exiter()) tt_cond_wait_look(&cv, &mu);
+            lk.unlock();
+            last();
+            return;
+        }
+        on_exit = std::move(last);
         quit = true;
-        while (running) pthread_cond_wait(&cv, &mu);
-        pthread_mutex_unlock(&mu);
-        last();
-        return;
     }
-    on_exit = std::move(last);
-    quit = true;
-    pthread_mutex_unlock(&mu);
 }

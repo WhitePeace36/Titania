@@ -15,7 +15,9 @@
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/io_closed.h"
+#include "util/io_threads.h"
 #include "util/known_wait.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/poll_eintr.h"
 #include "util/steam_input_filter.h"
 #include "util/try_shared.h"
@@ -317,7 +319,7 @@ bool cancel_async_ops(WinUsbAsync *a, uint64_t iface_filter, int pipe_filter, vo
         return true;
     };
     bool any = false;
-    pthread_mutex_lock(&a->mu);
+    tt::ScopedLock lk(a->mu);
     if (mark_closed && iface_filter) a->closed_ifaces.insert(iface_filter);
     for (WinUsbOp *op : a->ops) {
         if (!matches(op)) continue;
@@ -337,9 +339,9 @@ bool cancel_async_ops(WinUsbAsync *a, uint64_t iface_filter, int pipe_filter, vo
         }
         if (!still_pending && !a->completing.under_way) break;
         if (!a->reaper_running && !a->completing.under_way) break;
-        pthread_cond_wait(&a->cv, &a->mu);
+        if (tt_process_only_exiter()) break;
+        tt_cond_wait_look(&a->cv, &a->mu);
     }
-    pthread_mutex_unlock(&a->mu);
     return any;
 }
 
@@ -430,41 +432,43 @@ BOOL submit_sync_interrupt(void *iface, UCHAR pipe_id, bool is_in, UCHAR *buf, U
     op->urb.buffer_length = (int)op->data_len;
     op->urb.usercontext = op;
 
-    pthread_mutex_lock(&async->mu);
-    if (tt_io_closed(pin) || async->stop || async->closed_ifaces.count(iface_id)) {
-        pthread_mutex_unlock(&async->mu);
-        delete op;
-        tt_object_release(pin);
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
-    if (!start_reaper_locked(async.get())) {
-        pthread_mutex_unlock(&async->mu);
-        delete op;
-        tt_object_release(pin);
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
-    }
-    async->ops.push_back(op);
-    int r = usbfs_ioctl(fd, USBDEVFS_SUBMITURB, &op->urb);
-    int e = errno;
-    if (r < 0) {
-        for (size_t i = 0; i < async->ops.size(); i++) {
-            if (async->ops[i] == op) { async->ops.erase(async->ops.begin() + (ptrdiff_t)i); break; }
+    {
+        tt::ScopedLock lk(async->mu);
+        if (tt_io_closed(pin) || async->stop || async->closed_ifaces.count(iface_id)) {
+            lk.unlock();
+            delete op;
+            tt_object_release(pin);
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
         }
-        pthread_mutex_unlock(&async->mu);
-        delete op;
-        tt_object_release(pin);
-        tt_set_last_error(tt_errno_to_win(e));
-        return FALSE;
+        if (!start_reaper_locked(async.get())) {
+            lk.unlock();
+            delete op;
+            tt_object_release(pin);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        async->ops.push_back(op);
+        int r = usbfs_ioctl(fd, USBDEVFS_SUBMITURB, &op->urb);
+        int e = errno;
+        if (r < 0) {
+            for (size_t i = 0; i < async->ops.size(); i++) {
+                if (async->ops[i] == op) { async->ops.erase(async->ops.begin() + (ptrdiff_t)i); break; }
+            }
+            lk.unlock();
+            delete op;
+            tt_object_release(pin);
+            tt_set_last_error(tt_errno_to_win(e));
+            return FALSE;
+        }
+        wake_reaper(async.get());
+        while (!res->done) {
+            complete_done_locked(async.get());
+            if (res->done) break;
+            if (tt_process_only_exiter()) { res->win_err = 995 /* ERROR_OPERATION_ABORTED */; break; }
+            tt_cond_wait_look(&async->cv, &async->mu);
+        }
     }
-    wake_reaper(async.get());
-    while (!res->done) {
-        complete_done_locked(async.get());
-        if (res->done) break;
-        pthread_cond_wait(&async->cv, &async->mu);
-    }
-    pthread_mutex_unlock(&async->mu);
     tt_object_release(pin);
     if (res->win_err) { tt_set_last_error(res->win_err); return FALSE; }
     if (len_out && !tt_poke(len_out, res->bytes)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }

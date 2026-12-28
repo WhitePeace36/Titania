@@ -21,6 +21,7 @@
 #include "com.h"
 #include "user.h"
 #include "util/code_ptr.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <float.h>
 #include <math.h>
@@ -921,7 +922,7 @@ static WINAPI HRESULT tt_SetInteractionConfigurationInteractionContext(
     HANDLE interactionContext, UINT32 configurationCount, const INTERACTION_CONTEXT_CONFIGURATION_ *configuration)
 {
     if (!interactionContext) return E_HANDLE_;
-    if (configurationCount == 0 || configurationCount > 64) return E_INVALIDARG_;
+    if (configurationCount == 0) return E_INVALIDARG_;
     if (!configuration) return E_POINTER_;
 
     size_t bytes = 0;
@@ -929,7 +930,9 @@ static WINAPI HRESULT tt_SetInteractionConfigurationInteractionContext(
         !tt_mem_readable(configuration, bytes))
         return E_POINTER_;
 
-    std::vector<INTERACTION_CONTEXT_CONFIGURATION_> copy(configurationCount);
+    std::vector<INTERACTION_CONTEXT_CONFIGURATION_> copy;
+    if (!tt::try_vec_grow(copy, configurationCount)) return E_OUTOFMEMORY;
+    copy.resize(configurationCount);
     memcpy(copy.data(), configuration, bytes);
 
     for (UINT32 i = 0; i < configurationCount; ++i) {
@@ -956,14 +959,15 @@ static WINAPI HRESULT tt_GetInteractionConfigurationInteractionContext(
     if (!interactionContext) return E_HANDLE_;
     if (configurationCount == 0) return S_OK_;
     if (!configuration) return E_POINTER_;
-    if (configurationCount > 64) return E_INVALIDARG_;
 
     size_t bytes = 0;
     if (__builtin_mul_overflow((size_t)configurationCount, sizeof(INTERACTION_CONTEXT_CONFIGURATION_), &bytes) ||
         !tt_mem_readable(configuration, bytes) || !tt_mem_writable(configuration, bytes))
         return E_POINTER_;
 
-    std::vector<INTERACTION_CONTEXT_CONFIGURATION_> copy(configurationCount);
+    std::vector<INTERACTION_CONTEXT_CONFIGURATION_> copy;
+    if (!tt::try_vec_grow(copy, configurationCount)) return E_OUTOFMEMORY;
+    copy.resize(configurationCount);
     memcpy(copy.data(), configuration, bytes);
 
     for (UINT32 i = 0; i < configurationCount; ++i) {

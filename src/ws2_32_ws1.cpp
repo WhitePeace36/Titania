@@ -5,7 +5,10 @@
 #include "util/code_ptr.h"
 #include "util/completing.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/io_threads.h"
+extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 #include "util/peek_len.h"
 #include "util/read_once.h"
 #include "util/svc_main.h"
@@ -74,11 +77,14 @@ bool post_thread_up;
 static WINAPI DWORD post_thread_main(void *)
 {
     for (;;) {
-        pthread_mutex_lock(&post_lock);
-        while (post_queue.empty()) pthread_cond_wait(&post_cv, &post_lock);
-        post_item it = post_queue.front();
-        post_queue.pop_front();
-        pthread_mutex_unlock(&post_lock);
+        post_item it;
+        {
+            tt::ScopedLock lk(post_lock);
+            while (post_queue.empty() && !tt_process_is_terminating()) tt_cond_wait_look(&post_cv, &post_lock);
+            if (post_queue.empty()) { post_thread_up = false; return 0; }
+            it = post_queue.front();
+            post_queue.pop_front();
+        }
         if (tt_code_callable((const void *)it.fn)) { tt::AppCall app; it.fn(it.h, it.msg, it.wp, it.lp); }
     }
 }
@@ -2006,9 +2012,10 @@ static WINAPI BOOL tt_WSAConnectByList(SOCKET s, WS_SOCKADDR_LIST *list, DWORD *
     auto fn_gpn = (name_t)tt_cached_builtin(&gpn_slot, "ws2_32", "getpeername");
     if (!fn_conn) { set_wsa(WSAEOPNOTSUPP); return FALSE; }
     int count = list->iAddressCount;
-    if (count > 256) count = 256;
-    size_t list_bytes = offsetof(WS_SOCKADDR_LIST, Address) + (size_t)count * sizeof(WS_SOCKADDR_ITEM);
-    if (!user_readable(list, list_bytes)) { set_wsa(WSAEFAULT); return FALSE; }
+    size_t items_bytes = 0;
+    if (!tt::checked_mul((size_t)count, sizeof(WS_SOCKADDR_ITEM), &items_bytes) ||
+        items_bytes > SIZE_MAX - offsetof(WS_SOCKADDR_LIST, Address) ||
+        !user_readable(list, offsetof(WS_SOCKADDR_LIST, Address) + items_bytes)) { set_wsa(WSAEFAULT); return FALSE; }
     int last_err = WSAECONNREFUSED;
     for (int i = 0; i < count; i++) {
         const void *sa = list->Address[i].lpSockaddr;

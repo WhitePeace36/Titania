@@ -13,10 +13,12 @@
 #include "util/code_ptr.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/idn.h"
 #include "util/io_threads.h"
 #include "util/peek_len.h"
 #include "util/poll_eintr.h"
+#include "util/try_alloc.h"
 #include "util/random.h"
 #include "util/str_conv.h"
 #include "util/sized_read.h"
@@ -6408,11 +6410,15 @@ static WINAPI LONG tt_DnsFindAuthoritativeZone(const char *pszName, DWORD dwFlag
         if (!tt_mem_readable(aipQueryServers, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
         DWORD cnt = 0;
         memcpy(&cnt, aipQueryServers, sizeof cnt);
-        if (cnt > 64) return ERROR_INVALID_PARAMETER;
         if (cnt > 0) {
-            if (!tt_mem_readable(aipQueryServers, (size_t)(1 + cnt) * sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+            size_t total_bytes = 0;
+            if (cnt == UINT32_MAX || !tt::checked_mul((size_t)cnt + 1u, sizeof(DWORD), &total_bytes) ||
+                !tt_mem_readable(aipQueryServers, total_bytes))
+                return ERROR_INVALID_PARAMETER;
+            if (!tt::try_vec_grow(srvs, cnt)) return ERROR_NOT_ENOUGH_MEMORY;
             srvs.resize(cnt);
-            memcpy(srvs.data(), (const BYTE *)aipQueryServers + sizeof(DWORD), (size_t)cnt * sizeof(DWORD));
+            if (!tt_peek_copy(srvs.data(), (const BYTE *)aipQueryServers + sizeof(DWORD), (size_t)cnt * sizeof(DWORD)))
+                return ERROR_INVALID_PARAMETER;
             if (srvs[0] != 0) g_last_update_ip.store(srvs[0], std::memory_order_relaxed);
         }
     }
@@ -6608,7 +6614,9 @@ static WINAPI DWORD tt_DnsDhcpSrvRegisterHostName_W(DWORD ip4, const WCHAR *pwsz
     (void)pCallback; (void)pContext; (void)r1; (void)r2; (void)r3;
     if (!g_dhcp_reg_init.load(std::memory_order_acquire)) return 21 /* ERROR_NOT_READY */;
     if (!pwszHostName || !valid_dns_ctx(hCreds)) return ERROR_INVALID_PARAMETER;
-    if (dwServerCount > 256 || (dwServerCount > 0 && (!pDnsServers || !tt_mem_readable(pDnsServers, (size_t)dwServerCount * sizeof(DWORD)))))
+    size_t sbytes = 0;
+    if (dwServerCount > 0 && (!pDnsServers || !tt::checked_mul((size_t)dwServerCount, sizeof(DWORD), &sbytes) ||
+                              !tt_mem_readable(pDnsServers, sbytes)))
         return ERROR_INVALID_PARAMETER;
     std::u16string u16;
     if (!read_dns_input_str(pwszHostName, 0, CS_UNICODE, u16) || u16.empty()) return DNS_ERROR_INVALID_NAME_;
@@ -6626,7 +6634,8 @@ static WINAPI DWORD tt_DnsDhcpSrvRegisterHostName_W(DWORD ip4, const WCHAR *pwsz
     e.flags = dwFlags;
     {
         tt::ScopedLock l(dns_policy_lock);
-        if (g_dhcp_regs.size() < 256) g_dhcp_regs.push_back(std::move(e));
+        if (!tt::try_vec_grow(g_dhcp_regs, g_dhcp_regs.size() + 1)) return ERROR_NOT_ENOUGH_MEMORY;
+        g_dhcp_regs.push_back(std::move(e));
     }
     return 0;
 }

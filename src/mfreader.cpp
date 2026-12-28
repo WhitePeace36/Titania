@@ -1368,7 +1368,7 @@ public:
                 ref->drop();
                 return MF_E_INVALIDSTREAMNUMBER;
             }
-            if (s->transforms.size() >= 64) {
+            if (!tt::try_vec_grow(s->transforms, s->transforms.size() + 1)) {
                 l.unlock();
                 ref->drop();
                 return E_OUTOFMEMORY;
@@ -1382,16 +1382,21 @@ public:
     HRESULT WINAPI RemoveAllTransformsForStream(DWORD stream_index) override
     {
         SelfPin<SourceReader> self_pin(this);
-        std::vector<tt_mf_ifaces::ComRef<IMFTransform_> *> old;
         tt_mf_ifaces::IMFSourceReaderCallback2_ *cb2 = nullptr;
         {
-            tt::ScopedLock l(lock_);
-            Stream *s = stream(stream_index);
-            if (!s) return MF_E_INVALIDSTREAMNUMBER;
-            old.swap(s->transforms);
-            cb2 = callback2_;
+            tt::CallRefs old_refs;
+            std::vector<tt_mf_ifaces::ComRef<IMFTransform_> *> old;
+            {
+                tt::ScopedLock l(lock_);
+                Stream *s = stream(stream_index);
+                if (!s) return MF_E_INVALIDSTREAMNUMBER;
+                old.swap(s->transforms);
+                cb2 = callback2_;
+            }
+            for (auto *t : old)
+                if (t) old_refs.hold(t, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFTransform_> *>(p)->drop(); });
+            std::vector<tt_mf_ifaces::ComRef<IMFTransform_> *>().swap(old);
         }
-        for (auto *t : old) t->drop();
         if (cb2) { tt::AppCall app; cb2->OnTransformChange(); }
         return S_OK;
     }

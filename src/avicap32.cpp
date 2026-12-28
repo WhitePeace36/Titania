@@ -221,7 +221,8 @@ static bool query_v4l_driver(UINT index, V4lDriverInfo &out)
     for (int i = 0; i < MAX_V4L_SCAN; i++) {
         char path[32];
         snprintf(path, sizeof path, "/dev/video%d", i);
-        int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+        int fd;
+        do { fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
         if (fd < 0) continue;
 
         struct stat st {};
@@ -489,7 +490,8 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             info.version = "1.0";
             is_mock = true;
         } else if (query_v4l_driver(idx, info)) {
-            int fd = open(info.dev_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+            int fd;
+            do { fd = open(info.dev_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
             if (fd < 0) return FALSE;
             struct stat sb {};
             bool ok = (fstat(fd, &sb) == 0 && S_ISCHR(sb.st_mode));

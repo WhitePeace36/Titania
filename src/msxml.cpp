@@ -17,6 +17,7 @@
 #include "com_server.h"
 #include "p2_web_ifaces.h"
 #include "util/base64.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -2283,7 +2284,9 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                 if (celt && (!rgcd || !tt_probe_write_array(rgcd, celt, sizeof(CONNECTDATA_)))) return E_POINTER;
                 SelfPin self_pin(this);
                 tt::CallRefs refs;
-                std::vector<IUnknown *> added;
+                tt::BoxVec<IUnknown *> added_b;
+                if (!added_b.v) return E_OUTOFMEMORY;
+                auto &added = *added_b.v;
                 ULONG n = 0;
                 while (n < celt && pos < items.size()) {
                     const Entry en = items[pos++];
@@ -2291,6 +2294,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                     if (u && probe_com_slots3(u)) {
                         { tt::AppCall app; u->AddRef(); }
                         refs.hold(u, release_com_safe);
+                        if (!tt::try_vec_grow(added, added.size() + 1)) return E_OUTOFMEMORY;
                         added.push_back(u);
                     }
                     CONNECTDATA_ cd = { u, en.cookie };

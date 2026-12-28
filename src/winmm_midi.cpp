@@ -106,8 +106,9 @@ constexpr const GUID &IID_IAudioRenderClient_ = tt_wasapi::IID_IAudioRenderClien
  * The render thread plays it a fixed latency after that time, at the exact frame, so onsets keep
  * the spacing they were sent with whatever the server's quantum (bug: events applied at the start
  * of whichever callback drained them, 21-43 ms onset jitter on PipeWire for a 37 ms pattern). */
-enum : uint8_t { EV_SHORT = 1, EV_SYSEX = 2, EV_NOTES_OFF = 3, EV_VOLUME = 4, EV_RELEASE = 5 };   /* EV_RELEASE: a handle's notes (bitmap) and sustain */
-constexpr uint32_t RING = 1u << 20, MAX_SYSEX = 1u << 16, EV_HDR = 12;   /* events wait in it for their frame: room for ~65000 */
+enum : uint8_t { EV_SHORT = 1, EV_SYSEX = 2, EV_NOTES_OFF = 3, EV_VOLUME = 4, EV_RELEASE = 5, EV_SYSEX_BIG = 6 };   /* EV_RELEASE: a handle's notes (bitmap) and sustain */
+constexpr uint32_t RING = 1u << 20, RING_SYSEX_MAX = (1u << 16), EV_HDR = 12;   /* inline ring events up to 64 KiB; larger SysEx passes via EV_SYSEX_BIG */
+struct BigSysex { uint8_t *data; uint32_t len; };
 
 struct Synth {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* handle table and producers (never taken by the render thread) */
@@ -191,6 +192,20 @@ void ring_get(uint32_t at, void *dst, uint32_t n)
     uint32_t o = at & (RING - 1), first = n < RING - o ? n : RING - o;
     memcpy(dst, g.ring + o, first);
     memcpy((uint8_t *)dst + first, g.ring, n - first);
+}
+void drain_ring_big_sysex()
+{
+    uint32_t dr = g.r.load(std::memory_order_relaxed), dw = g.w.load(std::memory_order_acquire);
+    while (dr != dw) {
+        uint32_t head; ring_get(dr, &head, 4);
+        uint8_t etype = (uint8_t)(head >> 24);
+        uint32_t elen = head & 0xFFFFFFu;
+        if (etype == EV_SYSEX_BIG && elen == sizeof(BigSysex)) {
+            BigSysex big{}; ring_get(dr + EV_HDR, &big, sizeof big); free(big.data);
+        }
+        dr += EV_HDR + ((elen + 3) & ~3u);
+    }
+    g.r.store(dw, std::memory_order_release);
 }
 
 /* the session's clock: frame f of the stream belongs to the 100 ns time t0 + f / rate. The server
@@ -283,8 +298,8 @@ DWORD WINAPI render_thread(void *)
          * killed voices down instead of cutting them) */
         static float discard[2 * 512];
         for (unsigned done = 0; done < g.rate / 20; done += 512) g.engine->render(discard, 512);
-        g.r.store(g.w.load());   /* nothing from an earlier session */
     }
+    drain_ring_big_sysex();   /* nothing from an earlier session (even if open_session failed) */
     /* realtime only after the SoundFont load, and before midiOutOpen returns: the scheduling broker
      * (a D-Bus round trip) and the dump file run before midiOutOpen returns, so the notes an
      * application sends right after the open do not wait behind them */
@@ -341,7 +356,7 @@ DWORD WINAPI render_thread(void *)
     };
     const bool stats_on = tt_debug || getenv("TITANIA_MIDI_STATS");   /* else no clock is read and nothing counted for the line at the end */
     Stats st;
-    static uint8_t scratch[MAX_SYSEX];
+    std::vector<uint8_t> scratch;
     float master = 1.0f;
     tt_midi::Engine *e = g.engine;
     const unsigned rate = g.rate;
@@ -385,12 +400,27 @@ DWORD WINAPI render_thread(void *)
         switch (type) {
         case EV_SHORT: { uint32_t m; ring_get(r + EV_HDR, &m, 4); e->short_msg(m); break; }
         case EV_SYSEX: {
-            ring_get(r + EV_HDR, scratch, len);
+            if (scratch.size() < len) scratch.resize(len);
+            ring_get(r + EV_HDR, scratch.data(), len);
             float before = master;
-            apply_sysex(e, scratch, len, &master);
+            apply_sysex(e, scratch.data(), len, &master);
             if (master != before) {
                 if (in_block) { gain(seg, pos); seg = pos; }
                 set_gain(false);
+            }
+            break;
+        }
+        case EV_SYSEX_BIG: {
+            BigSysex big{};
+            ring_get(r + EV_HDR, &big, sizeof big);
+            if (big.data) {
+                float before = master;
+                apply_sysex(e, big.data, big.len, &master);
+                free(big.data);
+                if (master != before) {
+                    if (in_block) { gain(seg, pos); seg = pos; }
+                    set_gain(false);
+                }
             }
             break;
         }
@@ -565,7 +595,11 @@ void synth_stop()
     bool exiting = tt_process_only_exiter();
     if (th && !exiting) api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(th, 0xFFFFFFFF);   /* no timeout: never free under it */
     pthread_mutex_lock(&g.life);
-    { tt::ScopedLock gl(g.lock); g.event = nullptr; }
+    {
+        tt::ScopedLock gl(g.lock);
+        g.event = nullptr;
+        if (!exiting && g.users == 0) drain_ring_big_sysex();
+    }
     g.thread = nullptr;
     g.ready = false;
     g.stopper = 0;
@@ -917,8 +951,8 @@ void release_owned(MidiOut *o)
     if (!any || ring_push(EV_RELEASE, bits, sizeof bits)) { memset(o->on, 0, sizeof o->on); o->sustain = 0; }
     o->running = 0;
 }
-/* raw MIDI bytes of a long message: complete SysEx messages go to the synthesiser, a message cut at
- * the end of the buffer is kept for the next one; SysEx too long for the ring is ignored. Called with g.lock held. */
+/* raw MIDI bytes of a long message: complete SysEx messages of any size go to the synthesiser, a message cut at
+ * the end of the buffer is kept for the next one. Called with g.lock held. */
 MMRESULT send_long(MidiOut *o, const BYTE *p, DWORD n, uint64_t when = 0)
 {
     for (DWORD i = 0; i < n; i++) {
@@ -927,10 +961,20 @@ MMRESULT send_long(MidiOut *o, const BYTE *p, DWORD n, uint64_t when = 0)
         if (b >= 0xF8) continue;   /* realtime bytes may sit anywhere */
         if (o->sysex.empty()) continue;
         if (b & 0x80 && b != 0xF7) { o->sysex.clear(); continue; }   /* another status byte cuts the message */
-        if (o->sysex.size() < MAX_SYSEX) o->sysex.push_back(b);
+        if (!tt::try_vec_grow(o->sysex, o->sysex.size() + 1)) { o->sysex.clear(); return MMSYSERR_NOMEM; }
+        o->sysex.push_back(b);
         if (b == 0xF7) {
-            bool fits = o->sysex.size() < MAX_SYSEX;   /* bug: SysEx too long for the ring answered MIDIERR_NOTREADY */
-            bool ok = !fits || ring_push(EV_SYSEX, o->sysex.data(), (uint32_t)o->sysex.size(), when);
+            bool ok = true;
+            if (o->sysex.size() <= RING_SYSEX_MAX) {
+                ok = ring_push(EV_SYSEX, o->sysex.data(), (uint32_t)o->sysex.size(), when);
+            } else if (o->sysex.size() <= UINT32_MAX) {
+                uint8_t *copy = (uint8_t *)malloc(o->sysex.size());
+                if (!copy) { o->sysex.clear(); return MMSYSERR_NOMEM; }
+                memcpy(copy, o->sysex.data(), o->sysex.size());
+                BigSysex big{ copy, (uint32_t)o->sysex.size() };
+                ok = ring_push(EV_SYSEX_BIG, &big, sizeof big, when);
+                if (!ok) free(copy);
+            }
             o->sysex.clear();
             if (!ok) return MIDIERR_NOTREADY;
         }
@@ -1015,10 +1059,8 @@ void cond_wait_us(pthread_cond_t *cv, pthread_mutex_t *m, int64_t us)
     if (us > 1000000000LL) us = 1000000000LL;
     timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    ts.tv_sec += (time_t)(us / 1000000LL);
-    ts.tv_nsec += (long)((us % 1000000LL) * 1000LL);
-    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-    pthread_cond_clockwait(cv, m, CLOCK_MONOTONIC, &ts);
+    int64_t deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + us * 1000LL;
+    tt_cond_wait_look(cv, m, deadline_ns);
 }
 
 DWORD WINAPI player(void *arg)
@@ -1585,9 +1627,10 @@ DWORD WINAPI alsa_in_thread(void *arg)
                     if (b >= 0xF8) continue;
                     if (sysex.empty()) continue;
                     if ((b & 0x80) && b != 0xF7) { sysex.clear(); continue; }
-                    if (sysex.size() < MAX_SYSEX) sysex.push_back(b);
+                    if (!tt::try_vec_grow(sysex, sysex.size() + 1)) { sysex.clear(); continue; }
+                    sysex.push_back(b);
                     if (b == 0xF7) {
-                        if (sysex.size() < MAX_SYSEX)
+                        if (sysex.size() <= UINT32_MAX)
                             deliver_in_long_unlocked(m, sysex.data(), (DWORD)sysex.size());
                         sysex.clear();
                     }

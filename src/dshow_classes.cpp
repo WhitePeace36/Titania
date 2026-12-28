@@ -7851,7 +7851,7 @@ public:
 
         DDSD2_VMR desc{};
         desc.dwSize = sizeof(desc);
-        if (info.dwMaxBuffers > 64) return E_INVALIDARG;
+        if (info.dwMaxBuffers == UINT32_MAX) return E_OUTOFMEMORY;
         DWORD back = (info.dwMaxBuffers > 1) ? info.dwMaxBuffers : 0;
         desc.dwFlags = 0x1 /* DDSD_CAPS */ | 0x2 /* DDSD_HEIGHT */ | 0x4 /* DDSD_WIDTH */ | 0x1000 /* DDSD_PIXELFORMAT */;
         desc.caps.dwCaps = 0x40 /* DDSCAPS_OFFSCREENPLAIN */;
@@ -7880,8 +7880,8 @@ public:
             if (hr >= 0 && dd1) {
                 desc.dwSize = TT_64 ? 120u : 108u; /* sizeof(DDSURFACEDESC) */
                 std::vector<IDDSurf1_VMR *> chain;
-                chain.reserve(back + 1);
                 for (DWORD i = 0; i <= back; ++i) {
+                    if (!tt::try_vec_grow(chain, chain.size() + 1)) { hr = E_OUTOFMEMORY; break; }
                     desc.caps.dwCaps = 0x40u /* DDSCAPS_OFFSCREENPLAIN */ |
                                        (i == 0 ? 0x20u /* DDSCAPS_FRONTBUFFER */ : (i == 1 ? 0x4u /* DDSCAPS_BACKBUFFER */ : 0u));
                     void *s1 = nullptr;
@@ -17302,28 +17302,32 @@ public:
     HRESULT WINAPI AddGroup(IAMTimelineObj_ *group) override
     {
         if (!tt_probe_com_iface(group, 3, true)) return E_POINTER;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IAMTimeline_ *>(this));
         IAMTimelineGroup_ *grp = nullptr;
         HRESULT qhr;
         { tt::AppCall app; qhr = group->QueryInterface(StackGuid(IID_IAMTimelineGroup_), (void **)&grp); }
         if (qhr >= 0 && grp) {
+            refs.hold(grp, [](void *p) { tt::com_release_safe(static_cast<IAMTimelineGroup_ *>(p)); });
             if (tt_probe_com_iface(grp, 4, true)) { tt::AppCall app; grp->SetTimeline(this); }
-            tt::com_release_safe(grp);
+            refs.undo(grp);
         }
         std::shared_ptr<IAMTimelineObj_> sp = make_com_shared(group);
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock l(lock_);
         groups_.push_back(std::move(sp));
-        pthread_mutex_unlock(&lock_);
         return S_OK;
     }
     HRESULT WINAPI RemGroupFromList(IAMTimelineObj_ *group) override
     {
         if (!group) return E_POINTER;
         std::shared_ptr<IAMTimelineObj_> removed;
-        pthread_mutex_lock(&lock_);
-        for (auto it = groups_.begin(); it != groups_.end(); ++it) {
-            if (it->get() == group) { removed = std::move(*it); groups_.erase(it); break; }
+        {
+            tt::ScopedLock l(lock_);
+            for (auto it = groups_.begin(); it != groups_.end(); ++it) {
+                if (it->get() == group) { removed = std::move(*it); groups_.erase(it); break; }
+            }
         }
-        pthread_mutex_unlock(&lock_);
         if (removed) detach_group_timeline(removed.get());
         return removed ? S_OK : S_FALSE;
     }

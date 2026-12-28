@@ -28,6 +28,7 @@
 #include "com_server.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -2596,18 +2597,17 @@ class AggregateSource final : public EventGen<AggregateSource, IMFMediaSource_> 
         m.clear();
     }
     /* the active members (atomic GuestObjRef grabs, zero guest calls under lock_) */
-    std::vector<Member> snapshot(bool only_active, HRESULT *hr)
+    HRESULT snapshot(bool only_active, std::vector<Member> &v)
     {
-        std::vector<Member> v;
         tt::ScopedLock l(lock_);
-        *hr = shut_ ? MF_E_SHUTDOWN : S_OK;
-        if (shut_) return v;
+        if (shut_) return MF_E_SHUTDOWN;
         for (Member &m : members_) {
             if (only_active && !m.active) continue;
+            if (!tt::try_vec_grow(v, v.size() + 1)) { release_snapshot(v); v.clear(); return E_OUTOFMEMORY; }
             m.src->grab(); m.pd->grab();
             v.push_back(m);
         }
-        return v;
+        return S_OK;
     }
     static void release_snapshot(std::vector<Member> &v) { for (Member &m : v) { m.src->drop(); m.pd->drop(); } }
 public:
@@ -2726,11 +2726,14 @@ public:
     {
         if (!caps || !tt_mem_writable(caps, sizeof *caps)) return E_POINTER;
         tt::CallRefs refs;
-        HRESULT hr;
-        std::vector<Member> v = snapshot(false, &hr);
-        hold_snap(refs, v);
+        AddRef();
+        refs.hold(static_cast<IMFMediaSource_ *>(this));
+        tt::BoxVec<Member> vb;
+        if (!vb.v) return E_OUTOFMEMORY;
+        HRESULT hr = snapshot(false, *vb.v);
+        hold_snap(refs, *vb.v);
         DWORD any = 0, all = ~0u;
-        for (Member &m : v) {
+        for (Member &m : *vb.v) {
             DWORD c = 0;
             HRESULT chr;
             { tt::AppCall app; chr = m.src->ptr->GetCharacteristics(&c); }
@@ -2759,32 +2762,41 @@ public:
     {
         if (!pd) return E_INVALIDARG;
         tt::CallRefs refs;
-        HRESULT hr;
-        std::vector<Member> v = snapshot(false, &hr);
-        hold_snap(refs, v);
+        AddRef();
+        refs.hold(static_cast<IMFMediaSource_ *>(this));
+        tt::BoxVec<Member> vb;
+        tt::BoxVec<uint8_t> active_b;
+        if (!vb.v || !active_b.v) return E_OUTOFMEMORY;
+        HRESULT hr = snapshot(false, *vb.v);
+        hold_snap(refs, *vb.v);
+        auto &v = *vb.v;
+        auto &active = *active_b.v;
+        if (hr >= 0 && !v.empty()) {
+            if (!tt::try_vec_grow(active, v.size())) hr = E_OUTOFMEMORY;
+            else active.assign(v.size(), 0);
+        }
         DWORD total = 0;
         if (hr >= 0 && !tt_probe_com_iface(pd, 35, true)) hr = E_INVALIDARG;
         if (hr >= 0) { tt::AppCall app; hr = pd->GetStreamDescriptorCount(&total); }
         DWORD want = v.empty() ? 0 : v.back().first + v.back().count;
         if (hr >= 0 && total != want) hr = E_INVALIDARG;
-        std::vector<bool> active(v.size(), false);
         for (size_t i = 0; i < v.size() && hr >= 0; i++) {
             for (DWORD j = 0; j < v[i].count && hr >= 0; j++) {
                 BOOL sel = FALSE; IMFStreamDescriptor_ *sd = nullptr;
                 { tt::AppCall app; hr = pd->GetStreamDescriptorByIndex(v[i].first + j, &sel, &sd); }
                 if (hr >= 0) tt::com_release_safe(sd);
                 if (hr >= 0) { tt::AppCall app; hr = sel ? v[i].pd->ptr->SelectStream(j) : v[i].pd->ptr->DeselectStream(j); }
-                if (sel) active[i] = true;
+                if (sel) active[i] = 1;
             }
         }
         unsigned n_active = 0;
-        for (bool a : active) n_active += a;
+        for (uint8_t a : active) n_active += a ? 1u : 0u;
         if (hr >= 0 && !n_active) hr = E_INVALIDARG;
         if (hr >= 0) {
             tt::ScopedLock l(lock_);
             if (shut_) hr = MF_E_SHUTDOWN;
             else {
-                for (size_t i = 0; i < members_.size() && i < active.size(); i++) members_[i].active = active[i];
+                for (size_t i = 0; i < members_.size() && i < active.size(); i++) members_[i].active = active[i] != 0;
                 expected_ = n_active;
                 memset(counts_, 0, sizeof counts_);
             }
@@ -2796,18 +2808,21 @@ public:
     HRESULT for_active(HRESULT (WINAPI IMFMediaSource_::*op)(), int slot)
     {
         tt::CallRefs refs;
-        HRESULT hr;
-        std::vector<Member> v = snapshot(true, &hr);
-        hold_snap(refs, v);
+        AddRef();
+        refs.hold(static_cast<IMFMediaSource_ *>(this));
+        tt::BoxVec<Member> vb;
+        if (!vb.v) return E_OUTOFMEMORY;
+        HRESULT hr = snapshot(true, *vb.v);
+        hold_snap(refs, *vb.v);
         if (hr >= 0) {
             tt::ScopedLock l(lock_);
             if (shut_) hr = MF_E_SHUTDOWN;
             else {
-                expected_ = (unsigned)v.size();
+                expected_ = (unsigned)vb.v->size();
                 if (slot >= 0 && slot < 4) counts_[slot] = 0;
             }
         }
-        for (Member &m : v) if (hr >= 0) { tt::AppCall app; hr = (m.src->ptr->*op)(); }
+        for (Member &m : *vb.v) if (hr >= 0) { tt::AppCall app; hr = (m.src->ptr->*op)(); }
         return hr;
     }
     HRESULT WINAPI Stop() override { return for_active(&IMFMediaSource_::Stop, 2); }
@@ -2815,16 +2830,19 @@ public:
     HRESULT WINAPI Shutdown() override
     {
         tt::CallRefs refs;
-        std::vector<Member> m;
+        AddRef();
+        refs.hold(static_cast<IMFMediaSource_ *>(this));
+        tt::BoxVec<Member> mb;
+        if (!mb.v) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(lock_);
             if (shut_) return MF_E_SHUTDOWN;
             shut_ = true;
-            m.swap(members_);
+            mb.v->swap(members_);
         }
-        hold_snap(refs, m, true);
-        for (Member &x : m) if (x.relay) x.relay->detach();
-        for (Member &x : m) { tt::AppCall app; x.src->ptr->Shutdown(); }
+        hold_snap(refs, *mb.v, true);
+        for (Member &x : *mb.v) if (x.relay) x.relay->detach();
+        for (Member &x : *mb.v) { tt::AppCall app; x.src->ptr->Shutdown(); }
         if (queue_) queue_->Shutdown();
         return S_OK;
     }

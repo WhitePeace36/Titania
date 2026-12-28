@@ -7958,7 +7958,7 @@ struct Notif {
 pthread_mutex_t notif_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t notif_cond = PTHREAD_COND_INITIALIZER;
 std::vector<Notif *> notifs;
-struct NotifList { std::vector<Notif *> v; NotifList *next_retired = nullptr; };
+struct NotifList { std::vector<Notif *> v; std::string path; std::vector<uint8_t> data; NotifList *next_retired = nullptr; };
 Notif *retired_notifs = nullptr;
 NotifList *retired_notif_lists = nullptr;
 void drain_retired_notifs()
@@ -8331,9 +8331,9 @@ void deliver(const Node &n, bool arrival)
 {
     drain_retired_notifs();
     const GUID *ic = iface_class(n);
-    std::string path = ic ? iface_path(n) : "";
     auto *list = new (std::nothrow) NotifList();
     if (!list) return;
+    if (ic) list->path = iface_path(n);
     auto drop_refs = [](void *p) {
         if (!p) return;
         auto *nl = static_cast<NotifList *>(p);
@@ -8358,7 +8358,8 @@ void deliver(const Node &n, bool arrival)
         refs_unwind.held(list);
     }
     for (Notif *r : list->v) {
-        std::vector<uint8_t> data;
+        auto &data = list->data;
+        data.clear();
         auto with_string = [&](size_t off, const std::string &s) {
             data.assign(off + put_w(s, NULL, 0) * 2, 0);
             put_w(s, (WCHAR *)(data.data() + off), (DWORD)(data.size() - off) / 2);
@@ -8371,21 +8372,32 @@ void deliver(const Node &n, bool arrival)
             pthread_cond_broadcast(&notif_cond);
         }, true);
         /* Check r->dead under notif_lock before each delivery so an unregistered callback is never called. */
-        pthread_mutex_lock(&notif_lock);
-        if (r->dead) { pthread_mutex_unlock(&notif_lock); continue; }
-        if (r->type == 3) {
-            bool match = ic && (r->all || tt_guid_eq(r->guid, *ic));
-            HWND hwnd = r->hwnd;
-            bool is_wide = r->wide;
-            pthread_mutex_unlock(&notif_lock);
+        bool is_type3 = false, match = false, is_wide = false, skip = false;
+        HWND hwnd = nullptr;
+        {
+            tt::ScopedLock l(notif_lock);
+            if (r->dead || r->type == 4 || r->type == 5) {
+                skip = true;
+            } else if (r->type == 3) {
+                is_type3 = true;
+                match = ic && (r->all || tt_guid_eq(r->guid, *ic));
+                hwnd = r->hwnd;
+                is_wide = r->wide;
+            } else {
+                r->busy++;
+                busy_unwind.held(r);
+            }
+        }
+        if (skip) continue;
+        if (is_type3) {
             if (match) {
                 /* Do not hold r->busy across SendMessageTimeout: the UI thread's WM_DEVICECHANGE
                  * handler may call UnregisterDeviceNotification, which would otherwise deadlock 5s. */
                 if (is_wide) {
-                    with_string(28, path);
+                    with_string(28, list->path);
                 } else {
-                    data.assign(28 + path.size() + 1, 0);
-                    memcpy(data.data() + 28, path.c_str(), path.size() + 1);
+                    data.assign(28 + list->path.size() + 1, 0);
+                    memcpy(data.data() + 28, list->path.c_str(), list->path.size() + 1);
                 }
                 DWORD hdr[3] = { (DWORD)data.size(), 5, 0 };
                 memcpy(data.data(), hdr, 12);
@@ -8407,10 +8419,6 @@ void deliver(const Node &n, bool arrival)
             }
             continue;
         }
-        if (r->type == 4 || r->type == 5) { pthread_mutex_unlock(&notif_lock); continue; }
-        r->busy++;
-        busy_unwind.held(r);
-        pthread_mutex_unlock(&notif_lock);
         auto invoke_cb = [&](DWORD action) {
             if (!tt_code_callable((const void *)r->cb) || data.empty()) return;
             void *gbuf = tt_heap_alloc(data.size(), false);
@@ -8422,7 +8430,7 @@ void deliver(const Node &n, bool arrival)
             tt_heap_free(gbuf);
         };
         if (r->type == 0 && ic && (r->all || tt_guid_eq(r->guid, *ic))) {
-            with_string(24, path);
+            with_string(24, list->path);
             *(DWORD *)data.data() = 0;
             memcpy(data.data() + 8, ic, 16);
             invoke_cb(arrival ? 0 /* DEVICEINTERFACEARRIVAL */ : 1 /* REMOVAL */);
@@ -8442,11 +8450,12 @@ void deliver(const Node &n, bool arrival)
             *(DWORD *)data.data() = 1;
             invoke_cb(5 /* CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE */);
         }
-        pthread_mutex_lock(&notif_lock);
-        r->busy--;
-        pthread_cond_broadcast(&notif_cond);
-        busy_unwind.end();
-        pthread_mutex_unlock(&notif_lock);
+        {
+            tt::ScopedLock l(notif_lock);
+            r->busy--;
+            pthread_cond_broadcast(&notif_cond);
+            busy_unwind.end();
+        }
     }
     {
         tt::ScopedLock l(notif_lock);

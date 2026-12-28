@@ -16,6 +16,7 @@
  */
 #include "dshow.h"
 #include "mf_ffmpeg.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -1106,7 +1107,7 @@ public:
         self_pin.hold(this);
         tt::UnwindLock sl(state_lock_);
         tt::CallRefs refs;
-        std::vector<IMemAllocator_ *> allocs;
+        tt::BoxVec<IMemAllocator_ *> allocs_b;
         tt::UnwindUndo pending_undo(nullptr, stop_pending_undo, /*at_end=*/true);
         {
             tt::ScopedLock l(lock_);
@@ -1119,8 +1120,10 @@ public:
                 pending_undo.held(this);
             }
         }
-        snap_allocs(refs, allocs);
-        for (auto *a : allocs) { tt::AppCall app; a->Decommit(); }
+        if (allocs_b.v) {
+            snap_allocs(refs, *allocs_b.v);
+            for (auto *a : *allocs_b.v) { tt::AppCall app; a->Decommit(); }
+        }
         stop_streaming();
         {
             tt::ScopedLock l(lock_);
@@ -1140,7 +1143,9 @@ public:
         self_pin.hold(this);
         tt::UnwindLock sl(state_lock_);
         tt::CallRefs refs;
-        std::vector<IMemAllocator_ *> allocs;
+        tt::BoxVec<IMemAllocator_ *> allocs_b;
+        if (!allocs_b.v) return E_OUTOFMEMORY;
+        auto &allocs = *allocs_b.v;
         bool from_stop = false;
         uint32_t gen = 0;
         {

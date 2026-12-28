@@ -23,6 +23,7 @@
 #include "util/wipe.h"
 #include <new>
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
+extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1443,7 +1444,8 @@ DWORD WINAPI scan_worker_proc(void *)
         GUID guid = {};
         {
             tt::ScopedLock l(st.lock);
-            while (st.scan_queue.empty()) pthread_cond_wait(&st.scan_cond, &st.lock);
+            while (st.scan_queue.empty() && !tt_process_is_terminating()) tt_cond_wait_look(&st.scan_cond, &st.lock);
+            if (st.scan_queue.empty()) { st.scan_worker_started = false; return 0; }
             guid = st.scan_queue.front();
             st.scan_queue.pop_front();
         }
@@ -1458,7 +1460,7 @@ void enqueue_scan_complete(const GUID &guid)
     bool need_spawn = false;
     {
         tt::ScopedLock l(st.lock);
-        if (st.scan_queue.size() < 256) st.scan_queue.push_back(guid);
+        st.scan_queue.push_back(guid);
         if (!st.scan_worker_started) {
             st.scan_worker_started = true;
             need_spawn = true;

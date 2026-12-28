@@ -4386,7 +4386,8 @@ static bool http_kept_conn_dead(WS_CHANNEL *ch) {
     if (pfd.revents & (POLLERR | POLLHUP | POLLRDHUP)) {
         if (!ch->tls) {
             char b = 0;
-            ssize_t r = recv(ch->sockFd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+            ssize_t r;
+            do { r = recv(ch->sockFd, &b, 1, MSG_PEEK | MSG_DONTWAIT); } while (r < 0 && errno == EINTR);
             return r <= 0;
         }
     }

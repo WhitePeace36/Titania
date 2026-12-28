@@ -23,6 +23,7 @@
 #include "mf_ffmpeg.h"
 #include "istream.h"
 #include "util/asf_bitrate.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/close_error.h"
 #include "util/com_box.h"
@@ -6557,12 +6558,21 @@ public:
     HRESULT WINAPI EndWriting() override
     {
         tt::CallRefs sink_refs;
-        std::vector<tt::IUnknown *> sink_snap;
+        AddRef();
+        sink_refs.hold(static_cast<IWMWriter_ *>(this));
+        tt::BoxVec<tt::IUnknown *> sink_snap_b;
+        tt::BoxVec<tt::IUnknown *> live_sinks_b;
+        tt::BoxVec<tt::IUnknown *> drain_b;
+        if (!sink_snap_b.v || !live_sinks_b.v || !drain_b.v) return E_OUTOFMEMORY;
+        auto &sink_snap = *sink_snap_b.v;
+        auto &live_sinks = *live_sinks_b.v;
+        auto &drain = *drain_b.v;
         tt::UnwindUndo drain_guard((void *)nullptr, Advanced::sink_retired_drain_undo, /*at_end=*/false);
         tt::UnwindUndo reader_guard((void *)nullptr, Advanced::sink_reader_host_undo, /*at_end=*/true);
         {
             tt::ScopedLock l(core_.lock);
             if (!writing_) return NS_E_INVALID_REQUEST;
+            if (!sinks_.empty() && !tt::try_vec_grow(sink_snap, sinks_.size())) return E_OUTOFMEMORY;
             writing_ = false;
             sink_snap = sinks_;
             if (!sink_snap.empty()) {
@@ -6571,15 +6581,13 @@ public:
                 reader_guard.held(this);
             }
         }
-        std::vector<tt::IUnknown *> live_sinks;
         if (!sink_snap.empty()) {
             for (tt::IUnknown *s : sink_snap) {
                 if (s && tt::com_addref_safe(s)) {
                     sink_refs.hold(s, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
-                    live_sinks.push_back(s);
+                    if (tt::try_vec_grow(live_sinks, live_sinks.size() + 1)) live_sinks.push_back(s);
                 }
             }
-            std::vector<tt::IUnknown *> drain;
             {
                 tt::ScopedLock l(core_.lock);
                 reader_guard.end();

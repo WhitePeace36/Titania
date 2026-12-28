@@ -440,6 +440,11 @@ Apt *sta_here(void)
     int efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     Apt *a = new (std::nothrow) Apt{ id, nullptr, efd, PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, {}, false, 0, 0, false, 0 };
     if (!a) { if (efd >= 0) close(efd); return nullptr; }
+    tt::UnwindUndo a_undo(a, [](void *p) {
+        auto *x = static_cast<Apt *>(p);
+        if (x->efd >= 0) close(x->efd);
+        delete x;
+    });
     static const WCHAR cls[] = { 'O','l','e','M','a','i','n','T','h','r','e','a','d','W','n','d','C','l','a','s','s',0 };
     static const WCHAR name[] = { 'O','l','e','M','a','i','n','T','h','r','e','a','d','W','n','d','N','a','m','e',0 };
     struct WNDCLASSW_ { UINT style; void *proc; int cbc, cbw; HINSTANCE inst; HICON icon; HCURSOR cur; HBRUSH bg; const WCHAR *menu, *name; } wc = {};
@@ -455,6 +460,7 @@ Apt *sta_here(void)
     tt::ScopedLock l(apts_lock);
     apts.push_back(a);
     my_apt = a;
+    a_undo.end();
     return a;
 }
 typedef BOOL (WINAPI *post_t)(HWND, UINT, WPARAM, LPARAM);

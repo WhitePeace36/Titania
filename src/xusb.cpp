@@ -47,7 +47,9 @@
 #include "util/completing.h"
 #include "util/apc_hold.h"
 #include "util/io_closed.h"
+#include "util/io_threads.h"
 #include "util/plain_lock.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/unwind_undo.h"
 #include <pthread.h>
 #include <stdlib.h>
@@ -299,28 +301,33 @@ BOOL wait_sync(tt_xusbh *h, Wait w, WORD ver, uint8_t *out, DWORD out_len, DWORD
         undo.held(me);
     }
     for (;;) {
-        pthread_mutex_lock(&xs.wake);
-        uint64_t g = xs.gen;
-        pthread_mutex_unlock(&xs.wake);
+        uint64_t g;
+        {
+            tt::ScopedLock wl(xs.wake);
+            g = xs.gen;
+        }
         tt_joy_pad s;
         bool ok = tt_joy_gamepad(h->joy, &s);
         tt_object *drop = nullptr;
-        pthread_mutex_lock(&xs.lock);
-        bool cancelled = me->cancelled, done = cancelled || wait_done(h, w, ok, s);
-        if (done && !cancelled && ok && w == W_INPUT) { h->have_last = true; h->last = s.packet; }
-        if (done) {
-            if (me->linked) {
-                unlist_sync(h, me);
-                me->linked = false;
-                me->refs--;
-            }
-            undo.end();
-            if (--me->refs == 0) {
-                drop = me->obj;
-                delete me;
+        bool cancelled = false, done = false;
+        {
+            tt::ScopedLock l(xs.lock);
+            cancelled = me->cancelled || tt_process_only_exiter();
+            done = cancelled || wait_done(h, w, ok, s);
+            if (done && !cancelled && ok && w == W_INPUT) { h->have_last = true; h->last = s.packet; }
+            if (done) {
+                if (me->linked) {
+                    unlist_sync(h, me);
+                    me->linked = false;
+                    me->refs--;
+                }
+                undo.end();
+                if (--me->refs == 0) {
+                    drop = me->obj;
+                    delete me;
+                }
             }
         }
-        pthread_mutex_unlock(&xs.lock);
         if (drop) tt_object_release(drop);
         if (done) {
             if (cancelled) return fail(995 /* ERROR_OPERATION_ABORTED */);
@@ -332,9 +339,10 @@ BOOL wait_sync(tt_xusbh *h, Wait w, WORD ver, uint8_t *out, DWORD out_len, DWORD
             *ret = n;
             return TRUE;
         }
-        pthread_mutex_lock(&xs.wake);
-        while (xs.gen == g) pthread_cond_wait(&xs.cond, &xs.wake);
-        pthread_mutex_unlock(&xs.wake);
+        {
+            tt::ScopedLock wl(xs.wake);
+            while (xs.gen == g && !tt_process_only_exiter()) tt_cond_wait_look(&xs.cond, &xs.wake);
+        }
     }
 }
 

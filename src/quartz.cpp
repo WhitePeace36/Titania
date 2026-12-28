@@ -2653,8 +2653,8 @@ public:
             unsigned gen;
             {
                 tt::ScopedLock al(g->async_lock_);
-                while (!g->async_quit_ && !g->run_pending_) pthread_cond_wait(&g->async_cond_, &g->async_lock_);
-                if (g->async_quit_) {
+                while (!g->async_quit_ && !g->run_pending_ && !tt_process_only_exiter()) tt_cond_wait_look(&g->async_cond_, &g->async_lock_);
+                if (g->async_quit_ || tt_process_only_exiter()) {
                     worker_undo.end();
                     break;
                 }

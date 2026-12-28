@@ -4320,11 +4320,9 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
             if (!d_->name.empty() && d_->want_until && !d_->answered) {
                 struct timespec dl;
                 clock_gettime(CLOCK_MONOTONIC, &dl);
-                dl.tv_nsec += 250 * 1000000L;
-                if (dl.tv_nsec >= 1000000000L) { dl.tv_nsec -= 1000000000L; dl.tv_sec++; }
+                int64_t deadline_ns = (int64_t)dl.tv_sec * 1000000000LL + dl.tv_nsec + 250000000LL;
                 while (d_->want_until && now_100ns() < d_->want_until && !d_->answered && !tt_process_only_exiter()) {
-                    int rc = pthread_cond_clockwait(&be.vcond, &be.vlock, CLOCK_MONOTONIC, &dl);
-                    if (rc && rc != EINTR) break;
+                    if (!tt_cond_wait_look(&be.vcond, &be.vlock, deadline_ns)) break;
                 }
             }
             Volume pv = d_->vol; bool pm = d_->mute;

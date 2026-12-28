@@ -18,7 +18,9 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/io_threads.h"
 #include "util/try_alloc.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/unwind_undo.h"
 #include <errno.h>
 #include <limits.h>
@@ -974,7 +976,8 @@ public:
             if (waiting_ || in_flight_) return MF_E_MULTIPLE_SUBSCRIBERS_;
             while (events_.empty()) {
                 if (flags & 1 /* MF_EVENT_FLAG_NO_WAIT */) return MF_E_NO_EVENTS_AVAILABLE;
-                pthread_cond_wait(&c_, &m_);
+                if (tt_process_only_exiter()) return MF_E_SHUTDOWN;
+                tt_cond_wait_look(&c_, &m_);
                 if (shutdown_) return MF_E_SHUTDOWN;
             }
             res = events_.front();
@@ -1000,6 +1003,9 @@ public:
                 return MF_E_MULTIPLE_SUBSCRIBERS_;
             }
         }
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMFMediaEventQueue_ *>(this));
         IMFAsyncResult_ *ar = nullptr;
         HRESULT hr;
         {
@@ -1007,6 +1013,7 @@ public:
             hr = tt_rtwq_create_async_result(nullptr, cb, state, &ar);
         }
         if (hr < 0 || !ar) return hr < 0 ? hr : E_OUTOFMEMORY;
+        refs.hold(ar, [](void *p) { tt::com_release_safe(static_cast<IMFAsyncResult_ *>(p)); });
         IMFAsyncResult_ *r = nullptr;
         IMFMediaEvent_ *ov = nullptr;
         HRESULT ret = S_OK;
@@ -1021,15 +1028,21 @@ public:
                 else ret = MF_E_MULTIPLE_SUBSCRIBERS_;
             } else {
                 waiting_ = ar;
+                refs.give(ar);
                 ar = nullptr;
                 waiting_cb_ = cb;
                 waiting_state_ = state;
                 r = complete_locked(&ov);
             }
         }
-        tt::com_release_safe(ar);
-        tt::com_release_safe(ov);
-        if (r) tt_rtwq_invoke_callback_take(r);
+        if (ov) refs.hold(ov, [](void *p) { tt::com_release_safe(static_cast<IMFMediaEvent_ *>(p)); });
+        if (r) refs.hold(r, [](void *p) { tt::com_release_safe(static_cast<IMFAsyncResult_ *>(p)); });
+        if (ar) refs.undo(ar);
+        if (ov) refs.undo(ov);
+        if (r) {
+            refs.give(r);
+            tt_rtwq_invoke_callback_take(r);
+        }
         return ret;
     }
     HRESULT WINAPI EndGetEvent(IMFAsyncResult_ *result, IMFMediaEvent_ **ev) override
@@ -1595,13 +1608,16 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
         return qi(*piid, out, { &IID_IMediaBuffer });
     }
     HRESULT WINAPI SetLength(DWORD len) override
     {
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMediaBuffer_ *>(this));
         DWORD max = 0;
         HRESULT hr;
         { tt::AppCall app; hr = buf_->GetMaxLength(&max); }
@@ -1612,19 +1628,27 @@ public:
     }
     HRESULT WINAPI GetMaxLength(DWORD *len) override
     {
-        if (!len) return E_POINTER;
+        if (!len || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMediaBuffer_ *>(this));
         DWORD max = 0;
         HRESULT hr;
         { tt::AppCall app; hr = buf_->GetMaxLength(&max); }
         if (hr < 0) return hr;
-        *len = max > offset_ ? max - offset_ : 0;
+        if (!tt_poke(len, max > offset_ ? max - offset_ : (DWORD)0)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetBufferAndLength(BYTE **data, DWORD *len) override
     {
         if (!data && !len) return E_POINTER;
+        if (data && !tt_mem_writable(data, sizeof(*data))) return E_POINTER;
+        if (len && !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
         if (data) *data = nullptr;
         if (len) *len = 0;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMediaBuffer_ *>(this));
         BYTE *base = nullptr;
         if (data) {
             bool already = false;
@@ -1661,9 +1685,9 @@ public:
         }
         if (data) {
             if (!base && offset_) return E_INVALIDARG;
-            *data = base + offset_;
+            if (!tt_poke(data, base + offset_)) return E_POINTER;
         }
-        if (len) *len = cur > offset_ ? cur - offset_ : 0;
+        if (len && !tt_poke(len, cur > offset_ ? cur - offset_ : (DWORD)0)) return E_POINTER;
         return S_OK;
     }
 };
@@ -1703,6 +1727,9 @@ public:
         if (!data || !tt_mem_writable(data, sizeof(*data))) return E_POINTER;
         if (max && !tt_mem_writable(max, sizeof(*max))) return E_POINTER;
         if (cur && !tt_mem_writable(cur, sizeof(*cur))) return E_POINTER;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMFMediaBuffer_ *>(this));
         BYTE *base = nullptr;
         DWORD imax = 0, icur = 0;
         HRESULT hr;

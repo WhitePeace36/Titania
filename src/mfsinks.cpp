@@ -620,16 +620,14 @@ public:
     void wait_cond_ms(DWORD wait_ms)
     {
         if (wait_ms == 0xFFFFFFFFu /* INFINITE */) {
-            pthread_cond_wait(&cond_, &lock_);
+            if (!tt_process_only_exiter()) tt_cond_wait_look(&cond_, &lock_);
             return;
         }
         if (wait_ms > 3600000u) wait_ms = 3600000u;
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
-        int64_t ns = (int64_t)ts.tv_nsec + (int64_t)(wait_ms ? wait_ms : 1) * 1000000LL;
-        ts.tv_sec += (time_t)(ns / 1000000000LL);
-        ts.tv_nsec = (long)(ns % 1000000000LL);
-        pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &ts);
+        int64_t deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + (int64_t)(wait_ms ? wait_ms : 1) * 1000000LL;
+        tt_cond_wait_look(&cond_, &lock_, deadline_ns);
     }
     /* presenter thread exited/unwound in a guest COM callback: unblock Shutdown() and drop ref */
     static void presenter_unwound(void *p)
@@ -672,9 +670,9 @@ public:
                 ComRef<IMFPresentationClock_> clock;
                 {
                     tt::ScopedLock l(lock_);
-                    while (!shutdown_ && (items_.empty() || state_ != RUNNING || timer_))
-                        pthread_cond_wait(&cond_, &lock_);
-                    if (shutdown_) {
+                    while (!shutdown_ && !tt_process_only_exiter() && (items_.empty() || state_ != RUNNING || timer_))
+                        tt_cond_wait_look(&cond_, &lock_);
+                    if (shutdown_ || tt_process_only_exiter()) {
                         /* the reference first: Shutdown waits for thread_running_, and after it the caller's last Release has to be the
                          * end of the sink and of what it holds of the program */
                         pres_undo.end();
@@ -926,70 +924,75 @@ public:
     HRESULT WINAPI Shutdown() override
     {
         tt::CallRefs refs;
-        ComRef<IMFPresentationClock_> clock;
-        ComRef<IMFTimer_> t;
-        ComRef<tt::IUnknown> k;
-        ComRef<IMFMediaType_> old_cur;
-        std::deque<Item> dropped;
-        bool drop_stream_app = false;
+        ref();
+        refs.hold(this, [](void *p) { static_cast<Sink *>(p)->unref(); });
+        ComBox<IMFTimer_> *t_box = nullptr;
+        ComBox<tt::IUnknown> *k_box = nullptr;
         {
-            tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            shutdown_ = true;
-            drop_stream_app = stream_holds_app_;
-            stream_holds_app_ = false;
-            old_cur.swap(current_);
-            dropped = std::move(items_);
-            clock.swap(clock_);
-            t.swap(timer_);
-            k.swap(timer_key_);
-            timer_active_ = false;
-            timer_gen_++;
-            wake();
-            r_->abort();   /* a long chunked render() would otherwise hold this wait for the whole sample */
-            bool self = has_presenter_tid_ && pthread_equal(pthread_self(), presenter_tid_);
-            for (pthread_t tid : render_tids_) {
-                if (pthread_equal(pthread_self(), tid)) { self = true; break; }
+            ComRef<IMFPresentationClock_> clock;
+            ComRef<IMFTimer_> t;
+            ComRef<tt::IUnknown> k;
+            ComRef<IMFMediaType_> old_cur;
+            std::deque<Item> dropped;
+            bool drop_stream_app = false;
+            {
+                tt::ScopedLock l(lock_);
+                if (shutdown_) return MF_E_SHUTDOWN;
+                shutdown_ = true;
+                drop_stream_app = stream_holds_app_;
+                stream_holds_app_ = false;
+                old_cur.swap(current_);
+                dropped = std::move(items_);
+                clock.swap(clock_);
+                t.swap(timer_);
+                k.swap(timer_key_);
+                timer_active_ = false;
+                timer_gen_++;
+                wake();
+                r_->abort();   /* a long chunked render() would otherwise hold this wait for the whole sample */
+                bool self = has_presenter_tid_ && pthread_equal(pthread_self(), presenter_tid_);
+                for (pthread_t tid : render_tids_) {
+                    if (pthread_equal(pthread_self(), tid)) { self = true; break; }
+                }
+                if (!self) {
+                    while ((!render_tids_.empty() || thread_running_) && !tt_process_only_exiter())
+                        tt_cond_wait_look(&cond_, &lock_);   /* Win11 sweep170: sent=0; do not hang in DLL_PROCESS_DETACH */
+                }
             }
-            if (!self) {
-                while ((!render_tids_.empty() || thread_running_) && !tt_process_only_exiter())
-                    tt_cond_wait_look(&cond_, &lock_);   /* Win11 sweep170: sent=0; do not hang in DLL_PROCESS_DETACH */
+            /* Register LIFO teardown matching original order on both normal return and SEH unwind:
+             * CancelTimer -> k/t drop -> queued samples Release -> queues Shutdown ->
+             * RemoveClockStateSink + clock drop -> r_->shutdown() -> old_cur drop -> drop_stream_app -> self pin. */
+            if (drop_stream_app) refs.hold(this);
+            if (auto *cb = old_cur.take_box()) refs.hold(cb, [](void *p) { static_cast<ComBox<IMFMediaType_> *>(p)->drop(); });
+            refs.hold(this, [](void *p) { static_cast<Sink *>(p)->r_->shutdown(); });
+            struct ClkDrop { Sink *s; ComBox<IMFPresentationClock_> *box; };
+            if (auto *clk_box = clock.take_box()) {
+                if (auto *cd = new (std::nothrow) ClkDrop{ this, clk_box }) {
+                    refs.hold(cd, [](void *p) {
+                        auto *d = static_cast<ClkDrop *>(p);
+                        auto *b = d->box;
+                        auto *s = d->s;
+                        delete d;
+                        tt::CallRefs crefs;
+                        crefs.hold(b, [](void *x) { static_cast<ComBox<IMFPresentationClock_> *>(x)->drop(); });
+                        { tt::AppCall app; b->ptr->RemoveClockStateSink(&s->clock_sink_); }
+                    });
+                } else {
+                    refs.hold(clk_box, [](void *p) { static_cast<ComBox<IMFPresentationClock_> *>(p)->drop(); });
+                }
             }
+            refs.hold(this, [](void *p) {
+                auto *s = static_cast<Sink *>(p);
+                s->stream_.shutdown_queue();
+                s->events_.shutdown_queue();
+            });
+            t_box = hold_comref(refs, t);
+            k_box = hold_comref(refs, k);
+            for (auto &i : dropped)
+                if (i.sample) refs.hold(i.sample, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
+            for (auto &i : dropped)
+                if (!i.sample) marker_done(i, E_ABORT_);
         }
-        /* Register LIFO teardown matching original order on both normal return and SEH unwind:
-         * CancelTimer -> k/t drop -> queued samples Release -> queues Shutdown ->
-         * RemoveClockStateSink + clock drop -> r_->shutdown() -> old_cur drop -> drop_stream_app. */
-        if (drop_stream_app) refs.hold(this);
-        if (auto *cb = old_cur.take_box()) refs.hold(cb, [](void *p) { static_cast<ComBox<IMFMediaType_> *>(p)->drop(); });
-        refs.hold(this, [](void *p) { static_cast<Sink *>(p)->r_->shutdown(); });
-        struct ClkDrop { Sink *s; ComBox<IMFPresentationClock_> *box; };
-        if (auto *clk_box = clock.take_box()) {
-            if (auto *cd = new (std::nothrow) ClkDrop{ this, clk_box }) {
-                refs.hold(cd, [](void *p) {
-                    auto *d = static_cast<ClkDrop *>(p);
-                    auto *b = d->box;
-                    auto *s = d->s;
-                    delete d;
-                    tt::CallRefs crefs;
-                    crefs.hold(b, [](void *x) { static_cast<ComBox<IMFPresentationClock_> *>(x)->drop(); });
-                    { tt::AppCall app; b->ptr->RemoveClockStateSink(&s->clock_sink_); }
-                });
-            } else {
-                refs.hold(clk_box, [](void *p) { static_cast<ComBox<IMFPresentationClock_> *>(p)->drop(); });
-            }
-        }
-        refs.hold(this, [](void *p) {
-            auto *s = static_cast<Sink *>(p);
-            s->stream_.shutdown_queue();
-            s->events_.shutdown_queue();
-        });
-        auto *t_box = hold_comref(refs, t);
-        auto *k_box = hold_comref(refs, k);
-        for (auto &i : dropped)
-            if (i.sample) refs.hold(i.sample, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
-        for (auto &i : dropped)
-            if (!i.sample) marker_done(i, E_ABORT_);
-        dropped.clear();
         if (t_box && k_box) { tt::AppCall app; t_box->ptr->CancelTimer(k_box->ptr); }
         return S_OK;
     }
@@ -2545,10 +2548,8 @@ public:
                 if (ts_state_ == MFCLOCK_STATE_PAUSED) continue;
                 struct timespec ts;
                 clock_gettime(CLOCK_MONOTONIC, &ts);
-                int64_t ns = (int64_t)ts.tv_nsec + wait_ns;
-                ts.tv_sec += (time_t)(ns / 1000000000LL);
-                ts.tv_nsec = (long)(ns % 1000000000LL);
-                pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &ts);
+                int64_t deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + wait_ns;
+                tt_cond_wait_look(&cond_, &lock_, deadline_ns);
             }
         }
     }

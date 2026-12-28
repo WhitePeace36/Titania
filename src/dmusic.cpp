@@ -5580,9 +5580,9 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
 
             {
                 tt::ScopedLock l(mtx_);
-                auto should_stop = [&]() { return player_stop_ || player_gen_ != my_gen; };
+                auto should_stop = [&]() { return player_stop_ || player_gen_ != my_gen || tt_process_in_exit_process(); };
                 while (!should_stop() && pending_msgs_.empty() && all_plays_parked()) {
-                    pthread_cond_wait(&player_cv_, &mtx_);
+                    tt_cond_wait_look(&player_cv_, &mtx_);
                 }
                 if (should_stop()) break;
 
@@ -5709,12 +5709,10 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
             if (sleep_ns > 0) {
                 struct timespec ts{};
                 clock_gettime(CLOCK_MONOTONIC, &ts);
-                uint64_t nsec = (uint64_t)ts.tv_nsec + sleep_ns;
-                ts.tv_sec += (time_t)(nsec / 1000000000ull);
-                ts.tv_nsec = (long)(nsec % 1000000000ull);
+                int64_t deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + (int64_t)sleep_ns;
                 tt::ScopedLock l(mtx_);
-                if (!player_stop_ && player_gen_ == my_gen && !all_plays_parked() && pending_msgs_.empty())
-                    pthread_cond_clockwait(&player_cv_, &mtx_, CLOCK_MONOTONIC, &ts);
+                if (!player_stop_ && player_gen_ == my_gen && !tt_process_in_exit_process() && !all_plays_parked() && pending_msgs_.empty())
+                    tt_cond_wait_look(&player_cv_, &mtx_, deadline_ns);
             }
         }
 

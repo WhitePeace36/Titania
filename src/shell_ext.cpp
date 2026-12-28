@@ -5663,7 +5663,7 @@ public:
             return (HRESULT)0x80020001; /* DISP_E_UNKNOWNINTERFACE */
         if (cNames == 0) return S_OK;
         size_t nb = 0, ib = 0;
-        if (cNames > 256 || !tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &nb) ||
+        if (!tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &nb) ||
             !tt::checked_mul((size_t)cNames, sizeof(LONG), &ib) ||
             !rgszNames || !tt_mem_readable(rgszNames, nb) || !rgDispId || !tt_mem_writable(rgDispId, ib))
             return E_POINTER;

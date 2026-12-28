@@ -10,7 +10,9 @@
 #include "titania.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/io_threads.h"
 #include "util/plain_lock.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -717,31 +719,22 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
         if (!ok) return SCARD_E_INVALID_PARAMETER_;
     }
 
-    struct timespec deadline {};
-    bool has_deadline = (dwTimeout != 0 && dwTimeout != 0xFFFFFFFFu);
-    if (has_deadline) {
-        clock_gettime(CLOCK_MONOTONIC, &deadline);
+    int64_t deadline_ns = -1;
+    if (dwTimeout != 0 && dwTimeout != 0xFFFFFFFFu) {
+        struct timespec now_ts {};
+        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        int64_t now_ns = (int64_t)now_ts.tv_sec * 1000000000LL + now_ts.tv_nsec;
         uint64_t add_ns = (uint64_t)dwTimeout * 1000000ULL;
-        uint64_t ns = (uint64_t)deadline.tv_nsec + (add_ns % 1000000000ULL);
-        uint64_t add_sec = (add_ns / 1000000000ULL) + (ns / 1000000000ULL);
-        constexpr time_t kMaxTime = std::numeric_limits<time_t>::max();
-        if (deadline.tv_sec < 0 || add_sec > (uint64_t)(kMaxTime - deadline.tv_sec)) {
-            /* Timeout exceeds representable time_t (e.g. 32-bit time_t near INT32_MAX): wait unbounded */
-            has_deadline = false;
-        } else {
-            deadline.tv_sec += (time_t)add_sec;
-            deadline.tv_nsec = (long)(ns % 1000000000ULL);
-        }
+        if (now_ns >= 0 && add_ns <= (uint64_t)(std::numeric_limits<int64_t>::max() - now_ns))
+            deadline_ns = now_ns + (int64_t)add_ns;
     }
 
     tt::UnwindUndo wait_undo(nullptr, undo_scard_wait, /*at_end=*/true);
-    pthread_mutex_lock(&g_scard_lock);
+    tt::ScopedLock lk(g_scard_lock);
     ensure_db_locked();
     auto cit = g_contexts.find(hContext);
     if (cit == g_contexts.end() || !cit->second || !cit->second->alive) {
-        LONG err = context_invalid_err_locked(hContext);
-        pthread_mutex_unlock(&g_scard_lock);
-        return err;
+        return context_invalid_err_locked(hContext);
     }
     ContextObj *ctx = cit->second;
 
@@ -791,11 +784,11 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
     };
 
     if (evaluate()) {
-        pthread_mutex_unlock(&g_scard_lock);
+        lk.unlock();
         return flush_states() ? SCARD_S_SUCCESS_ : SCARD_E_INVALID_PARAMETER_;
     }
     if (dwTimeout == 0) {
-        pthread_mutex_unlock(&g_scard_lock);
+        lk.unlock();
         return flush_states() ? SCARD_E_TIMEOUT_ : SCARD_E_INVALID_PARAMETER_;
     }
 
@@ -803,7 +796,7 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
     wait_undo.held(ctx);
     LONG result = SCARD_S_SUCCESS_;
     for (;;) {
-        if (!ctx->alive || ctx->cancelled) {
+        if (!ctx->alive || ctx->cancelled || tt_process_only_exiter()) {
             result = SCARD_E_CANCELLED_;
             break;
         }
@@ -811,25 +804,8 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
             result = SCARD_S_SUCCESS_;
             break;
         }
-        int wr;
-        if (has_deadline)
-            wr = pthread_cond_clockwait(&ctx->cv, &g_scard_lock, CLOCK_MONOTONIC, &deadline);
-        else
-            wr = pthread_cond_wait(&ctx->cv, &g_scard_lock);
-        if (!ctx->alive || ctx->cancelled) {
-            result = SCARD_E_CANCELLED_;
-            break;
-        }
-        if (evaluate()) {
-            result = SCARD_S_SUCCESS_;
-            break;
-        }
-        if (wr == ETIMEDOUT) {
+        if (!tt_cond_wait_look(&ctx->cv, &g_scard_lock, deadline_ns)) {
             result = SCARD_E_TIMEOUT_;
-            break;
-        }
-        if (wr != 0 && wr != EINTR) {
-            result = SCARD_F_INTERNAL_ERROR_;
             break;
         }
     }
@@ -837,7 +813,7 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
     wait_undo.end();
     if (ctx->waiting == 0) ctx->cancelled = false;
     bool should_free = (!ctx->alive && ctx->waiting == 0);
-    pthread_mutex_unlock(&g_scard_lock);
+    lk.unlock();
     if (should_free) {
         pthread_cond_destroy(&ctx->cv);
         delete ctx;
