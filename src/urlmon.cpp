@@ -851,7 +851,7 @@ template <class T> struct UmUnwindBox {
     tt::UnwindUndo undo;
     static void drop(void *p) { delete static_cast<T *>(p); }
     __attribute__((always_inline)) UmUnwindBox() : ptr(new (std::nothrow) T()), undo(ptr, drop, false) {}
-    ~UmUnwindBox() { undo.end(); delete ptr; }
+    __attribute__((always_inline)) ~UmUnwindBox() { auto *old = ptr; ptr = nullptr; undo.end(); delete old; }
     T *operator->() const { return ptr; }
     T &operator*() const { return *ptr; }
     explicit operator bool() const { return ptr != nullptr; }
@@ -5887,7 +5887,6 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         }
         pthread_cond_broadcast(&self_obj->cont_cv_);
         pthread_mutex_unlock(&self_obj->mu_);
-        if (!tt_unwind_ending) self_obj->Release();   /* (the last one releases objects of the program) */
     }
 
     HRESULT continue_inner(PROTOCOLDATA_um *pd)
@@ -5895,6 +5894,10 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         /* Track in-flight Continue() so cross-thread Terminate() waits before resetting inner_,
          * while same-thread redirects inside Continue() can tear down and destroy the old
          * aggregated protocol immediately before Continue() returns. */
+        tt::CallRefs self_ref;
+        AddRef();
+        self_ref.hold(this);
+
         IInternetProtocol_um *raw = nullptr;
         ComPin<tt::IUnknown> iu;
         pid_t self = tt_current()->tid;
@@ -5909,7 +5912,6 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
 
         HRESULT hr = E_FAIL_;
         if (raw) {
-            AddRef();
             {
                 tt_unwind_entry on_unwind(this, unwind_continue);
                 if (com_vtbl_ok(raw, 5)) { tt::AppCall app; hr = raw->Continue(pd); }
@@ -5923,13 +5925,13 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             }
             pthread_cond_broadcast(&cont_cv_);
             pthread_mutex_unlock(&mu_);
-            Release();
         } else if (iu && com_vtbl_ok(iu.get(), 3)) {
             IInternetProtocol_um *p = nullptr;
             HRESULT qhr = um_qi_local(iu.get(), IID_IInternetProtocol_um, &p);
             if (SUCCEEDED(qhr) && p) {
+                self_ref.hold(p, um_rel_unk);
                 if (com_vtbl_ok(p, 5)) { tt::AppCall app; hr = p->Continue(pd); }
-                if (com_vtbl_ok(p, 3)) { tt::AppCall app; p->Release(); }
+                self_ref.undo(p);
             }
         }
         free_switch_copy(pd);
@@ -5942,7 +5944,6 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         pthread_mutex_lock(&self->mu_);
         if (self->in_outer_report_data_ > 0) self->in_outer_report_data_--;
         pthread_mutex_unlock(&self->mu_);
-        self->Release();
     }
     static void dec_sniff_read(void *p)
     {
@@ -6031,8 +6032,11 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
     HRESULT call_outer_report_data(IInternetProtocolSink_um *s, DWORD bscf, ULONG prog, ULONG maxp)
     {
         if (!com_vtbl_ok(s, 6)) return E_FAIL_;
-        tt::UnwindUndo rd_undo(nullptr, dec_outer_report_data);
+        tt::CallRefs self_ref;
         AddRef();
+        self_ref.hold(this);
+
+        tt::UnwindUndo rd_undo(nullptr, dec_outer_report_data);
         pthread_mutex_lock(&mu_);
         in_outer_report_data_++;
         pthread_mutex_unlock(&mu_);
@@ -6046,21 +6050,24 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         HRESULT phr = S_OK;
         DWORD perr = 0;
         bool hstr = false;
-        std::u16string pstr;
-        pthread_mutex_lock(&mu_);
-        in_outer_report_data_--;
-        if (in_outer_report_data_ == 0 && has_pending_res_) {
-            has_pending_res_ = false;
-            flush = true;
-            phr = pending_res_hr_;
-            perr = pending_res_err_;
-            hstr = pending_res_has_str_;
-            pstr = std::move(pending_res_str_);
+        GuestBuf gstr;
+        {
+            std::u16string pstr;
+            pthread_mutex_lock(&mu_);
+            in_outer_report_data_--;
+            if (in_outer_report_data_ == 0 && has_pending_res_) {
+                has_pending_res_ = false;
+                flush = true;
+                phr = pending_res_hr_;
+                perr = pending_res_err_;
+                hstr = pending_res_has_str_;
+                pstr = std::move(pending_res_str_);
+            }
+            pthread_mutex_unlock(&mu_);
+            rd_undo.end();
+            if (flush && hstr) gstr.set_w(pstr);
         }
-        pthread_mutex_unlock(&mu_);
-        rd_undo.end();
-        Release();
-        if (flush) handle_sink_result(phr, perr, hstr ? (const WCHAR *)pstr.c_str() : nullptr);
+        if (flush) handle_sink_result(phr, perr, hstr ? gstr.w() : nullptr);
         return hr;
     }
 
@@ -6110,20 +6117,28 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
 
     bool try_install_mime_filter(const std::u16string &mime_u16, bool from_verified)
     {
-        std::string mime_lo = ascii_lower((const WCHAR *)mime_u16.c_str(), mime_u16.size());
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+
         tt::IUnknown *cf_unk = nullptr;
         GUID clsid = {};
-        if (!session_find_mime_filter(*sess_, mime_lo, &cf_unk, &clsid) || !cf_unk) return false;
+        {
+            UmUnwindBox<std::string> mime_lo;
+            if (!mime_lo) return false;
+            *mime_lo = ascii_lower((const WCHAR *)mime_u16.c_str(), mime_u16.size());
+            if (!session_find_mime_filter(*sess_, *mime_lo, &cf_unk, &clsid) || !cf_unk) return false;
+        }
+        refs.hold(cf_unk, um_rel_unk);
         IInternetProtocol_um *fp = nullptr;
         auto *cf = reinterpret_cast<IClassFactory_um *>(cf_unk);
         HRESULT hr = E_FAIL_;
         if (com_vtbl_ok(cf, 4)) hr = um_cf_create_local(cf, nullptr, IID_IInternetProtocol_um, &fp);
-        if (com_vtbl_ok(cf, 3)) { tt::AppCall app; cf->Release(); }
-        if (FAILED(hr) || !fp || !com_vtbl_ok(fp, 13)) {
-            if (SUCCEEDED(hr) && fp) tt::com_release_safe(fp);
-            return false;
-        }
+        if (SUCCEEDED(hr) && fp) refs.hold(fp, um_rel_unk);
+        refs.undo(cf_unk);
+        if (FAILED(hr) || !fp || !com_vtbl_ok(fp, 13)) return false;
 
+        refs.give(fp);
         ComPin<IInternetProtocol_um> sp_fp(tt::ComBoxNode<IInternetProtocol_um>::adopt(fp));
         if (!sp_fp) return false;
 
@@ -6133,6 +6148,11 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
 
         auto *shim = new (std::nothrow) FilterProtocolShim(this);
         if (!shim) return false;
+        refs.hold(shim, [](void *p) {
+            auto *sh = static_cast<FilterProtocolShim *>(p);
+            sh->detach();
+            sh->Release();
+        });
 
         IInternetProtocolSink_um *fs = nullptr;
         HRESULT qhr = um_qi_local(sp_fp.get(), IID_IInternetProtocolSink_um, &fs);
@@ -6142,20 +6162,17 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         }
 
         ComPin<IInternetProtocolSink_um> sp_fs(tt::ComBoxNode<IInternetProtocolSink_um>::adopt(fs));
-        if (fs && !sp_fs) { shim->detach(); shim->Release(); return false; }
+        if (fs && !sp_fs) return false;
         ComPin<IInternetProtocolSink_um> os;
         pthread_mutex_lock(&mu_);
         if (filter_proto_) {
             pthread_mutex_unlock(&mu_);
-            shim->detach();
-            shim->Release();
-            sp_fs.reset();
-            sp_fp.reset();
             return false;
         }
         filter_proto_.set_node(sp_fp.pin_node());
         filter_sink_.set_node(sp_fs.take());
         filter_shim_ = shim;
+        refs.give(shim);
         os.hold(outer_sink_.pin_node());
         if (from_verified) {
             mime_verified_ = true;
@@ -6217,29 +6234,35 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         }
 
         if (code == 22 /* BINDSTATUS_VERIFIEDMIMETYPEAVAILABLE */) {
-            std::u16string m;
-            if (text) read_guest_wstr(text, m);
-            if (!from_filter && !has_filter && !m.empty() && try_install_mime_filter(m, true))
-                return S_OK;
-            pthread_mutex_lock(&mu_);
-            mime_verified_ = true;
-            need_sniff_ = false;
-            proposed_mime_ = m;
-            pthread_mutex_unlock(&mu_);
+            {
+                UmUnwindBox<std::u16string> m;
+                if (!m) return E_OUTOFMEMORY_;
+                if (text) read_guest_wstr(text, *m);
+                if (!from_filter && !has_filter && !m->empty() && try_install_mime_filter(*m, true))
+                    return S_OK;
+                pthread_mutex_lock(&mu_);
+                mime_verified_ = true;
+                need_sniff_ = false;
+                proposed_mime_ = std::move(*m);
+                pthread_mutex_unlock(&mu_);
+            }
             HRESULT hr; { tt::AppCall app; hr = s->ReportProgress(13 /* BINDSTATUS_MIMETYPEAVAILABLE */, text); } return hr;
         }
 
         if (code == 13 /* BINDSTATUS_MIMETYPEAVAILABLE */) {
-            std::u16string m;
-            if (text) read_guest_wstr(text, m);
-            if (!from_filter && !has_filter && !m.empty() && try_install_mime_filter(m, false))
-                return S_OK;
-            if (!verified && (gpi & PI_MIMEVERIFICATION_)) {
-                pthread_mutex_lock(&mu_);
-                proposed_mime_ = m;
-                need_sniff_ = true;
-                pthread_mutex_unlock(&mu_);
-                return S_OK;
+            {
+                UmUnwindBox<std::u16string> m;
+                if (!m) return E_OUTOFMEMORY_;
+                if (text) read_guest_wstr(text, *m);
+                if (!from_filter && !has_filter && !m->empty() && try_install_mime_filter(*m, false))
+                    return S_OK;
+                if (!verified && (gpi & PI_MIMEVERIFICATION_)) {
+                    pthread_mutex_lock(&mu_);
+                    proposed_mime_ = std::move(*m);
+                    need_sniff_ = true;
+                    pthread_mutex_unlock(&mu_);
+                    return S_OK;
+                }
             }
             HRESULT hr; { tt::AppCall app; hr = s->ReportProgress(code, text); } return hr;
         }
@@ -6401,10 +6424,13 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             if (c == std::u16string::npos || c == b) return {};
             return ascii_lower((const WCHAR *)(u.c_str() + b), c - b);
         };
-        std::string from_sc = scheme_of(cur_url_);
-        std::string to_sc = scheme_of(res_copy);
-        bool unsafe_redir = (from_sc == "http" || from_sc == "https") &&
-                            (to_sc != "http" && to_sc != "https");
+        bool unsafe_redir = false;
+        {
+            std::string from_sc = scheme_of(cur_url_);
+            std::string to_sc = scheme_of(res_copy);
+            unsafe_redir = (from_sc == "http" || from_sc == "https") &&
+                           (to_sc != "http" && to_sc != "https");
+        }
         bool can_redirect = (!already && !unsafe_redir && hr == INET_E_REDIRECT_FAILED_ && has_res_str && !res_copy.empty() && s && bi &&
                              redirect_count_ < MAX_REDIRECTS_);
         if (can_redirect) redirect_count_++;
@@ -6464,8 +6490,8 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             }
             for (PROTOCOLDATA_um *sc : o_copies) tt_heap_free(sc);
             std::vector<PROTOCOLDATA_um *>().swap(o_copies);
-            o_fp.reset(); o_fs.reset();
             if (o_shim) { o_shim->detach(); o_shim->Release(); }
+            o_fp.reset(); o_fs.reset();
             o_in.reset(); o_unk.reset();
 
             HRESULT rshr = start_internal(gres_w, nullptr, s.get(), bi.get(), gpi, 0, true);
@@ -6479,6 +6505,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             return rshr;
         }
 
+        std::u16string().swap(res_copy);
         pthread_mutex_lock(&mu_);
         reported_result_ = true;
         pthread_mutex_unlock(&mu_);
@@ -6490,20 +6517,25 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
                            IInternetBindInfo_um *pOIBindInfo, DWORD grfPI, ULONG_PTR dwReserved, bool is_redirect)
     {
         if (!pOIProtSink || !pOIBindInfo || !com_vtbl_ok(pOIProtSink, 7) || !com_vtbl_ok(pOIBindInfo, 5)) return E_INVALIDARG_;
-        std::u16string u;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+
+        struct StartBufs { std::u16string u; std::string scheme_lo; };
+        UmUnwindBox<StartBufs> bufs;
+        if (!bufs) return E_OUTOFMEMORY_;
         if (pUri) {
-            if (!iuri_get_str(pUri, Uri_PROPERTY_RAW_URI_, u)) iuri_get_str(pUri, Uri_PROPERTY_ABSOLUTE_URI_, u);
+            if (!iuri_get_str(pUri, Uri_PROPERTY_RAW_URI_, bufs->u)) iuri_get_str(pUri, Uri_PROPERTY_ABSOLUTE_URI_, bufs->u);
         } else if (szUrl) {
-            if (!read_guest_wstr(szUrl, u)) return E_INVALIDARG_;
+            if (!read_guest_wstr(szUrl, bufs->u)) return E_INVALIDARG_;
         } else {
             return E_INVALIDARG_;
         }
-        size_t colon = u.find(u':');
+        size_t colon = bufs->u.find(u':');
         if (colon == std::u16string::npos || colon == 0) return INET_E_UNKNOWN_PROTOCOL_;
-        std::string scheme_lo = ascii_lower((const WCHAR *)u.c_str(), colon);
+        bufs->scheme_lo = ascii_lower((const WCHAR *)bufs->u.c_str(), colon);
 
         auto rel_unk = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
-        tt::CallRefs refs;
         IInternetProtocol_um *proto = nullptr;
         tt::IUnknown *agg_unk = nullptr;
         GUID clsid = {};
@@ -6522,14 +6554,14 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
 
         if (!proto) {
             tt::IUnknown *cf_unk = nullptr;
-            if (!session_find_namespace(*sess_, scheme_lo, &cf_unk, &clsid)) {
+            if (!session_find_namespace(*sess_, bufs->scheme_lo, &cf_unk, &clsid)) {
                 const GUID *builtin = nullptr;
-                if (scheme_lo == "http")       builtin = &CLSID_HttpProtocol_um;
-                else if (scheme_lo == "https") builtin = &CLSID_HttpsProtocol_um;
-                else if (scheme_lo == "ftp")   builtin = &CLSID_FtpProtocol_um;
-                else if (scheme_lo == "file")  builtin = &CLSID_FileProtocol_um;
-                else if (scheme_lo == "about") builtin = &CLSID_AboutProtocol_um;
-                else if (scheme_lo == "mk")    builtin = &CLSID_MkProtocol_um;
+                if (bufs->scheme_lo == "http")       builtin = &CLSID_HttpProtocol_um;
+                else if (bufs->scheme_lo == "https") builtin = &CLSID_HttpsProtocol_um;
+                else if (bufs->scheme_lo == "ftp")   builtin = &CLSID_FtpProtocol_um;
+                else if (bufs->scheme_lo == "file")  builtin = &CLSID_FileProtocol_um;
+                else if (bufs->scheme_lo == "about") builtin = &CLSID_AboutProtocol_um;
+                else if (bufs->scheme_lo == "mk")    builtin = &CLSID_MkProtocol_um;
                 if (!builtin || FAILED(::tt_com_builtin_class_object(*builtin, IID_IClassFactory_um, (void **)&cf_unk)) || !cf_unk)
                     return (HRESULT)0x800401E4 /* MK_E_SYNTAX */;
                 clsid = *builtin;
@@ -6591,7 +6623,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         if ((agg_unk && !sp_agg) || !sp_proto || !sp_sink || !sp_bi) return E_OUTOFMEMORY_;
 
         GuestBuf gu, gclsid;
-        if (!gu.set_w(u)) return E_OUTOFMEMORY_;
+        if (!gu.set_w(bufs->u)) return E_OUTOFMEMORY_;
         {
             std::u16string clsid_str = tt_guid_format_w(clsid);
             if (!gclsid.set_w(clsid_str)) return E_OUTOFMEMORY_;
@@ -6608,14 +6640,14 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         old_s.hold(outer_sink_.take_node()); outer_sink_.set_node(sp_sink.take());
         old_bi.hold(outer_bi_.take_node()); outer_bi_.set_node(sp_bi.take());
         grf_pi_ = grfPI;
-        cur_url_ = u;
+        cur_url_ = std::move(bufs->u);
         if (!is_redirect) redirect_count_ = 0;
         reported_result_ = false;
         terminated_ = false;
         aborted_ = false;
         pr = prio_;
         pthread_mutex_unlock(&mu_);
-        std::u16string().swap(u);
+        std::string().swap(bufs->scheme_lo);
         old_in.reset(); old_agg.reset(); old_s.reset(); old_bi.reset();
         if (tt_probe_com_slots(pOIProtSink, { 4 }, false)) {
             tt::AppCall app;
@@ -6813,8 +6845,9 @@ public:
             old_copies.swap(switch_copies_);
         }
         for (PROTOCOLDATA_um *sc : old_copies) tt_heap_free(sc);
-        old_fp.reset(); old_fs.reset();
+        std::vector<PROTOCOLDATA_um *>().swap(old_copies);
         if (old_shim) { old_shim->detach(); old_shim->Release(); }
+        old_fp.reset(); old_fs.reset();
         old_in.reset(); old_s.reset(); old_bi.reset(); old_rcb.reset();
         return hr;
     }

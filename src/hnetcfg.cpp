@@ -482,6 +482,20 @@ using namespace hnetcfg;
 
 namespace {
 
+/* Heap-backed RAII box freed on normal exit or SEH/longjmp unwind (never passes stack address to tt_undos). */
+template <class T> struct FwUnwindBox {
+    T *ptr = nullptr;
+    tt::UnwindUndo undo;
+    static void drop(void *p) { delete static_cast<T *>(p); }
+    __attribute__((always_inline)) FwUnwindBox() : ptr(new (std::nothrow) T()), undo(ptr, drop, false) {}
+    __attribute__((always_inline)) ~FwUnwindBox() { auto *old = ptr; ptr = nullptr; undo.end(); delete old; }
+    T *operator->() const { return ptr; }
+    T &operator*() const { return *ptr; }
+    explicit operator bool() const { return ptr != nullptr; }
+    FwUnwindBox(const FwUnwindBox &) = delete;
+    FwUnwindBox &operator=(const FwUnwindBox &) = delete;
+};
+
 /* ---- helpers ---- */
 inline VARIANT_BOOL vbool(bool b) { return b ? VARIANT_TRUE : VARIANT_FALSE; }
 
@@ -1947,19 +1961,22 @@ HRESULT read_rule_from_com(INetFwRule *rule, RuleData &out)
     if (!grab_bstr([&](BSTR *b) { return rule->get_Description(b); }, out.desc)) return E_INVALIDARG;
     if (!grab_bstr([&](BSTR *b) { return rule->get_ApplicationName(b); }, out.app_name)) return E_INVALIDARG;
     if (!grab_bstr([&](BSTR *b) { return rule->get_ServiceName(b); }, out.service_name)) return E_INVALIDARG;
-    { tt::AppCall app; rule->get_Protocol(&out.protocol); }
+    { LONG v_prot = out.protocol; { tt::AppCall app; rule->get_Protocol(&v_prot); } out.protocol = v_prot; }
     if (!grab_bstr([&](BSTR *b) { return rule->get_LocalPorts(b); }, out.local_ports)) return E_INVALIDARG;
     if (!grab_bstr([&](BSTR *b) { return rule->get_RemotePorts(b); }, out.remote_ports)) return E_INVALIDARG;
     if (!grab_bstr([&](BSTR *b) { return rule->get_LocalAddresses(b); }, out.local_addrs)) return E_INVALIDARG;
     if (!grab_bstr([&](BSTR *b) { return rule->get_RemoteAddresses(b); }, out.remote_addrs)) return E_INVALIDARG;
     if (!grab_bstr([&](BSTR *b) { return rule->get_IcmpTypesAndCodes(b); }, out.icmp_codes)) return E_INVALIDARG;
-    { tt::AppCall app; rule->get_Direction(&out.direction); }
+    { NET_FW_RULE_DIRECTION v_dir = out.direction; { tt::AppCall app; rule->get_Direction(&v_dir); } out.direction = v_dir; }
     VARIANT v; tt_VariantInit(&v);
     HRESULT ihr;
     { tt::AppCall app; ihr = rule->get_Interfaces(&v); }
     if (ihr == S_OK) {
-        HRESULT hr = capture_value_variant(v, out.interfaces);
-        tt_VariantClear(&v);
+        FwUnwindBox<OwnedVariant> v_box;
+        if (!v_box) { tt_VariantClear(&v); return E_OUTOFMEMORY; }
+        v_box->v = v;
+        tt_VariantInit(&v);
+        HRESULT hr = capture_value_variant(v_box->v, out.interfaces);
         if (hr < 0) return hr;
     }
     if (!grab_bstr([&](BSTR *b) { return rule->get_InterfaceTypes(b); }, out.interface_types)) return E_INVALIDARG;
@@ -1968,12 +1985,12 @@ HRESULT read_rule_from_com(INetFwRule *rule, RuleData &out)
     { tt::AppCall app; ehr = rule->get_Enabled(&vb); }
     if (ehr == S_OK) out.enabled = (vb != VARIANT_FALSE);
     if (!grab_bstr([&](BSTR *b) { return rule->get_Grouping(b); }, out.grouping)) return E_INVALIDARG;
-    { tt::AppCall app; rule->get_Profiles(&out.profiles); }
+    { LONG v_prof = out.profiles; { tt::AppCall app; rule->get_Profiles(&v_prof); } out.profiles = v_prof; }
     vb = VARIANT_FALSE;
     { tt::AppCall app; ehr = rule->get_EdgeTraversal(&vb); }
     if (ehr == S_OK) out.edge_traversal = (vb != VARIANT_FALSE);
     out.edge_options = out.edge_traversal ? 1 : 0;
-    { tt::AppCall app; rule->get_Action(&out.action); }
+    { NET_FW_ACTION v_act = out.action; { tt::AppCall app; rule->get_Action(&v_act); } out.action = v_act; }
 
     INetFwRule2 *r2 = nullptr;
     HRESULT q2;
@@ -2000,7 +2017,9 @@ HRESULT read_rule_from_com(INetFwRule *rule, RuleData &out)
                 !grab_bstr([&](BSTR *b) { return r3->get_RemoteUserAuthorizedList(b); }, out.remote_user_auth) ||
                 !grab_bstr([&](BSTR *b) { return r3->get_RemoteMachineAuthorizedList(b); }, out.remote_machine_auth))
                 return E_INVALIDARG;
-            { tt::AppCall app; r3->get_SecureFlags(&out.secure_flags); }
+            LONG v_sf = out.secure_flags;
+            { tt::AppCall app; r3->get_SecureFlags(&v_sf); }
+            out.secure_flags = v_sf;
         }
         refs.undo(r3);
     }
@@ -2036,7 +2055,9 @@ public:
         tt::CallRefs self;
         AddRef();
         self.hold(this);
-        RuleData rd;
+        FwUnwindBox<RuleData> rd_box;
+        if (!rd_box) return E_OUTOFMEMORY;
+        RuleData &rd = *rd_box;
         HRESULT hr = read_rule_from_com(rule, rd);
         if (hr < 0) return hr;
         if (rd.action == NET_FW_ACTION_BLOCK) return HR_NOT_SUPPORTED;
@@ -2508,15 +2529,17 @@ public:
         tt::CallRefs self;
         AddRef();
         self.hold(this);
-        OpenPortData d;
+        FwUnwindBox<OpenPortData> d_box;
+        if (!d_box) return E_OUTOFMEMORY;
+        OpenPortData &d = *d_box;
         BSTR b = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = port->get_Name(&b); }
         if (hr == S_OK) { bool ok = d.name.assign_bstr(b); tt_SysFreeString(b); if (!ok) return E_INVALIDARG; }
-        { tt::AppCall app; port->get_IpVersion(&d.ip_version); }
-        { tt::AppCall app; port->get_Protocol(&d.protocol); }
-        { tt::AppCall app; port->get_Port(&d.port); }
-        { tt::AppCall app; port->get_Scope(&d.scope); }
+        { NET_FW_IP_VERSION v_ip = d.ip_version; { tt::AppCall app; port->get_IpVersion(&v_ip); } d.ip_version = v_ip; }
+        { NET_FW_IP_PROTOCOL v_pr = d.protocol; { tt::AppCall app; port->get_Protocol(&v_pr); } d.protocol = v_pr; }
+        { LONG v_pt = d.port; { tt::AppCall app; port->get_Port(&v_pt); } d.port = v_pt; }
+        { NET_FW_SCOPE v_sc = d.scope; { tt::AppCall app; port->get_Scope(&v_sc); } d.scope = v_sc; }
         b = nullptr;
         { tt::AppCall app; hr = port->get_RemoteAddresses(&b); }
         if (hr == S_OK) { bool ok = d.remote_addrs.assign_bstr(b); tt_SysFreeString(b); if (!ok) return E_INVALIDARG; }
@@ -2682,7 +2705,9 @@ public:
         tt::CallRefs self;
         AddRef();
         self.hold(this);
-        AuthAppData d;
+        FwUnwindBox<AuthAppData> d_box;
+        if (!d_box) return E_OUTOFMEMORY;
+        AuthAppData &d = *d_box;
         BSTR b = nullptr;
         HRESULT hr;
         { tt::AppCall ac; hr = app->get_Name(&b); }
@@ -2692,8 +2717,8 @@ public:
         if (hr == S_OK) { bool ok = d.image_file.assign_bstr(b); tt_SysFreeString(b); if (!ok) return E_INVALIDARG; }
         if (!d.image_file.set || d.image_file.val.empty()) return E_INVALIDARG;
         d.image_file.val = normalize_image_path(d.image_file.val);
-        { tt::AppCall ac; app->get_IpVersion(&d.ip_version); }
-        { tt::AppCall ac; app->get_Scope(&d.scope); }
+        { NET_FW_IP_VERSION v_ip = d.ip_version; { tt::AppCall ac; app->get_IpVersion(&v_ip); } d.ip_version = v_ip; }
+        { NET_FW_SCOPE v_sc = d.scope; { tt::AppCall ac; app->get_Scope(&v_sc); } d.scope = v_sc; }
         b = nullptr;
         { tt::AppCall ac; hr = app->get_RemoteAddresses(&b); }
         if (hr == S_OK) { bool ok = d.remote_addrs.assign_bstr(b); tt_SysFreeString(b); if (!ok) return E_INVALIDARG; }
@@ -3303,7 +3328,9 @@ public:
         *registration = nullptr;
         if (!product) return E_POINTER;
         if (!tt_probe_com_slots(product, { 7, 9 })) return E_INVALIDARG;
-        ProductEntry entry;
+        FwUnwindBox<ProductEntry> entry_box;
+        if (!entry_box) return E_OUTOFMEMORY;
+        ProductEntry &entry = *entry_box;
         BSTR b = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = product->get_DisplayName(&b); }
@@ -3312,8 +3339,11 @@ public:
         VARIANT v; tt_VariantInit(&v);
         { tt::AppCall app; hr = product->get_RuleCategories(&v); }
         if (hr == S_OK) {
-            HRESULT chr = capture_value_variant(v, entry.categories);
-            tt_VariantClear(&v);
+            FwUnwindBox<OwnedVariant> v_box;
+            if (!v_box) { tt_VariantClear(&v); return E_OUTOFMEMORY; }
+            v_box->v = v;
+            tt_VariantInit(&v);
+            HRESULT chr = capture_value_variant(v_box->v, entry.categories);
             if (chr < 0) return chr;
         }
         std::u16string exe = current_exe_path();
