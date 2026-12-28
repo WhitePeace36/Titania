@@ -1392,8 +1392,112 @@ static void test_upnp_ssdp(void *ro_page)
     CoUninitialize();
 }
 
-int main(void)
+static void test_bt_synth_gatt_uuidv5(void)
 {
+    HMODULE hCom = LoadLibraryA("combase.dll");
+    CHECK(hCom != NULL, "synth-bt combase");
+    if (!hCom) return;
+    pfn_RoInit pRoInit = (pfn_RoInit)GetProcAddress(hCom, "RoInitialize");
+    pfn_RoUninit pRoUninit = (pfn_RoUninit)GetProcAddress(hCom, "RoUninitialize");
+    pfn_RoGetActFactory pGetFac = (pfn_RoGetActFactory)GetProcAddress(hCom, "RoGetActivationFactory");
+    pfn_WinCreateStr pCreateStr = (pfn_WinCreateStr)GetProcAddress(hCom, "WindowsCreateString");
+    pfn_WinDeleteStr pDelStr = (pfn_WinDeleteStr)GetProcAddress(hCom, "WindowsDeleteString");
+    if (pRoInit && pGetFac && pCreateStr && pDelStr) {
+        HRESULT hr = pRoInit(1);
+        BOOL ro_ok = SUCCEEDED(hr);
+        HSTRING_ cls = NULL;
+        const WCHAR *le_name = L"Windows.Devices.Bluetooth.BluetoothLEDevice";
+        CHECK(SUCCEEDED(pCreateStr(le_name, (UINT32)wcslen(le_name), &cls)), "synth-bt HSTRING");
+        IBtLEDevStatics_ *lestat = NULL;
+        CHECK(SUCCEEDED(pGetFac(cls, &IID_IBtLEDevStatics_, (void **)&lestat)) && lestat, "synth-bt factory");
+        pDelStr(cls);
+        if (lestat) {
+            IAsyncOpObj_ *op = NULL;
+            CHECK(SUCCEEDED(lestat->lpVtbl->FromBluetoothAddressAsync(lestat, 0x112233445566ULL, &op)) && op, "synth-bt FromAddr");
+            if (op) {
+                IInspectable_ *dev0 = NULL;
+                CHECK(SUCCEEDED(op->lpVtbl->GetResults(op, &dev0)) && dev0 != NULL, "synth-bt GetResults non-NULL");
+                if (dev0) {
+                    static const GUID IID_IBtLEDev = { 0xb5ee2f7b, 0x4ad8, 0x4642, { 0xac,0x48,0x80,0xa0,0xb5,0x00,0xe8,0x87 } };
+                    static const GUID IID_VecGatt  = { 0x7c8e7fdd, 0xa1a1, 0x528a, { 0x81,0xd1,0x29,0x67,0x69,0x22,0x7a,0x08 } };
+                    static const GUID IID_IterGatt = { 0x4b192e23, 0x4893, 0x56b2, { 0x8e,0xff,0x43,0x9c,0x3a,0xb7,0xfd,0x1f } };
+                    static const GUID IID_ItorGatt = { 0x8beb3a26, 0x73ca, 0x50f3, { 0xa1,0xd3,0x41,0x8c,0x60,0xa9,0xf3,0xb2 } };
+                    typedef struct {
+                        HRESULT (WINAPI *QI)(void *, REFIID, void **);
+                        ULONG   (WINAPI *AddRef)(void *);
+                        ULONG   (WINAPI *Release)(void *);
+                        void *ins[3];
+                        HRESULT (WINAPI *get_DeviceId)(void *, HSTRING_ *);
+                        HRESULT (WINAPI *get_Name)(void *, HSTRING_ *);
+                        HRESULT (WINAPI *get_GattServices)(void *, IInspectable_ **);
+                    } BtLeDevVtbl_;
+                    typedef struct { BtLeDevVtbl_ *v; } BtLeDev_;
+                    typedef struct {
+                        HRESULT (WINAPI *QI)(void *, REFIID, void **);
+                        ULONG   (WINAPI *AddRef)(void *);
+                        ULONG   (WINAPI *Release)(void *);
+                        void *ins[3];
+                        HRESULT (WINAPI *GetAt)(void *, UINT32, void **);
+                        HRESULT (WINAPI *get_Size)(void *, UINT32 *);
+                    } GattVecVtbl_;
+                    typedef struct { GattVecVtbl_ *v; } GattVec_;
+                    typedef struct {
+                        HRESULT (WINAPI *QI)(void *, REFIID, void **);
+                        ULONG   (WINAPI *AddRef)(void *);
+                        ULONG   (WINAPI *Release)(void *);
+                        void *ins[3];
+                        HRESULT (WINAPI *First)(void *, IInspectable_ **);
+                    } GattIterVtbl_;
+                    typedef struct { GattIterVtbl_ *v; } GattIter_;
+                    BtLeDev_ *dev = NULL;
+                    CHECK(SUCCEEDED(dev0->lpVtbl->QueryInterface(dev0, &IID_IBtLEDev, (void **)&dev)) && dev, "synth-bt QI IBluetoothLEDevice");
+                    if (dev) {
+                        IInspectable_ *svcs = NULL;
+                        CHECK(SUCCEEDED(dev->v->get_GattServices(dev, &svcs)) && svcs, "synth-bt get_GattServices");
+                        if (svcs) {
+                            GattVec_ *vv = NULL;
+                            CHECK(SUCCEEDED(svcs->lpVtbl->QueryInterface(svcs, &IID_VecGatt, (void **)&vv)) && vv, "synth-bt QI IVectorView<GattDeviceService>");
+                            if (vv) {
+                                UINT32 sz = 99;
+                                CHECK(SUCCEEDED(vv->v->get_Size(vv, &sz)) && sz == 0, "synth-bt GattServices size==0");
+                                vv->v->Release(vv);
+                            }
+                            GattIter_ *ib = NULL;
+                            CHECK(SUCCEEDED(svcs->lpVtbl->QueryInterface(svcs, &IID_IterGatt, (void **)&ib)) && ib, "synth-bt QI IIterable<GattDeviceService>");
+                            if (ib) {
+                                IInspectable_ *it = NULL;
+                                CHECK(SUCCEEDED(ib->v->First(ib, &it)) && it, "synth-bt GattServices First()");
+                                if (it) {
+                                    void *itq = NULL;
+                                    CHECK(SUCCEEDED(it->lpVtbl->QueryInterface(it, &IID_ItorGatt, &itq)) && itq, "synth-bt QI IIterator<GattDeviceService>");
+                                    if (itq) ((IInspectable_ *)itq)->lpVtbl->Release((IInspectable_ *)itq);
+                                    it->lpVtbl->Release(it);
+                                }
+                                ib->v->Release(ib);
+                            }
+                            svcs->lpVtbl->Release(svcs);
+                        }
+                        dev->v->Release(dev);
+                    }
+                    dev0->lpVtbl->Release(dev0);
+                }
+                op->lpVtbl->Release(op);
+            }
+            lestat->lpVtbl->Release(lestat);
+        }
+        if (ro_ok && pRoUninit) pRoUninit();
+    }
+    FreeLibrary(hCom);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "--synth-bt") == 0) {
+        test_bt_synth_gatt_uuidv5();
+        printf("test_p6e_bt_upnp_mdns_1440 synth-bt: %d passed, %d failed\n", g_pass, g_fail);
+        if (g_fail == 0) printf("TEST_P6E_BT_SYNTH_OK\n");
+        return g_fail ? 1 : 0;
+    }
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         printf("FAIL: WSAStartup\n");

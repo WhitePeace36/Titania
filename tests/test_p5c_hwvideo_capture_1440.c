@@ -745,8 +745,45 @@ static HRESULT WINAPI fah_invoke(FrameArrivedHandler *o, WgcPool *sender, void *
                 }
                 sf->v->Release(sf);
             }
-            /* Review regression pin #12: IDirect3D11CaptureFrame2::get_DirtyRegions returns E_NOTIMPL, not fake S_OK + NULL */
+            /* IDirect3D11CaptureFrame2::get_DirtyRegions + get_DirtyRegionMode (exact SDK UUIDv5 + RO_E_CLOSED) */
             {
+                typedef struct { int32_t X, Y, Width, Height; } MyRectInt32;
+                typedef struct {
+                    HRESULT (WINAPI *QI)(void *, REFIID, void **);
+                    ULONG   (WINAPI *AddRef)(void *);
+                    ULONG   (WINAPI *Release)(void *);
+                    HRESULT (WINAPI *GetIids)(void *, ULONG *, GUID **);
+                    HRESULT (WINAPI *GetRuntimeClassName)(void *, MY_HSTRING *);
+                    HRESULT (WINAPI *GetTrustLevel)(void *, int *);
+                    HRESULT (WINAPI *get_Current)(void *, MyRectInt32 *);
+                    HRESULT (WINAPI *get_HasCurrent)(void *, uint8_t *);
+                    HRESULT (WINAPI *MoveNext)(void *, uint8_t *);
+                    HRESULT (WINAPI *GetMany)(void *, uint32_t, MyRectInt32 *, uint32_t *);
+                } RectItorVtbl;
+                typedef struct { RectItorVtbl *v; } RectItor;
+                typedef struct {
+                    HRESULT (WINAPI *QI)(void *, REFIID, void **);
+                    ULONG   (WINAPI *AddRef)(void *);
+                    ULONG   (WINAPI *Release)(void *);
+                    HRESULT (WINAPI *GetIids)(void *, ULONG *, GUID **);
+                    HRESULT (WINAPI *GetRuntimeClassName)(void *, MY_HSTRING *);
+                    HRESULT (WINAPI *GetTrustLevel)(void *, int *);
+                    HRESULT (WINAPI *First)(void *, RectItor **);
+                } RectIterVtbl;
+                typedef struct { RectIterVtbl *v; } RectIter;
+                typedef struct {
+                    HRESULT (WINAPI *QI)(void *, REFIID, void **);
+                    ULONG   (WINAPI *AddRef)(void *);
+                    ULONG   (WINAPI *Release)(void *);
+                    HRESULT (WINAPI *GetIids)(void *, ULONG *, GUID **);
+                    HRESULT (WINAPI *GetRuntimeClassName)(void *, MY_HSTRING *);
+                    HRESULT (WINAPI *GetTrustLevel)(void *, int *);
+                    HRESULT (WINAPI *GetAt)(void *, uint32_t, MyRectInt32 *);
+                    HRESULT (WINAPI *get_Size)(void *, uint32_t *);
+                    HRESULT (WINAPI *IndexOf)(void *, MyRectInt32, uint32_t *, uint8_t *);
+                    HRESULT (WINAPI *GetMany)(void *, uint32_t, uint32_t, MyRectInt32 *, uint32_t *);
+                } RectVecViewVtbl;
+                typedef struct { RectVecViewVtbl *v; } RectVecView;
                 typedef struct {
                     HRESULT (WINAPI *QI)(void *, REFIID, void **);
                     ULONG   (WINAPI *AddRef)(void *);
@@ -758,10 +795,75 @@ static HRESULT WINAPI fah_invoke(FrameArrivedHandler *o, WgcPool *sender, void *
                     HRESULT (WINAPI *get_DirtyRegionMode)(void *, int32_t *);
                 } WgcFrame2Vtbl;
                 typedef struct { WgcFrame2Vtbl *v; } WgcFrame2;
+                static const GUID IID_IVecView_Rect32 = { 0x4f5e243f, 0x3812, 0x5200, { 0xb7,0x0c,0x30,0xdc,0xfc,0x61,0x71,0x7b } };
+                static const GUID IID_IIter_Rect32    = { 0xd6222360, 0xb82e, 0x5eed, { 0x9e,0xab,0x2e,0x27,0x5b,0x36,0xe4,0x7e } };
+                static const GUID IID_IItor_Rect32    = { 0x1abdf3f6, 0x23f1, 0x55ad, { 0xba,0xbd,0xf4,0xcd,0x90,0x84,0x06,0xe7 } };
                 WgcFrame2 *f2 = NULL;
                 if (fr->v->QI(fr, &MY_IID_IDirect3D11CaptureFrame2, (void **)&f2) == S_OK && f2) {
-                    void *dr = (void *)0x1;
-                    CHECK(f2->v->get_DirtyRegions(f2, &dr) == E_NOTIMPL && dr == NULL);
+                    int32_t mode = -1;
+                    CHECK(f2->v->get_DirtyRegionMode(f2, NULL) == E_POINTER);
+                    CHECK(f2->v->get_DirtyRegionMode(f2, &mode) == S_OK && mode == 0);
+                    CHECK(f2->v->get_DirtyRegions(f2, NULL) == E_POINTER);
+                    IUnknown *dr = NULL;
+                    CHECK(f2->v->get_DirtyRegions(f2, (void **)&dr) == S_OK && dr != NULL);
+                    if (dr) {
+                        RectVecView *vv = NULL;
+                        CHECK(IUnknown_QueryInterface(dr, &IID_IVecView_Rect32, (void **)&vv) == S_OK && vv != NULL);
+                        if (vv) {
+                            uint32_t cnt = 0, idx = 99, got = 99;
+                            uint8_t found = 99;
+                            MyRectInt32 r = { -1, -1, -1, -1 };
+                            CHECK(vv->v->get_Size(vv, &cnt) == S_OK && cnt == 1);
+                            CHECK(vv->v->GetAt(vv, 0, &r) == S_OK && r.X == 0 && r.Y == 0 && r.Width == o->got_size.Width && r.Height == o->got_size.Height);
+                            CHECK(vv->v->GetAt(vv, 1, &r) == (HRESULT)0x8000000B /* E_BOUNDS */ && r.Width == 0 && r.Height == 0);
+                            MyRectInt32 want = { 0, 0, o->got_size.Width, o->got_size.Height };
+                            MyRectInt32 miss = { 1, 0, o->got_size.Width, o->got_size.Height };
+                            CHECK(vv->v->IndexOf(vv, want, &idx, &found) == S_OK && found == 1 && idx == 0);
+                            CHECK(vv->v->IndexOf(vv, miss, &idx, &found) == S_OK && found == 0);
+                            MyRectInt32 many[2] = { { 7, 7, 7, 7 }, { 9, 9, 9, 9 } };
+                            CHECK(vv->v->GetMany(vv, 0, 1, NULL, &got) == E_POINTER);
+                            CHECK(vv->v->GetMany(vv, 0, 0x40000000u, many, &got) == E_POINTER);
+                            CHECK(vv->v->GetMany(vv, 0, 2, many, &got) == S_OK && got == 1 &&
+                                  many[0].Width == o->got_size.Width && many[0].Height == o->got_size.Height &&
+                                  many[1].Width == 0 && many[1].Height == 0);
+                            vv->v->Release(vv);
+                        }
+                        RectIter *ib = NULL;
+                        CHECK(IUnknown_QueryInterface(dr, &IID_IIter_Rect32, (void **)&ib) == S_OK && ib != NULL);
+                        if (ib) {
+                            RectItor *it = NULL;
+                            CHECK(ib->v->First(ib, &it) == S_OK && it != NULL);
+                            if (it) {
+                                RectItor *it2 = NULL;
+                                CHECK(it->v->QI(it, &IID_IItor_Rect32, (void **)&it2) == S_OK && it2 != NULL);
+                                if (it2) it2->v->Release(it2);
+                                uint8_t has = 0;
+                                MyRectInt32 cur = { -1, -1, -1, -1 };
+                                CHECK(it->v->get_HasCurrent(it, &has) == S_OK && has == 1);
+                                CHECK(it->v->get_Current(it, &cur) == S_OK && cur.X == 0 && cur.Y == 0 && cur.Width == o->got_size.Width && cur.Height == o->got_size.Height);
+                                CHECK(it->v->MoveNext(it, &has) == S_OK && has == 0);
+                                CHECK(it->v->get_HasCurrent(it, &has) == S_OK && has == 0);
+                                CHECK(it->v->get_Current(it, &cur) == (HRESULT)0x8000000B && cur.Width == 0 && cur.Height == 0);
+                                it->v->Release(it);
+                            }
+                            it = NULL;
+                            CHECK(ib->v->First(ib, &it) == S_OK && it != NULL);
+                            if (it) {
+                                uint32_t got = 99;
+                                uint8_t has = 0;
+                                MyRectInt32 many[2] = { { 7, 7, 7, 7 }, { 9, 9, 9, 9 } };
+                                CHECK(it->v->GetMany(it, 0, NULL, &got) == S_OK && got == 0);
+                                CHECK(it->v->get_HasCurrent(it, &has) == S_OK && has == 1);
+                                CHECK(it->v->GetMany(it, 1, NULL, &got) == E_POINTER);
+                                CHECK(it->v->GetMany(it, 2, many, &got) == S_OK && got == 1 &&
+                                      many[0].Width == o->got_size.Width && many[1].Width == 0);
+                                CHECK(it->v->GetMany(it, 2, many, &got) == S_OK && got == 0 && many[0].Width == 0);
+                                it->v->Release(it);
+                            }
+                            ib->v->Release(ib);
+                        }
+                        IUnknown_Release(dr);
+                    }
                     f2->v->Release(f2);
                 }
             }
@@ -770,9 +872,30 @@ static HRESULT WINAPI fah_invoke(FrameArrivedHandler *o, WgcPool *sender, void *
                 CHECK(cl->v->Close(cl) == S_OK);
                 cl->v->Release(cl);
             }
-            /* Closed frame returns RO_E_CLOSED (0x80000013) */
+            /* Closed frame returns RO_E_CLOSED (0x80000013) on all Frame / Frame2 properties */
             MySizeInt32 dummy = { 0, 0 };
             CHECK(fr->v->get_ContentSize(fr, &dummy) == (HRESULT)0x80000013);
+            {
+                typedef struct {
+                    HRESULT (WINAPI *QI)(void *, REFIID, void **);
+                    ULONG   (WINAPI *AddRef)(void *);
+                    ULONG   (WINAPI *Release)(void *);
+                    HRESULT (WINAPI *GetIids)(void *, ULONG *, GUID **);
+                    HRESULT (WINAPI *GetRuntimeClassName)(void *, MY_HSTRING *);
+                    HRESULT (WINAPI *GetTrustLevel)(void *, int *);
+                    HRESULT (WINAPI *get_DirtyRegions)(void *, void **);
+                    HRESULT (WINAPI *get_DirtyRegionMode)(void *, int32_t *);
+                } WgcFrame2ClosedVtbl;
+                typedef struct { WgcFrame2ClosedVtbl *v; } WgcFrame2Closed;
+                WgcFrame2Closed *f2c = NULL;
+                if (fr->v->QI(fr, &MY_IID_IDirect3D11CaptureFrame2, (void **)&f2c) == S_OK && f2c) {
+                    void *dr_c = (void *)0x1;
+                    int32_t mode_c = 7;
+                    CHECK(f2c->v->get_DirtyRegions(f2c, &dr_c) == (HRESULT)0x80000013 && dr_c == NULL);
+                    CHECK(f2c->v->get_DirtyRegionMode(f2c, &mode_c) == (HRESULT)0x80000013);
+                    f2c->v->Release(f2c);
+                }
+            }
             fr->v->Release(fr);
         }
     }

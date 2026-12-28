@@ -409,6 +409,18 @@ static inline bool tt_bluez_fetch_live(tt_bt_snapshot &out)
 inline bool tt_bluez_query_snapshot(tt_bt_snapshot &out, bool force_refresh = false)
 {
     out = {};
+    const char *th = getenv("TITANIA_TEST_HOOKS");
+    const char *tb = getenv("TITANIA_TEST_BT");
+    if (th && th[0] == '1' && th[1] == '\0' && tb && tb[0] == '1' && tb[1] == '\0') {
+        tt_bt_adapter ad;
+        ad.path = "/org/bluez/hci0"; ad.name = "Titania Test BT"; ad.address = 0xAABBCCDDEEFFULL; ad.powered = true;
+        tt_bt_device dev;
+        dev.path = "/org/bluez/hci0/dev_11_22_33_44_55_66"; dev.adapter_path = ad.path;
+        dev.name = "Titania Synth BLE"; dev.address = 0x112233445566ULL; dev.connected = true;
+        out.adapters.push_back(std::move(ad));
+        out.devices.push_back(std::move(dev));
+        return true;
+    }
     if (!tt_bluez_should_probe()) return false;
 
     struct Cache {

@@ -8820,9 +8820,9 @@ public:
     HRESULT WINAPI get_GattServices(tt::IInspectable **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        static const GUID IID_IVecView_Gatt = { 0x62809b28, 0x2467, 0x5639, { 0x89,0xa5,0x2e,0x82,0x8a,0x19,0x73,0x34 } };
-        static const GUID IID_IIter_Gatt    = { 0x3b66f934, 0x7c7b, 0x5724, { 0x87,0x89,0x38,0x0b,0x2b,0x1c,0x91,0x70 } };
-        static const GUID IID_IItor_Gatt    = { 0x412182d7, 0x7f1e, 0x51a0, { 0x87,0x92,0x58,0x7a,0x9d,0x1a,0x43,0x21 } };
+        static const GUID IID_IVecView_Gatt = { 0x7c8e7fdd, 0xa1a1, 0x528a, { 0x81,0xd1,0x29,0x67,0x69,0x22,0x7a,0x08 } };
+        static const GUID IID_IIter_Gatt    = { 0x4b192e23, 0x4893, 0x56b2, { 0x8e,0xff,0x43,0x9c,0x3a,0xb7,0xfd,0x1f } };
+        static const GUID IID_IItor_Gatt    = { 0x8beb3a26, 0x73ca, 0x50f3, { 0xa1,0xd3,0x41,0x8c,0x60,0xa9,0xf3,0xb2 } };
         auto *ev = new (std::nothrow) EmptyVectorView<tt::IInspectable *>(IID_IVecView_Gatt, IID_IIter_Gatt, IID_IItor_Gatt);
         if (!ev) return E_OUTOFMEMORY;
         *v = ev;
@@ -9698,9 +9698,9 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
                 sz = o->size_;
             }
             struct RectInt32_ { int32_t X, Y, Width, Height; };
-            static const GUID IID_IVecView_Rect = { 0xd0e2d032, 0x2689, 0x5c36, { 0xba,0x89,0x64,0x88,0xa5,0x2a,0xaa,0x26 } };
-            static const GUID IID_IIter_Rect    = { 0xa47272d0, 0x35c9, 0x51e7, { 0xa9,0x84,0x73,0x91,0x49,0x33,0x55,0xa4 } };
-            static const GUID IID_IItor_Rect    = { 0x5823b5e1, 0x0514, 0x5b6a, { 0x99,0x01,0x0c,0x3e,0x5a,0x1d,0x17,0x88 } };
+            static const GUID IID_IVecView_Rect = { 0x4f5e243f, 0x3812, 0x5200, { 0xb7,0x0c,0x30,0xdc,0xfc,0x61,0x71,0x7b } };
+            static const GUID IID_IIter_Rect    = { 0xd6222360, 0xb82e, 0x5eed, { 0x9e,0xab,0x2e,0x27,0x5b,0x36,0xe4,0x7e } };
+            static const GUID IID_IItor_Rect    = { 0x1abdf3f6, 0x23f1, 0x55ad, { 0xba,0xbd,0xf4,0xcd,0x90,0x84,0x06,0xe7 } };
             if (sz.Width <= 0 || sz.Height <= 0) {
                 auto *ev = new (std::nothrow) EmptyVectorView<RectInt32_>(IID_IVecView_Rect, IID_IIter_Rect, IID_IItor_Rect);
                 if (!ev) return E_OUTOFMEMORY;
@@ -9710,7 +9710,7 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
             struct SingleRectIterator final : IIterator_<RectInt32_> {
                 LONG refs_ = 1;
                 RectInt32_ rect_;
-                bool valid_ = true;
+                uint8_t valid_ = 1;
                 explicit SingleRectIterator(RectInt32_ r) : rect_(r) {}
                 HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
                 {
@@ -9726,16 +9726,18 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
                 HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IItor_Rect }); }
                 HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IIterator", n); }
                 HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-                HRESULT WINAPI get_Current(RectInt32_ *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; if (!valid_) return E_BOUNDS; *val = rect_; return S_OK; }
-                HRESULT WINAPI get_HasCurrent(uint8_t *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; *val = valid_ ? 1 : 0; return S_OK; }
-                HRESULT WINAPI MoveNext(uint8_t *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; valid_ = false; *val = 0; return S_OK; }
+                HRESULT WINAPI get_Current(RectInt32_ *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; if (!__atomic_load_n(&valid_, __ATOMIC_ACQUIRE)) { *val = {}; return E_BOUNDS; } *val = rect_; return S_OK; }
+                HRESULT WINAPI get_HasCurrent(uint8_t *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; *val = __atomic_load_n(&valid_, __ATOMIC_ACQUIRE) ? 1 : 0; return S_OK; }
+                HRESULT WINAPI MoveNext(uint8_t *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; __atomic_store_n(&valid_, 0, __ATOMIC_RELEASE); *val = 0; return S_OK; }
                 HRESULT WINAPI GetMany(uint32_t cap, RectInt32_ *items, uint32_t *actual) override
                 {
                     if (!tt_probe_write_obj(actual)) return E_POINTER;
                     *actual = 0;
-                    if (!valid_ || cap == 0) return S_OK;
-                    if (!items || !tt_probe_write_obj(items)) return E_POINTER;
-                    items[0] = rect_; valid_ = false; *actual = 1; return S_OK;
+                    size_t bytes = 0;
+                    if (cap && (!tt::checked_mul((size_t)cap, sizeof(RectInt32_), &bytes) || !items || !tt_mem_writable(items, bytes))) return E_POINTER;
+                    if (cap) memset(items, 0, bytes);
+                    if (cap == 0 || !__atomic_exchange_n(&valid_, 0, __ATOMIC_ACQ_REL)) return S_OK;
+                    items[0] = rect_; *actual = 1; return S_OK;
                 }
             };
             struct SingleRectView final : IVectorView_<RectInt32_> {
@@ -9775,7 +9777,7 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
                 HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IVecView_Rect, &IID_IIter_Rect }); }
                 HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IVectorView", n); }
                 HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-                HRESULT WINAPI GetAt(uint32_t idx, RectInt32_ *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; if (idx != 0) return E_BOUNDS; *val = rect_; return S_OK; }
+                HRESULT WINAPI GetAt(uint32_t idx, RectInt32_ *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; if (idx != 0) { *val = {}; return E_BOUNDS; } *val = rect_; return S_OK; }
                 HRESULT WINAPI get_Size(uint32_t *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; *val = 1; return S_OK; }
                 HRESULT WINAPI IndexOf(RectInt32_ item, uint32_t *idx, uint8_t *found) override
                 {
@@ -9787,8 +9789,10 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
                 {
                     if (!tt_probe_write_obj(actual)) return E_POINTER;
                     *actual = 0;
+                    size_t bytes = 0;
+                    if (cap && (!tt::checked_mul((size_t)cap, sizeof(RectInt32_), &bytes) || !items || !tt_mem_writable(items, bytes))) return E_POINTER;
+                    if (cap) memset(items, 0, bytes);
                     if (start >= 1 || cap == 0) return S_OK;
-                    if (!items || !tt_probe_write_obj(items)) return E_POINTER;
                     items[0] = rect_; *actual = 1; return S_OK;
                 }
             };
@@ -9797,7 +9801,16 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
             *v = sv;
             return S_OK;
         }
-        HRESULT WINAPI get_DirtyRegionMode(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0; return S_OK; }
+        HRESULT WINAPI get_DirtyRegionMode(int32_t *v) override
+        {
+            if (!tt_probe_write_obj(v)) return E_POINTER;
+            {
+                tt::ScopedLock l(o->mu_);
+                if (o->closed_) return RO_E_CLOSED_;
+            }
+            *v = 0;
+            return S_OK;
+        }
     } f2_{ this };
     struct CloseIface final : IClosable_ {
         Direct3D11CaptureFrameImpl *o;
@@ -14830,9 +14843,9 @@ public:
     HRESULT WINAPI GetAlternates(uint32_t, tt::IInspectable **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        static constexpr GUID kVecAlt = { 0x6a09a43e, 0x3b8f, 0x5c36, { 0x89,0xa5,0x3c,0x45,0xf1,0xb0,0xe0,0x4b } };
-        static constexpr GUID kItAlt  = { 0x76b18037, 0xd435, 0x5061, { 0xa5,0x25,0x66,0xc1,0x44,0x01,0xc9,0x65 } };
-        static constexpr GUID kIrAlt  = { 0x45d8b893, 0x8d52, 0x568b, { 0x99,0xf4,0xb4,0x3c,0x57,0x8d,0x1d,0x1f } };
+        static constexpr GUID kVecAlt = { 0x0e37810f, 0x1de6, 0x5199, { 0x83,0x3f, 0x5a,0x6b,0x0b,0xd9,0x1e,0x23 } };
+        static constexpr GUID kItAlt  = { 0x0d9b7b48, 0x98a1, 0x5b22, { 0x9a,0x66,0x6f,0x81,0x2f,0x59,0x47,0xaa } };
+        static constexpr GUID kIrAlt  = { 0x20756dd2, 0x6d3f, 0x5409, { 0x84,0x6a,0x0f,0x0f,0x01,0xd7,0xbf,0x9a } };
         *v = new (std::nothrow) EmptyVectorView<tt::IInspectable *>(kVecAlt, kItAlt, kIrAlt);
         return *v ? S_OK : E_OUTOFMEMORY;
     }

@@ -1260,6 +1260,8 @@ static void test_media_speech_appcap(void)
             HRESULT (WINAPI *get_Status)(void *, INT32 *);
             HRESULT (WINAPI *get_Text)(void *, HSTRING_ *);
             HRESULT (WINAPI *get_Confidence)(void *, INT32 *);
+            HRESULT (WINAPI *get_SemanticInterpretation)(void *, void **);
+            HRESULT (WINAPI *GetAlternates)(void *, UINT32, void **);
         } RESV;
         HSTRING_ c = mk_hstr(L"Windows.Media.SpeechRecognition.SpeechRecognizer");
         IUnknown *sr0 = NULL;
@@ -1318,6 +1320,34 @@ static void test_media_speech_appcap(void)
                             INT32 st = 0, conf = 0;
                             CHECK(SUCCEEDED(VT(ri, RESV)->get_Status(ri, &st)) && st == 6, "SpeechResult Status==6");
                             CHECK(SUCCEEDED(VT(ri, RESV)->get_Confidence(ri, &conf)) && conf == 3, "SpeechResult Confidence==3");
+                            void *alts = NULL;
+                            CHECK(SUCCEEDED(VT(ri, RESV)->GetAlternates(ri, 4, &alts)) && alts, "SpeechResult GetAlternates");
+                            if (alts) {
+                                static const GUID kVecAlt = { 0x0e37810f, 0x1de6, 0x5199, { 0x83,0x3f,0x5a,0x6b,0x0b,0xd9,0x1e,0x23 } };
+                                static const GUID kItAlt  = { 0x0d9b7b48, 0x98a1, 0x5b22, { 0x9a,0x66,0x6f,0x81,0x2f,0x59,0x47,0xaa } };
+                                static const GUID kIrAlt  = { 0x20756dd2, 0x6d3f, 0x5409, { 0x84,0x6a,0x0f,0x0f,0x01,0xd7,0xbf,0x9a } };
+                                typedef struct { void *a[6]; HRESULT (WINAPI *First)(void *, void **); } ItbV;
+                                void *vv = NULL, *ib = NULL;
+                                CHECK(SUCCEEDED(IUnknown_QueryInterface((IUnknown *)alts, &kVecAlt, &vv)) && vv, "GetAlternates QI IVectorView<SpeechRecognitionResult>");
+                                if (vv) {
+                                    UINT32 asz = 99;
+                                    CHECK(SUCCEEDED(VT(vv, VecV)->get_Size(vv, &asz)) && asz == 0, "GetAlternates size==0");
+                                    IUnknown_Release((IUnknown *)vv);
+                                }
+                                CHECK(SUCCEEDED(IUnknown_QueryInterface((IUnknown *)alts, &kItAlt, &ib)) && ib, "GetAlternates QI IIterable<SpeechRecognitionResult>");
+                                if (ib) {
+                                    void *it = NULL;
+                                    CHECK(SUCCEEDED(VT(ib, ItbV)->First(ib, &it)) && it, "GetAlternates First()");
+                                    if (it) {
+                                        void *itq = NULL;
+                                        CHECK(SUCCEEDED(IUnknown_QueryInterface((IUnknown *)it, &kIrAlt, &itq)) && itq, "GetAlternates QI IIterator<SpeechRecognitionResult>");
+                                        if (itq) IUnknown_Release((IUnknown *)itq);
+                                        IUnknown_Release((IUnknown *)it);
+                                    }
+                                    IUnknown_Release((IUnknown *)ib);
+                                }
+                                IUnknown_Release((IUnknown *)alts);
+                            }
                             IUnknown_Release((IUnknown *)ri);
                         }
                         IUnknown_Release((IUnknown *)res);
