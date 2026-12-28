@@ -19414,3 +19414,12 @@ tests/test_steam_dwrite_1440.c        ^test_steam_dwrite_1440\b
 src/misc.cpp                          ^test_oleclip_uninit_1440\b
 src/oleclip.cpp                       ^test_oleclip_uninit_1440\b
 tests/test_oleclip_uninit_1440.c      ^test_oleclip_uninit_1440\b
+# test_winrt_sxs_sta_1440: W11IMP-CM-2 (SxS/registry WinRT activation) + W11IMP-CM-3 (WinRT delegate STA marshaling)
+include/winrt.h                       ^test_winrt_sxs_sta_1440\b
+src/sxs_com.h                         ^test_winrt_sxs_sta_1440\b
+src/winrt.cpp                         ^test_winrt_sxs_sta_1440\b
+src/actctx.cpp                        ^test_winrt_sxs_sta_1440\b
+src/winrt_classes_ext.cpp             ^test_winrt_sxs_sta_1440\b
+src/wgi.cpp                           ^test_winrt_sxs_sta_1440\b
+src/coremessaging.cpp                 ^test_winrt_sxs_sta_1440\b
+tests/test_winrt_sxs_sta_1440.c       ^test_winrt_sxs_sta_1440\b

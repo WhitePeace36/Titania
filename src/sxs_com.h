@@ -14,3 +14,9 @@ struct tt_sxs_class {
 bool tt_sxs_com_class(const GUID &clsid, tt_sxs_class *out);
 bool tt_sxs_com_progid(const char *progid, GUID *clsid);
 bool tt_sxs_com_proxy(const GUID &iid, GUID *proxy_clsid);
+
+struct tt_sxs_activatable {
+    std::string file;          /* server DLL: a DOS/Unix path, or bare name where context holds no such file */
+    DWORD threading_model = 0; /* 0 = both, 1 = sta, 2 = mta */
+};
+bool tt_sxs_winrt_class(const char *class_name, tt_sxs_activatable *out);

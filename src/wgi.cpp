@@ -37,6 +37,7 @@
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
+#include "util/try_alloc.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -469,17 +470,18 @@ const ViewIids vv_haptics = { &IID_VV_Haptics, &IID_IT_Haptics, &IID_IR_Haptics,
 template <class T> struct WgiBox {
     T *p;
     LONG refs;
-    static WgiBox *make(T *obj)
+    int32_t apt = 0;
+    static WgiBox *make(T *obj, int32_t a = 0)
     {
         if (!obj || !tt::com_addref_safe(obj)) return nullptr;
-        WgiBox *b = new (std::nothrow) WgiBox{ obj, 1 };
+        WgiBox *b = new (std::nothrow) WgiBox{ obj, 1, a };
         if (!b) tt::com_release_safe(obj);
         return b;
     }
     static WgiBox *adopt(T *obj)
     {
         if (!obj) return nullptr;
-        WgiBox *b = new (std::nothrow) WgiBox{ obj, 1 };
+        WgiBox *b = new (std::nothrow) WgiBox{ obj, 1, 0 };
         if (!b) obj->Release();
         return b;
     }
@@ -488,8 +490,9 @@ template <class T> struct WgiBox {
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             T *old = p;
+            int32_t a = apt;
             delete this;
-            if (old && !tt_unwind_ending) tt::com_release_safe(old);
+            if (old && !tt_unwind_ending) tt_winrt_release_on_apt(a, old);
         }
     }
     void release_native()
@@ -657,19 +660,31 @@ int64_t next_token = 1;
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;   /* controller list, handler lists */
 HRESULT add_handler(Handlers &h, tt::IUnknown *fn, EventRegistrationToken *t)
 {
-    if (!fn || !t || !tt_probe_com_slots(fn, { 1, 2 }, false)) return E_INVALIDARG;
+    if (!fn || !t || !tt_probe_com_slots(fn, { 0, 1, 2 }, false)) return E_INVALIDARG;
     if (!tt_mem_writable(t, sizeof(*t))) return E_POINTER;
     WgiBox<tt::IUnknown> *box = WgiBox<tt::IUnknown>::make(fn);
     if (!box) return E_OUTOFMEMORY;
+    tt::UnwindUndo box_u(box, [](void *p) { static_cast<WgiBox<tt::IUnknown> *>(p)->release(); });
+    box->apt = tt_winrt_delegate_apt(fn);
     bool poked = false;
+    bool oom = false;
     {
         tt::ScopedLock l(g_lock);
-        int64_t tok = next_token;
-        poked = tt_poke_copy(&t->value, &tok, sizeof tok);
-        if (poked) {
-            next_token = tok + 1;
-            h.list.push_back({ tok, box });
+        if (!tt::try_vec_grow(h.list, h.list.size() + 1)) {
+            oom = true;
+        } else {
+            int64_t tok = next_token;
+            poked = tt_poke_copy(&t->value, &tok, sizeof tok);
+            if (poked) {
+                next_token = tok + 1;
+                h.list.push_back({ tok, box });
+            }
         }
+    }
+    box_u.end();
+    if (oom) {
+        box->release();
+        return E_OUTOFMEMORY;
     }
     if (!poked) {
         box->release();
@@ -1926,10 +1941,10 @@ void fire(Handlers &h, IInspectable *obj)
     });
     while (fl->next < fl->fns.size()) {
         WgiBox<tt::IUnknown> *f = fl->fns[fl->next];
-        if (tt_probe_com_slots(f->p, { 3 }, false)) {
-            tt::AppCall app;
-            static_cast<IEventHandler *>(f->p)->Invoke(nullptr, obj);
-        }
+        tt_winrt_invoke_event(f->apt, f->p, f,
+                              [](void *p) { static_cast<WgiBox<tt::IUnknown> *>(p)->retain(); },
+                              [](void *p) { static_cast<WgiBox<tt::IUnknown> *>(p)->release(); },
+                              nullptr, obj);
         fl->next++;
         f->release();
     }

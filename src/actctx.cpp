@@ -80,7 +80,7 @@ struct sxs_class { GUID clsid, alias; tt_sxs_class info; ULONG roster = 1; bool 
 struct sxs_proxy { GUID iid, proxy; ULONG roster = 1; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_surrogate { GUID clsid; ULONG roster = 1; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_wndclass { std::string orig, low, redir, dll; ULONG roster = 1; };
-struct sxs_activatable { std::string orig, low, module; DWORD threading_model = 0; ULONG roster = 1; };
+struct sxs_activatable { std::string orig, low, module, file; DWORD threading_model = 0; ULONG roster = 1; };
 struct sxs_typelib { GUID tlbid; std::string dll, helpdir; WORD langid = 0, flags = 0, major = 0, minor = 0; ULONG roster = 1; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_wc_loc { uint32_t off = 0, len = 0; ULONG roster = 1; };
 struct sxs_asm_info { std::string encoded_id, manifest_win, dir_win; ULONG file_count = 0; std::vector<std::string> files; uint32_t sec_off = 0, sec_len = 0; };
@@ -1627,15 +1627,21 @@ static void manifest_com(sxs_set &set, const char *xml, size_t len, const std::s
                     }
                     set.typelibs.push_back(std::move(t));
                 }
+                std::string ac_path;
+                bool ac_path_checked = false;
                 for (const xmlNode *ac = f->children; ac; ac = ac->next) {
                     if (ac->type != XML_ELEMENT_NODE || strcmp((const char *)ac->name, "activatableClass") || !ns_is(ac, "urn:schemas-microsoft-com:winrt.v1")) continue;
                     std::string cname = attr(ac, "name");
                     if (cname.empty()) continue;
+                    if (!ac_path_checked) {
+                        ac_path = !dir.empty() ? (!path.empty() ? path : child_ci(dir, dll)) : "";
+                        ac_path_checked = true;
+                    }
                     std::string tm = lower(attr(ac, "threadingModel"));
                     DWORD model = 0; /* WINRT_THREADING_MODEL_BOTH */
                     if (tm == "sta") model = 1;
                     else if (tm == "mta") model = 2;
-                    set.activatables.push_back({ cname, lower(cname.c_str()), dll, model, roster });
+                    set.activatables.push_back({ cname, lower(cname.c_str()), dll, ac_path.empty() ? dll : ac_path, model, roster });
                 }
             }
             GUID g;
@@ -2112,7 +2118,8 @@ static std::string dir_of(const char *unix_path)
 /* the sets of the program (its manifest: resource 1, else <exe>.manifest) and of DLLs with a manifest
  * of their own (resource 2); under sxs_lock */
 static sxs_set process_set;
-static int sxs_proc_has_classes = -1;   /* -1 unresolved, 0 resolved & empty, 1 resolved & non-empty (atomic fast-path for CoCreateInstance) */
+static int sxs_proc_has_classes = -1;       /* -1 unresolved, 0 resolved & empty, 1 resolved & non-empty (atomic fast-path for CoCreateInstance) */
+static int sxs_proc_has_activatables = -1;  /* same fast-path for RoGetActivationFactory */
 struct module_set { std::string path; sxs_set set; };
 static std::map<const void *, module_set> &module_sets()
 {
@@ -2159,6 +2166,7 @@ static uint64_t redirected_names(const sxs_set &set)
 static void process_flags(const sxs_set &set)
 {
     __atomic_store_n(&sxs_proc_has_classes, set.classes.empty() ? 0 : 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&sxs_proc_has_activatables, set.activatables.empty() ? 0 : 1, __ATOMIC_RELEASE);
     __atomic_store_n(&sxs_proc_names, redirected_names(set), __ATOMIC_RELEASE);
 }
 /* A set that is not there yet, or not since the last flush, is made with no lock held (bug: every LoadLibrary of the other threads waited
@@ -2356,6 +2364,7 @@ extern "C" void tt_sxs_flush(void)
     module_sets().clear();
     __atomic_add_fetch(&sxs_generation, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&sxs_proc_has_classes, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&sxs_proc_has_activatables, -1, __ATOMIC_RELEASE);
 }
 
 /* the first match in the calling thread's context, then in the program's manifest (read-first under sxs_lock). owner: the context */
@@ -2409,6 +2418,28 @@ bool tt_sxs_com_progid(const char *progid, GUID *clsid)
 bool tt_sxs_com_proxy(const GUID &iid, GUID *proxy)
 {
     return sxs_search_locked([&](const sxs_set &set) { const sxs_proxy *p = find_proxy(set, iid); if (p) *proxy = p->proxy; return p != nullptr; });
+}
+bool tt_sxs_winrt_class(const char *class_name, tt_sxs_activatable *out)
+{
+    if (!class_name || !*class_name || !out) return false;
+    if (!act_depth && __atomic_load_n(&sxs_proc_has_activatables, __ATOMIC_ACQUIRE) == 0)
+        return false;
+    std::string low = lower(class_name);
+    bool ok = sxs_search_locked([&](const sxs_set &set) {
+        for (const sxs_activatable &ac : set.activatables) {
+            if (ac.low == low) {
+                out->file = ac.file;
+                out->threading_model = ac.threading_model;
+                return true;
+            }
+        }
+        return false;
+    });
+    if (ok && !out->file.empty() && out->file[0] == '/') {
+        std::string w = tt_host_to_dos_path(out->file);
+        if (!w.empty()) out->file = std::move(w);
+    }
+    return ok;
 }
 
 typedef struct { ULONG cbSize; DWORD dwFlags; LPCWSTR lpSource; USHORT wProcessorArchitecture; WORD wLangId; LPCWSTR lpAssemblyDirectory;

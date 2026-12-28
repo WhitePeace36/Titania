@@ -830,6 +830,27 @@ public:
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (tt_probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
 
+/* Refcounted WinRT delegate box storing apartment affinity for STA marshaling (W11IMP-CM-3). */
+template <class T>
+struct WinrtDelegateBox {
+    LONG refs = 1;
+    T *ptr = nullptr;
+    int32_t apt = 0;
+    WinrtDelegateBox(T *p, int32_t a) : ptr(p), apt(a) {}
+    void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void release()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            T *p = ptr;
+            int32_t a = apt;
+            delete this;
+            tt_winrt_release_on_apt(a, p);
+        }
+    }
+    static void retain_cb(void *p) { static_cast<WinrtDelegateBox *>(p)->retain(); }
+    static void release_cb(void *p) { static_cast<WinrtDelegateBox *>(p)->release(); }
+};
+
 /* Thread-safe IAsyncAction: never holds mu_ across guest AddRef/Release/Invoke, enforces single-assignment & state checks (C3) */
 class CompletedAsyncAction final : public IAsyncAction_ {
     LONG refs_ = 1;
@@ -837,10 +858,8 @@ class CompletedAsyncAction final : public IAsyncAction_ {
     HRESULT hr_;
     int32_t status_;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    IAsyncActionCompletedHandler_ *handler_ = nullptr;
+    WinrtDelegateBox<IAsyncActionCompletedHandler_> *handler_node_ = nullptr;
     bool handler_assigned_ = false;
-    uint32_t active_users_ = 0;
-    bool deferred_release_ = false;
     struct AsyncInfoTearOff final : IAsyncInfo_ {
         CompletedAsyncAction *outer;
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
@@ -868,7 +887,7 @@ class CompletedAsyncAction final : public IAsyncAction_ {
     AsyncInfoTearOff info_;
     ~CompletedAsyncAction()
     {
-        if (handler_) { tt::AppCall app; handler_->Release(); }
+        if (handler_node_) handler_node_->release();
         pthread_mutex_destroy(&mu_);
     }
 public:
@@ -880,58 +899,26 @@ public:
         info_.outer = this;
     }
 
-    static void unpin_user_count_only(void *p)
-    {
-        auto *self = static_cast<CompletedAsyncAction *>(p);
-        if (!self) return;
-        tt_mutex_lock_plain(&self->mu_);
-        if (self->active_users_ > 0) self->active_users_--;
-        tt_mutex_unlock_plain(&self->mu_);
-    }
-    static void drain_deferred_handler(void *p)
-    {
-        auto *self = static_cast<CompletedAsyncAction *>(p);
-        if (!self) return;
-        IAsyncActionCompletedHandler_ *to_rel = nullptr;
-        {
-            tt::ScopedLock l(self->mu_);
-            if (self->active_users_ == 0 && self->deferred_release_) {
-                to_rel = self->handler_;
-                self->handler_ = nullptr;
-                self->deferred_release_ = false;
-            }
-        }
-        if (to_rel) { tt::AppCall app; to_rel->Release(); }
-    }
-
     void Complete(HRESULT hr)
     {
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
-        tt::UnwindUndo user_undo(nullptr, unpin_user_count_only, /*at_end=*/true);
-        IAsyncActionCompletedHandler_ *h = nullptr;
+        WinrtDelegateBox<IAsyncActionCompletedHandler_> *node = nullptr;
         int32_t st = (hr >= 0) ? 1 : 3;
         {
             tt::ScopedLock l(mu_);
             __atomic_store_n(&hr_, hr, __ATOMIC_RELEASE);
             __atomic_store_n(&status_, st, __ATOMIC_RELEASE);
-            h = handler_;
-            if (h) {
-                active_users_++;
-                deferred_release_ = true;
-                user_undo.held(this);
-            }
+            node = handler_node_;
+            handler_node_ = nullptr;
         }
-        if (h) {
-            refs.hold(this, drain_deferred_handler);
-            { tt::AppCall app; h->Invoke(this, st); }
-            {
-                tt::ScopedLock l(mu_);
-                if (active_users_ > 0) active_users_--;
-                user_undo.end();
-            }
-            refs.undo(this);
+        if (node) {
+            refs.hold(node, WinrtDelegateBox<IAsyncActionCompletedHandler_>::release_cb);
+            tt_winrt_invoke_async(node->apt, node->ptr, node,
+                                  WinrtDelegateBox<IAsyncActionCompletedHandler_>::retain_cb,
+                                  WinrtDelegateBox<IAsyncActionCompletedHandler_>::release_cb,
+                                  this, st);
         }
     }
 
@@ -959,6 +946,10 @@ public:
         if (!tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IAsyncAction_ *>(this));
         { tt::AppCall app; handler->AddRef(); }
+        auto *node = new (std::nothrow) WinrtDelegateBox<IAsyncActionCompletedHandler_>(handler, 0);
+        if (!node) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
+        tt::UnwindUndo node_u(node, WinrtDelegateBox<IAsyncActionCompletedHandler_>::release_cb);
+        node->apt = tt_winrt_delegate_apt(handler);
         int32_t st = 0;
         bool already_done = false;
         bool dup = false;
@@ -972,21 +963,28 @@ public:
                 if (st != 0) {
                     already_done = true;
                 } else {
-                    handler_ = handler;
+                    handler_node_ = node;
                 }
             }
         }
         if (dup) {
-            { tt::AppCall app; handler->Release(); }
+            node_u.end();
+            node->release();
             return E_ILLEGAL_DELEGATE_ASSIGNMENT_;
         }
         if (already_done) {
             tt::CallRefs refs;
             AddRef();
             refs.hold(this);
-            refs.hold(handler, [](void *p) { tt::AppCall app; static_cast<IAsyncActionCompletedHandler_ *>(p)->Release(); });
-            { tt::AppCall app; handler->Invoke(this, st); }
+            node_u.end();
+            refs.hold(node, WinrtDelegateBox<IAsyncActionCompletedHandler_>::release_cb);
+            tt_winrt_invoke_async(node->apt, node->ptr, node,
+                                  WinrtDelegateBox<IAsyncActionCompletedHandler_>::retain_cb,
+                                  WinrtDelegateBox<IAsyncActionCompletedHandler_>::release_cb,
+                                  this, st);
+            return S_OK;
         }
+        node_u.end();
         return S_OK;
     }
     HRESULT WINAPI get_Completed(IAsyncActionCompletedHandler_ **handler) override
@@ -996,32 +994,20 @@ public:
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
-        tt::UnwindUndo user_undo(nullptr, unpin_user_count_only, /*at_end=*/true);
-        IAsyncActionCompletedHandler_ *h = nullptr;
+        WinrtDelegateBox<IAsyncActionCompletedHandler_> *node = nullptr;
         {
             tt::ScopedLock l(mu_);
-            h = handler_;
-            if (h) {
-                active_users_++;
-                user_undo.held(this);
-            }
+            node = handler_node_;
+            if (node) node->retain();
         }
-        if (!h) return S_OK;
-        refs.hold(this, drain_deferred_handler);
+        if (!node) return S_OK;
+        refs.hold(node, WinrtDelegateBox<IAsyncActionCompletedHandler_>::release_cb);
+        IAsyncActionCompletedHandler_ *h = node->ptr;
         { tt::AppCall app; h->AddRef(); }
-        tt::UnwindUndo h_undo(h, [](void *p) { tt::com_release_safe(static_cast<IAsyncActionCompletedHandler_ *>(p)); });
-        {
-            tt::ScopedLock l(mu_);
-            if (active_users_ > 0) active_users_--;
-            user_undo.end();
-        }
-        refs.undo(this);
         if (!tt_poke(handler, h)) {
-            h_undo.end();
             tt::com_release_safe(h);
             return E_POINTER;
         }
-        h_undo.end();
         return S_OK;
     }
     HRESULT WINAPI GetResults() override
@@ -8152,16 +8138,20 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
     struct HandlerBox {
         LONG refs = 1;
         IDevWatcherHandler_ *ptr = nullptr;
-        explicit HandlerBox(IDevWatcherHandler_ *p) : ptr(p) {}
+        int32_t apt = 0;
+        explicit HandlerBox(IDevWatcherHandler_ *p, int32_t a = 0) : ptr(p), apt(a) {}
         void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
         void drop()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
                 IDevWatcherHandler_ *p = ptr;
+                int32_t a = apt;
                 delete this;
-                tt::com_release_safe(p);
+                tt_winrt_release_on_apt(a, p);
             }
         }
+        static void retain_cb(void *p) { static_cast<HandlerBox *>(p)->retain(); }
+        static void drop_cb(void *p) { static_cast<HandlerBox *>(p)->drop(); }
     };
     struct HandlerEntry {
         int64_t token = 0;
@@ -8232,8 +8222,22 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         if (!tt::com_addref_safe(h)) { c_undo.end(); c->release(); return E_INVALIDARG; }
         auto *box = new (std::nothrow) HandlerBox(h);
         if (!box) { tt::com_release_safe(h); c_undo.end(); c->release(); return E_OUTOFMEMORY; }
+        tt::UnwindUndo b_undo(box, HandlerBox::drop_cb);
+        box->apt = tt_winrt_delegate_apt(h);
         int64_t t = next_event_token();
-        { tt::ScopedLock l(c->mu); list.push_back({ t, box }); }
+        bool oom = false;
+        {
+            tt::ScopedLock l(c->mu);
+            if (!tt::try_vec_grow(list, list.size() + 1)) oom = true;
+            else list.push_back({ t, box });
+        }
+        b_undo.end();
+        if (oom) {
+            box->drop();
+            c_undo.end();
+            c->release();
+            return E_OUTOFMEMORY;
+        }
         if (!tt_poke_copy(&tok->value, &t, sizeof(t))) {
             HandlerBox *drop = nullptr;
             {
@@ -8278,7 +8282,9 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             for (auto *b : *snap) refs.hold(b, [](void *p) { static_cast<HandlerBox *>(p)->drop(); });
             for (size_t i = 0; i < snap->size(); i++) {
                 HandlerBox *b = (*snap)[i];
-                if (b->ptr && tt_probe_com_iface(b->ptr, 4, true)) { tt::AppCall app; b->ptr->Invoke(sender, arg); }
+                if (b->ptr) {
+                    tt_winrt_invoke_event(b->apt, b->ptr, b, HandlerBox::retain_cb, HandlerBox::drop_cb, sender, arg);
+                }
                 refs.undo(b);
             }
         }
@@ -9279,15 +9285,19 @@ class BluetoothLEAdvWatcherImpl final : public IBluetoothLEAdvertisementWatcher_
         LONG refs = 1;
         int64_t tok;
         IAdvWatcherStoppedHandler_ *handler;
+        int32_t apt = 0;
         void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
         void drop()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
                 IAdvWatcherStoppedHandler_ *h = handler;
+                int32_t a = apt;
                 delete this;
-                tt::com_release_safe(h);
+                tt_winrt_release_on_apt(a, h);
             }
         }
+        static void retain_cb(void *p) { static_cast<StoppedSlot *>(p)->retain(); }
+        static void drop_cb(void *p) { static_cast<StoppedSlot *>(p)->drop(); }
     };
     LONG refs_ = 1;
     int32_t status_ = 0;
@@ -9356,7 +9366,10 @@ public:
             auto *args = new (std::nothrow) BluetoothLEAdvWatcherStoppedArgsImpl(0 /* BluetoothError_Success */);
             if (args) {
                 refs.hold(args);
-                for (auto *s : snap) { tt::AppCall app; s->handler->Invoke(static_cast<IBluetoothLEAdvertisementWatcher_ *>(this), args); }
+                for (auto *s : snap) {
+                    tt_winrt_invoke_event(s->apt, s->handler, s, StoppedSlot::retain_cb, StoppedSlot::drop_cb,
+                                          static_cast<IBluetoothLEAdvertisementWatcher_ *>(this), args);
+                }
             }
         }
         return S_OK;
@@ -9372,12 +9385,18 @@ public:
         int64_t tok = next_event_token();
         auto *sh = reinterpret_cast<IAdvWatcherStoppedHandler_ *>(h);
         if (!tt::com_addref_safe(sh)) return E_INVALIDARG;
-        auto *slot = new (std::nothrow) StoppedSlot{ 1, tok, sh };
+        auto *slot = new (std::nothrow) StoppedSlot{ 1, tok, sh, 0 };
         if (!slot) { tt::com_release_safe(sh); return E_OUTOFMEMORY; }
+        tt::UnwindUndo slot_u(slot, StoppedSlot::drop_cb);
+        slot->apt = tt_winrt_delegate_apt(sh);
+        bool oom = false;
         {
             tt::ScopedLock l(mu_);
-            stopped_handlers_.push_back(slot);
+            if (!tt::try_vec_grow(stopped_handlers_, stopped_handlers_.size() + 1)) oom = true;
+            else stopped_handlers_.push_back(slot);
         }
+        slot_u.end();
+        if (oom) { slot->drop(); return E_OUTOFMEMORY; }
         EventRegistrationToken out_tok = { tok };
         if (!tt_poke_copy(t, &out_tok, sizeof(out_tok))) {
             StoppedSlot *old = nullptr;
@@ -10203,7 +10222,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
     HANDLE dispatch_thread_ = nullptr;
     DWORD dispatch_tid_ = 0;
     std::vector<Direct3D11CaptureFrameImpl *> queue_;
-    std::vector<std::pair<int64_t, tt::ComBoxNode<tt::IUnknown> *>> arrived_handlers_;
+    std::vector<std::pair<int64_t, WinrtDelegateBox<tt::IUnknown> *>> arrived_handlers_;
 
     void add_life_ref() { life_refs_.fetch_add(1, std::memory_order_acq_rel); }
     void drop_life_ref()
@@ -10263,7 +10282,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
     {
         tt::IInspectable *drop_dev = nullptr;
         std::vector<Direct3D11CaptureFrameImpl *> drop_q;
-        std::vector<std::pair<int64_t, tt::ComBoxNode<tt::IUnknown> *>> drop_h;
+        std::vector<std::pair<int64_t, WinrtDelegateBox<tt::IUnknown> *>> drop_h;
         HANDLE th = nullptr;
         DWORD tid = 0;
         {
@@ -10417,27 +10436,27 @@ public:
     /* Must ONLY be called on a TEB-bearing Windows thread. */
     void dispatch_frame_arrived()
     {
-        tt::BoxVec<tt::ComBoxNode<tt::IUnknown> *> box;   /* lives across Invoke */
+        tt::BoxVec<WinrtDelegateBox<tt::IUnknown> *> box;   /* lives across Invoke */
         if (!box.v) return;
-        std::vector<tt::ComBoxNode<tt::IUnknown> *> &to_call = *box.v;
+        std::vector<WinrtDelegateBox<tt::IUnknown> *> &to_call = *box.v;
         {
             tt::ScopedLock l(mu_);
             if (closed_) return;
-            to_call.reserve(arrived_handlers_.size());
+            if (!tt::try_vec_grow(to_call, arrived_handlers_.size())) return;
             for (const auto &kv : arrived_handlers_) {
-                if (kv.second) { kv.second->pin(); to_call.push_back(kv.second); }
+                if (kv.second) { kv.second->retain(); to_call.push_back(kv.second); }
             }
         }
         tt::CallRefs refs;
-        for (auto *box : to_call) refs.hold(box, [](void *p) { static_cast<tt::ComBoxNode<tt::IUnknown> *>(p)->release(); });
-        for (auto *box : to_call) {
-            tt::IUnknown *h_u = box->ptr;
-            if (h_u && tt_probe_com_iface(h_u, 4, true)) {
-                auto *th = static_cast<ITypedEventHandler_Wgc_ *>(h_u);
-                tt::AppCall app;
-                th->Invoke(static_cast<tt::IInspectable *>(this), nullptr);
+        for (auto *b : to_call) refs.hold(b, WinrtDelegateBox<tt::IUnknown>::release_cb);
+        for (auto *b : to_call) {
+            if (b->ptr) {
+                tt_winrt_invoke_event(b->apt, b->ptr, b,
+                                      WinrtDelegateBox<tt::IUnknown>::retain_cb,
+                                      WinrtDelegateBox<tt::IUnknown>::release_cb,
+                                      static_cast<tt::IInspectable *>(this), nullptr);
             }
-            refs.undo(box);
+            refs.undo(b);
         }
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -10521,17 +10540,24 @@ public:
         if (!h || !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IDirect3D11CaptureFramePool_ *>(this));
         int64_t tok = next_event_token();
-        auto *box = tt::ComBoxNode<tt::IUnknown>::retain(h);
-        if (!box) return E_OUTOFMEMORY;
+        if (!tt::com_addref_safe(h)) return E_INVALIDARG;
+        auto *box = new (std::nothrow) WinrtDelegateBox<tt::IUnknown>(h, 0);
+        if (!box) { tt::com_release_safe(h); return E_OUTOFMEMORY; }
+        tt::UnwindUndo box_u(box, WinrtDelegateBox<tt::IUnknown>::release_cb);
+        box->apt = tt_winrt_delegate_apt(h);
         bool was_closed = false;
+        bool oom = false;
         {
             tt::ScopedLock l(mu_);
             if (closed_) was_closed = true;
+            else if (!tt::try_vec_grow(arrived_handlers_, arrived_handlers_.size() + 1)) oom = true;
             else arrived_handlers_.push_back({ tok, box });
         }
+        box_u.end();
+        if (oom) { box->release(); return E_OUTOFMEMORY; }
         if (was_closed) { box->release(); return RO_E_CLOSED_; }
         if (!tt_poke_copy(&t->value, &tok, sizeof(tok))) {
-            tt::ComBoxNode<tt::IUnknown> *drop = nullptr;
+            WinrtDelegateBox<tt::IUnknown> *drop = nullptr;
             {
                 tt::ScopedLock l(mu_);
                 for (auto it = arrived_handlers_.begin(); it != arrived_handlers_.end(); ++it) {
@@ -10545,7 +10571,7 @@ public:
     }
     HRESULT WINAPI remove_FrameArrived(EventRegistrationToken t) override
     {
-        tt::ComBoxNode<tt::IUnknown> *drop = nullptr;
+        WinrtDelegateBox<tt::IUnknown> *drop = nullptr;
         {
             tt::ScopedLock l(mu_);
             for (auto it = arrived_handlers_.begin(); it != arrived_handlers_.end(); ++it) {
@@ -13932,54 +13958,48 @@ struct IMediaPlayer2_ : tt::IInspectable {
 };
 
 class MediaPlayerImpl final : public IMediaPlayer_ {
-    struct HandlerBox {
-        LONG refs = 1;
-        tt::IUnknown *ptr = nullptr;
-        explicit HandlerBox(tt::IUnknown *p) : ptr(p) {}
-        void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-        void drop()
-        {
-            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                tt::IUnknown *p = ptr;
-                delete this;
-                tt::com_release_safe(p);
-            }
-        }
-    };
+    using MpHandlerBox = WinrtDelegateBox<tt::IUnknown>;
     LONG refs_ = 1;
     uint8_t auto_play_ = 1, looping_ = 0, muted_ = 0;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string uri_source_;
-    std::vector<std::pair<int64_t, HandlerBox *>> opened_handlers_, state_handlers_;
+    std::vector<std::pair<int64_t, MpHandlerBox *>> opened_handlers_, state_handlers_;
     WinRtTimeSpan pos_ = { 0 };
     int32_t state_ = 0 /* Closed */;
     int32_t audio_cat_ = 0, audio_dev_ = 0;
     double rate_ = 1.0, volume_ = 1.0;
     SystemMediaTransportControlsImpl *smtc_ = nullptr;
     WeakRefSourceTearOff weak_;
-    HRESULT add_mp_handler(std::vector<std::pair<int64_t, HandlerBox *>> &vec, tt::IUnknown *h, EventRegistrationToken *t)
+    HRESULT add_mp_handler(std::vector<std::pair<int64_t, MpHandlerBox *>> &vec, tt::IUnknown *h, EventRegistrationToken *t)
     {
         if (!tt_probe_write_obj(t)) return E_POINTER;
         int64_t tok = next_event_token();
         if (h) {
             if (!tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
+            SelfPin self_pin(static_cast<IMediaPlayer_ *>(this));
             { tt::AppCall app; h->AddRef(); }
-            auto *box = new (std::nothrow) HandlerBox(h);
+            auto *box = new (std::nothrow) MpHandlerBox(h, 0);
             if (!box) { tt::com_release_safe(h); return E_OUTOFMEMORY; }
-            tt::ScopedLock l(mu_);
-            if (!tt::try_vec_grow(vec, vec.size() + 1)) {
-                l.unlock();
-                box->drop();
-                return E_OUTOFMEMORY;
+            tt::UnwindUndo box_u(box, MpHandlerBox::release_cb);
+            box->apt = tt_winrt_delegate_apt(h);
+            bool oom = false;
+            {
+                tt::ScopedLock l(mu_);
+                if (!tt::try_vec_grow(vec, vec.size() + 1)) oom = true;
+                else vec.push_back({ tok, box });
             }
-            vec.push_back({ tok, box });
+            box_u.end();
+            if (oom) { box->release(); return E_OUTOFMEMORY; }
         }
-        t->value = tok;
+        if (!tt_poke_copy(&t->value, &tok, sizeof(tok))) {
+            if (h) remove_mp_handler(vec, EventRegistrationToken{ tok });
+            return E_POINTER;
+        }
         return S_OK;
     }
-    HRESULT remove_mp_handler(std::vector<std::pair<int64_t, HandlerBox *>> &vec, EventRegistrationToken t)
+    HRESULT remove_mp_handler(std::vector<std::pair<int64_t, MpHandlerBox *>> &vec, EventRegistrationToken t)
     {
-        HandlerBox *drop = nullptr;
+        MpHandlerBox *drop = nullptr;
         {
             tt::ScopedLock l(mu_);
             for (size_t i = 0; i < vec.size(); i++) {
@@ -13990,14 +14010,14 @@ class MediaPlayerImpl final : public IMediaPlayer_ {
                 }
             }
         }
-        if (drop) drop->drop();
+        if (drop) drop->release();
         return S_OK;
     }
-    void fire_mp_handlers(std::vector<std::pair<int64_t, HandlerBox *>> &vec)
+    void fire_mp_handlers(std::vector<std::pair<int64_t, MpHandlerBox *>> &vec)
     {
-        auto *snap = new (std::nothrow) std::vector<HandlerBox *>();
+        auto *snap = new (std::nothrow) std::vector<MpHandlerBox *>();
         if (!snap) return;
-        tt::UnwindUndo snap_u(snap, [](void *p) { delete static_cast<std::vector<HandlerBox *> *>(p); });
+        tt::UnwindUndo snap_u(snap, [](void *p) { delete static_cast<std::vector<MpHandlerBox *> *>(p); });
         bool ok = false;
         {
             tt::ScopedLock l(mu_);
@@ -14011,13 +14031,14 @@ class MediaPlayerImpl final : public IMediaPlayer_ {
         if (!ok) { snap_u.end(); delete snap; return; }
         {
             tt::CallRefs refs;
-            for (auto *b : *snap) refs.hold(b, [](void *p) { static_cast<HandlerBox *>(p)->drop(); });
+            AddRef();
+            refs.hold(this);
+            for (auto *b : *snap) refs.hold(b, MpHandlerBox::release_cb);
             for (size_t i = 0; i < snap->size(); i++) {
-                HandlerBox *b = (*snap)[i];
-                if (b->ptr && tt_probe_com_iface(b->ptr, 4, true)) {
-                    typedef HRESULT (WINAPI *inv_t)(void *, void *, void *);
-                    void **vt = *(void ***)b->ptr;
-                    { tt::AppCall app; ((inv_t)vt[3])(b->ptr, static_cast<IMediaPlayer_ *>(this), nullptr); }
+                MpHandlerBox *b = (*snap)[i];
+                if (b->ptr) {
+                    tt_winrt_invoke_event(b->apt, b->ptr, b, MpHandlerBox::retain_cb, MpHandlerBox::release_cb,
+                                          static_cast<IMediaPlayer_ *>(this), nullptr);
                 }
                 refs.undo(b);
             }
@@ -14061,10 +14082,10 @@ class MediaPlayerImpl final : public IMediaPlayer_ {
     ~MediaPlayerImpl()
     {
         weak_.destroy();
-        std::vector<std::pair<int64_t, HandlerBox *>> d1, d2;
+        std::vector<std::pair<int64_t, MpHandlerBox *>> d1, d2;
         { tt::ScopedLock l(mu_); d1.swap(opened_handlers_); d2.swap(state_handlers_); }
-        for (auto &kv : d1) if (kv.second) kv.second->drop();
-        for (auto &kv : d2) if (kv.second) kv.second->drop();
+        for (auto &kv : d1) if (kv.second) kv.second->release();
+        for (auto &kv : d2) if (kv.second) kv.second->release();
         pthread_mutex_destroy(&mu_);
         if (smtc_) {
             smtc_->Release();
@@ -17558,7 +17579,7 @@ class MemoryBufferReferenceImpl final : public IMemoryBufferReference_ {
     MemoryBufferShared *shared_ = nullptr;
     bool closed_ = false;
     int64_t next_tok_ = 1;
-    std::vector<std::pair<int64_t, tt::IUnknown *>> handlers_;
+    std::vector<std::pair<int64_t, WinrtDelegateBox<tt::IUnknown> *>> handlers_;
     struct ByteAccessTearOff final : IMemoryBufferByteAccess_ {
         MemoryBufferReferenceImpl *outer = nullptr;
         HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
@@ -17598,9 +17619,9 @@ class MemoryBufferReferenceImpl final : public IMemoryBufferReference_ {
             tt::CallRefs refs;
             outer->AddRef();
             refs.hold(outer);
-            tt::BoxVec<std::pair<int64_t, tt::IUnknown *>> box;   /* lives across Invoke */
+            tt::BoxVec<std::pair<int64_t, WinrtDelegateBox<tt::IUnknown> *>> box;   /* lives across Invoke */
             if (!box.v) return E_OUTOFMEMORY;
-            std::vector<std::pair<int64_t, tt::IUnknown *>> &fire = *box.v;
+            std::vector<std::pair<int64_t, WinrtDelegateBox<tt::IUnknown> *>> &fire = *box.v;
             MemoryBufferShared *drop = nullptr;
             {
                 tt::ScopedLock l(outer->mu_);
@@ -17613,13 +17634,18 @@ class MemoryBufferReferenceImpl final : public IMemoryBufferReference_ {
             }
             for (auto &kv : fire) {
                 if (kv.second) {
-                    refs.hold(kv.second, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+                    refs.hold(kv.second, WinrtDelegateBox<tt::IUnknown>::release_cb);
                 }
             }
             if (drop) drop->release();
             for (auto &kv : fire) {
                 if (kv.second) {
-                    if (tt_probe_com_iface(kv.second, 4, true)) { tt::AppCall app; reinterpret_cast<ITypedEventHandler_MemRef_ *>(kv.second)->Invoke(outer, nullptr); }
+                    if (kv.second->ptr) {
+                        tt_winrt_invoke_event(kv.second->apt, kv.second->ptr, kv.second,
+                                              WinrtDelegateBox<tt::IUnknown>::retain_cb,
+                                              WinrtDelegateBox<tt::IUnknown>::release_cb,
+                                              outer, nullptr);
+                    }
                     refs.undo(kv.second);
                 }
             }
@@ -17628,7 +17654,7 @@ class MemoryBufferReferenceImpl final : public IMemoryBufferReference_ {
     } closable_;
     ~MemoryBufferReferenceImpl()
     {
-        for (auto &kv : handlers_) if (kv.second) { tt::AppCall app; kv.second->Release(); }
+        for (auto &kv : handlers_) if (kv.second) kv.second->release();
         if (shared_) shared_->release();
         pthread_mutex_destroy(&mu_);
     }
@@ -17678,45 +17704,57 @@ public:
         if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IMemoryBufferReference_ *>(this));
         { tt::AppCall app; handler->AddRef(); }
+        auto *box = new (std::nothrow) WinrtDelegateBox<tt::IUnknown>(handler, 0);
+        if (!box) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
+        tt::UnwindUndo box_u(box, WinrtDelegateBox<tt::IUnknown>::release_cb);
+        box->apt = tt_winrt_delegate_apt(handler);
         bool already_closed = false;
+        bool oom = false;
         int64_t tok = 0;
         {
             tt::ScopedLock l(mu_);
             if (closed_) {
                 already_closed = true;
+            } else if (!tt::try_vec_grow(handlers_, handlers_.size() + 1)) {
+                oom = true;
             } else {
                 tok = next_tok_++;
-                handlers_.push_back({ tok, handler });
+                handlers_.push_back({ tok, box });
             }
         }
+        box_u.end();
+        if (oom) {
+            box->release();
+            return E_OUTOFMEMORY;
+        }
         if (already_closed) {
-            { tt::AppCall app; handler->Release(); }
+            box->release();
             return S_OK;
         }
         EventRegistrationToken out_tok = { tok };
         if (!tt_poke_copy(cookie, &out_tok, sizeof(out_tok))) {
-            tt::IUnknown *drop = nullptr;
+            WinrtDelegateBox<tt::IUnknown> *drop = nullptr;
             {
                 tt::ScopedLock l(mu_);
                 for (auto it = handlers_.begin(); it != handlers_.end(); ++it) {
                     if (it->first == tok) { drop = it->second; handlers_.erase(it); break; }
                 }
             }
-            if (drop) { tt::AppCall app; drop->Release(); }
+            if (drop) drop->release();
             return E_POINTER;
         }
         return S_OK;
     }
     HRESULT WINAPI remove_Closed(EventRegistrationToken cookie) override
     {
-        tt::IUnknown *drop = nullptr;
+        WinrtDelegateBox<tt::IUnknown> *drop = nullptr;
         {
             tt::ScopedLock l(mu_);
             for (auto it = handlers_.begin(); it != handlers_.end(); ++it) {
                 if (it->first == cookie.value) { drop = it->second; handlers_.erase(it); break; }
             }
         }
-        if (drop) { tt::AppCall app; drop->Release(); }
+        if (drop) drop->release();
         return S_OK;
     }
 };
@@ -18003,16 +18041,20 @@ template <class T>
 struct ComRefBox {
     LONG refs = 1;
     T *ptr = nullptr;
-    explicit ComRefBox(T *p) : ptr(p) {}
+    int32_t apt = 0;
+    explicit ComRefBox(T *p, int32_t a = 0) : ptr(p), apt(a) {}
     void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void drop()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             T *p = ptr;
+            int32_t a = apt;
             delete this;
-            tt::com_release_safe(p);
+            tt_winrt_release_on_apt(a, p);
         }
     }
+    static void retain_cb(void *p) { static_cast<ComRefBox *>(p)->retain(); }
+    static void drop_cb(void *p) { static_cast<ComRefBox *>(p)->drop(); }
 };
 
 struct PropertySetTraits {
@@ -18281,12 +18323,20 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
             if (!tt::com_addref_safe(handler)) return E_INVALIDARG;
             auto *box = new (std::nothrow) ComRefBox<IMapChangedEventHandler_Raw_>(handler);
             if (!box) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
+            tt::UnwindUndo box_u(box, ComRefBox<IMapChangedEventHandler_Raw_>::drop_cb);
+            box->apt = tt_winrt_delegate_apt(handler);
             int64_t tok = 0;
+            bool oom = false;
             {
                 tt::ScopedLock l(outer->mu_);
-                tok = outer->next_tok_++;
-                outer->handlers_.push_back({ tok, box });
+                if (!tt::try_vec_grow(outer->handlers_, outer->handlers_.size() + 1)) oom = true;
+                else {
+                    tok = outer->next_tok_++;
+                    outer->handlers_.push_back({ tok, box });
+                }
             }
+            box_u.end();
+            if (oom) { box->drop(); return E_OUTOFMEMORY; }
             EventRegistrationToken out_tok = { tok };
             if (!tt_poke_copy(token, &out_tok, sizeof(out_tok))) {
                 ComRefBox<IMapChangedEventHandler_Raw_> *drop = nullptr;
@@ -18347,7 +18397,12 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
         if (args) {
             refs.hold(args);
             for (auto *b : snap) {
-                if (b->ptr) { tt::AppCall app; b->ptr->Invoke(static_cast<IObservableMap_S_<Val> *>(&obs_), args); }
+                if (b->ptr) {
+                    tt_winrt_invoke_event(b->apt, b->ptr, b,
+                                          ComRefBox<IMapChangedEventHandler_Raw_>::retain_cb,
+                                          ComRefBox<IMapChangedEventHandler_Raw_>::drop_cb,
+                                          static_cast<IObservableMap_S_<Val> *>(&obs_), args);
+                }
             }
         }
     }

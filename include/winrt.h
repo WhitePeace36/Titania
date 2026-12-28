@@ -46,6 +46,19 @@ typedef HRESULT (*tt_winrt_factory)(const GUID &iid, void **out);
 struct tt_winrt_class { const char16_t *name; tt_winrt_factory get; tt_winrt_class *next; };
 void tt_winrt_register(tt_winrt_class *c);
 HRESULT tt_winrt_get_class_factory(const char16_t *name, const GUID &iid, void **out);
+/* WinRT delegate STA affinity & marshaling (src/winrt.cpp):
+ * - tt_winrt_delegate_apt: 0 for MTA/non-COM or IAgileObject delegates, else registering STA id (prepares STA window).
+ * - tt_winrt_release_on_apt: releases delegate on its STA if apt > 0 and on another thread, else immediately.
+ * - tt_winrt_invoke_event / tt_winrt_invoke_async: fast-path direct Invoke when agile/MTA/same STA; otherwise retains
+ *   box + AddRefs sender/args and dispatches asynchronously onto STA apt via orpc::apartment_run_async. */
+int32_t tt_winrt_delegate_apt(tt::IUnknown *handler);
+void tt_winrt_release_on_apt(int32_t apt, tt::IUnknown *handler);
+void tt_winrt_invoke_event(int32_t apt, tt::IUnknown *handler,
+                           void *box, void (*box_retain)(void *), void (*box_release)(void *),
+                           tt::IUnknown *sender, tt::IUnknown *args);
+void tt_winrt_invoke_async(int32_t apt, tt::IUnknown *handler,
+                           void *box, void (*box_retain)(void *), void (*box_release)(void *),
+                           tt::IUnknown *async_info, int32_t status);
 #define TT_WINRT_CLASS(tag, name, factory)                                                \
     static tt_winrt_class tt_wrc_##tag = { name, factory, nullptr };                     \
     __attribute__((constructor)) static void tt_wrcreg_##tag(void) { tt_winrt_register(&tt_wrc_##tag); }

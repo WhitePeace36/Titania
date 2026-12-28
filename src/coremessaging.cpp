@@ -333,29 +333,37 @@ struct HandlerNode {
     alignas(8) int64_t token = 0;
     ITypedEventHandler_CM_ *handler = nullptr;
     LONG refs = 1;
+    int32_t apt = 0;
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             auto *h = handler;
+            int32_t a = apt;
             delete this;
-            tt::com_release_safe(h);
+            tt_winrt_release_on_apt(a, h);
         }
     }
+    static void addref_cb(void *p) { static_cast<HandlerNode *>(p)->addref(); }
+    static void release_cb(void *p) { static_cast<HandlerNode *>(p)->release(); }
 };
 
 struct AsyncHandlerNode {
     LONG refs = 1;
     IAsyncActionCompletedHandler_CM *handler = nullptr;
+    int32_t apt = 0;
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             auto *h = handler;
+            int32_t a = apt;
             delete this;
-            tt::com_release_safe(h);
+            tt_winrt_release_on_apt(a, h);
         }
     }
+    static void addref_cb(void *p) { static_cast<AsyncHandlerNode *>(p)->addref(); }
+    static void release_cb(void *p) { static_cast<AsyncHandlerNode *>(p)->release(); }
 };
 
 class ShutdownAsyncAction final : public IAsyncAction_CM {
@@ -432,9 +440,10 @@ public:
         AsyncHandlerNode *node = nullptr;
         if (handler) {
             { tt::AppCall app; handler->AddRef(); }
-            node = new (std::nothrow) AsyncHandlerNode{ 1, handler };
+            node = new (std::nothrow) AsyncHandlerNode{ 1, handler, 0 };
             if (!node) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
-            refs.hold(node, [](void *p) { static_cast<AsyncHandlerNode *>(p)->release(); });
+            refs.hold(node, AsyncHandlerNode::release_cb);
+            node->apt = tt_winrt_delegate_apt(handler);
         }
         AsyncHandlerNode *to_invoke = nullptr;
         pthread_mutex_lock(&lock_);
@@ -458,8 +467,10 @@ public:
         pthread_mutex_unlock(&lock_);
         if (node) refs.give(node);
         if (to_invoke) {
-            refs.hold(to_invoke, [](void *p) { static_cast<AsyncHandlerNode *>(p)->release(); });
-            { tt::AppCall app; to_invoke->handler->Invoke(this, ASYNC_COMPLETED_); }
+            refs.hold(to_invoke, AsyncHandlerNode::release_cb);
+            tt_winrt_invoke_async(to_invoke->apt, to_invoke->handler,
+                                  to_invoke, AsyncHandlerNode::addref_cb, AsyncHandlerNode::release_cb,
+                                  this, ASYNC_COMPLETED_);
         }
         return S_OK;
     }
@@ -574,8 +585,10 @@ public:
             tt::CallRefs refs;
             AddRef();
             refs.hold(this);
-            refs.hold(to_invoke, [](void *p) { static_cast<AsyncHandlerNode *>(p)->release(); });
-            { tt::AppCall app; to_invoke->handler->Invoke(this, ASYNC_COMPLETED_); }
+            refs.hold(to_invoke, AsyncHandlerNode::release_cb);
+            tt_winrt_invoke_async(to_invoke->apt, to_invoke->handler,
+                                  to_invoke, AsyncHandlerNode::addref_cb, AsyncHandlerNode::release_cb,
+                                  this, ASYNC_COMPLETED_);
         }
     }
 };
@@ -766,13 +779,22 @@ public:
         if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         SelfPin pin(this);
         { tt::AppCall app; handler->AddRef(); }
-        HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1 };
+        HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1, 0 };
         if (!node) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
+        tt::UnwindUndo node_u(node, HandlerNode::release_cb);
+        node->apt = tt_winrt_delegate_apt(handler);
         pthread_mutex_lock(&lock_);
+        if (!tt::try_vec_grow(ticks_, ticks_.size() + 1)) {
+            pthread_mutex_unlock(&lock_);
+            node_u.end();
+            node->release();
+            return E_OUTOFMEMORY;
+        }
         int64_t tok = next_tok_++;
         node->token = tok;
         ticks_.push_back(node);
         pthread_mutex_unlock(&lock_);
+        node_u.end();
         EventRegistrationToken out_tok = { tok };
         if (!tt_poke_copy(token, &out_tok, sizeof(out_tok))) {
             remove_Tick(out_tok);
@@ -1071,8 +1093,10 @@ public:
                         HandlerNode *cur = n;
                         n = nullptr;
                         if (!cur) continue;
-                        srefs.hold(cur, [](void *p) { static_cast<HandlerNode *>(p)->release(); });
-                        if (tt_probe_com_iface(cur->handler, 4, true)) { tt::AppCall app; cur->handler->Invoke(this, args); }
+                        srefs.hold(cur, HandlerNode::release_cb);
+                        tt_winrt_invoke_event(cur->apt, cur->handler,
+                                              cur, HandlerNode::addref_cb, HandlerNode::release_cb,
+                                              this, args);
                         srefs.undo(cur);
                     }
                     pthread_mutex_lock(&lock_);
@@ -1305,8 +1329,10 @@ public:
             HandlerNode *cur = n;
             n = nullptr;
             if (!cur) continue;
-            refs.hold(cur, [](void *p) { static_cast<HandlerNode *>(p)->release(); });
-            if (tt_probe_com_iface(cur->handler, 4, true)) { tt::AppCall app; cur->handler->Invoke(this, nullptr); }
+            refs.hold(cur, HandlerNode::release_cb);
+            tt_winrt_invoke_event(cur->apt, cur->handler,
+                                  cur, HandlerNode::addref_cb, HandlerNode::release_cb,
+                                  this, nullptr);
             refs.undo(cur);
         }
 
@@ -1518,13 +1544,22 @@ public:
         if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         SelfPin pin(this);
         { tt::AppCall app; handler->AddRef(); }
-        HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1 };
+        HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1, 0 };
         if (!node) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
+        tt::UnwindUndo node_u(node, HandlerNode::release_cb);
+        node->apt = tt_winrt_delegate_apt(handler);
         pthread_mutex_lock(&lock_);
+        if (!tt::try_vec_grow(on_starting_, on_starting_.size() + 1)) {
+            pthread_mutex_unlock(&lock_);
+            node_u.end();
+            node->release();
+            return E_OUTOFMEMORY;
+        }
         int64_t tok = next_tok_++;
         node->token = tok;
         on_starting_.push_back(node);
         pthread_mutex_unlock(&lock_);
+        node_u.end();
         EventRegistrationToken out_tok = { tok };
         if (!tt_poke_copy(token, &out_tok, sizeof(out_tok))) {
             remove_ShutdownStarting(out_tok);
@@ -1551,13 +1586,22 @@ public:
         if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         SelfPin pin(this);
         { tt::AppCall app; handler->AddRef(); }
-        HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1 };
+        HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1, 0 };
         if (!node) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
+        tt::UnwindUndo node_u(node, HandlerNode::release_cb);
+        node->apt = tt_winrt_delegate_apt(handler);
         pthread_mutex_lock(&lock_);
+        if (!tt::try_vec_grow(on_completed_, on_completed_.size() + 1)) {
+            pthread_mutex_unlock(&lock_);
+            node_u.end();
+            node->release();
+            return E_OUTOFMEMORY;
+        }
         int64_t tok = next_tok_++;
         node->token = tok;
         on_completed_.push_back(node);
         pthread_mutex_unlock(&lock_);
+        node_u.end();
         EventRegistrationToken out_tok = { tok };
         if (!tt_poke_copy(token, &out_tok, sizeof(out_tok))) {
             remove_ShutdownCompleted(out_tok);
@@ -1670,8 +1714,10 @@ void DispatcherQueueTimerImpl::fire_on_dispatcher_thread()
         HandlerNode *cur = n;
         n = nullptr;
         if (!cur) continue;
-        refs.hold(cur, [](void *p) { static_cast<HandlerNode *>(p)->release(); });
-        if (tt_probe_com_iface(cur->handler, 4, true)) { tt::AppCall app; cur->handler->Invoke(this, nullptr); }
+        refs.hold(cur, HandlerNode::release_cb);
+        tt_winrt_invoke_event(cur->apt, cur->handler,
+                              cur, HandlerNode::addref_cb, HandlerNode::release_cb,
+                              this, nullptr);
         refs.undo(cur);
     }
 }
