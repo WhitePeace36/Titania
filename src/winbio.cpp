@@ -8,6 +8,7 @@
  */
 #include "titania.h"
 #include "util/code_ptr.h"
+#include "util/try_alloc.h"
 #include "util/wipe.h"
 #include "security_internal.h"
 #include <map>
@@ -1074,9 +1075,11 @@ static WINAPI HRESULT tt_WinBioSetCredential(ULONG Type, BYTE *Credential, SIZE_
 {
     if (Type != 1 && Type != 2 && Type != 3) return E_INVALIDARG;
     if (Format != 1 && Format != 2 && Format != 3) return E_INVALIDARG;
-    if (!Credential || CredentialSize == 0 || CredentialSize > 65536 || !tt_mem_readable(Credential, CredentialSize))
+    if (!Credential || CredentialSize == 0 || !tt_mem_readable(Credential, CredentialSize))
         return E_INVALIDARG;
-    std::vector<BYTE> data(Credential, Credential + CredentialSize);
+    std::vector<BYTE> data;
+    if (!tt::try_vec_grow(data, CredentialSize)) return E_OUTOFMEMORY;
+    data.assign(Credential, Credential + CredentialSize);
     WbCredKey key{ current_user_sid_bytes(), Type };
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);

@@ -3240,7 +3240,7 @@ static WINAPI INT tt_SnmpUtilOidCpy(AsnObjectIdentifier_ *pOidDst, const AsnObje
     }
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)src.idLength, sizeof(UINT), &bytes) ||
-        bytes > (1u << 20) || !tt_mem_readable(src.ids, bytes)) {
+        bytes > UINT_MAX || !tt_mem_readable(src.ids, bytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
@@ -3270,7 +3270,8 @@ static WINAPI INT tt_SnmpUtilOidAppend(AsnObjectIdentifier_ *pOidDst, const AsnO
     if (!tt::checked_mul((size_t)src.idLength, sizeof(UINT), &src_bytes) ||
         !tt_mem_readable(src.ids, src_bytes) ||
         !tt::checked_add((size_t)dst.idLength, (size_t)src.idLength, &new_len) ||
-        !tt::checked_mul(new_len, sizeof(UINT), &total_bytes) || total_bytes > (1u << 20)) {
+        new_len > UINT_MAX ||
+        !tt::checked_mul(new_len, sizeof(UINT), &total_bytes) || total_bytes > UINT_MAX) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
@@ -3497,7 +3498,7 @@ static WINAPI INT tt_SnmpUtilVarBindListCpy(SnmpVarBindList_ *pDst, const SnmpVa
     }
     size_t bytes = 0;
     if (!src.list || !tt::checked_mul((size_t)src.len, sizeof(SnmpVarBind_), &bytes) ||
-        bytes > (1u << 22) || !tt_mem_readable(src.list, bytes)) {
+        bytes > UINT_MAX || !tt_mem_readable(src.list, bytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
@@ -3555,7 +3556,7 @@ static bool snmp_push_trap(const AsnObjectIdentifier_ *ent, DWORD gen, DWORD spe
         if (es.idLength > 0) {
             size_t b = 0;
             if (!es.ids || !tt::checked_mul((size_t)es.idLength, sizeof(UINT), &b) ||
-                b > (1u << 16) || !tt_mem_readable(es.ids, b))
+                !tt_mem_readable(es.ids, b) || !tt::try_vec_grow(rec.enterprise, es.idLength))
                 return false;
             rec.enterprise.assign(es.ids, es.ids + es.idLength);
         }
@@ -3571,7 +3572,7 @@ static bool snmp_push_trap(const AsnObjectIdentifier_ *ent, DWORD gen, DWORD spe
         if (vs.len > 0) {
             size_t b = 0;
             if (!vs.list || !tt::checked_mul((size_t)vs.len, sizeof(SnmpVarBind_), &b) ||
-                b > (1u << 20) || !tt_mem_readable(vs.list, b))
+                !tt_mem_readable(vs.list, b) || !tt::try_vec_grow(rec.vbs, vs.len))
                 return false;
             for (UINT i = 0; i < vs.len; i++) {
                 SnmpVarBind_ vb = vs.list[i];
@@ -3600,8 +3601,8 @@ static bool snmp_push_trap(const AsnObjectIdentifier_ *ent, DWORD gen, DWORD spe
                 case ASN_IPADDRESS_:
                 case ASN_OPAQUE_:
                     if (vb.value.asnValue.string.length > 0 && vb.value.asnValue.string.stream &&
-                        vb.value.asnValue.string.length <= (1u << 16) &&
                         tt_mem_readable(vb.value.asnValue.string.stream, vb.value.asnValue.string.length)) {
+                        if (!tt::try_vec_grow(ve.octets, vb.value.asnValue.string.length)) return false;
                         ve.octets.assign(vb.value.asnValue.string.stream,
                                          vb.value.asnValue.string.stream + vb.value.asnValue.string.length);
                     }
@@ -4024,7 +4025,7 @@ static WINAPI DWORD tt_SnmpSvcEncodeMessage(DWORD snmpAuthType, void *pMgmtPdu, 
     std::vector<BYTE> vbl_body;
     if (msg->vbl.len > 0) {
         size_t vb_bytes = 0;
-        if (msg->vbl.len > 1024u || !msg->vbl.list ||
+        if (!msg->vbl.list ||
             !tt::checked_mul((size_t)msg->vbl.len, sizeof(SnmpVarBind_), &vb_bytes) ||
             !tt_mem_readable(msg->vbl.list, vb_bytes))
             return 10u;
@@ -4055,9 +4056,11 @@ static WINAPI DWORD tt_SnmpSvcEncodeMessage(DWORD snmpAuthType, void *pMgmtPdu, 
             case ASN_IPADDRESS_:
             case ASN_OPAQUE_: {
                 UINT sl = e.value.asnValue.string.length;
-                if (sl > (1u << 16)) return 10u;
                 if (sl > 0 && (!e.value.asnValue.string.stream || !tt_mem_readable(e.value.asnValue.string.stream, sl)))
                     return 10u;
+                size_t need = 0;
+                if (!tt::checked_add(vb.size(), (size_t)sl + 8u, &need) || !tt::try_vec_grow(vb, need))
+                    return 1u /* SNMP_MEM_ALLOC_ERROR */;
                 vb.push_back(e.value.asnType);
                 ber_push_len(vb, sl);
                 if (sl > 0)
@@ -4069,6 +4072,9 @@ static WINAPI DWORD tt_SnmpSvcEncodeMessage(DWORD snmpAuthType, void *pMgmtPdu, 
                 vb.push_back(0);
                 break;
             }
+            size_t need = 0;
+            if (!tt::checked_add(vbl_body.size(), vb.size() + 8u, &need) || !tt::try_vec_grow(vbl_body, need))
+                return 1u /* SNMP_MEM_ALLOC_ERROR */;
             ber_wrap(vbl_body, 0x30, vb);
         }
     }
@@ -4076,6 +4082,11 @@ static WINAPI DWORD tt_SnmpSvcEncodeMessage(DWORD snmpAuthType, void *pMgmtPdu, 
     ber_push_int(pdu_body, ASN_INTEGER_, msg->reqId);
     ber_push_int(pdu_body, ASN_INTEGER_, msg->errStatus);
     ber_push_int(pdu_body, ASN_INTEGER_, msg->errIndex);
+    {
+        size_t need = 0;
+        if (!tt::checked_add(pdu_body.size(), vbl_body.size() + 8u, &need) || !tt::try_vec_grow(pdu_body, need))
+            return 1u /* SNMP_MEM_ALLOC_ERROR */;
+    }
     ber_wrap(pdu_body, 0x30, vbl_body);
 
     std::vector<BYTE> top_body;
@@ -5772,11 +5783,17 @@ static WINAPI BOOL tt_SnmpExtensionQuery(BYTE bPduType, SnmpVarBindList_ *pVarBi
         memcpy(&name_snap, &vb.name, sizeof(name_snap));
         size_t obytes = 0;
         if (name_snap.idLength > 0 && (!name_snap.ids || !tt::checked_mul((size_t)name_snap.idLength, sizeof(UINT), &obytes) ||
-                                       obytes > (1u << 20) || !tt_mem_readable(name_snap.ids, obytes))) {
+                                       !tt_mem_readable(name_snap.ids, obytes))) {
             *pErrorStatus = 5; *pErrorIndex = (int32_t)(i + 1); return FALSE;
         }
-        std::vector<UINT> oid_copy(name_snap.idLength);
-        if (obytes) memcpy(oid_copy.data(), name_snap.ids, obytes);
+        std::vector<UINT> oid_copy;
+        if (name_snap.idLength) {
+            if (!tt::try_vec_grow(oid_copy, name_snap.idLength)) {
+                *pErrorStatus = 5; *pErrorIndex = (int32_t)(i + 1); return FALSE;
+            }
+            oid_copy.resize(name_snap.idLength);
+            memcpy(oid_copy.data(), name_snap.ids, obytes);
+        }
         AsnObjectIdentifier_ safe_name{ (UINT)oid_copy.size(), oid_copy.empty() ? nullptr : oid_copy.data() };
         if (bPduType == 0xA1 /* GETNEXT */) {
             const MibEntry *next = nullptr;
@@ -5936,7 +5953,7 @@ static WINAPI BOOL tt_SnmpMgrOidToStr(const AsnObjectIdentifier_ *oid, char **pp
     size_t rbytes = 0;
     if (oid->idLength == 0 || !oid->ids ||
         !tt::checked_mul((size_t)oid->idLength, sizeof(UINT), &rbytes) ||
-        rbytes > (1u << 20) || !tt_mem_readable(oid->ids, rbytes)) {
+        !tt_mem_readable(oid->ids, rbytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -7298,8 +7315,9 @@ static WINAPI DWORD tt_SetClusterNetworkPriorityOrder(HANDLE h, DWORD count, con
     std::vector<HANDLE> net_list;
     if (count > 0) {
         size_t b = 0;
-        if (!nets || count > 1024u || !tt::checked_mul((size_t)count, sizeof(HANDLE), &b) || !tt_mem_readable(nets, b))
+        if (!nets || !tt::checked_mul((size_t)count, sizeof(HANDLE), &b) || !tt_mem_readable(nets, b))
             return ERROR_INVALID_PARAMETER;
+        if (!tt::try_vec_grow(net_list, count)) return ERROR_NOT_ENOUGH_MEMORY;
         net_list.assign(nets, nets + count);
     }
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
@@ -7317,6 +7335,7 @@ static WINAPI DWORD tt_SetClusterServiceAccountPassword(const WCHAR *clusName, c
 {
     (void)flags;
     std::u16string cn, pw;
+    tt_wipe_on_exit w_pw{ pw };
     if (!read_wstr_u16(clusName, cn, 512) || !newPwd || !read_wstr_u16(newPwd, pw, 512))
         return ERROR_INVALID_PARAMETER;
     if (cbBuf && !tt_mem_writable(cbBuf, 4)) return ERROR_INVALID_PARAMETER;
@@ -7613,8 +7632,9 @@ static WINAPI DWORD tt_SetClusterGroupNodeList(HANDLE h, DWORD count, const HAND
     std::vector<HANDLE> node_list;
     if (count > 0) {
         size_t b = 0;
-        if (!nodes || count > 1024u || !tt::checked_mul((size_t)count, sizeof(HANDLE), &b) || !tt_mem_readable(nodes, b))
+        if (!nodes || !tt::checked_mul((size_t)count, sizeof(HANDLE), &b) || !tt_mem_readable(nodes, b))
             return ERROR_INVALID_PARAMETER;
+        if (!tt::try_vec_grow(node_list, count)) return ERROR_NOT_ENOUGH_MEMORY;
         node_list.assign(nodes, nodes + count);
     }
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
@@ -8728,7 +8748,7 @@ static WINAPI HRESULT tt_CIMakeICommand(void **ppCmd, ULONG cScope, const DWORD 
 {
     if (!ppCmd || !tt_mem_writable(ppCmd, sizeof(*ppCmd))) return HR_E_POINTER_;
     *ppCmd = nullptr;
-    if (cScope == 0 || cScope > 1024u || !aDepths || !awcsScope || !awcsCats || !awcsMach) return HR_E_INVALIDARG_;
+    if (cScope == 0 || !aDepths || !awcsScope || !awcsCats || !awcsMach) return HR_E_INVALIDARG_;
     size_t dbytes = 0, pbytes = 0;
     if (!tt::checked_mul((size_t)cScope, sizeof(DWORD), &dbytes) || !tt_mem_readable(aDepths, dbytes) ||
         !tt::checked_mul((size_t)cScope, sizeof(WCHAR *), &pbytes) ||

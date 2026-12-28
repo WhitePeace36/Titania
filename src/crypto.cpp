@@ -3444,7 +3444,8 @@ static bool ssl13_hkdf_expand_label(const EVP_MD *md, const std::vector<BYTE> &s
                                     const BYTE *ctx, size_t ctx_len, size_t out_len,
                                     std::vector<BYTE> &out)
 {
-    if (label_len > 240u || ctx_len > 255u || out_len > 1024u) return false;
+    size_t hlen = (size_t)EVP_MD_size(md);
+    if (!hlen || label_len > 249u || ctx_len > 255u || out_len > 255u * hlen || out_len > 0xFFFFu) return false;
     static const char pfx[] = "tls13 ";
     std::vector<BYTE> info;
     info.reserve(2u + 1u + 6u + label_len + 1u + ctx_len + 1u);
@@ -3460,14 +3461,14 @@ static bool ssl13_hkdf_expand_label(const EVP_MD *md, const std::vector<BYTE> &s
     std::vector<BYTE> prev;
     prev.reserve((size_t)EVP_MD_size(md));
     tt_wipe_on_exit w_prev{ prev };
-    BYTE ctr = 1u;
+    unsigned ctr = 1u;
     while (out.size() < out_len) {
         std::vector<BYTE> msg;
         msg.reserve(prev.size() + info.size() + 1u);
         tt_wipe_on_exit w_msg{ msg };
         msg.insert(msg.end(), prev.begin(), prev.end());
         msg.insert(msg.end(), info.begin(), info.end());
-        msg.push_back(ctr++);
+        msg.push_back((BYTE)ctr++);
         prev.resize((size_t)EVP_MD_size(md));
         unsigned int ml = (unsigned int)prev.size();
         if (!HMAC(md, secret.data(), (int)secret.size(), msg.data(), msg.size(), prev.data(), &ml)) {

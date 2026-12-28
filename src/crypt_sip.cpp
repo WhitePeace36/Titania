@@ -482,16 +482,19 @@ bool try_custom_is_my_file_type(const char *subkey, bool by_name, HANDLE hFile, 
     for (size_t i = 0; !found && i < subs->size(); i++) {
         HANDLE sk = nullptr;
         if (ropen(k, (const WCHAR *)(*subs)[i].c_str(), 0, 0x20019, &sk) != 0) continue;
-        tt::TryBuf dll_buf, fn_buf;
-        bool ok1 = read_reg_wstr_try(sk, (const WCHAR *)u"Dll", dll_buf);
-        bool ok2 = read_reg_wstr_try(sk, (const WCHAR *)u"FuncName", fn_buf);
+        struct SipLoadBufs { tt::TryBuf dll, fn; };
+        auto *bufs = new (std::nothrow) SipLoadBufs();
+        if (!bufs) { rclose(sk); continue; }
+        bool ok1 = read_reg_wstr_try(sk, (const WCHAR *)u"Dll", bufs->dll);
+        bool ok2 = read_reg_wstr_try(sk, (const WCHAR *)u"FuncName", bufs->fn);
         rclose(sk);
-        if (!ok1 || !ok2) continue;
-        const WCHAR *dll = (const WCHAR *)dll_buf.data();
-        const WCHAR *fn = (const WCHAR *)fn_buf.data();
+        if (!ok1 || !ok2) { delete bufs; continue; }
+        tt::UnwindUndo bufs_undo(bufs, [](void *p) { delete static_cast<SipLoadBufs *>(p); });
+        const WCHAR *dll = (const WCHAR *)bufs->dll.data();
+        const WCHAR *fn = (const WCHAR *)bufs->fn.data();
         HANDLE mod = pload(dll);
-        dll_buf = {};
-        if (!mod) continue;
+        bufs->dll = {};
+        if (!mod) { bufs_undo.end(); delete bufs; continue; }
         /* FreeLibrary runs guest DllMain(DLL_PROCESS_DETACH), so at_end must stay false. */
         tt::UnwindUndo mod_undo(mod, [](void *h) {
             if (auto pf = (freelib_t)tt_builtin_lookup("kernel32", "FreeLibrary")) pf((HANDLE)h);
@@ -499,7 +502,8 @@ bool try_custom_is_my_file_type(const char *subkey, bool by_name, HANDLE hFile, 
         void *p = nullptr;
         {
             std::string fn8 = w2u(fn);
-            fn_buf = {};
+            bufs_undo.end();
+            delete bufs;
             p = pget(mod, fn8.c_str());
         }
         if (p && tt_code_callable(p)) {

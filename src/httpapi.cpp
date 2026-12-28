@@ -2532,13 +2532,23 @@ FlushRes flush_tx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
         if (avail > 0) {
             ssize_t n;
             if (conn->ssl) {
-                ERR_clear_error();
-                int w = SSL_write(conn->ssl, seg.mem.data() + seg.mem_off, (int)std::min<size_t>(avail, (size_t)INT_MAX));
+                int w;
+                int se = SSL_ERROR_NONE;
+                int saved_errno = 0;
+                for (;;) {
+                    ERR_clear_error();
+                    errno = 0;
+                    w = SSL_write(conn->ssl, seg.mem.data() + seg.mem_off, (int)std::min<size_t>(avail, (size_t)INT_MAX));
+                    saved_errno = errno;
+                    if (w > 0) break;
+                    se = SSL_get_error(conn->ssl, w);
+                    if (se == SSL_ERROR_SYSCALL && w < 0 && saved_errno == EINTR) continue;
+                    break;
+                }
                 if (w > 0) {
                     conn->tls_wr_want_rd = false;
                     n = w;
                 } else {
-                    int se = SSL_get_error(conn->ssl, w);
                     if (se == SSL_ERROR_WANT_WRITE) { conn->tls_wr_want_rd = false; break; }
                     if (se == SSL_ERROR_WANT_READ) { conn->tls_wr_want_rd = true; break; }
                     conn->tx_error = true;
@@ -3670,8 +3680,19 @@ void *io_thread_main(void *)
                 }
 
                 if (c->ssl && c->tls_handshaking) {
-                    ERR_clear_error();
-                    int hr = SSL_accept(c->ssl);
+                    int hr;
+                    int se = SSL_ERROR_NONE;
+                    int saved_errno = 0;
+                    for (;;) {
+                        ERR_clear_error();
+                        errno = 0;
+                        hr = SSL_accept(c->ssl);
+                        saved_errno = errno;
+                        if (hr == 1) break;
+                        se = SSL_get_error(c->ssl, hr);
+                        if (se == SSL_ERROR_SYSCALL && hr < 0 && saved_errno == EINTR) continue;
+                        break;
+                    }
                     if (hr == 1) {
                         c->tls_handshaking = false;
                         c->tls_hs_want_read = false;
@@ -3692,7 +3713,6 @@ void *io_thread_main(void *)
                         }
                         rev |= POLLIN;
                     } else {
-                        int se = SSL_get_error(c->ssl, hr);
                         if (se == SSL_ERROR_WANT_READ) { c->tls_hs_want_read = true; c->tls_hs_want_write = false; }
                         else if (se == SSL_ERROR_WANT_WRITE) { c->tls_hs_want_write = true; c->tls_hs_want_read = false; }
                         else destroy_conn_locked(c, done);
@@ -3719,16 +3739,26 @@ void *io_thread_main(void *)
                     for (;;) {
                         ssize_t r;
                         if (c->ssl) {
-                            ERR_clear_error();
-                            int sr = SSL_read(c->ssl, io_buf, (int)recv_cap);
+                            int sr;
+                            int se = SSL_ERROR_NONE;
+                            int saved_errno = 0;
+                            for (;;) {
+                                ERR_clear_error();
+                                errno = 0;
+                                sr = SSL_read(c->ssl, io_buf, (int)recv_cap);
+                                saved_errno = errno;
+                                if (sr > 0) break;
+                                se = SSL_get_error(c->ssl, sr);
+                                if (se == SSL_ERROR_SYSCALL && sr < 0 && saved_errno == EINTR) continue;
+                                break;
+                            }
                             if (sr > 0) {
                                 c->tls_rd_want_wr = false;
                                 r = sr;
                             } else {
-                                int se = SSL_get_error(c->ssl, sr);
                                 if (se == SSL_ERROR_WANT_READ) { c->tls_rd_want_wr = false; break; }
                                 if (se == SSL_ERROR_WANT_WRITE) { c->tls_rd_want_wr = true; break; }
-                                if (se == SSL_ERROR_ZERO_RETURN || (sr == 0 && se == SSL_ERROR_SYSCALL && errno == 0)) {
+                                if (se == SSL_ERROR_ZERO_RETURN || (sr == 0 && se == SSL_ERROR_SYSCALL && saved_errno == 0)) {
                                     r = 0;
                                 } else {
                                     c->body_error = true;

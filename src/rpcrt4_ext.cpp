@@ -683,46 +683,68 @@ struct RPC_SECURITY_QOS_ { ULONG Version, Capabilities, IdentityTracking, Impers
 
 static WINAPI LONG tt_RpcBindingInqAuthInfoExA(void *h, char **princ, ULONG *level, ULONG *svc, void **ident, ULONG *authz, ULONG qos_ver, RPC_SECURITY_QOS_ *qos)
 {
+    if ((princ && !tt_mem_writable(princ, sizeof(*princ))) ||
+        (level && !tt_mem_writable(level, sizeof(*level))) ||
+        (svc && !tt_mem_writable(svc, sizeof(*svc))) ||
+        (ident && !tt_mem_writable(ident, sizeof(*ident))) ||
+        (authz && !tt_mem_writable(authz, sizeof(*authz))) ||
+        (qos && !tt_mem_writable(qos, sizeof(*qos))))
+        return RPC_S_INVALID_ARG;
     tt_rpc_auth_snapshot s = {};
     LONG st = tt_rpc_binding_inq_auth(h, &s);
     if (st) return st;
     if (qos && (qos_ver < 1 || qos_ver > 5)) return RPC_S_INVALID_ARG;
+    char *pdup = nullptr;
     if (princ) {
         tt::UA a(s.princ);
-        *princ = a ? rpc_dup_a(a.c_str()) : nullptr;
-        if (!*princ) return RPC_S_OUT_OF_MEMORY_;
+        pdup = a ? rpc_dup_a(a.c_str()) : nullptr;
+        if (!pdup) return RPC_S_OUT_OF_MEMORY_;
     }
-    if (level) *level = s.level;
-    if (svc) *svc = s.svc;
-    if (ident) *ident = s.identity;
-    if (authz) *authz = s.authz;
+    if (princ && !tt_poke(princ, pdup)) { tt_heap_free(pdup); return RPC_S_INVALID_ARG; }
+    if (level && !tt_poke(level, s.level)) return RPC_S_INVALID_ARG;
+    if (svc && !tt_poke(svc, s.svc)) return RPC_S_INVALID_ARG;
+    if (ident && !tt_poke(ident, s.identity)) return RPC_S_INVALID_ARG;
+    if (authz && !tt_poke(authz, s.authz)) return RPC_S_INVALID_ARG;
     if (qos) {
-        qos->Version = s.qos_ver ? s.qos_ver : 1;
-        qos->Capabilities = s.qos_caps;
-        qos->IdentityTracking = s.qos_tracking;
-        qos->ImpersonationType = s.qos_impersonation;
+        RPC_SECURITY_QOS_ q{};
+        q.Version = s.qos_ver ? s.qos_ver : 1;
+        q.Capabilities = s.qos_caps;
+        q.IdentityTracking = s.qos_tracking;
+        q.ImpersonationType = s.qos_impersonation;
+        if (!tt_poke_copy(qos, &q, sizeof(q))) return RPC_S_INVALID_ARG;
     }
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcBindingInqAuthInfoExW(void *h, WCHAR **princ, ULONG *level, ULONG *svc, void **ident, ULONG *authz, ULONG qos_ver, RPC_SECURITY_QOS_ *qos)
 {
+    if ((princ && !tt_mem_writable(princ, sizeof(*princ))) ||
+        (level && !tt_mem_writable(level, sizeof(*level))) ||
+        (svc && !tt_mem_writable(svc, sizeof(*svc))) ||
+        (ident && !tt_mem_writable(ident, sizeof(*ident))) ||
+        (authz && !tt_mem_writable(authz, sizeof(*authz))) ||
+        (qos && !tt_mem_writable(qos, sizeof(*qos))))
+        return RPC_S_INVALID_ARG;
     tt_rpc_auth_snapshot s = {};
     LONG st = tt_rpc_binding_inq_auth(h, &s);
     if (st) return st;
     if (qos && (qos_ver < 1 || qos_ver > 5)) return RPC_S_INVALID_ARG;
+    WCHAR *pdup = nullptr;
     if (princ) {
-        *princ = rpc_dup_w(s.princ);
-        if (!*princ) return RPC_S_OUT_OF_MEMORY_;
+        pdup = rpc_dup_w(s.princ);
+        if (!pdup) return RPC_S_OUT_OF_MEMORY_;
     }
-    if (level) *level = s.level;
-    if (svc) *svc = s.svc;
-    if (ident) *ident = s.identity;
-    if (authz) *authz = s.authz;
+    if (princ && !tt_poke(princ, pdup)) { tt_heap_free(pdup); return RPC_S_INVALID_ARG; }
+    if (level && !tt_poke(level, s.level)) return RPC_S_INVALID_ARG;
+    if (svc && !tt_poke(svc, s.svc)) return RPC_S_INVALID_ARG;
+    if (ident && !tt_poke(ident, s.identity)) return RPC_S_INVALID_ARG;
+    if (authz && !tt_poke(authz, s.authz)) return RPC_S_INVALID_ARG;
     if (qos) {
-        qos->Version = s.qos_ver ? s.qos_ver : 1;
-        qos->Capabilities = s.qos_caps;
-        qos->IdentityTracking = s.qos_tracking;
-        qos->ImpersonationType = s.qos_impersonation;
+        RPC_SECURITY_QOS_ q{};
+        q.Version = s.qos_ver ? s.qos_ver : 1;
+        q.Capabilities = s.qos_caps;
+        q.IdentityTracking = s.qos_tracking;
+        q.ImpersonationType = s.qos_impersonation;
+        if (!tt_poke_copy(qos, &q, sizeof(q))) return RPC_S_INVALID_ARG;
     }
     return RPC_S_OK_LOCAL;
 }
@@ -947,11 +969,17 @@ struct RPC_PROTSEQ_VECTORW_ { ULONG Count; WCHAR *Protseq[3]; };
 
 static WINAPI LONG tt_RpcIfInqId(const RPC_INTERFACE_ *if_handle, RPC_IF_ID_ *if_id)
 {
-    if (!if_handle || !if_id) return RPC_S_INVALID_ARG;
-    if_id->Uuid = if_handle->InterfaceId.guid;
-    if_id->VersMajor = if_handle->InterfaceId.ver.major;
-    if_id->VersMinor = if_handle->InterfaceId.ver.minor;
-    return RPC_S_OK_LOCAL;
+    if (!if_handle || !if_id ||
+        !tt_mem_readable(if_handle, sizeof(*if_handle)) ||
+        !tt_mem_writable(if_id, sizeof(*if_id)))
+        return RPC_S_INVALID_ARG;
+    RPC_INTERFACE_ snap{};
+    if (!tt_peek_copy(&snap, if_handle, sizeof(snap))) return RPC_S_INVALID_ARG;
+    RPC_IF_ID_ out{};
+    out.Uuid = snap.InterfaceId.guid;
+    out.VersMajor = snap.InterfaceId.ver.major;
+    out.VersMinor = snap.InterfaceId.ver.minor;
+    return tt_poke_copy(if_id, &out, sizeof(out)) ? RPC_S_OK_LOCAL : RPC_S_INVALID_ARG;
 }
 
 struct EpInqCtx { uint32_t magic; ULONG inquiry_type; ULONG vers_option; GUID obj; RPC_IF_ID_ ifid; bool has_ifid; };
@@ -993,26 +1021,33 @@ static WINAPI LONG tt_RpcMgmtEpEltInqBegin(void *ep_binding, ULONG inquiry_type,
 
 static WINAPI LONG tt_RpcMgmtInqIfIds(void *binding, void **vec_out)
 {
-    if (!vec_out) return RPC_S_INVALID_ARG;
+    if (!vec_out || !tt_mem_writable(vec_out, sizeof(*vec_out))) return RPC_S_INVALID_ARG;
     if (binding && tt_rpc_server_is_valid_binding(binding) != 0) return RPC_S_INVALID_BINDING;
     return tt_rpc_server_inq_if_ids(vec_out);
 }
 
 static WINAPI LONG tt_RpcMgmtInqStats(void *binding, RPC_STATS_VECTOR_ **stats_out)
 {
-    if (!stats_out) return RPC_S_INVALID_ARG;
-    *stats_out = nullptr;
+    if (!stats_out || !tt_mem_writable(stats_out, sizeof(*stats_out))) return RPC_S_INVALID_ARG;
+    RPC_STATS_VECTOR_ *nul = nullptr;
+    if (!tt_poke(stats_out, nul)) return RPC_S_INVALID_ARG;
     if (binding && tt_rpc_server_is_valid_binding(binding) != 0) return RPC_S_INVALID_BINDING;
     RPC_STATS_VECTOR_ *v = (RPC_STATS_VECTOR_ *)tt_heap_alloc(sizeof(RPC_STATS_VECTOR_), true);
     if (!v) return RPC_S_OUT_OF_MEMORY_;
     v->Count = 4; /* calls_in, calls_out, pkts_in, pkts_out */
-    *stats_out = v;
+    if (!tt_poke(stats_out, v)) { tt_heap_free(v); return RPC_S_INVALID_ARG; }
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcMgmtStatsVectorFree(RPC_STATS_VECTOR_ **stats)
 {
-    if (!stats) return RPC_S_INVALID_ARG;
-    if (*stats) { tt_heap_free(*stats); *stats = nullptr; }
+    if (!stats || !tt_mem_writable(stats, sizeof(*stats))) return RPC_S_INVALID_ARG;
+    RPC_STATS_VECTOR_ *v = nullptr;
+    if (!tt_peek_copy(&v, stats, sizeof(v))) return RPC_S_INVALID_ARG;
+    if (v) {
+        RPC_STATS_VECTOR_ *nul = nullptr;
+        if (!tt_poke(stats, nul)) return RPC_S_INVALID_ARG;
+        tt_heap_free(v);
+    }
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcMgmtSetAuthorizationFn(void *fn)
@@ -1046,8 +1081,9 @@ static WINAPI LONG tt_RpcNetworkIsProtseqValidW(const WCHAR *ps)
 }
 static WINAPI LONG tt_RpcNetworkInqProtseqsA(RPC_PROTSEQ_VECTORA_ **out)
 {
-    if (!out) return RPC_S_INVALID_ARG;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return RPC_S_INVALID_ARG;
+    RPC_PROTSEQ_VECTORA_ *nul = nullptr;
+    if (!tt_poke(out, nul)) return RPC_S_INVALID_ARG;
     RPC_PROTSEQ_VECTORA_ *v = (RPC_PROTSEQ_VECTORA_ *)tt_heap_alloc(sizeof(RPC_PROTSEQ_VECTORA_), true);
     if (!v) return RPC_S_OUT_OF_MEMORY_;
     static const char *const names[] = { "ncacn_np", "ncalrpc", "ncacn_ip_tcp" };
@@ -1057,13 +1093,18 @@ static WINAPI LONG tt_RpcNetworkInqProtseqsA(RPC_PROTSEQ_VECTORA_ **out)
             tt_heap_free(v);
             return RPC_S_OUT_OF_MEMORY_;
         }
-    *out = v;
+    if (!tt_poke(out, v)) {
+        while (v->Count) tt_heap_free(v->Protseq[--v->Count]);
+        tt_heap_free(v);
+        return RPC_S_INVALID_ARG;
+    }
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcNetworkInqProtseqsW(RPC_PROTSEQ_VECTORW_ **out)
 {
-    if (!out) return RPC_S_INVALID_ARG;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return RPC_S_INVALID_ARG;
+    RPC_PROTSEQ_VECTORW_ *nul = nullptr;
+    if (!tt_poke(out, nul)) return RPC_S_INVALID_ARG;
     RPC_PROTSEQ_VECTORW_ *v = (RPC_PROTSEQ_VECTORW_ *)tt_heap_alloc(sizeof(RPC_PROTSEQ_VECTORW_), true);
     if (!v) return RPC_S_OUT_OF_MEMORY_;
     static const char *const names[] = { "ncacn_np", "ncalrpc", "ncacn_ip_tcp" };
@@ -1073,26 +1114,50 @@ static WINAPI LONG tt_RpcNetworkInqProtseqsW(RPC_PROTSEQ_VECTORW_ **out)
             tt_heap_free(v);
             return RPC_S_OUT_OF_MEMORY_;
         }
-    *out = v;
+    if (!tt_poke(out, v)) {
+        while (v->Count) tt_heap_free(v->Protseq[--v->Count]);
+        tt_heap_free(v);
+        return RPC_S_INVALID_ARG;
+    }
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcProtseqVectorFreeA(RPC_PROTSEQ_VECTORA_ **vec)
 {
-    if (!vec) return RPC_S_INVALID_ARG;
-    if (*vec) {
-        for (ULONG i = 0; i < (*vec)->Count; i++) if ((*vec)->Protseq[i]) tt_heap_free((*vec)->Protseq[i]);
-        tt_heap_free(*vec);
-        *vec = nullptr;
+    if (!vec || !tt_mem_writable(vec, sizeof(*vec))) return RPC_S_INVALID_ARG;
+    RPC_PROTSEQ_VECTORA_ *v = nullptr;
+    if (!tt_peek_copy(&v, vec, sizeof(v))) return RPC_S_INVALID_ARG;
+    if (v) {
+        ULONG cnt = 0;
+        size_t pbytes = 0, total = 0;
+        if (!tt_peek_copy(&cnt, &v->Count, sizeof(cnt)) ||
+            !tt::checked_mul((size_t)cnt, sizeof(v->Protseq[0]), &pbytes) ||
+            !tt::checked_add(offsetof(RPC_PROTSEQ_VECTORA_, Protseq), pbytes, &total) ||
+            !tt_mem_readable(v, total))
+            return RPC_S_INVALID_ARG;
+        RPC_PROTSEQ_VECTORA_ *nul = nullptr;
+        if (!tt_poke(vec, nul)) return RPC_S_INVALID_ARG;
+        for (ULONG i = 0; i < cnt; i++) if (v->Protseq[i]) tt_heap_free(v->Protseq[i]);
+        tt_heap_free(v);
     }
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcProtseqVectorFreeW(RPC_PROTSEQ_VECTORW_ **vec)
 {
-    if (!vec) return RPC_S_INVALID_ARG;
-    if (*vec) {
-        for (ULONG i = 0; i < (*vec)->Count; i++) if ((*vec)->Protseq[i]) tt_heap_free((*vec)->Protseq[i]);
-        tt_heap_free(*vec);
-        *vec = nullptr;
+    if (!vec || !tt_mem_writable(vec, sizeof(*vec))) return RPC_S_INVALID_ARG;
+    RPC_PROTSEQ_VECTORW_ *v = nullptr;
+    if (!tt_peek_copy(&v, vec, sizeof(v))) return RPC_S_INVALID_ARG;
+    if (v) {
+        ULONG cnt = 0;
+        size_t pbytes = 0, total = 0;
+        if (!tt_peek_copy(&cnt, &v->Count, sizeof(cnt)) ||
+            !tt::checked_mul((size_t)cnt, sizeof(v->Protseq[0]), &pbytes) ||
+            !tt::checked_add(offsetof(RPC_PROTSEQ_VECTORW_, Protseq), pbytes, &total) ||
+            !tt_mem_readable(v, total))
+            return RPC_S_INVALID_ARG;
+        RPC_PROTSEQ_VECTORW_ *nul = nullptr;
+        if (!tt_poke(vec, nul)) return RPC_S_INVALID_ARG;
+        for (ULONG i = 0; i < cnt; i++) if (v->Protseq[i]) tt_heap_free(v->Protseq[i]);
+        tt_heap_free(v);
     }
     return RPC_S_OK_LOCAL;
 }
@@ -1176,15 +1241,36 @@ static WINAPI void tt_RpcSsDontSerializeContext(void)
 static WINAPI LONG tt_TowerConstruct(const RPC_SYNTAX_IDENTIFIER_ *object, const RPC_SYNTAX_IDENTIFIER_ *syntax,
                                      const char *protseq, const char *endpoint, const char *address, TWR_ **tower_out)
 {
-    if (!tower_out || !protseq) return RPC_S_INVALID_ARG;
-    *tower_out = nullptr;
+    size_t pslen = 0;
+    if (!tower_out || !tt_mem_writable(tower_out, sizeof(*tower_out)) ||
+        !protseq || !tt_safe_cstrnlen(protseq, 4096, &pslen))
+        return RPC_S_INVALID_ARG;
+    TWR_ *nul = nullptr;
+    if (!tt_poke(tower_out, nul)) return RPC_S_INVALID_ARG;
     static const RPC_SYNTAX_IDENTIFIER_ default_ndr = {
         { 0x8A885D04, 0x1CEB, 0x11C9, { 0x9F, 0xE8, 0x08, 0x00, 0x2B, 0x10, 0x48, 0x60 } }, { 2, 0 }
     };
     static const RPC_SYNTAX_IDENTIFIER_ nil_id = {};
-    const RPC_SYNTAX_IDENTIFIER_ &obj_id = object ? *object : nil_id;
-    const RPC_SYNTAX_IDENTIFIER_ &syn_id = syntax ? *syntax : default_ndr;
-    std::string ps = rpc_lower(protseq);
+    RPC_SYNTAX_IDENTIFIER_ obj_id = nil_id;
+    RPC_SYNTAX_IDENTIFIER_ syn_id = default_ndr;
+    if (object && (!tt_mem_readable(object, sizeof(*object)) || !tt_peek_copy(&obj_id, object, sizeof(obj_id))))
+        return RPC_S_INVALID_ARG;
+    if (syntax && (!tt_mem_readable(syntax, sizeof(*syntax)) || !tt_peek_copy(&syn_id, syntax, sizeof(syn_id))))
+        return RPC_S_INVALID_ARG;
+    std::string ep_s, ad_s;
+    if (endpoint) {
+        size_t elen = 0;
+        if (!tt_safe_cstrnlen(endpoint, 0x10000u, &elen))
+            return tt_mem_readable(endpoint, 0x10000u) ? RPC_S_STRING_TOO_LONG : RPC_S_INVALID_ARG;
+        ep_s.assign(endpoint, elen);
+    }
+    if (address) {
+        size_t alen = 0;
+        if (!tt_safe_cstrnlen(address, 0x10000u, &alen))
+            return tt_mem_readable(address, 0x10000u) ? RPC_S_STRING_TOO_LONG : RPC_S_INVALID_ARG;
+        ad_s.assign(address, alen);
+    }
+    std::string ps = rpc_lower(std::string(protseq, pslen).c_str());
     std::vector<uint8_t> data;
     uint16_t floors = 0;
     if (ps == "ncalrpc") floors = 4;
@@ -1196,33 +1282,30 @@ static WINAPI LONG tt_TowerConstruct(const RPC_SYNTAX_IDENTIFIER_ *object, const
     uint16_t zero16 = 0;
     if (ps == "ncalrpc") {
         push_simple_floor(data, 0x0C /* EPM_PROTOCOL_NCALRPC */, &zero16, 2);
-        const char *ep = endpoint ? endpoint : "";
-        size_t eplen = strlen(ep) + 1;
+        size_t eplen = ep_s.size() + 1;
         if (eplen > 0xFFFFu) return RPC_S_STRING_TOO_LONG;
-        push_simple_floor(data, 0x10 /* EPM_PROTOCOL_LRPC */, ep, (uint16_t)eplen);
+        push_simple_floor(data, 0x10 /* EPM_PROTOCOL_LRPC */, ep_s.c_str(), (uint16_t)eplen);
     } else if (ps == "ncacn_np") {
         push_simple_floor(data, 0x0B /* EPM_PROTOCOL_NCACN */, &zero16, 2);
-        const char *ep = endpoint ? endpoint : "";
-        const char *ad = address ? address : "";
-        size_t eplen = strlen(ep) + 1, adlen = strlen(ad) + 1;
+        size_t eplen = ep_s.size() + 1, adlen = ad_s.size() + 1;
         if (eplen > 0xFFFFu || adlen > 0xFFFFu) return RPC_S_STRING_TOO_LONG;
-        push_simple_floor(data, 0x0F /* EPM_PROTOCOL_SMB */, ep, (uint16_t)eplen);
-        push_simple_floor(data, 0x11 /* EPM_PROTOCOL_NETBIOS */, ad, (uint16_t)adlen);
+        push_simple_floor(data, 0x0F /* EPM_PROTOCOL_SMB */, ep_s.c_str(), (uint16_t)eplen);
+        push_simple_floor(data, 0x11 /* EPM_PROTOCOL_NETBIOS */, ad_s.c_str(), (uint16_t)adlen);
     } else if (ps == "ncacn_ip_tcp" || ps == "ncadg_ip_udp") {
         bool tcp = (ps == "ncacn_ip_tcp");
         push_simple_floor(data, tcp ? 0x0B : 0x0A, &zero16, 2);
-        uint16_t port = (uint16_t)(endpoint ? atoi(endpoint) : 0);
+        uint16_t port = (uint16_t)(endpoint ? atoi(ep_s.c_str()) : 0);
         uint8_t pbe[2] = { (uint8_t)(port >> 8), (uint8_t)(port & 0xFF) };
         push_simple_floor(data, tcp ? 0x07 : 0x08, pbe, 2);
         struct in_addr ia{};
-        if (address && *address) inet_pton(AF_INET, address, &ia);
+        if (!ad_s.empty()) inet_pton(AF_INET, ad_s.c_str(), &ia);
         push_simple_floor(data, 0x09 /* EPM_PROTOCOL_IP */, &ia.s_addr, 4);
     }
     TWR_ *twr = (TWR_ *)tt_heap_alloc(sizeof(ULONG) + data.size(), false);
     if (!twr) return RPC_S_OUT_OF_MEMORY_;
     twr->tower_length = (ULONG)data.size();
     memcpy(twr->tower_octet_string, data.data(), data.size());
-    *tower_out = twr;
+    if (!tt_poke(tower_out, twr)) { tt_heap_free(twr); return RPC_S_INVALID_ARG; }
     return RPC_S_OK_LOCAL;
 }
 

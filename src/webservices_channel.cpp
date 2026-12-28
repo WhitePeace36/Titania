@@ -1710,22 +1710,28 @@ struct WsNmfIo {
 static bool ws_tls_write_all(int fd, WsTls *tls, const BYTE *data, size_t len, int64_t deadline) {
     for (size_t sent = 0;;) {
         int out, err = SSL_ERROR_NONE;
+        bool eintr = false;
         {
             tt::ScopedLock l(tls->lock);
             out = tt_tls_flush(tls->ssl);
             if (out > 0 && sent < len) {
                 ERR_clear_error();
+                errno = 0;
                 int n = SSL_write(tls->ssl, data + sent, (int)std::min<size_t>(len - sent, 65536));
+                int saved_errno = errno;
                 if (n > 0) sent += (size_t)n;
                 else err = SSL_get_error(tls->ssl, n);
                 ERR_clear_error();
                 out = tt_tls_flush(tls->ssl);
+                if (err == SSL_ERROR_SYSCALL && n < 0 && saved_errno == EINTR && out >= 0) eintr = true;
             }
         }
-        if (out < 0 || (err != SSL_ERROR_NONE && err != SSL_ERROR_WANT_READ)) return false;
+        if (eintr) continue;
+        if (out < 0 || (err != SSL_ERROR_NONE && err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE)) return false;
         int left = ws_remaining_ms(deadline);
-        if (out == 0) {
-            if (!sock_wait_io(fd, POLLOUT, left)) return false;
+        if (out == 0 || err == SSL_ERROR_WANT_WRITE) {
+            short ev = (err == SSL_ERROR_WANT_READ) ? (short)(POLLIN | POLLOUT) : POLLOUT;
+            if (!sock_wait_io(fd, ev, left)) return false;
         } else if (err == SSL_ERROR_WANT_READ) {
             /* in slices: the reader may take the bytes this write waits for, and nothing more arrives */
             if (!sock_wait_io(fd, POLLIN, left < 0 ? 50 : std::min(left, 50)) && ws_remaining_ms(deadline) == 0) return false;
@@ -3657,6 +3663,7 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error,
         else
             SSL_CTX_set_default_verify_paths(res->ctx);
         SSL_CTX_set_verify(res->ctx, SSL_VERIFY_PEER, ws_tls_verify_cb);
+        SSL_CTX_set_mode(res->ctx, SSL_MODE_AUTO_RETRY | SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
         X509 *cliCert = nullptr;
         EVP_PKEY *cliKey = nullptr;
         std::vector<X509 *> cliChain;

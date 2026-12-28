@@ -42,6 +42,7 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <algorithm>
 #include <deque>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -1173,6 +1174,7 @@ struct wlan_state {
     pthread_cond_t cb_cond = PTHREAD_COND_INITIALIZER;
     pthread_cond_t scan_cond = PTHREAD_COND_INITIALIZER;
     std::vector<wlan_handle> handles;
+    std::unordered_map<HANDLE, size_t> handle_map;
     uint32_t next_gen = 1;
     bool listening = false;
     std::vector<wlan_if_snap> last_ifs;
@@ -1214,23 +1216,24 @@ wlan_if_state_cfg &cfg_locked(wlan_state &st, const GUID &g)
     return st.cfgs.back();
 }
 
-HANDLE encode_handle(size_t idx, uint32_t gen)
+HANDLE alloc_handle_id_locked(wlan_state &st)
 {
-    uintptr_t v = ((uintptr_t)(gen & 0xFFFFFu) << 12) | ((idx + 1) & 0xFFFu);
-    return (HANDLE)v;
+    for (;;) {
+        uint32_t id = st.next_gen++;
+        if (id == 0) id = st.next_gen++;
+        HANDLE h = (HANDLE)((uintptr_t)id << 2);
+        if (h && h != (HANDLE)(intptr_t)-1 && !st.handle_map.count(h)) return h;
+    }
 }
 
 wlan_handle *lookup_handle_locked(wlan_state &st, HANDLE h, size_t *idx_out = nullptr)
 {
-    uintptr_t v = (uintptr_t)h;
-    if (!v || ((uint64_t)v >> 32) != 0) return nullptr;
-    size_t idx = (size_t)(v & 0xFFFu);
-    uint32_t gen = (uint32_t)((v >> 12) & 0xFFFFFu);
-    if (idx == 0 || idx > st.handles.size() || !gen) return nullptr;
-    wlan_handle &e = st.handles[idx - 1];
-    if (!e.active || e.gen != gen) return nullptr;
-    if (idx_out) *idx_out = idx - 1;
-    return &e;
+    auto it = st.handle_map.find(h);
+    if (it == st.handle_map.end()) return nullptr;
+    size_t idx = it->second;
+    if (idx >= st.handles.size() || !st.handles[idx].active) return nullptr;
+    if (idx_out) *idx_out = idx;
+    return &st.handles[idx];
 }
 
 bool has_other_cb_locked(const wlan_handle &h, bool filter_epoch = false, uint32_t max_epoch = 0)
@@ -1616,6 +1619,8 @@ static WINAPI void tt_WlanFreeMemory(void *pMemory)
     wlan_free(pMemory);
 }
 
+static WINAPI DWORD tt_WlanCloseHandle(HANDLE hClientHandle, void *pReserved);
+
 static WINAPI DWORD tt_WlanOpenHandle(DWORD dwClientVersion, void *pReserved, DWORD *pdwNegotiatedVersion, HANDLE *phClientHandle)
 {
     if (pReserved || !pdwNegotiatedVersion || !phClientHandle)
@@ -1635,20 +1640,23 @@ static WINAPI DWORD tt_WlanOpenHandle(DWORD dwClientVersion, void *pReserved, DW
             if (!st.handles[i].active && st.handles[i].active_cbs.empty() && st.handles[i].waiters == 0) { slot = i; break; }
         }
         if (slot == st.handles.size()) {
-            if (st.handles.size() >= 1024) return ERR_REMOTE_SESSION_LIMIT_;
+            if (!tt::try_vec_grow(st.handles, st.handles.size() + 1)) return ERR_NOT_ENOUGH_MEMORY_;
             st.handles.push_back(wlan_handle{});
         }
         uint32_t gen = st.next_gen++;
-        if ((gen & 0xFFFFFu) == 0) gen = st.next_gen++;
+        if (gen == 0) gen = st.next_gen++;
+        out_h = alloc_handle_id_locked(st);
         wlan_handle &e = st.handles[slot];
         e = wlan_handle{};
         e.active = true;
-        e.gen = gen & 0xFFFFFu;
+        e.gen = gen;
         e.version = dwClientVersion;
-        out_h = encode_handle(slot, e.gen);
+        st.handle_map[out_h] = slot;
     }
-    *pdwNegotiatedVersion = dwClientVersion;
-    *phClientHandle = out_h;
+    if (!tt_poke(pdwNegotiatedVersion, dwClientVersion) || !tt_poke(phClientHandle, out_h)) {
+        tt_WlanCloseHandle(out_h, nullptr);
+        return 998 /* ERROR_NOACCESS */;
+    }
     return ERR_SUCCESS_;
 }
 
@@ -1663,6 +1671,7 @@ static WINAPI DWORD tt_WlanCloseHandle(HANDLE hClientHandle, void *pReserved)
     if (!e) return ERR_INVALID_HANDLE_;
     uint32_t my_gen = e->gen;
     e->active = false;
+    st.handle_map.erase(hClientHandle);
     e->notif_src = 0;
     e->callback = nullptr;
     e->callback_ctx = nullptr;
@@ -1676,7 +1685,8 @@ static WINAPI DWORD tt_WlanCloseHandle(HANDLE hClientHandle, void *pReserved)
 
 static WINAPI DWORD tt_WlanEnumInterfaces(HANDLE hClientHandle, void *pReserved, WLAN_INTERFACE_INFO_LIST_ **ppInterfaceList)
 {
-    if (!hClientHandle || pReserved || !ppInterfaceList) return ERR_INVALID_PARAMETER_;
+    if (!hClientHandle || pReserved || !ppInterfaceList || !tt_mem_writable(ppInterfaceList, sizeof *ppInterfaceList))
+        return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
 
@@ -1693,7 +1703,7 @@ static WINAPI DWORD tt_WlanEnumInterfaces(HANDLE hClientHandle, void *pReserved,
         copy_utf8_to_wbuf(ifs[i].desc, list->InterfaceInfo[i].strInterfaceDescription, WLAN_MAX_NAME_LEN);
         list->InterfaceInfo[i].isState = ifs[i].state;
     }
-    *ppInterfaceList = list;
+    if (!tt_poke(ppInterfaceList, list)) { wlan_free(list); return ERR_INVALID_PARAMETER_; }
     return ERR_SUCCESS_;
 }
 
@@ -1744,7 +1754,10 @@ static WINAPI DWORD tt_WlanRegisterNotification(HANDLE hClientHandle, DWORD dwNo
 static WINAPI DWORD tt_WlanQueryInterface(HANDLE hClientHandle, const GUID *pInterfaceGuid, DWORD OpCode,
                                           void *pReserved, DWORD *pdwDataSize, void **ppData, DWORD *pWlanOpcodeValueType)
 {
-    if (!hClientHandle || !pInterfaceGuid || pReserved || !pdwDataSize || !ppData)
+    if (!hClientHandle || !pInterfaceGuid || pReserved || !pdwDataSize || !ppData ||
+        !tt_mem_writable(pdwDataSize, sizeof *pdwDataSize) ||
+        !tt_mem_writable(ppData, sizeof *ppData) ||
+        (pWlanOpcodeValueType && !tt_mem_writable(pWlanOpcodeValueType, sizeof *pWlanOpcodeValueType)))
         return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
@@ -1754,9 +1767,11 @@ static WINAPI DWORD tt_WlanQueryInterface(HANDLE hClientHandle, const GUID *pInt
 
     auto finish = [&](void *buf, DWORD sz, DWORD vtype) -> DWORD {
         if (!buf) return ERR_NOT_ENOUGH_MEMORY_;
-        *pdwDataSize = sz;
-        *ppData = buf;
-        if (pWlanOpcodeValueType) *pWlanOpcodeValueType = vtype;
+        if (!tt_poke(pdwDataSize, sz) || !tt_poke(ppData, buf) ||
+            (pWlanOpcodeValueType && !tt_poke(pWlanOpcodeValueType, vtype))) {
+            wlan_free(buf);
+            return ERR_INVALID_PARAMETER_;
+        }
         return ERR_SUCCESS_;
     };
 
@@ -2001,7 +2016,9 @@ static WINAPI DWORD tt_WlanSetInterface(HANDLE hClientHandle, const GUID *pInter
 static WINAPI DWORD tt_WlanGetInterfaceCapability(HANDLE hClientHandle, const GUID *pInterfaceGuid,
                                                   void *pReserved, WLAN_INTERFACE_CAPABILITY_ **ppCapability)
 {
-    if (!hClientHandle || !pInterfaceGuid || pReserved || !ppCapability) return ERR_INVALID_PARAMETER_;
+    if (!hClientHandle || !pInterfaceGuid || pReserved || !ppCapability ||
+        !tt_mem_writable(ppCapability, sizeof *ppCapability))
+        return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
     if (!find_wlan_if(pInterfaceGuid, nullptr)) return ERR_NOT_FOUND_;
@@ -2017,14 +2034,18 @@ static WINAPI DWORD tt_WlanGetInterfaceCapability(HANDLE hClientHandle, const GU
     cap->dot11PhyTypes[1] = DOT11_PHY_ERP;
     cap->dot11PhyTypes[2] = DOT11_PHY_HT;
     cap->dot11PhyTypes[3] = DOT11_PHY_VHT;
-    *ppCapability = cap;
+    if (!tt_poke(ppCapability, cap)) { wlan_free(cap); return ERR_INVALID_PARAMETER_; }
     return ERR_SUCCESS_;
 }
 
 static WINAPI DWORD tt_WlanQueryAutoConfigParameter(HANDLE hClientHandle, DWORD OpCode, void *pReserved,
                                                     DWORD *pdwDataSize, void **ppData, DWORD *pWlanOpcodeValueType)
 {
-    if (!hClientHandle || pReserved || !pdwDataSize || !ppData) return ERR_INVALID_PARAMETER_;
+    if (!hClientHandle || pReserved || !pdwDataSize || !ppData ||
+        !tt_mem_writable(pdwDataSize, sizeof *pdwDataSize) ||
+        !tt_mem_writable(ppData, sizeof *ppData) ||
+        (pWlanOpcodeValueType && !tt_mem_writable(pWlanOpcodeValueType, sizeof *pWlanOpcodeValueType)))
+        return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
 
@@ -2045,9 +2066,13 @@ static WINAPI DWORD tt_WlanQueryAutoConfigParameter(HANDLE hClientHandle, DWORD 
     DWORD *out = (DWORD *)wlan_alloc(sizeof(DWORD));
     if (!out) return ERR_NOT_ENOUGH_MEMORY_;
     *out = val;
-    *pdwDataSize = sizeof(DWORD);
-    *ppData = out;
-    if (pWlanOpcodeValueType) *pWlanOpcodeValueType = WLAN_OPCODE_VAL_USER;
+    DWORD sz = sizeof(DWORD);
+    DWORD vtype = WLAN_OPCODE_VAL_USER;
+    if (!tt_poke(pdwDataSize, sz) || !tt_poke(ppData, (void *)out) ||
+        (pWlanOpcodeValueType && !tt_poke(pWlanOpcodeValueType, vtype))) {
+        wlan_free(out);
+        return ERR_INVALID_PARAMETER_;
+    }
     return ERR_SUCCESS_;
 }
 
@@ -2143,7 +2168,8 @@ static void fill_avail_v1(WLAN_AVAILABLE_NETWORK_ &dst, const nl_bss &b, ULONG n
 static WINAPI DWORD tt_WlanGetAvailableNetworkList(HANDLE hClientHandle, const GUID *pInterfaceGuid, DWORD,
                                                    void *pReserved, WLAN_AVAILABLE_NETWORK_LIST_ **ppList)
 {
-    if (!hClientHandle || !pInterfaceGuid || pReserved || !ppList) return ERR_INVALID_PARAMETER_;
+    if (!hClientHandle || !pInterfaceGuid || pReserved || !ppList || !tt_mem_writable(ppList, sizeof *ppList))
+        return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
     wlan_if_snap snap;
@@ -2159,14 +2185,15 @@ static WINAPI DWORD tt_WlanGetAvailableNetworkList(HANDLE hClientHandle, const G
     list->dwNumberOfItems = (DWORD)nets.size();
     list->dwIndex = 0;
     for (size_t i = 0; i < nets.size(); i++) fill_avail_v1(list->Network[i], nets[i], counts[i]);
-    *ppList = list;
+    if (!tt_poke(ppList, list)) { wlan_free(list); return ERR_INVALID_PARAMETER_; }
     return ERR_SUCCESS_;
 }
 
 static WINAPI DWORD tt_WlanGetAvailableNetworkList2(HANDLE hClientHandle, const GUID *pInterfaceGuid, DWORD,
                                                     void *pReserved, WLAN_AVAILABLE_NETWORK_LIST_V2_ **ppList)
 {
-    if (!hClientHandle || !pInterfaceGuid || pReserved || !ppList) return ERR_INVALID_PARAMETER_;
+    if (!hClientHandle || !pInterfaceGuid || pReserved || !ppList || !tt_mem_writable(ppList, sizeof *ppList))
+        return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
     wlan_if_snap snap;
@@ -2187,7 +2214,7 @@ static WINAPI DWORD tt_WlanGetAvailableNetworkList2(HANDLE hClientHandle, const 
         static_assert(offsetof(WLAN_AVAILABLE_NETWORK_, dwReserved) == offsetof(WLAN_AVAILABLE_NETWORK_V2_, AccessNetworkOptions));
         memcpy(&list->Network[i], &v1, offsetof(WLAN_AVAILABLE_NETWORK_, dwReserved));
     }
-    *ppList = list;
+    if (!tt_poke(ppList, list)) { wlan_free(list); return ERR_INVALID_PARAMETER_; }
     return ERR_SUCCESS_;
 }
 
@@ -2271,7 +2298,9 @@ static WINAPI DWORD tt_WlanGetNetworkBssList(HANDLE hClientHandle, const GUID *p
 static WINAPI DWORD tt_WlanGetProfileList(HANDLE hClientHandle, const GUID *pInterfaceGuid, void *pReserved,
                                           WLAN_PROFILE_INFO_LIST_ **ppProfileList)
 {
-    if (!hClientHandle || !pInterfaceGuid || pReserved || !ppProfileList) return ERR_INVALID_PARAMETER_;
+    if (!hClientHandle || !pInterfaceGuid || pReserved || !ppProfileList ||
+        !tt_mem_writable(ppProfileList, sizeof *ppProfileList))
+        return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
     wlan_if_snap snap;
@@ -2300,7 +2329,7 @@ static WINAPI DWORD tt_WlanGetProfileList(HANDLE hClientHandle, const GUID *pInt
         list->ProfileInfo[i].strProfileName[len] = 0;
         list->ProfileInfo[i].dwFlags = items[i].second;
     }
-    *ppProfileList = list;
+    if (!tt_poke(ppProfileList, list)) { wlan_free(list); return ERR_INVALID_PARAMETER_; }
     return ERR_SUCCESS_;
 }
 

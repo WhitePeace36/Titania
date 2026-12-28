@@ -3249,11 +3249,17 @@ void dng_drop_guest_buf(void *p)
     delete g;
 }
 
+void dng_wipe_secret_vec(void *p)
+{
+    auto *v = static_cast<std::vector<BYTE> *>(p);
+    if (!v->empty()) OPENSSL_cleanse(v->data(), v->size());
+}
+
 void dng_drop_secret_vec(void *p)
 {
     auto *v = static_cast<std::vector<BYTE> *>(p);
     if (!v->empty()) OPENSSL_cleanse(v->data(), v->size());
-    delete v;
+    if (!tt_unwind_ending && !tt_nosuspend) delete v;
 }
 
 LONG dng_parse_header(const BYTE *blob, size_t nblob, std::string &rule_out, size_t *hdr_len_out)
@@ -3491,7 +3497,7 @@ static WINAPI LONG tt_NCryptGetProtectionDescriptorInfo(void *h_desc, const NCRY
     size_t nbytes = w->size() * sizeof(WCHAR);
     void *buf = nullptr;
     {
-        tt::UnwindUndo w_undo(w, [](void *p) { delete static_cast<std::vector<WCHAR> *>(p); }, true);
+        tt::UnwindUndo w_undo(w, [](void *p) { delete static_cast<std::vector<WCHAR> *>(p); });
         buf = dng_alloc(mp, nbytes);
         w_undo.end();
     }
@@ -3536,9 +3542,11 @@ static WINAPI LONG tt_NCryptProtectSecret(void *h_desc, DWORD flags, const BYTE 
     }
     BYTE *out = nullptr;
     {
-        tt::UnwindUndo blob_undo(blob, dng_drop_secret_vec, true);
+        tt::UnwindUndo blob_del(blob, dng_drop_secret_vec);
+        tt::UnwindUndo blob_wipe(blob, dng_wipe_secret_vec, true);
         out = (BYTE *)dng_alloc(mp, blob->size());
-        blob_undo.end();
+        blob_wipe.end();
+        blob_del.end();
     }
     if (!out) {
         dng_drop_secret_vec(blob);
@@ -3621,10 +3629,12 @@ static WINAPI LONG tt_NCryptUnprotectSecret(void **ph_desc, DWORD flags, const B
     size_t alloc_sz = plain_sz ? plain_sz : 1;
     BYTE *out = nullptr;
     {
-        tt::UnwindUndo desc_undo(desc_out, [](void *p) { delete static_cast<nc_prot_desc *>(p); }, true);
-        tt::UnwindUndo plain_undo(plain, dng_drop_secret_vec, true);
+        tt::UnwindUndo desc_undo(desc_out, [](void *p) { delete static_cast<nc_prot_desc *>(p); });
+        tt::UnwindUndo plain_del(plain, dng_drop_secret_vec);
+        tt::UnwindUndo plain_wipe(plain, dng_wipe_secret_vec, true);
         out = (BYTE *)dng_alloc(mp, alloc_sz);
-        plain_undo.end();
+        plain_wipe.end();
+        plain_del.end();
         desc_undo.end();
     }
     if (!out) {

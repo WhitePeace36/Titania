@@ -839,9 +839,6 @@ DWORD do_dhcp4_request_params(DWORD flags, void *reserved, const WCHAR *adapter_
             return DHCP_ERR_INVALID_PARAMETER;
     }
 
-    if (send_params.nParams > 1024 || recd_params.nParams > 1024)
-        return DHCP_ERR_INVALID_PARAMETER;
-
     if (send_params.nParams > 0) {
         size_t sbytes = 0;
         if (!send_params.Params || !tt::checked_mul((size_t)send_params.nParams, sizeof(DHCPCAPI_PARAMS_), &sbytes) ||
@@ -865,7 +862,11 @@ DWORD do_dhcp4_request_params(DWORD flags, void *reserved, const WCHAR *adapter_
     if (!ifc) return DHCP_ERR_FILE_NOT_FOUND;
 
     resolv_info res = parse_resolv_conf();
-    std::vector<std::vector<BYTE>> payloads(recd_params.nParams);
+    std::vector<std::vector<BYTE>> payloads;
+    if (recd_params.nParams > 0) {
+        if (!tt::try_vec_grow(payloads, recd_params.nParams)) return DHCP_ERR_OUTOFMEMORY;
+        payloads.resize(recd_params.nParams);
+    }
     size_t total = 0;
     for (ULONG k = 0; k < recd_params.nParams; k++) {
         if (!resolve_dhcp4_option(*ifc, res, recd_params.Params[k].OptionId,
@@ -885,7 +886,8 @@ DWORD do_dhcp4_request_params(DWORD flags, void *reserved, const WCHAR *adapter_
 
     if (flags & DHCPCAPI_REQ_PERSISTENT) {
         std::vector<ULONG> ids;
-        ids.reserve(recd_params.nParams);
+        if (recd_params.nParams > 0 && !tt::try_vec_grow(ids, recd_params.nParams))
+            return DHCP_ERR_OUTOFMEMORY;
         for (ULONG k = 0; k < recd_params.nParams; k++) ids.push_back(recd_params.Params[k].OptionId);
         tt::ScopedLock l(g_state_lock);
         std::string akey = ascii_lower(ifc->name);
@@ -1423,7 +1425,6 @@ static WINAPI DWORD tt_DhcpRegisterParamChange(
         return DHCP_ERR_INVALID_PARAMETER;
     if (ClassId && !tt_mem_readable(ClassId, sizeof *ClassId))
         return DHCP_ERR_INVALID_PARAMETER;
-    if (Params.nParams > 1024) return DHCP_ERR_INVALID_PARAMETER;
     if (Params.nParams > 0) {
         size_t pbytes = 0;
         if (!Params.Params || !tt::checked_mul((size_t)Params.nParams, sizeof(DHCPCAPI_PARAMS_), &pbytes) ||
@@ -1443,11 +1444,11 @@ static WINAPI DWORD tt_DhcpRegisterParamChange(
         }
     }
 
+    std::vector<ULONG> ids;
+    if (Params.nParams > 0 && !tt::try_vec_grow(ids, Params.nParams))
+        return DHCP_ERR_NOT_ENOUGH_MEMORY;
     HANDLE ev = k32_create_event(TRUE, FALSE);
     if (!ev) return DHCP_ERR_NOT_ENOUGH_MEMORY;
-
-    std::vector<ULONG> ids;
-    ids.reserve(Params.nParams);
     for (ULONG k = 0; k < Params.nParams; k++) ids.push_back(Params.Params[k].OptionId);
 
     {
@@ -1592,7 +1593,6 @@ static WINAPI DWORD tt_DhcpPersistentRequestParams(
         return DHCP_ERR_INVALID_PARAMETER;
     if (ClassId && !tt_mem_readable(ClassId, sizeof *ClassId))
         return DHCP_ERR_INVALID_PARAMETER;
-    if (nSendParams > 1024 || nRecdParams > 1024) return DHCP_ERR_INVALID_PARAMETER;
     if (nSendParams > 0) {
         size_t sbytes = 0;
         if (!SendParams || !tt::checked_mul((size_t)nSendParams, sizeof(DHCPCAPI_PARAMS_), &sbytes) ||
@@ -1611,7 +1611,7 @@ static WINAPI DWORD tt_DhcpPersistentRequestParams(
 
     std::string akey = ascii_lower(ifc->name);
     std::vector<ULONG> ids;
-    ids.reserve(nRecdParams);
+    if (nRecdParams > 0 && !tt::try_vec_grow(ids, nRecdParams)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
     for (DWORD k = 0; k < nRecdParams; k++) ids.push_back(RecdParams[k].OptionId);
 
     tt::ScopedLock l(g_state_lock);
@@ -2243,7 +2243,9 @@ static WINAPI DWORD tt_McastRequestAddress(
     int64_t end64 = (int64_t)start + (int64_t)dur;
     LONG end = end64 > INT32_MAX ? INT32_MAX : (LONG)end64;
 
-    std::vector<BYTE> addrs(buf_bytes, 0);
+    std::vector<BYTE> addrs;
+    if (!tt::try_vec_grow(addrs, buf_bytes)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
+    addrs.assign(buf_bytes, 0);
     BYTE first[16] = {};
     {
         tt::ScopedLock l(g_state_lock);
@@ -2444,7 +2446,6 @@ static WINAPI DWORD tt_Dhcpv6RequestParams(
             (!classId->Data || !tt_mem_readable(classId->Data, classId->nBytesData)))
             return DHCP_ERR_INVALID_PARAMETER;
     }
-    if (recdParams.nParams > 1024) return DHCP_ERR_INVALID_PARAMETER;
     if (recdParams.nParams > 0) {
         size_t rbytes = 0;
         if (!recdParams.Params || !tt::checked_mul((size_t)recdParams.nParams, sizeof(DHCPV6CAPI_PARAMS_), &rbytes) ||
@@ -2465,7 +2466,9 @@ static WINAPI DWORD tt_Dhcpv6RequestParams(
     if (!ifc) return DHCP_ERR_FILE_NOT_FOUND;
 
     resolv_info res = parse_resolv_conf();
-    std::vector<std::vector<BYTE>> payloads(recdParams.nParams);
+    std::vector<std::vector<BYTE>> payloads;
+    if (!tt::try_vec_grow(payloads, recdParams.nParams)) return DHCP_ERR_OUTOFMEMORY;
+    payloads.resize(recdParams.nParams);
     size_t total = 0;
     for (ULONG k = 0; k < recdParams.nParams; k++) {
         if (!resolve_dhcp6_option(*ifc, res, recdParams.Params[k].OptionId, payloads[k]))

@@ -146,15 +146,15 @@ static bool read_multi_ansi(LPCSTR ms, std::vector<std::string> &out)
     out.clear();
     if (!ms) return true;
     const char *p = ms;
-    for (int count = 0; count < 1024; count++) {
+    for (;;) {
         size_t len = 0;
         if (!tt_safe_cstrnlen(p, 4096, &len)) return false;
         if (len == 0) return true;
+        if (!tt::try_vec_grow(out, out.size() + 1)) return false;
         std::string a(p, len);
         out.push_back(tt_u16_to_utf8(tt_acp_to_u16(a)));
         p += len + 1;
     }
-    return false;
 }
 
 static bool read_multi_wide(LPCWSTR ms, std::vector<std::string> &out)
@@ -162,18 +162,18 @@ static bool read_multi_wide(LPCWSTR ms, std::vector<std::string> &out)
     out.clear();
     if (!ms) return true;
     const WCHAR *p = ms;
-    for (int count = 0; count < 1024; count++) {
+    for (;;) {
         size_t len = 0;
         if (!tt_safe_cwcsnlen(p, 4096, &len)) return false;
         if (len == 0) return true;
         int need = tt_utf16_to_utf8(p, (int)len, nullptr, 0);
         if (need < 0) return false;
+        if (!tt::try_vec_grow(out, out.size() + 1)) return false;
         std::string s((size_t)need, '\0');
         if (need > 0) tt_utf16_to_utf8(p, (int)len, s.data(), need);
         out.push_back(std::move(s));
         p += len + 1;
     }
-    return false;
 }
 
 static bool is_pnp_notification(const std::string &name)

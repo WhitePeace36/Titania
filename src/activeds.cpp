@@ -1106,6 +1106,7 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
     GUID req_iid;
     memcpy(&req_iid, iid, sizeof(req_iid));
     std::u16string wpath, wuser, wpass;
+    tt_wipe_on_exit w_pass_guard{ wpass };
     if (!tt_read_guest_wstr(path, wpath, 32768)) return E_INVALIDARG;
     if (user && !tt_read_guest_wstr(user, wuser, 4096)) return E_INVALIDARG;
     if (password && !tt_read_guest_wstr(password, wpass, 4096)) return E_INVALIDARG;
@@ -1138,27 +1139,32 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
     GUID clsid;
     /* a provider whose ProgID is not registered: E_FAIL, as Wine (Windows documents no value for it; review 135 F10/R3) */
     if (api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromProgID")(progid, &clsid) != S_OK) return E_FAIL;
-    void *opener = nullptr;
-    HRESULT hr = api<HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance")(
-        &clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IADsOpenDSObject, &opener);
-    if (hr != S_OK) return hr;
     void *disp = nullptr;
+    HRESULT hr = S_OK;
     {
         tt::CallRefs open_refs;
-        open_refs.hold(opener, [](void *p) { com_release(p); });
-        void *fn7 = tt_activeds::ads_probe_com_slot(opener, 7);
-        if (!fn7) return E_FAIL;
         BSTR_ bp = tt_SysAllocStringLen((const WCHAR *)wpath.c_str(), (UINT)wpath.size());
         if (bp) open_refs.hold(bp, [](void *p) { tt_SysFreeString((BSTR_)p); });
         BSTR_ bu = user ? tt_SysAllocStringLen((const WCHAR *)wuser.c_str(), (UINT)wuser.size()) : nullptr;
         if (bu) open_refs.hold(bu, [](void *p) { tt_SysFreeString((BSTR_)p); });
         BSTR_ bw = password ? tt_SysAllocStringLen((const WCHAR *)wpass.c_str(), (UINT)wpass.size()) : nullptr;
-        if (bw) open_refs.hold(bw, [](void *p) { tt_SysFreeString((BSTR_)p); });
+        if (bw) open_refs.hold(bw, [](void *p) {
+            UINT n = *(const DWORD *)((const uint8_t *)p - 4);
+            if (n) explicit_bzero(p, n);
+            tt_SysFreeString((BSTR_)p);
+        });
         tt_wipe(wpass);
         std::u16string().swap(wpath);
         std::u16string().swap(wuser);
         std::u16string().swap(wpass);
         if (!bp || (user && !bu) || (password && !bw)) return E_OUTOFMEMORY;
+        void *opener = nullptr;
+        hr = api<HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance")(
+            &clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IADsOpenDSObject, &opener);
+        if (hr != S_OK) return hr;
+        open_refs.hold(opener, [](void *p) { com_release(p); });
+        void *fn7 = tt_activeds::ads_probe_com_slot(opener, 7);
+        if (!fn7) return E_FAIL;
         /* IADsOpenDSObject::OpenDSObject (slot 7, after IDispatch) */
         tt::AppCall app;
         hr = ((HRESULT (WINAPI *)(void *, BSTR_, BSTR_, BSTR_, LONG, void **))fn7)(opener, bp, bu, bw, (LONG)flags, &disp);

@@ -19684,3 +19684,21 @@ src/redist.cpp                        ^test_h25_com_p0_1440\b
 src/oleaut32_ext.cpp                  ^test_h25_com_p0_1440\b
 src/xmllite.cpp                       ^test_h25_com_p0_1440\b
 tests/test_h25_com_p0_1440.c          ^test_h25_com_p0_1440\b
+# test_h25_net_1440: Bug Hunt 25 Networking & Security (P0/P1/P2)
+src/crypto_ncrypt.inc                 ^test_h25_net_1440\b
+src/crypto.cpp                        ^test_h25_net_1440\b
+src/iphlpapi.cpp                      ^test_h25_net_1440\b
+src/httpapi.cpp                       ^test_h25_net_1440\b
+src/wldap32.cpp                       ^test_h25_net_1440\b
+src/webservices_channel.cpp           ^test_h25_net_1440\b
+src/rpcrt4_ext.cpp                    ^test_h25_net_1440\b
+src/wlanapi.cpp                       ^test_h25_net_1440\b
+src/activeds.cpp                      ^test_h25_net_1440\b
+src/crypt_sip.cpp                     ^test_h25_net_1440\b
+src/snmp_net_ext.cpp                  ^test_h25_net_1440\b
+src/dhcpcsvc.cpp                      ^test_h25_net_1440\b
+src/advapi32_etw_elf_reg.cpp          ^test_h25_net_1440\b
+src/winscard.cpp                      ^test_h25_net_1440\b
+src/winbio.cpp                        ^test_h25_net_1440\b
+src/security_aclapi.cpp               ^test_h25_net_1440\b
+tests/test_h25_net_1440.c             ^test_h25_net_1440\b

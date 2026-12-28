@@ -1775,6 +1775,8 @@ static WINAPI NTSTATUS tt_ElfReportEventA(
         if (!tt::checked_mul((size_t)NumStrings, sizeof(ANSI_STRING_ *), &pbytes) ||
             !tt_mem_readable(Strings, pbytes))
             return ST_INVALID_PARAMETER_;
+        if (!tt::try_vec_grow(storage, NumStrings) || !tt::try_vec_grow(ptrs, NumStrings))
+            return ST_NO_MEMORY_;
         storage.resize(NumStrings);
         ptrs.resize(NumStrings);
         for (USHORT i = 0; i < NumStrings; i++) {
@@ -1816,6 +1818,8 @@ static WINAPI NTSTATUS tt_ElfReportEventW(
         if (!tt::checked_mul((size_t)NumStrings, sizeof(UNICODE_STRING *), &pbytes) ||
             !tt_mem_readable(Strings, pbytes))
             return ST_INVALID_PARAMETER_;
+        if (!tt::try_vec_grow(storage, NumStrings) || !tt::try_vec_grow(ptrs, NumStrings))
+            return ST_NO_MEMORY_;
         storage.resize(NumStrings);
         ptrs.resize(NumStrings);
         for (USHORT i = 0; i < NumStrings; i++) {

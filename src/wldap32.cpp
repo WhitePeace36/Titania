@@ -971,6 +971,7 @@ struct LdapSession {
     std::vector<uint8_t> in;   /* received, from in_pos on not handed out yet: whoever reads next goes on from here */
     size_t in_pos = 0;
     std::vector<uint8_t> out;  /* what ldap_abandon left for the next writer: it goes out before the next request */
+    size_t out_inflight = 0;   /* in-flight SSL_write chunk size for s->out retry stability */
     int64_t lock_since = 0;    /* ms: when the reader or the writer last gave the lock to others (session_share_lock) */
     pid_t exclusive = 0;   /* StartTLS and the like: no other request may be on the connection (session_release_locked) */
     bool handshake = false;    /* and while its handshake runs, none of that thread either (from the certificate callback) */
@@ -1056,6 +1057,7 @@ static void session_free_tls_locked(LdapSession *s)
     SSL_CTX_free(s->ssl_ctx);
     s->ssl = nullptr;
     s->ssl_ctx = nullptr;
+    s->out_inflight = 0;
 }
 
 static void session_free_sasl_locked(LdapSession *s)
@@ -1616,7 +1618,7 @@ static ULONG session_tls_handshake_fd(int fd, LdapSession *s, void *server_cert_
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, ldap_tls_verify_cb);
     if (client_cert_cb)
         SSL_CTX_set_client_cert_cb(ctx, ldap_tls_client_cert_cb);
-    SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY);
+    SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY | SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     SSL *ssl = SSL_new(ctx);
     if (!ssl) { SSL_CTX_free(ctx); return LDAP_LOCAL_ERROR; }
     SSL_set_fd(ssl, fd);
@@ -2416,9 +2418,22 @@ static int session_flush_out_locked(LdapSession *s)
         if (s->out.empty()) return 1;
         ssize_t n;
         if (s->ssl) {
+            size_t chunk = s->out_inflight ? std::min(s->out_inflight, s->out.size()) : std::min(s->out.size(), (size_t)16384);
             ERR_clear_error();
-            n = SSL_write(s->ssl, s->out.data(), (int)std::min(s->out.size(), (size_t)16384));
-            if (n <= 0) return SSL_get_error(s->ssl, (int)n) == SSL_ERROR_WANT_READ ? 0 : -1;
+            errno = 0;
+            n = SSL_write(s->ssl, s->out.data(), (int)chunk);
+            int saved = errno;
+            if (n <= 0) {
+                int se = SSL_get_error(s->ssl, (int)n);
+                if (se == SSL_ERROR_SYSCALL && n < 0 && saved == EINTR) continue;
+                if (se == SSL_ERROR_WANT_READ || se == SSL_ERROR_WANT_WRITE) {
+                    s->out_inflight = chunk;
+                    return 0;
+                }
+                s->out_inflight = 0;
+                return -1;
+            }
+            s->out_inflight = 0;
         } else {
             n = send(s->sock, s->out.data(), s->out.size(), MSG_NOSIGNAL);
             if (n < 0 && errno == EINTR) continue;
@@ -2459,7 +2474,14 @@ static ULONG session_send_all_locked(LdapSession *s, const uint8_t *buf, size_t 
 {
     const uint64_t gen = s->sock_gen;
     const pid_t self = tt_current()->tid;
-    int64_t send_deadline = now_ms() + (s->send_timeout ? std::min<ULONG>(s->send_timeout, 300) * 1000 : 30000);
+    int64_t send_ms = 30000;
+    if (s->send_timeout) {
+        uint64_t tmp = 0;
+        send_ms = (tt::checked_mul((uint64_t)s->send_timeout, (uint64_t)1000, &tmp) && tmp <= (uint64_t)INT64_MAX)
+                      ? (int64_t)tmp : INT64_MAX;
+    }
+    int64_t now0 = now_ms();
+    int64_t send_deadline = (send_ms > INT64_MAX - now0) ? INT64_MAX : (now0 + send_ms);
     start_deadline = std::min(start_deadline, send_deadline);
     s->writer = self;
     s->lock_since = now_ms();
@@ -2489,11 +2511,20 @@ static ULONG session_send_all_locked(LdapSession *s, const uint8_t *buf, size_t 
             if (out > 0) {
                 if (off == len) break;
                 ERR_clear_error();
+                errno = 0;
                 n = SSL_write(s->ssl, buf + off, (int)std::min(len - off, (size_t)65536));
-                begun = true;
-                if (n <= 0 && SSL_get_error(s->ssl, (int)n) == SSL_ERROR_WANT_READ) {   /* a renegotiation */
-                    again = tt_tls_flush(s->ssl) >= 0;
-                    events = POLLIN;
+                int saved = errno;
+                if (n <= 0) {
+                    int se = SSL_get_error(s->ssl, (int)n);
+                    if (se == SSL_ERROR_SYSCALL && n < 0 && saved == EINTR) continue;
+                    if (se == SSL_ERROR_WANT_READ) {   /* a renegotiation */
+                        int fl = tt_tls_flush(s->ssl);
+                        again = fl >= 0;
+                        events = (fl == 0) ? (short)(POLLIN | POLLOUT) : POLLIN;
+                    } else if (se == SSL_ERROR_WANT_WRITE) {
+                        again = tt_tls_flush(s->ssl) >= 0;
+                        events = POLLOUT;
+                    }
                 }
             }
         } else if (out > 0) {
