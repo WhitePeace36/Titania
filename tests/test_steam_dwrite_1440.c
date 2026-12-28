@@ -527,8 +527,9 @@ int main(void)
         if (brt) IDWriteBitmapRenderTarget_Release(brt);
         if (gdi) IDWriteGdiInterop_Release(gdi);
 
-        /* 6. 14px 'H' vertical stem in NATURAL_SYMMETRIC + CLEARTYPE reaches peak RGB 255
-         *    (pins FT_LCD_FILTER_LIGHT 3-tap filter vs FT_LCD_FILTER_DEFAULT 5-tap blur) */
+        /* 6. 14px 'H' vertical stem in NATURAL_SYMMETRIC + CLEARTYPE:
+         *    pins 3-tap {0, 48, 160, 48, 0} LCD filter weights (crisp RGBToA8 stem,
+         *    peak RGB == 255, zero 5-tap outer spill, no unfiltered RGB fringing) */
         UINT32 cpH = 'H';
         UINT16 gidH = 0;
         CHECK(IDWriteFontFace_GetGlyphIndices(face, &cpH, 1, &gidH) == S_OK && gidH != 0, "GetGlyphIndices 'H'");
@@ -556,15 +557,30 @@ int main(void)
                   IDWriteGlyphRunAnalysis_CreateAlphaTexture(a_h0, DWRITE_TEXTURE_CLEARTYPE_3x1, &r0, b0, sz0) == S_OK &&
                   IDWriteGlyphRunAnalysis_CreateAlphaTexture(a_h5, DWRITE_TEXTURE_CLEARTYPE_3x1, &r5, b5, sz5) == S_OK,
                   "H CreateAlphaTexture");
-            if (b0 && b5 && h0 >= 3) {
+            if (b0 && b5 && h0 >= 3 && w0 >= 4) {
                 BYTE stem_max = 0;
+                UINT32 peak_a8 = 0;
                 for (UINT32 y = 0; y < 2 && y < h0; y++) {
-                    for (UINT32 x = 0; x < w0 * 3; x++) {
-                        BYTE v = b0[y * w0 * 3 + x];
-                        if (v > stem_max) stem_max = v;
+                    for (UINT32 x = 0; x < w0; x++) {
+                        BYTE R = b0[(y * w0 + x) * 3 + 0];
+                        BYTE G = b0[(y * w0 + x) * 3 + 1];
+                        BYTE B = b0[(y * w0 + x) * 3 + 2];
+                        if (R > stem_max) stem_max = R;
+                        if (G > stem_max) stem_max = G;
+                        if (B > stem_max) stem_max = B;
+                        if (y == 0) {
+                            UINT32 a8 = ((UINT32)R + (UINT32)G + (UINT32)B) / 3u;
+                            if (a8 > peak_a8) peak_a8 = a8;
+                        }
                     }
                 }
+                UINT32 aL = ((UINT32)b0[0] + b0[1] + b0[2]) / 3u;
+                UINT32 aR = ((UINT32)b0[(w0 - 1) * 3] + b0[(w0 - 1) * 3 + 1] + b0[(w0 - 1) * 3 + 2]) / 3u;
+                UINT32 outer_a8 = aL < aR ? aL : aR;
                 CHECK(stem_max == 255, "14px 'H' vertical stem peak RGB=%u (expected 255)", (unsigned)stem_max);
+                CHECK(peak_a8 >= 200 && peak_a8 > outer_a8 * 10u,
+                      "14px 'H' RGBToA8 stem peak=%u outer_halo=%u (expected crisp >=200 and >10x halo)",
+                      peak_a8, outer_a8);
                 /* 7. Vertical snapping: dy=0.0 vs dy=0.5 with GRID_FIT_MODE_ENABLED shifts by +1 whole pixel
                  *    with byte-identical bitmap (no crossbar 50/50 row split) */
                 CHECK(w0 == w5 && h0 == h5 && r5.top == r0.top + 1 && r5.bottom == r0.bottom + 1,
@@ -578,6 +594,35 @@ int main(void)
         }
         if (a_h0) IDWriteGlyphRunAnalysis_Release(a_h0);
         if (a_h5) IDWriteGlyphRunAnalysis_Release(a_h5);
+
+        /* 6b. Sweep 6 subpixel x-offsets on 14px 'H' to pin the 3-tap {0,48,160,48,0} filter's
+         *     1-subpixel boundary halo: ~43-48 (rejects 5-tap DEFAULT <=15, LIGHT ~77-85, NONE >=200) */
+        UINT32 max_pure_halo = 0;
+        for (int k = 0; k < 6; k++) {
+            IDWriteGlyphRunAnalysis *ak = NULL;
+            if (IDWriteFactory3_CreateGlyphRunAnalysis(f3, &runH, NULL, DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+                    DWRITE_MEASURING_MODE_NATURAL, DWRITE_GRID_FIT_MODE_ENABLED,
+                    DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE, 4.0f + (FLOAT)k / 6.0f, 20.0f, &ak) == S_OK && ak) {
+                RECT rk = { 0 };
+                if (IDWriteGlyphRunAnalysis_GetAlphaTextureBounds(ak, DWRITE_TEXTURE_CLEARTYPE_3x1, &rk) == S_OK &&
+                    rk.right > rk.left && rk.bottom > rk.top) {
+                    UINT32 wk = (UINT32)(rk.right - rk.left), hk = (UINT32)(rk.bottom - rk.top), szk = wk * hk * 3;
+                    BYTE *bk = (BYTE *)calloc(1, szk ? szk : 1);
+                    if (bk && IDWriteGlyphRunAnalysis_CreateAlphaTexture(ak, DWRITE_TEXTURE_CLEARTYPE_3x1, &rk, bk, szk) == S_OK) {
+                        for (UINT32 x = 0; x < wk; x++) {
+                            BYTE R = bk[x * 3 + 0], G = bk[x * 3 + 1], B = bk[x * 3 + 2];
+                            if (R > 0 && G == 0 && B == 0 && R > max_pure_halo) max_pure_halo = R;
+                            if (R == 0 && G == 0 && B > 0 && B > max_pure_halo) max_pure_halo = B;
+                        }
+                    }
+                    free(bk);
+                }
+                IDWriteGlyphRunAnalysis_Release(ak);
+            }
+        }
+        CHECK(max_pure_halo >= 25 && max_pure_halo <= 50,
+              "14px 'H' 1-subpixel boundary halo=%u (expected 25..50 for 3-tap {0,48,160,48,0}; "
+              "DEFAULT<=15, LIGHT~77-85, NONE>=200)", max_pure_halo);
 
         /* 7b. GRID_FIT_MODE_DISABLED preserves fractional dy (distinct subpixel-shifted rows) */
         IDWriteGlyphRunAnalysis *d_h0 = NULL, *d_h5 = NULL;

@@ -140,6 +140,15 @@ void face_lru_touch_locked(std::unordered_map<FaceKey, FaceLiveEntry, FaceKeyHas
     it->second.in_lru = true;
 }
 
+/* 3-tap ClearType weights (3/16, 10/16, 3/16): matches DirectWrite sharpness for Chromium's RGBToA8 path
+ * without 5-tap outer halos or unfiltered RGB fringing. */
+void dwrite_set_lcd_filter(FT_Library lib)
+{
+    unsigned char w[5] = { 0, 48, 160, 48, 0 };
+    if (FT_Library_SetLcdFilterWeights(lib, w) != 0)
+        FT_Library_SetLcdFilter(lib, FT_LCD_FILTER_LIGHT);
+}
+
 /* Each FaceData owns its own FT_Library so distinct faces never share mutable FreeType state. */
 std::shared_ptr<FaceData> open_face_file(const std::string &path, int index)
 {
@@ -165,7 +174,7 @@ std::shared_ptr<FaceData> open_face_file(const std::string &path, int index)
         d->face = NULL;
         return nullptr;
     }
-    FT_Library_SetLcdFilter(d->lib, FT_LCD_FILTER_LIGHT);
+    dwrite_set_lcd_filter(d->lib);
     {
         tt::ScopedLock cl(face_cache_lock);
         auto it = face_live->find(k);
@@ -294,7 +303,7 @@ std::shared_ptr<FaceData> open_face_memory(const void *p, size_t n, int index, H
         d->face = NULL;
         return nullptr;
     }
-    FT_Library_SetLcdFilter(d->lib, FT_LCD_FILTER_LIGHT);
+    dwrite_set_lcd_filter(d->lib);
     return d;
 }
 UINT16 face_glyph_index(FaceData *d, UINT32 cp)
