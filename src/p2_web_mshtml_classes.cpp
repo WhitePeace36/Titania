@@ -4668,11 +4668,20 @@ public:
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
     {
-        if (!ids || !names || cNames == 0 || cNames > 64) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) ||
-            !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
+        if (!ids || !names || cNames == 0) return E_INVALIDARG;
+        size_t names_bytes = 0, ids_bytes = 0;
+        if (!tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &names_bytes) ||
+            !tt::checked_mul((size_t)cNames, sizeof(DISPID), &ids_bytes) ||
+            !tt_mem_readable(names, names_bytes) ||
+            !tt_mem_writable(ids, ids_bytes)) return E_POINTER;
+        void *raw_name0 = nullptr;
         std::u16string nm;
-        if (!read_wstr(names[0], nm)) { for (UINT i = 0; i < cNames; i++) ids[i] = -1; return DISP_E_UNKNOWNNAME; }
+        if (!tt_peek_ptr(&names[0], &raw_name0) || !read_wstr(static_cast<const WCHAR *>(raw_name0), nm)) {
+            for (UINT i = 0; i < cNames; i++) ids[i] = -1;
+            return DISP_E_UNKNOWNNAME;
+        }
+        /* Native MSHTML IDispatchEx::GetIDsOfNames resolves createStyleSheet from names[0] only,
+         * leaving ids[1..] untouched (verified by Wine mshtml:dom and test_p2_mshtml_w3_1440). */
         if (eq_ascii_ci(nm, u"createStyleSheet")) {
             ids[0] = 1071;
             return S_OK;
@@ -8705,7 +8714,11 @@ public:
     }
     HRESULT WINAPI SetObjects(ULONG cObjects, tt::IUnknown **ppUnk) override
     {
-        if (cObjects > 1024) return E_INVALIDARG;
+        size_t bytes = 0;
+        if (cObjects > 0 &&
+            (!ppUnk || !tt::checked_mul((size_t)cObjects, sizeof(tt::IUnknown *), &bytes) ||
+             !tt_mem_readable(ppUnk, bytes)))
+            return E_POINTER;
         SelfPinM<PropertyPageObj> pin(this);
         tt::CallRefs refs;
         using UnkVec = std::vector<std::shared_ptr<tt::IUnknown>>;
@@ -8713,14 +8726,15 @@ public:
         if (!next) return E_OUTOFMEMORY;
         refs.hold(next, [](void *x) { delete static_cast<UnkVec *>(x); });
         if (cObjects > 0) {
-            size_t bytes = 0;
-            if (!ppUnk || !tt::checked_mul((size_t)cObjects, sizeof(tt::IUnknown *), &bytes) ||
-                !tt_mem_readable(ppUnk, bytes)) return E_POINTER;
-            next->reserve(cObjects);
+            if (!tt::try_vec_grow(*next, cObjects)) return E_OUTOFMEMORY;
             for (ULONG i = 0; i < cObjects; i++) {
-                tt::IUnknown *u = ppUnk[i];
+                void *raw_u = nullptr;
+                if (!tt_peek_ptr(&ppUnk[i], &raw_u)) return E_POINTER;
+                auto *u = static_cast<tt::IUnknown *>(raw_u);
                 if (u && !probe_com_obj(u)) return E_INVALIDARG;
-                next->push_back(make_com_ref(u, true));
+                auto ref = make_com_ref(u, true);
+                if (u && !ref) return E_OUTOFMEMORY;
+                next->push_back(std::move(ref));
             }
         }
         tt::ScopedLock lk2(mu_);

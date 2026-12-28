@@ -19823,3 +19823,10 @@ src/user32_hooks.cpp                  ^test_h25_undo_take_1440\b
 src/winrt_classes_ext.cpp             ^test_h25_undo_take_1440\b
 src/wldap32.cpp                       ^test_h25_undo_take_1440\b
 tests/test_h25_undo_take_1440.c       ^test_h25_undo_take_1440\b
+# test_h25_tail_1440: Bug Hunt 25 final tail (H25-RD-03 httpapi/winscard/wlanapi + uiautomation + mshtml)
+src/httpapi.cpp                       ^test_h25_tail_1440\b
+src/winscard.cpp                      ^test_h25_tail_1440\b
+src/wlanapi.cpp                       ^test_h25_tail_1440\b
+src/uiautomation.cpp                  ^test_h25_tail_1440\b
+src/p2_web_mshtml_classes.cpp         ^test_h25_tail_1440\b
+tests/test_h25_tail_1440.c            ^test_h25_tail_1440\b

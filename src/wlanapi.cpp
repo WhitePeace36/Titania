@@ -1314,7 +1314,7 @@ void dispatch_wlan_event(DWORD src, DWORD code, const GUID &guid, const void *da
             wlan_state &st_u = state();
             tt_mutex_lock_plain(&st_u.lock);
             cb_done_locked(st_u, r);
-            if (tt_unwind_ending) {
+            if (tt_unwind_ending || tt_nosuspend) {
                 r->next_retired = st_u.retired_cbs;
                 __atomic_store_n(&st_u.retired_cbs, r, __ATOMIC_RELEASE);
                 tt_mutex_unlock_plain(&st_u.lock);

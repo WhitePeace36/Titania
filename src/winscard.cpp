@@ -873,7 +873,7 @@ static void undo_scard_wait(void *p)
         if (ctx->waiting > 0) ctx->waiting--;
         if (ctx->waiting == 0) ctx->cancelled = false;
         should_free = (!ctx->alive && ctx->waiting == 0);
-        if (should_free && tt_unwind_ending) {
+        if (should_free && (tt_unwind_ending || tt_nosuspend)) {
             ctx->next_retired = g_retired_contexts;
             __atomic_store_n(&g_retired_contexts, ctx, __ATOMIC_RELEASE);
             should_free = false;

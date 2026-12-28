@@ -1499,7 +1499,7 @@ void sync_op_drop_locked(PendingOp *op)
             close(op->sync_efd);
             op->sync_efd = -1;
         }
-        if (tt_unwind_ending) {
+        if (tt_unwind_ending || tt_nosuspend) {
             op->next_retired = g_retired_sync_ops;
             __atomic_store_n(&g_retired_sync_ops, op, __ATOMIC_RELEASE);
         } else {
@@ -1542,7 +1542,7 @@ void sync_op_undo(void *p)
         close(op->sync_efd);
         op->sync_efd = -1;
     }
-    if (tt_unwind_ending) {
+    if (tt_unwind_ending || tt_nosuspend) {
         op->sync_abandoned = true;
         sync_op_drop_locked(op);
         return;

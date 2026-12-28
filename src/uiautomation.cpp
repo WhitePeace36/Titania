@@ -25,6 +25,7 @@
 #include "com_server.h"
 #include "oleauto.h"
 #include "user.h"
+#include "util/box_vec.h"
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -3214,10 +3215,11 @@ HRESULT build_scoped_cache(void *root, int scope, const UiaCondition_ *view_cond
 
 static IUIAutomationElement_ *make_com_element_from_node(void *hnode, bool is_v8 = false);
 
-void query_provider_runtime_id(IRawElementProviderSimple_ *prov, std::vector<int> &out)
+bool query_provider_runtime_id(IRawElementProviderSimple_ *prov, std::vector<int> &out)
 {
     out.clear();
-    if (!tt_probe_com_slots(prov, {0})) return;
+    bool ok = true;
+    if (!tt_probe_com_slots(prov, {0})) return true;
     IRawElementProviderFragment_ *frag = nullptr;
     HRESULT qhr = uia_qi_local(prov, IID_IRawElementProviderFragment_, &frag);
     if (qhr == S_OK && frag) {
@@ -3231,8 +3233,12 @@ void query_provider_runtime_id(IRawElementProviderSimple_ *prov, std::vector<int
                 if (sa_validate_1d(sa, sizeof(int), VT_I4, false, &cnt, &bytes) && cnt > 0) {
                     int *d = nullptr;
                     if (sa_access(sa, (void **)&d) == S_OK && d && tt_mem_readable(d, bytes)) {
-                        out.resize(cnt);
-                        memcpy(out.data(), d, bytes);
+                        if (tt::try_vec_grow(out, cnt)) {
+                            out.resize(cnt);
+                            if (!tt_peek_copy(out.data(), d, bytes)) out.clear();
+                        } else {
+                            ok = false;
+                        }
                         sa_unaccess(sa);
                     } else if (d) {
                         sa_unaccess(sa);
@@ -3244,6 +3250,7 @@ void query_provider_runtime_id(IRawElementProviderSimple_ *prov, std::vector<int
         frag_undo.end();
         tt::com_release_safe(frag);
     }
+    return ok;
 }
 
 struct DispatchCleanup {
@@ -5129,14 +5136,16 @@ class CUIAutomationImpl final : public tt::Com<CUIAutomationImpl, IUIAutomation6
         IRawElementProviderSimple_ *p = nullptr;
         bool disc = false;
         snapshot_node_provider(n, &p, &sub->root_hwnd, &disc);
+        n->Release();
         bool ok = true;
         if (p) {
-            query_provider_runtime_id(p, sub->root_rt_id);
-            sub->root_prov_holder = ProviderHolder::create(p);
+            tt::UnwindUndo p_undo(p, uia_unwind_release);
+            if (query_provider_runtime_id(p, sub->root_rt_id))
+                sub->root_prov_holder = ProviderHolder::create(p);
+            p_undo.end();
             tt::com_release_safe(p);
             if (!sub->root_prov_holder) ok = false;
         }
-        n->Release();
         return ok;
     }
     static bool sub_matches_element(const UiaEventSub *sub, HWND el_hwnd, IRawElementProviderSimple_ *el_prov)
@@ -5608,25 +5617,26 @@ public:
     }
     HRESULT WINAPI AddPropertyChangedEventHandler(IUIAutomationElement_ *el, int scope, IUIAutomationCacheRequest_ *cr, IUIAutomationPropertyChangedEventHandler_ *handler, SAFEARRAY *propArr) override
     {
-        std::vector<int> props;
-        if (propArr) {
-            size_t cnt = 0, bytes = 0;
-            if (!sa_validate_1d(propArr, sizeof(int), VT_I4, false, &cnt, &bytes) || cnt > (size_t)INT_MAX)
+        if (!propArr)
+            return AddPropertyChangedEventHandlerNativeArray(el, scope, cr, handler, nullptr, 0);
+        tt::BoxVec<int> props;
+        if (!props.v) return E_OUTOFMEMORY;
+        size_t cnt = 0, bytes = 0;
+        if (!sa_validate_1d(propArr, sizeof(int), VT_I4, false, &cnt, &bytes) || cnt > (size_t)INT_MAX)
+            return E_INVALIDARG;
+        if (cnt > 0) {
+            if (!tt::try_vec_grow(*props.v, cnt)) return E_OUTOFMEMORY;
+            int *d = nullptr;
+            if (sa_access(propArr, (void **)&d) < 0 || !d || !tt_mem_readable(d, bytes)) {
+                if (d) sa_unaccess(propArr);
                 return E_INVALIDARG;
-            if (cnt > 0) {
-                if (!tt::try_alloc_probe(bytes)) return E_OUTOFMEMORY;
-                int *d = nullptr;
-                if (sa_access(propArr, (void **)&d) < 0 || !d || !tt_mem_readable(d, bytes)) {
-                    if (d) sa_unaccess(propArr);
-                    return E_INVALIDARG;
-                }
-                props.resize(cnt);
-                bool ok = tt_peek_copy(props.data(), d, bytes);
-                sa_unaccess(propArr);
-                if (!ok) return E_INVALIDARG;
             }
+            props.v->resize(cnt);
+            bool ok = tt_peek_copy(props.v->data(), d, bytes);
+            sa_unaccess(propArr);
+            if (!ok) return E_INVALIDARG;
         }
-        return AddPropertyChangedEventHandlerNativeArray(el, scope, cr, handler, props.empty() ? nullptr : props.data(), (int)props.size());
+        return AddPropertyChangedEventHandlerNativeArray(el, scope, cr, handler, props.v->empty() ? nullptr : props.v->data(), (int)props.v->size());
     }
     HRESULT WINAPI RemovePropertyChangedEventHandler(IUIAutomationElement_ *el, IUIAutomationPropertyChangedEventHandler_ *handler) override
     {
@@ -7496,8 +7506,8 @@ static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallb
     snapshot_node_provider(node, &p, &sub->root_hwnd, &disc);
     if (p) {
         tt::UnwindUndo p_undo(p, uia_unwind_release);
-        query_provider_runtime_id(p, sub->root_rt_id);
-        sub->root_prov_holder = ProviderHolder::create(p);
+        if (query_provider_runtime_id(p, sub->root_rt_id))
+            sub->root_prov_holder = ProviderHolder::create(p);
         p_undo.end();
         tt::com_release_safe(p);
         if (!sub->root_prov_holder) {
