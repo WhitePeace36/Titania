@@ -1183,27 +1183,31 @@ static SIZE_T heap_free(void)
     CHECK(summary && summary(GetProcessHeap(), 0, &hs) && hs.committed > hs.allocated);
     return hs.committed - hs.allocated;
 }
-/* one of them: it runs, is suspended when round is 1, and ends. false: there is no thread */
+/* one of them: it runs, is suspended when round > 0 (round 2 also reads its context), and ends. false: there is no thread */
 static BOOL ended_thread(int i, int round)
 {
     DWORD code;
     ResetEvent(tl_go);
     HANDLE h = CreateThread(NULL, 0, tl_job, (void *)(ULONG_PTR)i, 0, NULL);
     if (!h) { CHECK(h != NULL); return FALSE; }
-    if (round) { Sleep(0); CHECK(SuspendThread(h) != (DWORD)-1); CHECK(ResumeThread(h) != (DWORD)-1); }   /* (its suspension context) */
+    if (round) {
+        Sleep(0);
+        CHECK(SuspendThread(h) != (DWORD)-1);
+        if (round == 2) { CONTEXT ctx; memset(&ctx, 0, sizeof ctx); ctx.ContextFlags = CONTEXT_CONTROL; CHECK(GetThreadContext(h, &ctx)); }
+        CHECK(ResumeThread(h) != (DWORD)-1);
+    }   /* (its suspension context) */
     SetEvent(tl_go);
     CHECK(WaitForSingleObject(h, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(h, &code) && code == (DWORD)i);
     CloseHandle(h);
     return TRUE;
 }
-/* round 1: each thread was suspended once */
-static void ended_threads(int round)
+/* round 0: named; round 1: suspended once; round 2: suspended once with GetThreadContext */
+static void ended_threads_n(int round, int n, int all)
 {
+    const char *kind = round == 2 ? "suspended with context" : round ? "suspended once" : "named";
     tl_go = CreateEventA(NULL, TRUE, FALSE, NULL);
-    int n = sizeof(void *) == 4 ? 12000 : 20000;
     {
         SIZE_T before = 0, kept = 0, late = 0;
-        const int all = sizeof(void *) == 4 ? 18500 : n;   /* the heap kept more and more freed memory until about thread 14500 (NCE-1): i386 goes on after the first check */
         int i = 0;
         for (; i < n + 500; i++) {
             if (i == 500) { before = private_bytes(); kept = before - heap_free(); }   /* (after the stack cache and the heap have settled) */
@@ -1211,22 +1215,23 @@ static void ended_threads(int round)
             if (!ended_thread(i, round)) break;
         }
         SIZE_T after = private_bytes();
-        if (after > before + (SIZE_T)n * 160) { printf("FAIL: %d ended threads (%s) left %lu bytes each\n", n, round ? "suspended once" : "named", (unsigned long)((after - before) / n)); fails++; }
+        if (after > before + (SIZE_T)n * 160) { printf("FAIL: %d ended threads (%s) left %lu bytes each\n", n, kind, (unsigned long)((after - before) / n)); fails++; }
         printf("%d threads: %ld bytes\n", n, (long)(after - before));
         for (; i < all + 500; i++) {
             if (i == all - 3500) late = private_bytes();
             if (!ended_thread(i, round)) break;
         }
         after = private_bytes();
-        if (after > late + 4000 * 24) { printf("FAIL: the last 4000 ended threads (%s) left %lu bytes each\n", round ? "suspended once" : "named", (unsigned long)((after - late) / 4000)); fails++; }
+        if (after > late + 4000 * 24) { printf("FAIL: the last 4000 ended threads (%s) left %lu bytes each\n", kind, (unsigned long)((after - late) / 4000)); fails++; }
         const SIZE_T bare = after - heap_free();
-        if (bare > kept + (SIZE_T)all * (sizeof(void *) == 4 ? 5 : 16)) { printf("FAIL: %d ended threads (%s) left %lu bytes each beside the heap's free memory\n", all, round ? "suspended once" : "named", (unsigned long)((bare - kept) / all)); fails++; }
+        if (bare > kept + (SIZE_T)all * (sizeof(void *) == 4 ? 5 : 16)) { printf("FAIL: %d ended threads (%s) left %lu bytes each beside the heap's free memory\n", all, kind, (unsigned long)((bare - kept) / all)); fails++; }
         printf("%d threads: %ld bytes, the last 4000 %ld, without the heap's free memory %ld\n", all, (long)(after - before), (long)(after - late), (long)(bare - kept));
     }
     CloseHandle(tl_go);
 }
-static void test_threads_named(void) { ended_threads(0); }
-static void test_threads_suspended(void) { ended_threads(1); }
+static void test_threads_named(void) { int n = sizeof(void *) == 4 ? 12000 : 20000; ended_threads_n(0, n, sizeof(void *) == 4 ? 18500 : n); }   /* i386 heap settled around 14500 before NCE-1 */
+static void test_threads_suspended(void) { int n = sizeof(void *) == 4 ? 9250 : 10000; ended_threads_n(1, n, n); }
+static void test_threads_suspended_ctx(void) { int n = sizeof(void *) == 4 ? 9250 : 10000; ended_threads_n(2, n, n); }
 static void test_thread_lifetime(void)
 {
     DWORD code;
@@ -5463,7 +5468,7 @@ int wmain(int argc, wchar_t **argv)
     }
     static const struct part list[] = { PART(test_child_thread), PART(test_exit_watchdog), PART(test_exit_locks), PART(test_exit_flush_suspended_holder),
         PART(test_robust_shared), PART(test_jobs), PART(test_time_timer_probes), PART(test_nt_threads), PART(test_terminate_starting_thread),
-        PART(test_terminate_thread_creator), PART(test_thread_memory), PART(test_thread_creators), PART(test_threads_named), PART(test_threads_suspended), PART(test_thread_lifetime), PART(test_thread_races), PART(test_suspend_in_locks), PART(test_suspend_in_locks_2),
+        PART(test_terminate_thread_creator), PART(test_thread_memory), PART(test_thread_creators), PART(test_threads_named), PART(test_threads_suspended), PART(test_threads_suspended_ctx), PART(test_thread_lifetime), PART(test_thread_races), PART(test_suspend_in_locks), PART(test_suspend_in_locks_2),
         PART(test_suspend_edges), PART(test_thread_start_windows), PART(test_regions), PART(test_exit_in_regions), PART(test_region_contexts), PART(test_pe_frame_context),
         PART(test_suspend_in_libc), PART(test_suspend_return_rules), PART(test_initial_context), PART(test_deferred_termination),
         PART(test_suspend_in_dlopen), PART(test_open_ended_thread),

@@ -50,7 +50,13 @@ proofs() { { tr -d '\0' <"$1/.titania-images-same" | sort; } 2>/dev/null; }
 no_proofs() { grep -v '^\./\.titania-images-same ' "$1"; }
 # same_start BEFORE AFTER NAME: the snapshots BEFORE and AFTER the second start, with the lines of the DLLs before it in BEFORE.p
 same_start() {
-    no_proofs "$1" >"$1.n"; no_proofs "$2" >"$2.n"
+    # Creating .titania-images-same for the first time on the second start also updates "." (dir size and mtime).
+    if ! grep -q '^\./\.titania-images-same ' "$1" && grep -q '^\./\.titania-images-same ' "$2"; then
+        grep -Ev '^(\./\.titania-images-same|\. d) ' "$1" >"$1.n"
+        grep -Ev '^(\./\.titania-images-same|\. d) ' "$2" >"$2.n"
+    else
+        no_proofs "$1" >"$1.n"; no_proofs "$2" >"$2.n"
+    fi
     cmp -s "$1.n" "$2.n" || { diff "$1.n" "$2.n" | head -20; fail "$3 changed the prefix"; }
     proofs "$P" | comm -23 "$1.p" - >"$1.gone"; [ ! -s "$1.gone" ] || { cat "$1.gone"; fail "$3 took back what was known of a DLL"; }
 }
