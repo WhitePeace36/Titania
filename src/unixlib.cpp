@@ -638,18 +638,8 @@ HOST const char *__wine_dbg_strdup(const char *str)
 /* Wine's output is line-buffered per thread, so a header and its message reach the log in one write and lines of
  * threads do not mix; a line longer than the buffer goes out in pieces (Wine hangs on one, DXVK splits for it).
  * The log is TITANIA_LOG when set (as tt_log's: a redirected stderr would lose it), else stderr */
-namespace tt_process { int tt_log_fd(void); }
-static int dbg_fd(void) { int fd = tt_process::tt_log_fd(); return fd >= 0 ? fd : 2; }
-static void dbg_write(const char *s, size_t n)
-{
-    int fd = dbg_fd();
-    while (n) {
-        ssize_t w = write(fd, s, n);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) return;
-        s += w; n -= (size_t)w;
-    }
-}
+namespace tt_process { void tt_log_write_raw(const char *buf, size_t n); }
+static void dbg_write(const char *s, size_t n) { tt_process::tt_log_write_raw(s, n); }
 static void dbg_append(const char *s, size_t n)
 {
     wine_dbg_tls *t = wine_dbg_get(true);
@@ -768,8 +758,31 @@ static CDECL const char *tt___wine_dbg_strdup(const char *str)
 }
 static CDECL int tt___wine_dbg_output(const char *str)
 {
-    if (!str || !tt_safe_cstrnlen(str, 65536, nullptr)) return 0;
-    return __wine_dbg_output(str);
+    size_t n = 0;
+    if (!str || !tt_safe_cstrnlen(str, 65536, &n) || !n) return 0;
+    char sbuf[1024];
+    if (n < sizeof sbuf) {
+        if (!tt_peek_copy(sbuf, str, n)) return 0;
+        sbuf[n] = '\0';
+        return __wine_dbg_output(sbuf);
+    }
+    if (char *copy = (char *)malloc(n + 1)) {
+        if (!tt_peek_copy(copy, str, n)) { free(copy); return 0; }
+        copy[n] = '\0';
+        int r = __wine_dbg_output(copy);
+        free(copy);
+        return r;
+    }
+    /* OOM fallback: stream via stack buffer so raw guest `str` never reaches dbg_write/log_mu */
+    int total = 0;
+    for (size_t off = 0; off < n; ) {
+        size_t chunk = n - off >= sizeof sbuf ? sizeof sbuf - 1 : n - off;
+        if (!tt_peek_copy(sbuf, str + off, chunk)) break;
+        sbuf[chunk] = '\0';
+        total += __wine_dbg_output(sbuf);
+        off += chunk;
+    }
+    return total;
 }
 static CDECL int tt___wine_dbg_header(int cls, wine_debug_channel *ch, const char *function)
 {
@@ -791,15 +804,27 @@ static WINAPI int tt___wine_dbg_write(const char *str, unsigned int len)
     if (len > (unsigned int)INT_MAX) len = (unsigned int)INT_MAX;
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(str, len, &pst)) return -1;
-    size_t done = 0;
-    int fd = dbg_fd();
-    while (done < len) {
-        ssize_t w = write(fd, str + done, len - done);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) return done ? (int)done : -1;
-        done += (size_t)w;
+    char sbuf[4096];
+    if (len <= sizeof sbuf) {
+        if (!tt_peek_copy(sbuf, str, len)) return -1;
+        tt_process::tt_log_write_raw(sbuf, len);
+        return (int)len;
     }
-    return (int)done;
+    char *copy = (char *)malloc(len);
+    if (!copy) {
+        unsigned int off = 0;
+        while (off < len) {
+            unsigned int chunk = len - off > sizeof sbuf ? (unsigned int)sizeof sbuf : len - off;
+            if (!tt_peek_copy(sbuf, str + off, chunk)) return off ? (int)off : -1;
+            tt_process::tt_log_write_raw(sbuf, chunk);
+            off += chunk;
+        }
+        return (int)len;
+    }
+    if (!tt_peek_copy(copy, str, len)) { free(copy); return -1; }
+    tt_process::tt_log_write_raw(copy, len);
+    free(copy);
+    return (int)len;
 }
 
 TT_EXPORTS("ntdll", unixlib,

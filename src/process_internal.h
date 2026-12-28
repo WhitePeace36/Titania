@@ -116,6 +116,8 @@ bool tt_thread_dead_exit_code(DWORD tid, DWORD *code);
 WINAPI void __attribute__((noreturn)) tt_ExitThread(DWORD code);
 int tt_log_fd(void);
 int tt_log_fd_cached(void);
+void tt_log_write_raw(const char *buf, size_t n);
+void tt_log_flush_sync(void);
 extern int bind_delay_ms, create_delay_ms;
 } // namespace tt_process
 using namespace tt_process;

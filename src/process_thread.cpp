@@ -1426,7 +1426,7 @@ static int exit_code_claimed;
 int tt_exit_held_for_test(void) { return __atomic_load_n(&exit_held, __ATOMIC_SEQ_CST) | (__atomic_load_n(&exit_tid, __ATOMIC_SEQ_CST) ? 16 : 0) | (__atomic_load_n(&shutdown_tid, __ATOMIC_SEQ_CST) ? 32 : 0); }
 /* The end of the process is decided, a crash is reported first: from here on nobody stops the thread. (Bug: ExitProcess of another
  * thread stopped it in the report, and the crash ended as a success.) */
-void tt_exit_decided(void) { tt_nosuspend_enter(); exit_hold(1); }
+void tt_exit_decided(void) { tt_nosuspend_enter(); exit_hold(1); tt_log_flush_sync(); }
 [[noreturn, gnu::noipa, gnu::no_sanitize_address]] static void exit_teardown(int code);
 /* The teardown runs on a stack of its own: the caller's may be anything the program made (a small heap block it
  * pivoted to, a fiber, an overflowed stack), and the registry save, CRT flush and logging need more than that. (Bug:
@@ -1479,6 +1479,8 @@ static void exit_teardown(int code)
     set_shutdown_phase("dbg_process_exit");
     if (tt_dbg_on) tt_dbg_process_exit((DWORD)code);   /* EXIT_PROCESS_DEBUG_EVENT: the debugger sees it before the process ends */
     shutdown_watchdog_arm((UINT)code, false);
+    set_shutdown_phase("log_flush");
+    tt_log_flush_sync();
     set_shutdown_phase("timer_rundown");
     tt_timer_rundown(NULL);   /* the process's threads end: its timers with a completion routine stop everywhere */
     { extern void tt_exc_log_flush(void); tt_exc_log_flush(); }

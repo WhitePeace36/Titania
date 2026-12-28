@@ -81,7 +81,7 @@ extern "C" void tt__alloca_probe(void);
 extern "C" char tt__chkstk_p1[], tt__chkstk_p2[], tt__chkstk_p3[];
 extern "C" char tt__chkstk_u1[], tt__chkstk_u2[], tt__chkstk_u3[];
 extern "C" int tt_vm_program_prot(const void *addr);
-namespace tt_process { int tt_log_fd(void); int tt_log_fd_cached(void); }
+namespace tt_process { int tt_log_fd(void); int tt_log_fd_cached(void); void tt_log_flush_sync(void); }
 
 /* ------------------------------------------------------------------ vectored handlers */
 /* Core VEH/VCH list, striped-RCU dispatch, top-level filter, and exit helpers live in util/veh_common.h (UNF-10). */
@@ -1224,6 +1224,7 @@ extern "C" void __attribute__((noreturn)) tt_fastfail_dispatch32(EXCEPTION_RECOR
 {
     tt_nosuspend = tt_ns_blocked = 0;
     if (tt_dbg_on) tt_dbg_exception(rec, ctx, false, false);
+    tt_process::tt_log_flush_sync();
     tt_log("titania: __fastfail(0x%08lx): process terminated (STATUS_STACK_BUFFER_OVERRUN)\n",
            rec->NumberParameters ? (unsigned long)rec->ExceptionInformation[0] : 0ul);
     tt_exit_process((int)0xC0000409);

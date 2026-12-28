@@ -704,15 +704,19 @@ static void test_cursor_focus_and_resize(void)
     pump_for(100);
     CHECK(hints(m, 12) >= 0);   /* kb_enter: keyboard_focus = m, active_hwnd = m */
     pump_for(100);
-    /* M1: 1x1 clip locks the pointer; losing focus must drop the lock WITHOUT creating a spurious confinement */
-    RECT one = { 100, 100, 101, 101 };
+    /* M1: 1x1 clip locks the pointer; losing focus must drop the lock AND reset ClipCursor (Win11 26100 parity),
+     * without creating a spurious confinement or stale re-lock across Alt-Tab */
+    RECT one = { 100, 100, 101, 101 }, got = { 0 };
     CHECK(ClipCursor(&one));
     CHECK((constraints_until(m, 5, 4, 3000) & 5) == 4);
     CHECK(hints(m, 11) >= 0);   /* kb_leave: f becomes NULL */
     pump_for(100);
     CHECK((constraints_until(m, 5, 0, 3000) & 5) == 0);   /* neither locked nor confined! */
-    CHECK(hints(m, 12) >= 0);   /* kb_enter: lock returns, still not confined */
+    CHECK(GetClipCursor(&got) && (got.right - got.left) >= sw && (got.bottom - got.top) >= sh);
+    CHECK(hints(m, 12) >= 0);   /* kb_enter: stays unlocked until app re-calls ClipCursor */
     pump_for(100);
+    CHECK((constraints_until(m, 5, 0, 500) & 5) == 0);
+    CHECK(ClipCursor(&one));    /* explicit re-clip cleanly re-engages lock */
     CHECK((constraints_until(m, 5, 4, 3000) & 5) == 4);
     CHECK(ClipCursor(NULL));
     CHECK((constraints_until(m, 5, 0, 3000) & 5) == 0);

@@ -92,8 +92,7 @@ void tt_log(const char *fmt, ...)
     }
     /* TITANIA_LOG=<file>: every Titania process appends there, including children whose stderr
      * was redirected (the fd is opened once; O_APPEND keeps lines whole across processes) */
-    int log_fd = tt_log_fd();
-    if (write(log_fd >= 0 ? log_fd : 2, out, m) < 0) {}
+    tt_process::tt_log_write_raw(out, m);
 }
 /* a trace of a path a program can run in a tight loop (an anti-cheat's sweep over pids or memory: tens of MB of log):
  * true for the first `first` lines of counter n, then one line saying that further ones of `what` are left
@@ -139,6 +138,269 @@ int tt_process::tt_log_fd_cached(void)
 {
     int fd = __atomic_load_n(&log_fd_cached, __ATOMIC_ACQUIRE);
     return fd >= 0 ? fd : -1;
+}
+
+/* Async buffered log writer: keeps hot runtime/DXVK/VKD3D threads off blocking write(log_fd) stalls
+ * while preserving O_APPEND whole-line writes, zero threads when silent/CLI, and lossless flush on exit. */
+struct log_chunk {
+    log_chunk *next;
+    size_t cap;
+    size_t len;
+    char *data() { return reinterpret_cast<char *>(this + 1); }
+};
+static constexpr size_t LOG_CHUNK_CAP = 64u << 10;
+static constexpr unsigned LOG_MAX_SPARES = 2;
+static int log_async_allowed;   /* 0 in early main / CLI; set to 1 in win_main_thread before tt_load_exe */
+static int log_sync_mode;       /* 1 once flushing/exiting/signaled/forked child: direct write() */
+static int log_started;         /* 0 = not started, 1 = writer running, -1 = pthread_create failed */
+static pthread_mutex_t log_start_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t log_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t log_done_cv = PTHREAD_COND_INITIALIZER;
+static log_chunk *log_head, *log_tail, *log_spare;
+static unsigned log_spare_cnt;
+static bool log_writer_busy;
+static unsigned log_flush_waiters;
+static bool log_stop;
+
+static void log_write_all(int fd, const char *buf, size_t n)
+{
+    while (n) {
+        ssize_t w = write(fd, buf, n);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return;
+        buf += w;
+        n -= (size_t)w;
+    }
+}
+static void log_write_direct(const char *buf, size_t n)
+{
+    int fd = tt_log_fd();
+    log_write_all(fd >= 0 ? fd : 2, buf, n);
+}
+static log_chunk *log_chunk_alloc(size_t need)
+{
+    size_t cap = need > LOG_CHUNK_CAP ? need : LOG_CHUNK_CAP;
+    if (cap > SIZE_MAX - sizeof(log_chunk)) return nullptr;
+    auto *c = (log_chunk *)malloc(sizeof(log_chunk) + cap);
+    if (!c) return nullptr;
+    c->next = nullptr;
+    c->cap = cap;
+    c->len = 0;
+    return c;
+}
+static void log_atfork_child(void)
+{
+    __atomic_store_n(&log_sync_mode, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&log_started, 0, __ATOMIC_RELAXED);
+    log_head = log_tail = log_spare = nullptr;
+    log_spare_cnt = 0;
+    log_writer_busy = false;
+    log_flush_waiters = 0;
+    log_stop = false;
+    log_mu = PTHREAD_MUTEX_INITIALIZER;
+    log_cv = PTHREAD_COND_INITIALIZER;
+    log_done_cv = PTHREAD_COND_INITIALIZER;
+    log_start_mu = PTHREAD_MUTEX_INITIALIZER;
+}
+static void *log_writer_main(void *)
+{
+    pthread_setname_np(pthread_self(), "tt-log-writer");
+    for (;;) {
+        log_chunk *batch = nullptr;
+        {
+            tt::ScopedLock l(log_mu);
+            while (!log_head && !log_stop) {
+                log_writer_busy = false;
+                if (log_flush_waiters) pthread_cond_broadcast(&log_done_cv);
+                pthread_cond_wait(&log_cv, &log_mu);
+            }
+            if (!log_head && log_stop) {
+                log_writer_busy = false;
+                if (log_flush_waiters) pthread_cond_broadcast(&log_done_cv);
+                break;
+            }
+            batch = log_head;
+            log_head = log_tail = nullptr;
+            log_writer_busy = true;
+        }
+        int fd = tt_log_fd();
+        int target = fd >= 0 ? fd : 2;
+        log_chunk *keep_head = nullptr, *keep_tail = nullptr, *to_free = nullptr;
+        unsigned keep_cnt = 0;
+        while (batch) {
+            log_chunk *c = batch;
+            batch = c->next;
+            c->next = nullptr;
+            if (c->len) log_write_all(target, c->data(), c->len);
+            c->len = 0;
+            if (c->cap == LOG_CHUNK_CAP && keep_cnt < LOG_MAX_SPARES) {
+                if (keep_tail) keep_tail->next = c;
+                else keep_head = c;
+                keep_tail = c;
+                keep_cnt++;
+            } else {
+                c->next = to_free;
+                to_free = c;
+            }
+        }
+        if (keep_head) {
+            tt::ScopedLock l(log_mu);
+            while (keep_head) {
+                log_chunk *c = keep_head;
+                keep_head = c->next;
+                if (log_spare_cnt < LOG_MAX_SPARES) {
+                    c->next = log_spare;
+                    log_spare = c;
+                    log_spare_cnt++;
+                } else {
+                    c->next = to_free;
+                    to_free = c;
+                }
+            }
+        }
+        while (to_free) {
+            log_chunk *c = to_free;
+            to_free = c->next;
+            free(c);
+        }
+    }
+    return nullptr;
+}
+static int log_ensure_started(void)
+{
+    static pthread_once_t hooks_once = PTHREAD_ONCE_INIT;
+    pthread_once(&hooks_once, [] {
+        pthread_atfork(nullptr, nullptr, log_atfork_child);
+        atexit(tt_process::tt_log_flush_sync);
+    });
+    tt::ScopedLock sl(log_start_mu);
+    int st = __atomic_load_n(&log_started, __ATOMIC_ACQUIRE);
+    if (st != 0) return st;
+    if (__atomic_load_n(&log_sync_mode, __ATOMIC_ACQUIRE)) return -1;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    long min_stk = sysconf(_SC_THREAD_STACK_MIN);
+    size_t stk_sz = (min_stk > 0 && (size_t)min_stk > (128u << 10)) ? (size_t)min_stk : (128u << 10);
+    pthread_attr_setstacksize(&attr, stk_sz);
+    sigset_t all, prev;
+    sigfillset(&all);
+    sigdelset(&all, SIGSEGV);
+    sigdelset(&all, SIGBUS);
+    sigdelset(&all, SIGFPE);
+    sigdelset(&all, SIGILL);
+    sigdelset(&all, SIGABRT);
+    pthread_sigmask(SIG_SETMASK, &all, &prev);
+    pthread_t th;
+    int rc = pthread_create(&th, &attr, log_writer_main, nullptr);
+    pthread_sigmask(SIG_SETMASK, &prev, nullptr);
+    pthread_attr_destroy(&attr);
+    if (rc == 0) {
+        __atomic_store_n(&log_started, 1, __ATOMIC_SEQ_CST);
+        return 1;
+    }
+    __atomic_store_n(&log_started, -1, __ATOMIC_RELEASE);
+    return -1;
+}
+extern __thread int tt_in_fault_handler;
+extern __thread bool tt_unwind_ending;
+void tt_process::tt_log_write_raw(const char *buf, size_t n)
+{
+    if (!buf || !n) return;
+    int saved_errno = errno;
+    if (__builtin_expect(::tt_in_fault_handler != 0 || ::tt_unwind_ending, 0)) {
+        int fd = tt_log_fd_cached();
+        log_write_all(fd >= 0 ? fd : 2, buf, n);
+        errno = saved_errno;
+        return;
+    }
+    if (!__atomic_load_n(&log_async_allowed, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&log_sync_mode, __ATOMIC_ACQUIRE)) {
+        log_write_direct(buf, n);
+        errno = saved_errno;
+        return;
+    }
+    int st = __atomic_load_n(&log_started, __ATOMIC_ACQUIRE);
+    if (st == 0) st = log_ensure_started();
+    if (st != 1) {
+        log_write_direct(buf, n);
+        errno = saved_errno;
+        return;
+    }
+    log_chunk *fresh = nullptr;
+    for (;;) {
+        bool need_wake = false;
+        bool fallback_direct = false;
+        bool need_alloc = false;
+        {
+            tt::ScopedLock l(log_mu);
+            if (__atomic_load_n(&log_sync_mode, __ATOMIC_SEQ_CST)) {
+                fallback_direct = true;
+            } else if (log_tail && log_tail->len + n <= log_tail->cap) {
+                memcpy(log_tail->data() + log_tail->len, buf, n);
+                log_tail->len += n;
+            } else {
+                log_chunk *c = nullptr;
+                if (fresh && fresh->cap >= n) {
+                    c = fresh;
+                    fresh = nullptr;
+                } else if (log_spare && log_spare->cap >= n) {
+                    c = log_spare;
+                    log_spare = c->next;
+                    c->next = nullptr;
+                    log_spare_cnt--;
+                }
+                if (!c) {
+                    need_alloc = true;
+                } else {
+                    memcpy(c->data(), buf, n);
+                    c->len = n;
+                    c->next = nullptr;
+                    if (log_tail) log_tail->next = c;
+                    else { log_head = c; need_wake = true; }
+                    log_tail = c;
+                }
+            }
+        }
+        if (fallback_direct) {
+            free(fresh);
+            log_write_direct(buf, n);
+            errno = saved_errno;
+            return;
+        }
+        if (need_alloc) {
+            free(fresh);
+            fresh = log_chunk_alloc(n);
+            if (!fresh) {
+                log_write_direct(buf, n);
+                errno = saved_errno;
+                return;
+            }
+            continue;
+        }
+        free(fresh);
+        if (need_wake) pthread_cond_signal(&log_cv);
+        errno = saved_errno;
+        return;
+    }
+}
+void tt_process::tt_log_flush_sync(void)
+{
+    __atomic_store_n(&log_sync_mode, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&log_started, __ATOMIC_SEQ_CST) != 1) return;
+    struct timespec dl = {};
+    clock_gettime(CLOCK_MONOTONIC, &dl);
+    dl.tv_sec += 1;   /* bounded 1 s wait: well under shutdown_watchdog (5 s) and test_exit_waits_1440 (2 s) */
+    tt::ScopedLock l(log_mu);
+    log_stop = true;
+    pthread_cond_signal(&log_cv);
+    log_flush_waiters++;
+    while (log_head || log_writer_busy) {
+        if (pthread_cond_clockwait(&log_done_cv, &log_mu, CLOCK_MONOTONIC, &dl) == ETIMEDOUT)
+            break;
+    }
+    log_flush_waiters--;
 }
 
 void tt_milestone_slow(int kind, const char *what)
@@ -3413,6 +3675,7 @@ static void sigterm_debug_init(void)
         int sig = (int)__atomic_load_n(&debug_sig_num, __ATOMIC_ACQUIRE);
         extern void tt_dump_thread_stacks(void);
         extern void tt_relay_dump_all(int n);
+        tt_process::tt_log_flush_sync();
         tt_log("%s: thread stacks\n", sig == SIGINT ? "SIGINT" : "SIGTERM");
         tt_dump_thread_stacks();
         if (tt_debug >= 1) tt_relay_dump_all(60);
@@ -3531,6 +3794,7 @@ static void *win_main_thread(void *p)
      * the parent's CreateProcess so a parent exiting right after CreateProcess cannot drop the prefix cold. */
     { extern void tt_prefix_boot_pending_renames(void); tt_prefix_boot_pending_renames(); }
     tt_spawn_main_started(t->tid, t->teb);   /* CreateProcess in the parent waits for the id */
+    __atomic_store_n(&log_async_allowed, 1, __ATOMIC_RELEASE);
     sigterm_debug_init();
     /* about 2 ms in a small prefix, 4-6 ms with a 2 MB system.reg, nearly all of it the registry's load, which a
      * program that touches the registry pays anyway (review 77-78 F7: hello.exe +2.0 / +5.7 ms, a registry

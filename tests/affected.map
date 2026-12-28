@@ -19838,3 +19838,12 @@ src/crypto_ncrypt.inc                 ^test_obj_handle_pin_1440\b
 src/ktm.cpp                           ^test_obj_handle_pin_1440\b
 src/ntdll_ktm_syscalls.cpp            ^test_obj_handle_pin_1440\b
 tests/test_obj_handle_pin_1440.c      ^test_obj_handle_pin_1440\b
+# test_async_log_clip_1440: async buffered tt_log/dbg_write + Win11 ClipCursor focus-loss parity
+src/process.cpp                       ^test_async_log_clip_1440\b
+src/process_internal.h                ^test_async_log_clip_1440\b
+src/process_thread.cpp                ^test_async_log_clip_1440\b
+src/unixlib.cpp                       ^test_async_log_clip_1440\b
+src/seh.cpp                           ^test_async_log_clip_1440\b
+src/seh32.cpp                         ^test_async_log_clip_1440\b
+src/user32_events.cpp                 ^test_async_log_clip_1440\b
+tests/test_async_log_clip_1440.c      ^test_async_log_clip_1440\b

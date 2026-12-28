@@ -3410,10 +3410,12 @@ static void __attribute__((noreturn)) raise_via_kued(const EXCEPTION_RECORD *rec
     tt_jump_kued(kued, &ff.ctx, ff.ctx.R12);
 }
 
+namespace tt_process { void tt_log_flush_sync(void); }
 extern "C" void __attribute__((noreturn)) tt_fastfail_dispatch(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
     tt_nosuspend = tt_ns_blocked = 0;
     if (tt_dbg_on) tt_dbg_exception(rec, ctx, false, false);
+    tt_process::tt_log_flush_sync();
     tt_log("titania: __fastfail(0x%08lx): process terminated (STATUS_STACK_BUFFER_OVERRUN)\n",
            rec->NumberParameters ? (unsigned long)rec->ExceptionInformation[0] : 0ul);
     tt_exit_process((int)0xC0000409);

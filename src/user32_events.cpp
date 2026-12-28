@@ -1288,7 +1288,7 @@ static void keys_lost(tt_window *w, bool all, bool tell, const vk_set *keep = nu
     __atomic_store_n(&input_dead, (WCHAR)0, __ATOMIC_RELAXED);
     __atomic_store_n(&alt_alone, false, __ATOMIC_RELAXED);
 }
-static void focus_event(tt_window *w, bool focused, bool reset_clip = false)
+static void focus_event(tt_window *w, bool focused)
 {
     auto set_q_active = [](tt_window *tw, HWND val) {
         if (!tw || !tw->thread) return;
@@ -1393,12 +1393,12 @@ static void focus_event(tt_window *w, bool focused, bool reset_clip = false)
         HWND exp_a = w->hwnd;
         if (__atomic_compare_exchange_n(&active_hwnd, &exp_a, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || !exp_a) {   /* no active window (left): also when the program gave it up before */
             pthread_mutex_lock(&input_state_lock);
-            if (reset_clip) clip_active = false;
+            clip_active = false;
             lock_from_warp = false;
             set_pointer_locked(false);
             pointer_mode_cache_invalidate_locked();
             pthread_mutex_unlock(&input_state_lock);
-            if (reset_clip) clip_cursor_reset_owned();   /* owner-checked SHM clear; safe from Wayland/xmsg threads */
+            clip_cursor_reset_owned();   /* owner-checked SHM clear; safe from Wayland/xmsg threads */
             tt_wl_pointer_unlock_nowarp();
             tt_wnf_foreground(false);
             tt_dinput_foreground_lost();
@@ -1428,7 +1428,7 @@ void tt_user32::xproc_focus_lost(void)
 {
     tt_window *a = alive(tt_window_get(__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE)));
     if (a) {
-        focus_event(a, false, true);
+        focus_event(a, false);
         return;
     }
     /* No local active window: clear local clip_active + owner-checked SHM (never clobbers a newer
