@@ -723,28 +723,32 @@ static void test_slots_cfgmgr32_http(void)
             v = 99;
             CHECK(pGet(L"ROOT\\HUNT5_DEV\\0001", 1, &v, 0) == 0 && v == 0, "CM_Get_HW_Prof_FlagsW cleared=%lu", (unsigned long)v);
 
-            /* Review regression: set A -> set B -> clear A -> re-set A must NOT leave a stale entry
-             * ahead of B that prematurely evicts A instead of B when the 4096-entry cap is reached */
-            CHECK(pSet(L"root\\hunt5_aba\\keyA", 1, 1, 0) == 0, "HW_Prof ABA set A #1");
-            CHECK(pSet(L"root\\hunt5_aba\\keyB", 1, 1, 0) == 0, "HW_Prof ABA set B");
-            CHECK(pSet(L"root\\hunt5_aba\\keyA", 1, 0, 0) == 0, "HW_Prof ABA clear A");
-            CHECK(pSet(L"root\\hunt5_aba\\keyA", 1, 2, 0) == 0, "HW_Prof ABA re-set A");
+            /* Uncapped retention: writing >4096 HW_Prof_Flags entries must NOT evict earlier
+             * entries (keyA, keyB, and newly written entries all remain intact with exact values) */
+            CHECK(pSet(L"root\\hunt5_aba\\keyA", 1, 1, 0) == 0, "HW_Prof set A #1");
+            CHECK(pSet(L"root\\hunt5_aba\\keyB", 1, 1, 0) == 0, "HW_Prof set B");
+            CHECK(pSet(L"root\\hunt5_aba\\keyA", 1, 0, 0) == 0, "HW_Prof clear A");
+            CHECK(pSet(L"root\\hunt5_aba\\keyA", 1, 2, 0) == 0, "HW_Prof re-set A");
             WCHAR kbuf[64];
-            for (int i = 0; i < 4095; i++) {
+            int fill_set_ok = 1;
+            for (int i = 0; i < 4096; i++) {
                 swprintf(kbuf, 64, L"root\\hunt5_fill\\%04d", i);
-                pSet(kbuf, 1, 1, 0);
+                if (pSet(kbuf, 1, (ULONG)(1 + (i & 1)), 0) != 0) fill_set_ok = 0;
             }
+            CHECK(fill_set_ok, "HW_Prof >4096 filler inserts all succeeded");
             v = 0;
             CHECK(pGet(L"ROOT\\HUNT5_ABA\\KEYA", 1, &v, 0) == 0 && v == 2,
-                  "HW_Prof re-set keyA NOT prematurely evicted after 4095 inserts (v=%lu)", (unsigned long)v);
-            v = 99;
-            CHECK(pGet(L"ROOT\\HUNT5_ABA\\KEYB", 1, &v, 0) == 0 && v == 0,
-                  "HW_Prof older keyB evicted before re-set keyA (v=%lu)", (unsigned long)v);
-            /* One more insert evicts keyA (now oldest in 4096-entry LRU) cleanly */
-            CHECK(pSet(L"root\\hunt5_fill\\4095", 1, 1, 0) == 0, "HW_Prof 4096th filler");
-            v = 99;
-            CHECK(pGet(L"ROOT\\HUNT5_ABA\\KEYA", 1, &v, 0) == 0 && v == 0,
-                  "HW_Prof LRU evicted keyA on next overflow (v=%lu)", (unsigned long)v);
+                  "HW_Prof keyA retained after >4096 inserts (v=%lu)", (unsigned long)v);
+            v = 0;
+            CHECK(pGet(L"ROOT\\HUNT5_ABA\\KEYB", 1, &v, 0) == 0 && v == 1,
+                  "HW_Prof keyB retained after >4096 inserts (v=%lu)", (unsigned long)v);
+            int fill_get_ok = 1;
+            for (int i = 0; i < 4096; i++) {
+                swprintf(kbuf, 64, L"ROOT\\HUNT5_FILL\\%04d", i);
+                v = 0;
+                if (pGet(kbuf, 1, &v, 0) != 0 || v != (ULONG)(1 + (i & 1))) fill_get_ok = 0;
+            }
+            CHECK(fill_get_ok, "HW_Prof all 4096 newly written entries retained with exact values");
         }
         FreeLibrary(hCfg);
     }

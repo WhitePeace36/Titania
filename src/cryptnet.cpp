@@ -593,6 +593,7 @@ void *alloc_blob_array(const tt::TryBuf &data)
     packer sz{ nullptr, 0 };
     (void)sz.alloc<CRYPT_BLOB_ARRAY_>();
     (void)sz.alloc<BLOB>();
+    if (sz.overflow) return nullptr;
     size_t hdr_sz = sz.pos, need = 0;
     if (!tt::checked_add(hdr_sz, len, &need)) return nullptr;
     void *mem = heap_alloc(need);
@@ -601,6 +602,7 @@ void *alloc_blob_array(const tt::TryBuf &data)
     packer pk{ (BYTE *)mem, need };
     CRYPT_BLOB_ARRAY_ *arr = pk.alloc<CRYPT_BLOB_ARRAY_>();
     BLOB *bl = pk.alloc<BLOB>();
+    if (pk.overflow || !arr || !bl) { tt_LocalFree(mem); return nullptr; }
     BYTE *d = len ? ((BYTE *)mem + hdr_sz) : nullptr;
     if (len) memcpy(d, data.data(), len);
     arr->cBlob = 1;
@@ -1312,7 +1314,8 @@ static WINAPI BOOL tt_CryptGetObjectUrl(const char *pszUrlOid, void *pvPara, DWO
     packer sza{ nullptr, 0 }, szi{ nullptr, 0 };
     size_t need_arr_sz = build_arr(sza);
     size_t need_info_sz = pcbUrlInfo ? build_info(szi) : 0;
-    if (need_arr_sz > UINT32_MAX || need_info_sz > UINT32_MAX) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    if (sza.overflow || szi.overflow || need_arr_sz > UINT32_MAX || need_info_sz > UINT32_MAX)
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
     DWORD need_arr = (DWORD)need_arr_sz;
     DWORD need_info = (DWORD)need_info_sz;
 
@@ -1335,6 +1338,7 @@ static WINAPI BOOL tt_CryptGetObjectUrl(const char *pszUrlOid, void *pvPara, DWO
         memset(pUrlArray, 0, need_arr);
         packer pk{ (BYTE *)pUrlArray, *pcbUrlArray };
         build_arr(pk);
+        if (pk.overflow) return fail(ERROR_NOT_ENOUGH_MEMORY);
     }
     *pcbUrlArray = need_arr;
 
@@ -1343,6 +1347,7 @@ static WINAPI BOOL tt_CryptGetObjectUrl(const char *pszUrlOid, void *pvPara, DWO
             memset(pUrlInfo, 0, need_info);
             packer pk{ (BYTE *)pUrlInfo, *pcbUrlInfo };
             build_info(pk);
+            if (pk.overflow) return fail(ERROR_NOT_ENOUGH_MEMORY);
         }
         *pcbUrlInfo = need_info;
     }

@@ -658,6 +658,8 @@ WINAPI GpStatus notification_hook(ULONG_PTR *token)
 WINAPI void notification_unhook(ULONG_PTR) {}
 }
 
+static pthread_mutex_t startup_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<ULONG_PTR> active_startup_tokens;
 static int startup_refs = 0;
 bool gp_initialized() { return __atomic_load_n(&startup_refs, __ATOMIC_ACQUIRE) > 0; }
 
@@ -676,18 +678,30 @@ static WINAPI GpStatus tt_GdiplusStartup(ULONG_PTR *token, const StartupInput *i
         };
         if (!tt_poke_copy(out, &so, sizeof(so))) return InvalidParameter;
     }
-    ULONG_PTR tok = __atomic_add_fetch(&startup_tokens, 1, __ATOMIC_RELAXED);
-    if (!tt_poke(token, tok)) return InvalidParameter;
-    __atomic_add_fetch(&startup_refs, 1, __ATOMIC_RELEASE);
+    ULONG_PTR tok = 0;
+    {
+        tt::ScopedLock l(startup_lock);
+        do {
+            tok = __atomic_add_fetch(&startup_tokens, 1, __ATOMIC_RELAXED);
+        } while (!tok || active_startup_tokens.count(tok));
+        active_startup_tokens.insert(tok);
+        __atomic_add_fetch(&startup_refs, 1, __ATOMIC_RELEASE);
+    }
+    if (!tt_poke(token, tok)) {
+        tt::ScopedLock l(startup_lock);
+        if (active_startup_tokens.erase(tok))
+            __atomic_sub_fetch(&startup_refs, 1, __ATOMIC_RELEASE);
+        return InvalidParameter;
+    }
     tt_set_last_error(0);
     return Ok;
 }
-static WINAPI void tt_GdiplusShutdown(ULONG_PTR)
+static WINAPI void tt_GdiplusShutdown(ULONG_PTR token)
 {
-    int cur = __atomic_load_n(&startup_refs, __ATOMIC_ACQUIRE);
-    while (cur > 0) {
-        if (__atomic_compare_exchange_n(&startup_refs, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
-    }
+    if (!token) return;
+    tt::ScopedLock l(startup_lock);
+    if (active_startup_tokens.erase(token))
+        __atomic_sub_fetch(&startup_refs, 1, __ATOMIC_RELEASE);
 }
 static WINAPI GpStatus tt_GdiplusNotificationHook(ULONG_PTR *token) { return notification_hook(token); }
 static WINAPI void tt_GdiplusNotificationUnhook(ULONG_PTR) {}

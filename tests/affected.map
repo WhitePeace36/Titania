@@ -19386,3 +19386,13 @@ src/seh.cpp                           ^test_p2_ui_seh_1440\b
 src/seh32.cpp                         ^test_p2_ui_seh_1440\b
 src/kernel32_nls_cal_ext.cpp          ^test_p2_ui_seh_1440\b
 tests/test_p2_ui_seh_1440.c           ^test_p2_ui_seh_1440\b
+# test_p2_backlog_a_1440: P2 Backlog Wave A (gdiplus, misc/skeleton, crypt_asn1/cryptnet, p3_adsldpc, cfgmgr32_ext/devenum)
+src/gdiplus.cpp                       ^test_p2_backlog_a_1440\b
+src/misc.cpp                          ^test_p2_backlog_a_1440\b
+gen/skeleton.txt                      ^test_p2_backlog_a_1440\b
+src/crypt_asn1.cpp                    ^test_p2_backlog_a_1440\b
+src/cryptnet.cpp                      ^test_p2_backlog_a_1440\b
+src/p3_adsldpc.cpp                    ^test_p2_backlog_a_1440\b
+src/cfgmgr32_ext.cpp                  ^test_p2_backlog_a_1440\b
+src/devenum.cpp                       ^test_p2_backlog_a_1440\b
+tests/test_p2_backlog_a_1440.c        ^test_p2_backlog_a_1440\b

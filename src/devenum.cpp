@@ -55,6 +55,12 @@ extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 #include "com.h"
 extern const char tt_amd_driver_version[];     /* src/amd_gpu.cpp */
 extern const char tt_amd_software_version[];   /* src/amd_gpu.cpp */
+extern bool tt_cfgmgr_get_custom_devnode_prop(const char *inst_id_utf8, const void *fmtid_16, DWORD pid,
+                                              DWORD *out_type, std::vector<uint8_t> *out_data);
+extern void tt_cfgmgr_collect_custom_devnode_prop_keys(const char *inst_id_utf8,
+                                                       void (*cb)(void *ctx, const void *fmtid_16, DWORD pid),
+                                                       void *ctx);
+extern bool tt_cfgmgr_delete_custom_devnode_prop(const char *inst_id_utf8, const void *fmtid_16, DWORD pid);
 #include "user.h"
 #include "util/sized_read.h"
 #include <sys/eventfd.h>
@@ -1612,6 +1618,8 @@ void reg_to_prop(const RegPropSpec &sp, DWORD rt, std::vector<uint8_t> &&rv, Pro
 bool node_prop_impl(const Node &n, int ni, const DEVPROPKEY &k, Prop &p, bool check_reg)
 {
     if (check_reg) {
+        if (tt_cfgmgr_get_custom_devnode_prop(n.id.c_str(), &k.fmtid, k.pid, &p.type, &p.d))
+            return true;
         tt::ScopedLock l(nodes_lock);
         auto it = dev_custom_props.find(ni);
         if (it != dev_custom_props.end()) {
@@ -1903,6 +1911,21 @@ std::vector<DEVPROPKEY> collect_node_prop_keys(int ni)
             }
         }
     }
+    {
+        Node n = node_copy(ni);
+        tt_cfgmgr_collect_custom_devnode_prop_keys(
+            n.id.c_str(),
+            [](void *ctx, const void *fmtid_16, DWORD pid) {
+                auto *vec = static_cast<std::vector<DEVPROPKEY> *>(ctx);
+                DEVPROPKEY k{};
+                memcpy(&k.fmtid, fmtid_16, sizeof(k.fmtid));
+                k.pid = pid;
+                for (const auto &e : *vec)
+                    if (tt_guid_eq(e.fmtid, k.fmtid) && e.pid == k.pid) return;
+                vec->push_back(k);
+            },
+            &out);
+    }
     return out;
 }
 std::vector<DEVPROPKEY> collect_iface_prop_keys(const IfaceRef &ir)
@@ -2078,6 +2101,7 @@ DWORD dev_reg_prop_set(int ni, DWORD spdrp, const BYTE *buf, DWORD size, bool wi
         res = (DWORD)reg_write_val(HKEY_LOCAL_MACHINE_, dev_reg_key_path(n), sp.name, sp.reg_type, d.data(), (DWORD)d.size());
     }
     if (res == 0 && sp.devprop_pid) {
+        tt_cfgmgr_delete_custom_devnode_prop(n.id.c_str(), &DEVPKEY_DEVICE, sp.devprop_pid);
         tt::ScopedLock l(nodes_lock);
         auto it = dev_custom_props.find(ni);
         if (it != dev_custom_props.end()) {
@@ -4017,6 +4041,8 @@ static WINAPI BOOL tt_SetupDiSetDevicePropertyW(HANDLE h, SP_DEVINFO_DATA *dev, 
             if (r == 0) deleted = existed;
             else if (r != 2 /* ERROR_FILE_NOT_FOUND */ && r != 3) { tt_set_last_error((DWORD)r); return FALSE; }
         }
+        if (tt_cfgmgr_delete_custom_devnode_prop(node_copy(ni).id.c_str(), &k.fmtid, k.pid))
+            deleted = true;
         {
             tt::ScopedLock l(nodes_lock);
             auto it = dev_custom_props.find(ni);
@@ -4066,6 +4092,7 @@ static WINAPI BOOL tt_SetupDiSetDevicePropertyW(HANDLE h, SP_DEVINFO_DATA *dev, 
                 r = reg_write_val(HKEY_LOCAL_MACHINE_, dev_reg_key_path(node_copy(ni)), reg_sp->name, reg_sp->reg_type, buf, size);
             }
             if (r) { tt_set_last_error((DWORD)r); return FALSE; }
+            tt_cfgmgr_delete_custom_devnode_prop(node_copy(ni).id.c_str(), &k.fmtid, k.pid);
             tt::ScopedLock l(nodes_lock);
             auto it = dev_custom_props.find(ni);
             if (it != dev_custom_props.end()) {
@@ -4085,6 +4112,7 @@ static WINAPI BOOL tt_SetupDiSetDevicePropertyW(HANDLE h, SP_DEVINFO_DATA *dev, 
         }
         p.d.assign(buf, buf + size);
     }
+    tt_cfgmgr_delete_custom_devnode_prop(node_copy(ni).id.c_str(), &k.fmtid, k.pid);
     {
         tt::ScopedLock l(nodes_lock);
         dev_custom_props[ni][k] = std::move(p);
@@ -6147,14 +6175,21 @@ static void load_class_installers(const GUID &cls, std::string &out_ci, std::vec
         else { v.push_back(0); v.push_back(0); std::string s = w2s((const WCHAR *)v.data()); if (!s.empty()) out_co.push_back(s); }
     }
 }
+struct InstallerSpecs {
+    std::string ci;
+    std::vector<std::string> co;
+};
+static void delete_installer_specs(void *p) { delete static_cast<InstallerSpecs *>(p); }
 static void invoke_destroy_private_data(HANDLE h, bool has_cls, const GUID &cls)
 {
     if (!has_cls) return;
-    std::string ci_spec; std::vector<std::string> co_specs;
-    load_class_installers(cls, ci_spec, co_specs);
+    auto *specs = new (std::nothrow) InstallerSpecs();
+    if (!specs) return;
+    tt::UnwindUndo specs_undo(specs, delete_installer_specs);
+    load_class_installers(cls, specs->ci, specs->co);
     typedef BOOL (WINAPI *fl_t)(HMODULE);
     auto fl = (fl_t)tt_builtin_lookup("kernel32", "FreeLibrary");
-    for (const std::string &cs : co_specs) {
+    for (const std::string &cs : specs->co) {
         HMODULE m = NULL; void *fn = nullptr;
         if (load_installer_entry(cs, "CoDeviceInstall", m, fn)) {
             tt::UnwindUndo m_undo(m, free_installer_mod_undo);
@@ -6164,15 +6199,17 @@ static void invoke_destroy_private_data(HANDLE h, bool has_cls, const GUID &cls)
             if (fl) fl(m);
         }
     }
-    if (!ci_spec.empty()) {
+    if (!specs->ci.empty()) {
         HMODULE m = NULL; void *fn = nullptr;
-        if (load_installer_entry(ci_spec, "ClassInstall", m, fn)) {
+        if (load_installer_entry(specs->ci, "ClassInstall", m, fn)) {
             tt::UnwindUndo m_undo(m, free_installer_mod_undo);
             if (tt_code_callable(fn)) { tt::AppCall app; ((class_inst_fn)fn)(0x0C /* DIF_DESTROYPRIVATEDATA */, h, NULL); }
             m_undo.end();
             if (fl) fl(m);
         }
     }
+    specs_undo.end();
+    delete specs;
 }
 static WINAPI BOOL tt_SetupDiCallClassInstaller(DWORD dif, HANDLE h, SP_DEVINFO_DATA *dev)
 {
@@ -6193,15 +6230,16 @@ static WINAPI BOOL tt_SetupDiCallClassInstaller(DWORD dif, HANDLE h, SP_DEVINFO_
             has_cls = true;
         }
     }
-    std::string ci_spec;
-    std::vector<std::string> co_specs;
-    if (has_cls) load_class_installers(cls, ci_spec, co_specs);
+    auto *specs = new (std::nothrow) InstallerSpecs();
+    if (!specs) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo specs_undo(specs, delete_installer_specs);
+    if (has_cls) load_class_installers(cls, specs->ci, specs->co);
 
     typedef BOOL (WINAPI *fl_t)(HMODULE);
     auto fl = (fl_t)tt_builtin_lookup("kernel32", "FreeLibrary");
     struct LoadedCo { HMODULE mod; coinst_fn fn; COINSTALLER_CTX_ ctx; bool want_post; };
     auto *cos = new (std::nothrow) std::vector<LoadedCo>();
-    if (!cos) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!cos) { specs_undo.end(); delete specs; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     tt::UnwindUndo cos_undo(cos, [](void *p) {
         auto *v = static_cast<std::vector<LoadedCo> *>(p);
         if (!v) return;
@@ -6213,7 +6251,7 @@ static WINAPI BOOL tt_SetupDiCallClassInstaller(DWORD dif, HANDLE h, SP_DEVINFO_
     });
     DWORD res = 0;
     bool aborted = false;
-    for (const std::string &cs : co_specs) {
+    for (const std::string &cs : specs->co) {
         HMODULE m = NULL; void *fn = nullptr;
         if (!load_installer_entry(cs, "CoDeviceInstall", m, fn)) continue;
         tt::UnwindUndo m_undo(m, free_installer_mod_undo);
@@ -6235,9 +6273,9 @@ static WINAPI BOOL tt_SetupDiCallClassInstaller(DWORD dif, HANDLE h, SP_DEVINFO_
 
     if (!aborted) {
         bool run_default = true;
-        if (!ci_spec.empty()) {
+        if (!specs->ci.empty()) {
             HMODULE m = NULL; void *fn = nullptr;
-            if (load_installer_entry(ci_spec, "ClassInstall", m, fn)) {
+            if (load_installer_entry(specs->ci, "ClassInstall", m, fn)) {
                 tt::UnwindUndo m_undo(m, free_installer_mod_undo);
                 DWORD rc = ERROR_DI_DO_DEFAULT;
                 if (tt_code_callable(fn)) { tt::AppCall app; rc = ((class_inst_fn)fn)(dif, h, dev); }
@@ -6307,6 +6345,8 @@ static WINAPI BOOL tt_SetupDiCallClassInstaller(DWORD dif, HANDLE h, SP_DEVINFO_
     }
     cos_undo.end();
     delete cos;
+    specs_undo.end();
+    delete specs;
 
     if (res != 0) { tt_set_last_error(res); return FALSE; }
     tt_set_last_error(0);
@@ -7880,6 +7920,22 @@ static WINAPI CONFIGRET tt_CM_Connect_MachineW(const WCHAR *name, HANDLE *m) { s
 static WINAPI CONFIGRET tt_CM_Connect_MachineA(const char *name, HANDLE *m) { std::string s; if (!safe_probe_opt_astr(name, s)) return CR_INVALID_POINTER; return connect_machine(s, m); }
 static WINAPI CONFIGRET tt_CM_Disconnect_Machine(HANDLE m) { CM_LOCAL_ONLY(m); return CR_SUCCESS; }
 
+void tt_devenum_delete_custom_devnode_prop(DWORD dn, const void *fmtid_16, DWORD pid)
+{
+    if (!fmtid_16) return;
+    int ni = node_of(dn);
+    if (ni < 0) return;
+    DEVPROPKEY k{};
+    memcpy(&k.fmtid, fmtid_16, sizeof(k.fmtid));
+    k.pid = pid;
+    tt::ScopedLock l(nodes_lock);
+    auto it = dev_custom_props.find(ni);
+    if (it != dev_custom_props.end()) {
+        it->second.erase(k);
+        if (it->second.empty()) dev_custom_props.erase(it);
+    }
+}
+
 /* ================================================================== notifications */
 
 namespace {
@@ -8664,7 +8720,7 @@ static HANDLE register_device_notification(HANDLE recipient, void *filter, DWORD
     if (!filter || !tt_probe_read_range(filter, 12, &pst)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     DWORD hdr[3]; memcpy(hdr, filter, sizeof hdr);
     DWORD sz = hdr[0], devtype = hdr[1];
-    if (sz < 12 || sz > 65536u || !tt_probe_read_range(filter, sz, &pst)) {
+    if (sz < 12 || !tt_probe_read_range(filter, sz, &pst)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL;
     }
     uintptr_t hid = __atomic_fetch_add(&next_devnotify_id, 4u, __ATOMIC_ACQ_REL);

@@ -124,7 +124,8 @@ static void test_redirect(const char *exe)
     WCHAR want[MAX_PATH], path[MAX_PATH], *p = NULL;
     ExpandEnvironmentStringsW(redir, want, MAX_PATH);
     CHECK(SHGetFolderPathW(NULL, CSIDL_MYMUSIC | CSIDL_FLAG_DONT_VERIFY, NULL, SHGFP_TYPE_CURRENT, path) == S_OK && !wcscmp(path, want));
-    CHECK(SHGetKnownFolderPath(&FOLDERID_Music, 0, NULL, &p) == S_OK && p && !wcscmp(p, want));
+    CHECK(SHGetKnownFolderPath(&FOLDERID_Music, 0, NULL, &p) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && !p);
+    CHECK(SHGetKnownFolderPath(&FOLDERID_Music, KF_FLAG_DONT_VERIFY, NULL, &p) == S_OK && p && !wcscmp(p, want));
     CoTaskMemFree(p);
     /* a new process refreshes the cache */
     char cmd[MAX_PATH + 32];

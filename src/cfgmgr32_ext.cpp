@@ -31,11 +31,13 @@
 #include "util/ascii.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/guid.h"
 #include "util/sized_read.h"
 #include "util/try_alloc.h"
 #include "util/io_threads.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
+extern void tt_devenum_delete_custom_devnode_prop(DWORD dn, const void *fmtid_16, DWORD pid);   /* devenum.cpp */
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -170,7 +172,6 @@ constexpr ULONG CM_REGISTER_DEVICE_DRIVER_BITS  = 0x00000003;
 constexpr ULONG MAX_CONFIG_VALUE                = 9999;
 constexpr ULONG MAX_PROFILE_LEN                 = 80;
 constexpr ULONG MAX_PATH_                       = 260;
-constexpr ULONG MAX_CM_STR_LEN                  = 4096;
 constexpr WORD  CONFIGMG_VERSION_               = 0x0400;
 
 #define CM_LOCAL_ONLY(m) do { if (m) return CR_ACCESS_DENIED; } while (0)
@@ -229,23 +230,23 @@ F lookup_fn(const char *dll, const char *name)
     return (F)tt_builtin_lookup(dll, name);
 }
 
-bool probe_read_astr(const char *s, size_t max_len, std::string &out)
+bool probe_read_astr(const char *s, std::string &out)
 {
+    out.clear();
     if (!s) return false;
     size_t n = 0;
-    if (!tt_safe_strnlen(s, 1, max_len, &n)) return false;
-    if (n >= max_len) return false;
+    if (!tt_peek_len(s, &n)) return false;
     if (!tt::try_str_reset_resize(out, n)) return false;
     if (n && !tt_peek_copy(&out[0], s, n)) { out.clear(); return false; }
     return true;
 }
 
-bool probe_read_wstr(const WCHAR *s, size_t max_len, std::u16string &out)
+bool probe_read_wstr(const WCHAR *s, std::u16string &out)
 {
+    out.clear();
     if (!s) return false;
     size_t n = 0;
-    if (!tt_safe_wcsnlen(s, max_len, &n)) return false;
-    if (n >= max_len) return false;
+    if (!tt_peek_len(s, &n)) return false;
     size_t bytes = 0;
     if (!tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
     if (!tt::try_str_reset_resize(out, n)) return false;
@@ -1459,11 +1460,9 @@ static WINAPI CONFIGRET tt_CM_Get_Hardware_Profile_InfoA(ULONG ulIndex, HWPROFIL
 /* Per-(profile, instance_id) CSCONFIGFLAG storage */
 pthread_mutex_t g_state_lock = PTHREAD_MUTEX_INITIALIZER;
 using HwProfKey_ = std::pair<ULONG, std::u16string>;
-std::list<HwProfKey_> g_hwprof_flags_lru;
-std::map<HwProfKey_, std::pair<ULONG, std::list<HwProfKey_>::iterator>> g_hwprof_flags;
+std::map<HwProfKey_, ULONG> g_hwprof_flags;
 std::unordered_map<DEVINST, ULONG> g_dev_problems;
-std::list<DEVINST> g_dev_disabled_lru;
-std::unordered_map<DEVINST, std::list<DEVINST>::iterator> g_dev_disabled;
+std::unordered_set<DEVINST> g_dev_disabled;
 
 CONFIGRET get_hw_prof_flags_impl(const std::u16string &inst_id, ULONG profile, ULONG *pulValue, ULONG ulFlags, HMACHINE hMachine)
 {
@@ -1475,7 +1474,7 @@ CONFIGRET get_hw_prof_flags_impl(const std::u16string &inst_id, ULONG profile, U
     ULONG eff_prof = profile ? profile : 1;
     tt::ScopedLock l(g_state_lock);
     auto it = g_hwprof_flags.find({ eff_prof, upper_u16(inst_id) });
-    ULONG val = (it != g_hwprof_flags.end()) ? it->second.first : 0;
+    ULONG val = (it != g_hwprof_flags.end()) ? it->second : 0;
     l.unlock();
     *pulValue = val;
     return CR_SUCCESS;
@@ -1493,20 +1492,16 @@ CONFIGRET set_hw_prof_flags_impl(const std::u16string &inst_id, ULONG config, UL
     HwProfKey_ key{ eff_prof, upper_u16(inst_id) };
     auto it = g_hwprof_flags.find(key);
     if (ulValue == 0) {
-        if (it != g_hwprof_flags.end()) {
-            g_hwprof_flags_lru.erase(it->second.second);
-            g_hwprof_flags.erase(it);
-        }
+        if (it != g_hwprof_flags.end()) g_hwprof_flags.erase(it);
     } else if (it != g_hwprof_flags.end()) {
-        it->second.first = ulValue;
-        g_hwprof_flags_lru.splice(g_hwprof_flags_lru.end(), g_hwprof_flags_lru, it->second.second);
+        it->second = ulValue;
     } else {
-        if (g_hwprof_flags.size() >= 4096 && !g_hwprof_flags_lru.empty()) {
-            g_hwprof_flags.erase(g_hwprof_flags_lru.front());
-            g_hwprof_flags_lru.pop_front();
-        }
-        g_hwprof_flags_lru.push_back(key);
-        g_hwprof_flags.emplace(std::move(key), std::make_pair(ulValue, std::prev(g_hwprof_flags_lru.end())));
+        size_t node_bytes = 0;
+        if (!tt::checked_mul(key.second.size(), sizeof(char16_t), &node_bytes) ||
+            !tt::checked_add(node_bytes, sizeof(HwProfKey_) + 64u, &node_bytes) ||
+            !tt::try_alloc_probe(node_bytes))
+            return CR_OUT_OF_MEMORY;
+        g_hwprof_flags.emplace(std::move(key), ulValue);
     }
     return CR_SUCCESS;
 }
@@ -1515,7 +1510,7 @@ static WINAPI CONFIGRET tt_CM_Get_HW_Prof_Flags_ExW(WCHAR *szDevInstName, ULONG 
                                                     ULONG *pulValue, ULONG ulFlags, HMACHINE hMachine)
 {
     std::u16string id;
-    if (!probe_read_wstr(szDevInstName, MAX_CM_STR_LEN, id)) return CR_INVALID_POINTER;
+    if (!probe_read_wstr(szDevInstName, id)) return CR_INVALID_POINTER;
     return get_hw_prof_flags_impl(id, ulHardwareProfile, pulValue, ulFlags, hMachine);
 }
 static WINAPI CONFIGRET tt_CM_Get_HW_Prof_FlagsW(WCHAR *szDevInstName, ULONG ulHardwareProfile, ULONG *pulValue, ULONG ulFlags)
@@ -1525,7 +1520,7 @@ static WINAPI CONFIGRET tt_CM_Get_HW_Prof_Flags_ExA(char *szDevInstName, ULONG u
                                                     ULONG *pulValue, ULONG ulFlags, HMACHINE hMachine)
 {
     std::string a;
-    if (!probe_read_astr(szDevInstName, MAX_CM_STR_LEN, a)) return CR_INVALID_POINTER;
+    if (!probe_read_astr(szDevInstName, a)) return CR_INVALID_POINTER;
     return get_hw_prof_flags_impl(acp_to_u16(a), ulHardwareProfile, pulValue, ulFlags, hMachine);
 }
 static WINAPI CONFIGRET tt_CM_Get_HW_Prof_FlagsA(char *szDevInstName, ULONG ulHardwareProfile, ULONG *pulValue, ULONG ulFlags)
@@ -1535,7 +1530,7 @@ static WINAPI CONFIGRET tt_CM_Set_HW_Prof_Flags_ExW(WCHAR *szDevInstName, ULONG 
                                                     ULONG ulValue, ULONG ulFlags, HMACHINE hMachine)
 {
     std::u16string id;
-    if (!probe_read_wstr(szDevInstName, MAX_CM_STR_LEN, id)) return CR_INVALID_POINTER;
+    if (!probe_read_wstr(szDevInstName, id)) return CR_INVALID_POINTER;
     return set_hw_prof_flags_impl(id, ulConfig, ulValue, ulFlags, hMachine);
 }
 static WINAPI CONFIGRET tt_CM_Set_HW_Prof_FlagsW(WCHAR *szDevInstName, ULONG ulConfig, ULONG ulValue, ULONG ulFlags)
@@ -1545,7 +1540,7 @@ static WINAPI CONFIGRET tt_CM_Set_HW_Prof_Flags_ExA(char *szDevInstName, ULONG u
                                                     ULONG ulValue, ULONG ulFlags, HMACHINE hMachine)
 {
     std::string a;
-    if (!probe_read_astr(szDevInstName, MAX_CM_STR_LEN, a)) return CR_INVALID_POINTER;
+    if (!probe_read_astr(szDevInstName, a)) return CR_INVALID_POINTER;
     return set_hw_prof_flags_impl(acp_to_u16(a), ulConfig, ulValue, ulFlags, hMachine);
 }
 static WINAPI CONFIGRET tt_CM_Set_HW_Prof_FlagsA(char *szDevInstName, ULONG ulConfig, ULONG ulValue, ULONG ulFlags)
@@ -1597,7 +1592,7 @@ CONFIGRET add_id_impl(DEVINST dn, const std::u16string &id, ULONG ulFlags, HMACH
 static WINAPI CONFIGRET tt_CM_Add_ID_ExW(DEVINST dn, WCHAR *pszID, ULONG ulFlags, HMACHINE hMachine)
 {
     std::u16string id;
-    if (!probe_read_wstr(pszID, MAX_CM_STR_LEN, id)) return CR_INVALID_POINTER;
+    if (!probe_read_wstr(pszID, id)) return CR_INVALID_POINTER;
     return add_id_impl(dn, id, ulFlags, hMachine);
 }
 static WINAPI CONFIGRET tt_CM_Add_IDW(DEVINST dn, WCHAR *pszID, ULONG ulFlags)
@@ -1606,7 +1601,7 @@ static WINAPI CONFIGRET tt_CM_Add_IDW(DEVINST dn, WCHAR *pszID, ULONG ulFlags)
 static WINAPI CONFIGRET tt_CM_Add_ID_ExA(DEVINST dn, char *pszID, ULONG ulFlags, HMACHINE hMachine)
 {
     std::string a;
-    if (!probe_read_astr(pszID, MAX_CM_STR_LEN, a)) return CR_INVALID_POINTER;
+    if (!probe_read_astr(pszID, a)) return CR_INVALID_POINTER;
     return add_id_impl(dn, acp_to_u16(a), ulFlags, hMachine);
 }
 static WINAPI CONFIGRET tt_CM_Add_IDA(DEVINST dn, char *pszID, ULONG ulFlags)
@@ -1618,10 +1613,7 @@ static WINAPI CONFIGRET tt_CM_Enable_DevNode_Ex(DEVINST dnDevInst, ULONG ulFlags
     if (ulFlags) return CR_INVALID_FLAG;
     if (!validate_devinst(dnDevInst)) return CR_INVALID_DEVNODE;
     tt::ScopedLock l(g_state_lock);
-    if (auto it = g_dev_disabled.find(dnDevInst); it != g_dev_disabled.end()) {
-        g_dev_disabled_lru.erase(it->second);
-        g_dev_disabled.erase(it);
-    }
+    g_dev_disabled.erase(dnDevInst);
     g_dev_problems.erase(dnDevInst);
     return CR_SUCCESS;
 }
@@ -1634,16 +1626,9 @@ static WINAPI CONFIGRET tt_CM_Disable_DevNode_Ex(DEVINST dnDevInst, ULONG ulFlag
     if (ulFlags & ~CM_DISABLE_VALID_BITS) return CR_INVALID_FLAG;
     if (!validate_devinst(dnDevInst)) return CR_INVALID_DEVNODE;
     tt::ScopedLock l(g_state_lock);
-    auto it = g_dev_disabled.find(dnDevInst);
-    if (it != g_dev_disabled.end()) {
-        g_dev_disabled_lru.splice(g_dev_disabled_lru.end(), g_dev_disabled_lru, it->second);
-    } else {
-        if (g_dev_disabled.size() >= 4096 && !g_dev_disabled_lru.empty()) {
-            g_dev_disabled.erase(g_dev_disabled_lru.front());
-            g_dev_disabled_lru.pop_front();
-        }
-        g_dev_disabled_lru.push_back(dnDevInst);
-        g_dev_disabled.emplace(dnDevInst, std::prev(g_dev_disabled_lru.end()));
+    if (g_dev_disabled.find(dnDevInst) == g_dev_disabled.end()) {
+        if (!tt::try_alloc_probe(64u)) return CR_OUT_OF_MEMORY;
+        g_dev_disabled.insert(dnDevInst);
     }
     return CR_SUCCESS;
 }
@@ -1820,7 +1805,7 @@ static WINAPI CONFIGRET tt_CM_Delete_Device_Interface_Key_ExW(const WCHAR *pszDe
     CM_LOCAL_ONLY(hMachine);
     if (ulFlags) return CR_INVALID_FLAG;
     std::u16string iface;
-    if (!probe_read_wstr(pszDeviceInterface, MAX_CM_STR_LEN, iface)) return CR_INVALID_POINTER;
+    if (!probe_read_wstr(pszDeviceInterface, iface)) return CR_INVALID_POINTER;
     if (iface.empty()) return CR_NO_SUCH_DEVICE_INTERFACE;
 
     /* Validate interface & check if its registry key exists via CM_Open_Device_Interface_Key_ExW */
@@ -1875,7 +1860,7 @@ static WINAPI CONFIGRET tt_CM_Delete_Device_Interface_Key_ExA(const char *pszDev
     CM_LOCAL_ONLY(hMachine);
     if (ulFlags) return CR_INVALID_FLAG;
     std::string a;
-    if (!probe_read_astr(pszDeviceInterface, MAX_CM_STR_LEN, a)) return CR_INVALID_POINTER;
+    if (!probe_read_astr(pszDeviceInterface, a)) return CR_INVALID_POINTER;
     std::u16string w = acp_to_u16(a);
     return tt_CM_Delete_Device_Interface_Key_ExW((const WCHAR *)w.c_str(), ulFlags, hMachine);
 }
@@ -1888,7 +1873,7 @@ static WINAPI CONFIGRET tt_CM_Get_Device_Interface_Alias_ExW(const WCHAR *pszDev
 {
     CM_LOCAL_ONLY(hMachine);
     std::u16string iface;
-    if (!probe_read_wstr(pszDeviceInterface, MAX_CM_STR_LEN, iface)) return CR_INVALID_POINTER;
+    if (!probe_read_wstr(pszDeviceInterface, iface)) return CR_INVALID_POINTER;
     if (!AliasInterfaceGuid || !tt_mem_readable(AliasInterfaceGuid, sizeof(*AliasInterfaceGuid))) return CR_INVALID_POINTER;
     if (!pulLength || !tt_mem_writable(pulLength, sizeof(*pulLength))) return CR_INVALID_POINTER;
     if (*pulLength > 0) {
@@ -1908,7 +1893,7 @@ static WINAPI CONFIGRET tt_CM_Get_Device_Interface_Alias_ExA(const char *pszDevi
 {
     CM_LOCAL_ONLY(hMachine);
     std::string iface;
-    if (!probe_read_astr(pszDeviceInterface, MAX_CM_STR_LEN, iface)) return CR_INVALID_POINTER;
+    if (!probe_read_astr(pszDeviceInterface, iface)) return CR_INVALID_POINTER;
     if (!AliasInterfaceGuid || !tt_mem_readable(AliasInterfaceGuid, sizeof(*AliasInterfaceGuid))) return CR_INVALID_POINTER;
     if (!pulLength || !tt_mem_writable(pulLength, sizeof(*pulLength))) return CR_INVALID_POINTER;
     if (*pulLength > 0 && (!pszAliasDeviceInterface || !tt_mem_writable(pszAliasDeviceInterface, *pulLength)))
@@ -2135,7 +2120,7 @@ static bool u16_ieq_ascii(const WCHAR *a, const WCHAR *b)
 {
     if (a == b) return true;
     std::u16string sa, sb;
-    if (!tt_read_guest_wstr(a, sa, MAX_CM_STR_LEN) || !tt_read_guest_wstr(b, sb, MAX_CM_STR_LEN)) return false;
+    if (!probe_read_wstr(a, sa) || !probe_read_wstr(b, sb)) return false;
     if (sa.size() != sb.size()) return false;
     for (size_t i = 0; i < sa.size(); i++) {
         char16_t ca = sa[i], cb = sb[i];
@@ -2158,14 +2143,9 @@ static std::u16string format_guid_u16(const GUID_ &g)
 
 static std::u16string devinst_to_id_u16(DEVINST dn)
 {
-    typedef CONFIGRET (WINAPI *get_id_t)(DEVINST, WCHAR *, ULONG, ULONG);
-    auto pGetId = lookup_fn<get_id_t>("cfgmgr32", "CM_Get_Device_IDW");
-    if (!pGetId) return {};
-    WCHAR buf[512] = {};
-    if (pGetId(dn, buf, 512, 0) != CR_SUCCESS) return {};
-    size_t n = 0;
-    while (n < 512 && buf[n]) n++;
-    return std::u16string((const char16_t *)buf, n);
+    std::u16string id;
+    if (!get_devinst_id_w(dn, id)) return {};
+    return id;
 }
 
 static void set_custom_prop_locked(DWORD obj_type, const std::u16string &id_low, const DEVPROPKEY_ &key,
@@ -2240,6 +2220,7 @@ static WINAPI CONFIGRET tt_CM_Set_DevNode_Property_ExW(DEVINST dnDevInst, const 
         set_custom_prop_locked(3 /* DevObjectTypeDevice */, id, k, 0, {}, PropertyType,
                                nullptr, 0, &local_buf);
     }
+    tt_devenum_delete_custom_devnode_prop(dnDevInst, &k.fmtid, k.pid);
     return CR_SUCCESS;
 }
 static WINAPI CONFIGRET tt_CM_Set_DevNode_PropertyW(DEVINST dn, const DEVPROPKEY_ *k, DWORD t, const BYTE *b, ULONG s, ULONG f)
@@ -2284,7 +2265,7 @@ static WINAPI CONFIGRET tt_CM_Set_Device_Interface_Property_ExW(const WCHAR *psz
     CM_LOCAL_ONLY(hMachine);
     if (ulFlags != 0) return CR_INVALID_FLAG;
     std::u16string iface;
-    if (!probe_read_wstr(pszDeviceInterface, MAX_CM_STR_LEN, iface) || iface.empty()) return CR_INVALID_POINTER;
+    if (!probe_read_wstr(pszDeviceInterface, iface) || iface.empty()) return CR_INVALID_POINTER;
     if (!PropertyKey || !tt_mem_readable(PropertyKey, sizeof(*PropertyKey))) return CR_INVALID_POINTER;
     if (PropertyBufferSize > 0) {
         if (!PropertyBuffer || !tt_mem_readable(PropertyBuffer, PropertyBufferSize)) return CR_INVALID_POINTER;
@@ -2315,7 +2296,7 @@ static WINAPI CONFIGRET tt_CM_Register_Device_Interface_ExW(DEVINST dnDevInst, c
         !pulLength || !tt_mem_writable(pulLength, sizeof(*pulLength)))
         return CR_INVALID_POINTER;
     std::u16string ref;
-    if (pszReference && !probe_read_wstr(pszReference, 512, ref)) return CR_INVALID_POINTER;
+    if (pszReference && !probe_read_wstr(pszReference, ref)) return CR_INVALID_POINTER;
     if (!validate_devinst(dnDevInst)) return CR_INVALID_DEVNODE;
 
     GUID_ g{};
@@ -2349,18 +2330,23 @@ static WINAPI CONFIGRET tt_CM_Register_Device_Interface_ExA(DEVINST dnDevInst, c
     CM_LOCAL_ONLY(hMachine);
     if (!pulLength || !tt_mem_writable(pulLength, sizeof(*pulLength))) return CR_INVALID_POINTER;
     std::string ref_a;
-    if (pszReference && !probe_read_astr(pszReference, 512, ref_a)) return CR_INVALID_POINTER;
+    if (pszReference && !probe_read_astr(pszReference, ref_a)) return CR_INVALID_POINTER;
     std::u16string ref_w = acp_to_u16(ref_a);
-    WCHAR wbuf[1024] = {};
-    ULONG wlen = 1024;
-    CONFIGRET cr = tt_CM_Register_Device_Interface_ExW(dnDevInst, InterfaceClassGuid,
-                                                       pszReference ? (const WCHAR *)ref_w.c_str() : nullptr,
-                                                       wbuf, &wlen, ulFlags, hMachine);
+    const WCHAR *ref_ptr = pszReference ? (const WCHAR *)ref_w.c_str() : nullptr;
+    ULONG wlen = 0;
+    CONFIGRET cr = tt_CM_Register_Device_Interface_ExW(dnDevInst, InterfaceClassGuid, ref_ptr,
+                                                       nullptr, &wlen, ulFlags, hMachine);
+    if (cr != CR_BUFFER_SMALL && cr != CR_SUCCESS) return cr;
+    std::vector<WCHAR> wbuf;
+    if (!tt::try_vec_grow(wbuf, wlen ? wlen : 1u)) return CR_OUT_OF_MEMORY;
+    wbuf.resize(wlen ? wlen : 1u, 0);
+    cr = tt_CM_Register_Device_Interface_ExW(dnDevInst, InterfaceClassGuid, ref_ptr,
+                                             wbuf.data(), &wlen, ulFlags, hMachine);
     if (cr != CR_SUCCESS) {
         if (cr == CR_BUFFER_SMALL) *pulLength = wlen;
         return cr;
     }
-    std::string path = u16_to_acp((const char16_t *)wbuf);
+    std::string path = u16_to_acp((const char16_t *)wbuf.data());
     ULONG need = (ULONG)path.size() + 1;
     if (*pulLength < need) { *pulLength = need; return CR_BUFFER_SMALL; }
     if (!pszDeviceInterface || !tt_mem_writable(pszDeviceInterface, need)) return CR_INVALID_POINTER;
@@ -2376,7 +2362,7 @@ static WINAPI CONFIGRET tt_CM_Unregister_Device_Interface_ExW(const WCHAR *pszDe
     CM_LOCAL_ONLY(hMachine);
     if (ulFlags != 0) return CR_INVALID_FLAG;
     std::u16string path;
-    if (!probe_read_wstr(pszDeviceInterface, MAX_CM_STR_LEN, path) || path.empty()) return CR_INVALID_POINTER;
+    if (!probe_read_wstr(pszDeviceInterface, path) || path.empty()) return CR_INVALID_POINTER;
     tt::ScopedLock l(g_dq_lock);
     auto it = g_reg_interfaces.find(u16_lower_ascii(path));
     if (it == g_reg_interfaces.end()) return CR_NO_SUCH_DEVICE_INTERFACE;
@@ -2390,7 +2376,7 @@ static WINAPI CONFIGRET tt_CM_Unregister_Device_Interface_ExA(const char *pszDev
 {
     CM_LOCAL_ONLY(hMachine);
     std::string a;
-    if (!probe_read_astr(pszDeviceInterface, MAX_CM_STR_LEN, a) || a.empty()) return CR_INVALID_POINTER;
+    if (!probe_read_astr(pszDeviceInterface, a) || a.empty()) return CR_INVALID_POINTER;
     std::u16string w = acp_to_u16(a);
     return tt_CM_Unregister_Device_Interface_ExW((const WCHAR *)w.c_str(), ulFlags, hMachine);
 }
@@ -2511,7 +2497,7 @@ static WINAPI CONFIGRET tt_CM_Install_DevNode_ExW(DEVINST dn, const WCHAR *inf_p
     CM_LOCAL_ONLY(hMachine);
     if (!validate_devinst(dn)) return CR_INVALID_DEVNODE;
     std::u16string tmp;
-    if (inf_path && !probe_read_wstr(inf_path, MAX_CM_STR_LEN, tmp)) return CR_INVALID_POINTER;
+    if (inf_path && !probe_read_wstr(inf_path, tmp)) return CR_INVALID_POINTER;
     return CR_CALL_NOT_IMPLEMENTED_;
 }
 static WINAPI CONFIGRET tt_CM_Install_DevNodeW(DEVINST dn, const WCHAR *inf, ULONG fl, void *a4, void *a5, void *a6, void *a7, void *a8)
@@ -2524,9 +2510,9 @@ static WINAPI CONFIGRET tt_CM_Add_Driver_Package_ExW(const WCHAR *inf_path, cons
     (void)flags; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10;
     CM_LOCAL_ONLY(hMachine);
     std::u16string inf_w, dest_w, cat_w;
-    if (!inf_path || !probe_read_wstr(inf_path, MAX_CM_STR_LEN, inf_w) || inf_w.empty()) return CR_INVALID_POINTER;
-    if (dest_dir && !probe_read_wstr(dest_dir, MAX_CM_STR_LEN, dest_w)) return CR_INVALID_POINTER;
-    if (cat_dir && !probe_read_wstr(cat_dir, MAX_CM_STR_LEN, cat_w)) return CR_INVALID_POINTER;
+    if (!inf_path || !probe_read_wstr(inf_path, inf_w) || inf_w.empty()) return CR_INVALID_POINTER;
+    if (dest_dir && !probe_read_wstr(dest_dir, dest_w)) return CR_INVALID_POINTER;
+    if (cat_dir && !probe_read_wstr(cat_dir, cat_w)) return CR_INVALID_POINTER;
 
     std::string inf_u8 = u16_to_utf8(inf_w);
     char *src_unix = inf_u8.empty() ? nullptr : tt_win_to_unix(inf_u8.c_str());
@@ -2585,8 +2571,8 @@ static WINAPI CONFIGRET tt_CM_Delete_Driver_Package_ExW(const WCHAR *inf_path, c
     (void)flags; (void)a4; (void)a5; (void)a6;
     CM_LOCAL_ONLY(hMachine);
     std::u16string inf_w, dest_w;
-    if (!inf_path || !probe_read_wstr(inf_path, MAX_CM_STR_LEN, inf_w) || inf_w.empty()) return CR_INVALID_POINTER;
-    if (dest_dir && !probe_read_wstr(dest_dir, MAX_CM_STR_LEN, dest_w)) return CR_INVALID_POINTER;
+    if (!inf_path || !probe_read_wstr(inf_path, inf_w) || inf_w.empty()) return CR_INVALID_POINTER;
+    if (dest_dir && !probe_read_wstr(dest_dir, dest_w)) return CR_INVALID_POINTER;
 
     std::string inf_u8 = u16_to_utf8(inf_w);
     std::string key = upper_ascii(inf_u8);
@@ -2979,7 +2965,7 @@ static HRESULT copy_filters_from_guest(ULONG count, const DEVPROP_FILTER_EXPRESS
         of.prop.key = fe.Property.CompKey.Key;
         of.prop.store = fe.Property.CompKey.Store;
         if (fe.Property.CompKey.LocaleName) {
-            if (!probe_read_wstr(fe.Property.CompKey.LocaleName, 128, of.prop.locale)) return E_INVALIDARG;
+            if (!probe_read_wstr(fe.Property.CompKey.LocaleName, of.prop.locale)) return E_INVALIDARG;
             of.prop.has_locale = true;
         }
         of.prop.type = fe.Property.Type;
@@ -3014,7 +3000,7 @@ static HRESULT copy_compkeys_from_guest(ULONG count, const DEVPROPCOMPKEY_ *keys
         p.key = ck.Key;
         p.store = ck.Store;
         if (ck.LocaleName) {
-            if (!probe_read_wstr(ck.LocaleName, 128, p.locale)) return E_INVALIDARG;
+            if (!probe_read_wstr(ck.LocaleName, p.locale)) return E_INVALIDARG;
             p.has_locale = true;
         }
         out.push_back(std::move(p));
@@ -3283,8 +3269,12 @@ static void fetch_object_props(DWORD obj_type, const std::u16string &id, bool al
             DEVINST dn = 0;
             if (pLoc && pGk && pLoc(&dn, (WCHAR *)id.c_str(), 0) == CR_SUCCESS) {
                 ULONG n = 0;
-                if (pGk(dn, nullptr, &n, 0) == CR_BUFFER_SMALL && n > 0 && n <= 256) {
-                    if (tt_sized_read(n, CR_BUFFER_SMALL, [&](ULONG &k) { keys.resize(k); return pGk(dn, keys.data(), &k, 0); }) == CR_SUCCESS) keys.resize(n);
+                if (pGk(dn, nullptr, &n, 0) == CR_BUFFER_SMALL && n > 0) {
+                    if (tt_sized_read(n, CR_BUFFER_SMALL, [&](ULONG &k) -> CONFIGRET {
+                            if (!tt::try_vec_grow(keys, k)) return CR_OUT_OF_MEMORY;
+                            keys.resize(k);
+                            return pGk(dn, keys.data(), &k, 0);
+                        }) == CR_SUCCESS) keys.resize(n);
                     else keys.clear();
                 }
             }
@@ -3293,8 +3283,12 @@ static void fetch_object_props(DWORD obj_type, const std::u16string &id, bool al
             auto pGik = lookup_fn<gik_t>("cfgmgr32", "CM_Get_Device_Interface_Property_KeysW");
             if (pGik) {
                 ULONG n = 0;
-                if (pGik((const WCHAR *)id.c_str(), nullptr, &n, 0) == CR_BUFFER_SMALL && n > 0 && n <= 256) {
-                    if (tt_sized_read(n, CR_BUFFER_SMALL, [&](ULONG &k) { keys.resize(k); return pGik((const WCHAR *)id.c_str(), keys.data(), &k, 0); }) == CR_SUCCESS) keys.resize(n);
+                if (pGik((const WCHAR *)id.c_str(), nullptr, &n, 0) == CR_BUFFER_SMALL && n > 0) {
+                    if (tt_sized_read(n, CR_BUFFER_SMALL, [&](ULONG &k) -> CONFIGRET {
+                            if (!tt::try_vec_grow(keys, k)) return CR_OUT_OF_MEMORY;
+                            keys.resize(k);
+                            return pGik((const WCHAR *)id.c_str(), keys.data(), &k, 0);
+                        }) == CR_SUCCESS) keys.resize(n);
                     else keys.clear();
                 }
             }
@@ -3503,7 +3497,7 @@ static WINAPI HRESULT tt_DevGetObjectsEx(DWORD type, ULONG flags, ULONG props_le
     if ((flags & ~DQ_FLAG_VALID_SYNC) || (!!props_len != !!props) || (!!filters_len != !!filters) ||
         (!!params_len != !!params) || (props_len && (flags & DQ_FLAG_ALL_PROPERTIES)))
         return E_INVALIDARG;
-    if (params_len && (!params || params_len > 64 || !tt_mem_readable(params, params_len * sizeof(DEV_QUERY_PARAMETER_))))
+    if (params_len && !tt_probe_read_array(params, params_len, sizeof(DEV_QUERY_PARAMETER_)))
         return E_INVALIDARG;
 
     std::vector<OwnedDevProp> req_keys;
@@ -3585,11 +3579,11 @@ static WINAPI HRESULT tt_DevGetObjectPropertiesEx(DWORD type, const WCHAR *id, U
     if (flags & ~DQ_FLAG_VALID_SYNC) return E_INVALIDARG;
     if (type == 0 || type > 12) return (HRESULT)0x80070002u /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */;
     std::u16string id_str;
-    if (!id || !probe_read_wstr(id, MAX_CM_STR_LEN, id_str) || id_str.empty()) return E_INVALIDARG;
+    if (!id || !probe_read_wstr(id, id_str) || id_str.empty()) return E_INVALIDARG;
     if ((!!props_len != !!props) || (!!params_len != !!params) ||
         (props_len && (flags & DQ_FLAG_ALL_PROPERTIES)))
         return E_INVALIDARG;
-    if (params_len && (!params || params_len > 64 || !tt_mem_readable(params, params_len * sizeof(DEV_QUERY_PARAMETER_))))
+    if (params_len && !tt_probe_read_array(params, params_len, sizeof(DEV_QUERY_PARAMETER_)))
         return E_INVALIDARG;
 
     std::vector<OwnedDevProp> req_keys;
@@ -3678,7 +3672,7 @@ static HRESULT stage_dev_props_from_guest(ULONG props_len, const DEVPROPERTY_ *p
         DEVPROPERTY_ p{};
         if (!tt_peek_copy(&p, &props[i], sizeof p)) return E_INVALIDARG;
         std::u16string loc;
-        if (p.CompKey.LocaleName && !probe_read_wstr(p.CompKey.LocaleName, 128, loc)) return E_INVALIDARG;
+        if (p.CompKey.LocaleName && !probe_read_wstr(p.CompKey.LocaleName, loc)) return E_INVALIDARG;
         if (p.BufferSize > 0 && (!p.Buffer || !tt_mem_readable(p.Buffer, p.BufferSize)))
             return E_INVALIDARG;
         StoredDevProp sp;
@@ -3700,7 +3694,7 @@ static WINAPI HRESULT tt_DevSetObjectProperties(DWORD type, const WCHAR *id, ULO
 {
     if (type == 0 || type > 12) return E_INVALIDARG;
     std::u16string id_str;
-    if (!id || !probe_read_wstr(id, MAX_CM_STR_LEN, id_str) || id_str.empty()) return E_INVALIDARG;
+    if (!id || !probe_read_wstr(id, id_str) || id_str.empty()) return E_INVALIDARG;
     std::vector<StoredDevProp> staged;
     HRESULT hr = stage_dev_props_from_guest(props_len, props, staged);
     if (hr != S_OK) return hr;
@@ -3905,7 +3899,7 @@ static HRESULT create_object_query_impl(DWORD type, std::vector<std::u16string> 
         (!!filters_len != !!filters) || (!!params_len != !!params) ||
         (props_len && (flags & DQ_FLAG_ALL_PROPERTIES)))
         return E_INVALIDARG;
-    if (params_len && (!params || params_len > 64 || !tt_mem_readable(params, params_len * sizeof(DEV_QUERY_PARAMETER_))))
+    if (params_len && !tt_probe_read_array(params, params_len, sizeof(DEV_QUERY_PARAMETER_)))
         return E_INVALIDARG;
 
     auto *ctx = new (std::nothrow) DevQueryCtx();
@@ -3965,7 +3959,7 @@ static WINAPI HRESULT tt_DevCreateObjectQueryFromIdEx(DWORD type, const WCHAR *i
     if (!devquery || !tt_mem_writable(devquery, sizeof(*devquery))) return E_INVALIDARG;
     *devquery = nullptr;
     std::u16string s;
-    if (!id || !probe_read_wstr(id, MAX_CM_STR_LEN, s) || s.empty()) return E_INVALIDARG;
+    if (!id || !probe_read_wstr(id, s) || s.empty()) return E_INVALIDARG;
     std::vector<std::u16string> ids = { std::move(s) };
     return create_object_query_impl(type, &ids, flags, props_len, props, filters_len, filters,
                                     params_len, params, callback, user_data, devquery);
@@ -3996,7 +3990,7 @@ static WINAPI HRESULT tt_DevCreateObjectQueryFromIdsEx(DWORD type, const WCHAR *
         if (!tt_peek_copy(&ch, p, sizeof(ch))) return E_INVALIDARG;
         if (ch == 0) break;
         std::u16string one;
-        if (!probe_read_wstr(p, MAX_CM_STR_LEN, one)) return E_INVALIDARG;
+        if (!probe_read_wstr(p, one)) return E_INVALIDARG;
         p += one.size() + 1;
         if (!tt::try_vec_grow(ids, ids.size() + 1u))
             return E_OUTOFMEMORY;
@@ -4079,8 +4073,8 @@ static WINAPI HRESULT tt_SwDeviceCreate(const WCHAR *enumerator, const WCHAR *pa
     std::u16string *inst_box = nullptr;
     {
         std::u16string en, par;
-        if (!enumerator || !probe_read_wstr(enumerator, 256, en) || en.empty()) return E_INVALIDARG;
-        if (!parent_id || !probe_read_wstr(parent_id, 512, par) || par.empty()) return E_INVALIDARG;
+        if (!enumerator || !probe_read_wstr(enumerator, en) || en.empty()) return E_INVALIDARG;
+        if (!parent_id || !probe_read_wstr(parent_id, par) || par.empty()) return E_INVALIDARG;
         if (!create_info || !tt_mem_readable(create_info, sizeof(ULONG))) return E_INVALIDARG;
         if (callback && !tt_code_callable(callback)) return E_INVALIDARG;
         std::vector<StoredDevProp> staged;
@@ -4182,7 +4176,7 @@ static WINAPI HRESULT tt_SwDeviceInterfaceRegister(HANDLE hSwDevice, const GUID_
     }
     if (!iface_guid || !tt_mem_readable(iface_guid, sizeof(*iface_guid))) return E_INVALIDARG;
     std::u16string ref;
-    if (ref_str && !probe_read_wstr(ref_str, 512, ref)) return E_INVALIDARG;
+    if (ref_str && !probe_read_wstr(ref_str, ref)) return E_INVALIDARG;
     std::vector<StoredDevProp> staged;
     HRESULT hr = stage_dev_props_from_guest(prop_count, props, staged);
     if (hr != S_OK) return hr;
@@ -4228,7 +4222,7 @@ static WINAPI HRESULT tt_SwDeviceInterfaceRegister(HANDLE hSwDevice, const GUID_
 static WINAPI HRESULT tt_SwDeviceInterfaceSetState(HANDLE hSwDevice, const WCHAR *iface_id, BOOL enabled)
 {
     std::u16string path;
-    if (!iface_id || !probe_read_wstr(iface_id, MAX_CM_STR_LEN, path) || path.empty()) return E_INVALIDARG;
+    if (!iface_id || !probe_read_wstr(iface_id, path) || path.empty()) return E_INVALIDARG;
     {
         tt::ScopedLock l(g_sw_lock);
         if (g_sw_devices.find(hSwDevice) == g_sw_devices.end()) return E_HANDLE;
@@ -4300,7 +4294,7 @@ static WINAPI DWORD tt_CM_Export_Pnp_StateW(const WCHAR *pszFilePath, ULONG ulFl
 {
     (void)ulFlags;
     std::u16string path;
-    if (!pszFilePath || !probe_read_wstr(pszFilePath, 4096, path) || path.empty()) return CR_INVALID_POINTER;
+    if (!pszFilePath || !probe_read_wstr(pszFilePath, path) || path.empty()) return CR_INVALID_POINTER;
     return CR_CALL_NOT_IMPLEMENTED_;
 }
 
@@ -4313,7 +4307,7 @@ static WINAPI DWORD tt_CM_Install_DriverW(const WCHAR *pszInfPath, const WCHAR *
         *pbRebootRequired = FALSE;
     }
     std::u16string path;
-    if (!pszInfPath || !probe_read_wstr(pszInfPath, 4096, path) || path.empty()) return CR_INVALID_POINTER;
+    if (!pszInfPath || !probe_read_wstr(pszInfPath, path) || path.empty()) return CR_INVALID_POINTER;
     return CR_ACCESS_DENIED;
 }
 
@@ -4326,11 +4320,75 @@ static WINAPI DWORD tt_CM_Uninstall_DriverW(const WCHAR *pszInfPath, ULONG ulFla
         *pbRebootRequired = FALSE;
     }
     std::u16string path;
-    if (!pszInfPath || !probe_read_wstr(pszInfPath, 4096, path) || path.empty()) return CR_INVALID_POINTER;
+    if (!pszInfPath || !probe_read_wstr(pszInfPath, path) || path.empty()) return CR_INVALID_POINTER;
     return CR_ACCESS_DENIED;
 }
 
 } // namespace
+
+/* Internal bridge for devenum.cpp: read custom DevNode properties stored by CM_Set_DevNode_PropertyW */
+bool tt_cfgmgr_get_custom_devnode_prop(const char *inst_id_utf8, const void *fmtid_16, DWORD pid,
+                                       DWORD *out_type, std::vector<uint8_t> *out_data)
+{
+    if (!inst_id_utf8 || !*inst_id_utf8 || !fmtid_16 || !out_type || !out_data) return false;
+    std::u16string id_low = u16_lower_ascii(utf8_to_u16(inst_id_utf8));
+    if (id_low.empty()) return false;
+    DEVPROPKEY_ want{};
+    memcpy(&want.fmtid, fmtid_16, sizeof(want.fmtid));
+    want.pid = pid;
+    tt::ScopedLock l(g_dq_lock);
+    auto it = g_custom_obj_props.find({ 3u /* DevObjectTypeDevice */, id_low });
+    if (it == g_custom_obj_props.end()) return false;
+    for (const auto &cp : it->second) {
+        if (cp.store == 0 && cp.locale.empty() && devpropkey_eq(cp.key, want)) {
+            *out_type = cp.type;
+            *out_data = cp.data;
+            return true;
+        }
+    }
+    return false;
+}
+
+void tt_cfgmgr_collect_custom_devnode_prop_keys(const char *inst_id_utf8,
+                                                void (*cb)(void *ctx, const void *fmtid_16, DWORD pid),
+                                                void *ctx)
+{
+    if (!inst_id_utf8 || !*inst_id_utf8 || !cb) return;
+    std::u16string id_low = u16_lower_ascii(utf8_to_u16(inst_id_utf8));
+    if (id_low.empty()) return;
+    std::vector<DEVPROPKEY_> keys;
+    {
+        tt::ScopedLock l(g_dq_lock);
+        auto it = g_custom_obj_props.find({ 3u /* DevObjectTypeDevice */, id_low });
+        if (it == g_custom_obj_props.end()) return;
+        for (const auto &cp : it->second) {
+            if (cp.store == 0 && cp.locale.empty()) keys.push_back(cp.key);
+        }
+    }
+    for (const auto &k : keys) cb(ctx, &k.fmtid, k.pid);
+}
+
+bool tt_cfgmgr_delete_custom_devnode_prop(const char *inst_id_utf8, const void *fmtid_16, DWORD pid)
+{
+    if (!inst_id_utf8 || !*inst_id_utf8 || !fmtid_16) return false;
+    std::u16string id_low = u16_lower_ascii(utf8_to_u16(inst_id_utf8));
+    if (id_low.empty()) return false;
+    DEVPROPKEY_ want{};
+    memcpy(&want.fmtid, fmtid_16, sizeof(want.fmtid));
+    want.pid = pid;
+    tt::ScopedLock l(g_dq_lock);
+    auto mit = g_custom_obj_props.find({ 3u /* DevObjectTypeDevice */, id_low });
+    if (mit == g_custom_obj_props.end()) return false;
+    auto &vec = mit->second;
+    for (auto it = vec.begin(); it != vec.end(); ++it) {
+        if (it->store == 0 && it->locale.empty() && devpropkey_eq(it->key, want)) {
+            vec.erase(it);
+            if (vec.empty()) g_custom_obj_props.erase(mit);
+            return true;
+        }
+    }
+    return false;
+}
 
 #define CM_EXT_EXPORTS \
     TT_X(CM_Create_Range_List), TT_X(CM_Free_Range_List), \

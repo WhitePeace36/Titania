@@ -111,6 +111,7 @@ dir C:\users\{USER}\Videos
 dir C:\users\{USER}\AppData\Local
 dir C:\users\{USER}\AppData\Local\Temp @seed
 dir C:\users\{USER}\AppData\Local\Microsoft\Windows\Burn\Burn
+dir C:\users\{USER}\AppData\Local\Microsoft\Windows\GameExplorer
 dir C:\users\{USER}\AppData\Local\Microsoft\Windows\History
 dir C:\users\{USER}\AppData\Local\Microsoft\Windows\INetCache
 dir C:\users\{USER}\AppData\Local\Microsoft\Windows\INetCookies
@@ -168,9 +169,11 @@ dir C:\Windows\schemas
 dir C:\Windows\security
 dir C:\Windows\ServiceProfiles\LocalService
 dir C:\Windows\ServiceProfiles\LocalService\AppData\Local
+dir C:\Windows\ServiceProfiles\LocalService\AppData\LocalLow
 dir C:\Windows\ServiceProfiles\LocalService\AppData\Roaming
 dir C:\Windows\ServiceProfiles\NetworkService
 dir C:\Windows\ServiceProfiles\NetworkService\AppData\Local
+dir C:\Windows\ServiceProfiles\NetworkService\AppData\LocalLow
 dir C:\Windows\ServiceProfiles\NetworkService\AppData\Roaming
 dir C:\Windows\ShellExperiences
 dir C:\Windows\SoftwareDistribution
@@ -202,6 +205,7 @@ dir C:\Windows\System32\config
 dir C:\Windows\System32\config\RegBack
 dir C:\Windows\System32\config\systemprofile
 dir C:\Windows\System32\config\systemprofile\AppData\Local
+dir C:\Windows\System32\config\systemprofile\AppData\LocalLow
 dir C:\Windows\System32\config\systemprofile\AppData\Roaming
 dir C:\Windows\System32\downlevel
 dir C:\Windows\System32\drivers
@@ -229,6 +233,7 @@ dir C:\Windows\System32\winevt\Logs
 dir C:\Windows\SysWOW64 @seed
 dir C:\Windows\SysWOW64\config\systemprofile
 dir C:\Windows\SysWOW64\config\systemprofile\AppData\Local
+dir C:\Windows\SysWOW64\config\systemprofile\AppData\LocalLow
 dir C:\Windows\SysWOW64\config\systemprofile\AppData\Roaming
 dir C:\Windows\SysWOW64\downlevel
 dir C:\Windows\SysWOW64\drivers

@@ -19,6 +19,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/k32_alloc.h"
+#include "util/peek_len.h"
 #include "util/sid.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -307,6 +308,19 @@ static bool read_wstr(const WCHAR *s, std::u16string &out, size_t max_chars = 40
     return true;
 }
 
+static bool read_wstr_unbounded(const WCHAR *s, std::u16string &out)
+{
+    out.clear();
+    if (!s) return false;
+    size_t n = 0;
+    if (!tt_peek_len(s, &n)) return false;
+    size_t bytes = 0;
+    if (!tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
+    if (!tt::try_str_reset_resize(out, n)) return false;
+    if (bytes && !tt_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
+    return true;
+}
+
 static std::u16string u16_lower(const std::u16string &s) { return tt_u16_ascii_lower(s); }
 static bool u16_ieq(const std::u16string &a, const std::u16string &b) { return tt_u16_ieq(a, b); }
 
@@ -366,10 +380,15 @@ static WINAPI WCHAR *tt_AllocADsStr(const WCHAR *pStr)
     if (fn) return fn(pStr);
     if (!pStr) return nullptr;
     std::u16string s;
-    if (!read_wstr(pStr, s, 65536)) return nullptr;
-    WCHAR *r = (WCHAR *)tt_AllocADsMem((DWORD)((s.size() + 1) * sizeof(WCHAR)));
+    if (!read_wstr_unbounded(pStr, s)) return nullptr;
+    size_t units = 0, bytes = 0;
+    if (!tt::checked_add(s.size(), (size_t)1, &units) ||
+        !tt::checked_mul(units, sizeof(WCHAR), &bytes) ||
+        bytes > UINT32_MAX)
+        return nullptr;
+    WCHAR *r = (WCHAR *)tt_AllocADsMem((DWORD)bytes);
     if (r) {
-        memcpy(r, s.data(), s.size() * sizeof(WCHAR));
+        if (!s.empty()) memcpy(r, s.data(), s.size() * sizeof(WCHAR));
         r[s.size()] = 0;
     }
     return r;
@@ -399,7 +418,12 @@ static WINAPI BOOL tt_ReallocADsStr(WCHAR **ppStr, const WCHAR *pStr)
 
 static WCHAR *alloc_ads_u16(const std::u16string &s)
 {
-    WCHAR *r = (WCHAR *)tt_AllocADsMem((DWORD)((s.size() + 1) * sizeof(WCHAR)));
+    size_t units = 0, bytes = 0;
+    if (!tt::checked_add(s.size(), (size_t)1, &units) ||
+        !tt::checked_mul(units, sizeof(WCHAR), &bytes) ||
+        bytes > UINT32_MAX)
+        return nullptr;
+    WCHAR *r = (WCHAR *)tt_AllocADsMem((DWORD)bytes);
     if (!r) return nullptr;
     if (!s.empty()) memcpy(r, s.data(), s.size() * sizeof(WCHAR));
     r[s.size()] = 0;
@@ -1467,8 +1491,10 @@ static WINAPI void tt_LdapTypeFreeLdapModObject(LDAPMODW_ *pMod)
     if (m.mod_type) tt_FreeADsStr(m.mod_type);
     if (m.mod_op & 0x80u /* LDAP_MOD_BVALUES */) {
         if (m.mod_vals.modv_bvals && tt_mem_readable(m.mod_vals.modv_bvals, sizeof(void *))) {
-            for (size_t i = 0; i < 65536u && tt_mem_readable(m.mod_vals.modv_bvals + i, sizeof(void *)) && m.mod_vals.modv_bvals[i]; i++) {
-                BERVAL_ *bv = m.mod_vals.modv_bvals[i];
+            for (size_t i = 0;; i++) {
+                void *vp = nullptr;
+                if (!tt_peek_ptr(m.mod_vals.modv_bvals + i, &vp) || !vp) break;
+                BERVAL_ *bv = (BERVAL_ *)vp;
                 if (tt_mem_readable(bv, sizeof(BERVAL_))) {
                     if (bv->bv_val) tt_FreeADsMem(bv->bv_val);
                     tt_FreeADsMem(bv);
@@ -1477,8 +1503,11 @@ static WINAPI void tt_LdapTypeFreeLdapModObject(LDAPMODW_ *pMod)
             tt_FreeADsMem(m.mod_vals.modv_bvals);
         }
     } else if (m.mod_vals.modv_strvals && tt_mem_readable(m.mod_vals.modv_strvals, sizeof(void *))) {
-        for (size_t i = 0; i < 65536u && tt_mem_readable(m.mod_vals.modv_strvals + i, sizeof(void *)) && m.mod_vals.modv_strvals[i]; i++)
-            tt_FreeADsStr(m.mod_vals.modv_strvals[i]);
+        for (size_t i = 0;; i++) {
+            void *vp = nullptr;
+            if (!tt_peek_ptr(m.mod_vals.modv_strvals + i, &vp) || !vp) break;
+            tt_FreeADsStr((WCHAR *)vp);
+        }
         tt_FreeADsMem(m.mod_vals.modv_strvals);
     }
     tt_FreeADsMem(pMod);
@@ -1499,10 +1528,11 @@ static WINAPI HRESULT tt_AdsTypeToLdapTypeCopyConstruct(const ADSVALUE_ *pAdsSrc
     if (!pLdapDest || !tt_mem_writable(pLdapDest, sizeof(LDAPOBJECTARRAY_))) return E_POINTER_;
     memset(pLdapDest, 0, sizeof(LDAPOBJECTARRAY_));
     if (!pAdsSrc || dwNumObjects == 0) return E_INVALIDARG_;
-    if (dwNumObjects > 65536u) return E_OUTOFMEMORY_;
-    size_t src_bytes = (size_t)dwNumObjects * sizeof(ADSVALUE_);
-    size_t dst_bytes = (size_t)dwNumObjects * sizeof(LDAPOBJECT_);
+    size_t src_bytes = 0, dst_bytes = 0;
+    if (!tt::checked_mul((size_t)dwNumObjects, sizeof(ADSVALUE_), &src_bytes)) return E_POINTER_;
     if (!tt_mem_readable(pAdsSrc, src_bytes)) return E_POINTER_;
+    if (!tt::checked_mul((size_t)dwNumObjects, sizeof(LDAPOBJECT_), &dst_bytes) || dst_bytes > UINT32_MAX)
+        return E_OUTOFMEMORY_;
 
     DWORD ads_type = pAdsSrc[0].dwType;
     DWORD syn = tt_MapADSTypeToLDAPType(ads_type);
@@ -1656,13 +1686,14 @@ static WINAPI HRESULT tt_LdapTypeToAdsTypeDNWithBinary(const LDAPOBJECT_ *pLdapS
         !tt_mem_writable(pAdsDest, sizeof(ADSVALUE_)))
         return E_POINTER_;
     std::u16string s;
-    if (!pLdapSrc->strVal || !read_wstr(pLdapSrc->strVal, s, 65536)) return E_ADS_CANT_CONVERT_DATATYPE_;
+    if (!pLdapSrc->strVal || !read_wstr_unbounded(pLdapSrc->strVal, s)) return E_ADS_CANT_CONVERT_DATATYPE_;
     if (s.size() < 5 || (s[0] != 'B' && s[0] != 'b') || s[1] != ':') return E_ADS_CANT_CONVERT_DATATYPE_;
     size_t c2 = s.find(u':', 2);
     if (c2 == std::u16string::npos) return E_ADS_CANT_CONVERT_DATATYPE_;
     size_t hexlen = 0;
     if (!parse_dn_len(s, c2, hexlen) || (hexlen & 1u) != 0)
         return E_ADS_CANT_CONVERT_DATATYPE_;
+    if (hexlen / 2 > UINT32_MAX) return E_OUTOFMEMORY_;
     DWORD blen = (DWORD)(hexlen / 2);
     auto *dwb = (ADS_DN_WITH_BINARY_ *)tt_AllocADsMem(sizeof(ADS_DN_WITH_BINARY_));
     if (!dwb) return E_OUTOFMEMORY_;
@@ -1697,7 +1728,7 @@ static WINAPI HRESULT tt_LdapTypeToAdsTypeDNWithString(const LDAPOBJECT_ *pLdapS
         !tt_mem_writable(pAdsDest, sizeof(ADSVALUE_)))
         return E_POINTER_;
     std::u16string s;
-    if (!pLdapSrc->strVal || !read_wstr(pLdapSrc->strVal, s, 65536)) return E_ADS_CANT_CONVERT_DATATYPE_;
+    if (!pLdapSrc->strVal || !read_wstr_unbounded(pLdapSrc->strVal, s)) return E_ADS_CANT_CONVERT_DATATYPE_;
     if (s.size() < 5 || (s[0] != 'S' && s[0] != 's') || s[1] != ':') return E_ADS_CANT_CONVERT_DATATYPE_;
     size_t c2 = s.find(u':', 2);
     if (c2 == std::u16string::npos) return E_ADS_CANT_CONVERT_DATATYPE_;
@@ -1735,9 +1766,10 @@ static WINAPI HRESULT tt_LdapTypeCopyConstruct(const LDAPOBJECTARRAY_ *pSrc, DWO
         if (pdwStatus && tt_mem_writable(pdwStatus, sizeof(DWORD))) *pdwStatus = 0;
         return S_OK_;
     }
-    if (count > 65536u) return E_OUTOFMEMORY_;
-    size_t arr_bytes = (size_t)count * sizeof(LDAPOBJECT_);
+    size_t arr_bytes = 0;
+    if (!tt::checked_mul((size_t)count, sizeof(LDAPOBJECT_), &arr_bytes)) return E_POINTER_;
     if (!tt_mem_readable(src_objs, arr_bytes)) return E_POINTER_;
+    if (arr_bytes > UINT32_MAX) return E_OUTOFMEMORY_;
     pDest->pLdapObjects = (LDAPOBJECT_ *)tt_AllocADsMem((DWORD)arr_bytes);
     if (!pDest->pLdapObjects) return E_OUTOFMEMORY_;
     pDest->dwCount = count;
@@ -1788,10 +1820,13 @@ static WINAPI HRESULT tt_LdapTypeToAdsTypeCopyConstruct(const LDAPOBJECTARRAY_ *
     *pdwAdsType = out_type;
     const LDAPOBJECT_ *src_objs = pLdapSrc->pLdapObjects;
     if (count == 0 || !src_objs) return S_OK_;
-    if (count > 65536u) return E_OUTOFMEMORY_;
-    if (!tt_mem_readable(src_objs, (size_t)count * sizeof(LDAPOBJECT_))) return E_POINTER_;
+    size_t src_bytes = 0, dst_bytes = 0;
+    if (!tt::checked_mul((size_t)count, sizeof(LDAPOBJECT_), &src_bytes)) return E_POINTER_;
+    if (!tt_mem_readable(src_objs, src_bytes)) return E_POINTER_;
+    if (!tt::checked_mul((size_t)count, sizeof(ADSVALUE_), &dst_bytes) || dst_bytes > UINT32_MAX)
+        return E_OUTOFMEMORY_;
 
-    auto *arr = (ADSVALUE_ *)tt_AllocADsMem((DWORD)((size_t)count * sizeof(ADSVALUE_)));
+    auto *arr = (ADSVALUE_ *)tt_AllocADsMem((DWORD)dst_bytes);
     if (!arr) return E_OUTOFMEMORY_;
     for (DWORD i = 0; i < count; i++) {
         const LDAPOBJECT_ &src = src_objs[i];
@@ -1806,8 +1841,9 @@ static WINAPI HRESULT tt_LdapTypeToAdsTypeCopyConstruct(const LDAPOBJECTARRAY_ *
                 memcpy(dst.OctetString.lpValue, src.bvVal.bv_val, len);
         } else if (is_oct_type) {
             std::u16string s;
-            if (src.strVal) read_wstr(src.strVal, s, 65536);
+            if (src.strVal) read_wstr_unbounded(src.strVal, s);
             std::string bytes = tt_u16_to_utf8(s);
+            if (bytes.size() > UINT32_MAX) { tt_AdsTypeFreeAdsObjects(arr, i); return E_OUTOFMEMORY_; }
             DWORD len = (DWORD)bytes.size();
             dst.OctetString.dwLength = len;
             dst.OctetString.lpValue = (BYTE *)tt_AllocADsMem(len ? len : 1);
@@ -1815,7 +1851,7 @@ static WINAPI HRESULT tt_LdapTypeToAdsTypeCopyConstruct(const LDAPOBJECTARRAY_ *
             if (len) memcpy(dst.OctetString.lpValue, bytes.data(), len);
         } else {
             std::u16string s;
-            if (src.strVal) read_wstr(src.strVal, s, 65536);
+            if (src.strVal) read_wstr_unbounded(src.strVal, s);
             switch (dwSyntaxId) {
             case LDAPTYPE_BOOLEAN_:
                 dst.Boolean = u16_ieq(s, u"TRUE") ? 1u : 0u;
@@ -2047,16 +2083,19 @@ static WINAPI HRESULT tt_SortAndRemoveDuplicateOIDs(WCHAR **ppszOids, DWORD *pdw
     if (!pdwCount || !tt_mem_writable(pdwCount, sizeof(DWORD))) return E_POINTER_;
     DWORD cnt = *pdwCount;
     if (cnt == 0) return S_OK_;
-    if (cnt > 65536u) return E_INVALIDARG_;
-    size_t arr_bytes = (size_t)cnt * sizeof(WCHAR *);
-    if (!ppszOids || !tt_mem_readable(ppszOids, arr_bytes) || !tt_mem_writable(ppszOids, arr_bytes))
+    size_t arr_bytes = 0;
+    if (!tt::checked_mul((size_t)cnt, sizeof(WCHAR *), &arr_bytes)) return E_POINTER_;
+    if (!tt_mem_readable(ppszOids, arr_bytes) || !tt_mem_writable(ppszOids, arr_bytes))
         return E_POINTER_;
     std::vector<std::pair<std::u16string, WCHAR *>> items;
-    items.reserve(cnt);
+    if (!tt::try_vec_grow(items, cnt)) return E_OUTOFMEMORY_;
     for (DWORD i = 0; i < cnt; i++) {
+        void *vp = nullptr;
+        if (!tt_peek_ptr(ppszOids + i, &vp)) return E_POINTER_;
+        WCHAR *ptr = (WCHAR *)vp;
         std::u16string s;
-        if (ppszOids[i] && read_wstr(ppszOids[i], s, 512))
-            items.emplace_back(s, ppszOids[i]);
+        if (ptr && read_wstr_unbounded(ptr, s))
+            items.emplace_back(std::move(s), ptr);
     }
     std::sort(items.begin(), items.end(),
               [](const auto &a, const auto &b) { return a.first < b.first; });
@@ -2484,14 +2523,16 @@ static std::vector<LdapModSnap> snapshot_ldap_mods(LDAPMODW_ **mods)
 {
     std::vector<LdapModSnap> out;
     if (!mods || !tt_mem_readable(mods, sizeof(void *))) return out;
-    for (size_t i = 0; i < 256 && tt_mem_readable(mods + i, sizeof(void *)) && mods[i]; i++) {
-        const LDAPMODW_ *mp = mods[i];
+    for (size_t i = 0;; i++) {
+        void *mp_raw = nullptr;
+        if (!tt_peek_ptr(mods + i, &mp_raw) || !mp_raw) break;
+        const LDAPMODW_ *mp = (const LDAPMODW_ *)mp_raw;
         if (!tt_mem_readable(mp, sizeof(LDAPMODW_))) continue;
         LDAPMODW_ m{};
         memcpy(&m, mp, sizeof(m));
         if (!m.mod_type) continue;
         std::u16string aname;
-        if (!read_wstr(m.mod_type, aname, 256) || aname.empty()) continue;
+        if (!read_wstr_unbounded(m.mod_type, aname) || aname.empty()) continue;
         LdapModSnap snap;
         snap.aname = aname;
         snap.alo = u16_lower(aname);
@@ -2499,20 +2540,27 @@ static std::vector<LdapModSnap> snapshot_ldap_mods(LDAPMODW_ **mods)
         bool is_bval = (m.mod_op & 0x80u) != 0;
 
         if (!is_bval && m.mod_vals.modv_strvals && tt_mem_readable(m.mod_vals.modv_strvals, sizeof(void *))) {
-            for (size_t j = 0; j < 256 && tt_mem_readable(m.mod_vals.modv_strvals + j, sizeof(void *)) && m.mod_vals.modv_strvals[j]; j++) {
+            for (size_t j = 0;; j++) {
+                void *svp_raw = nullptr;
+                if (!tt_peek_ptr(m.mod_vals.modv_strvals + j, &svp_raw) || !svp_raw) break;
                 std::u16string v;
-                if (read_wstr(m.mod_vals.modv_strvals[j], v, 16384)) snap.vals.push_back(std::move(v));
+                if (read_wstr_unbounded((WCHAR *)svp_raw, v) && tt::try_vec_grow(snap.vals, snap.vals.size() + 1u))
+                    snap.vals.push_back(std::move(v));
             }
         } else if (is_bval && m.mod_vals.modv_bvals && tt_mem_readable(m.mod_vals.modv_bvals, sizeof(void *))) {
-            for (size_t j = 0; j < 256 && tt_mem_readable(m.mod_vals.modv_bvals + j, sizeof(void *)) && m.mod_vals.modv_bvals[j]; j++) {
-                const BERVAL_ *bvp = m.mod_vals.modv_bvals[j];
+            for (size_t j = 0;; j++) {
+                void *bvp_raw = nullptr;
+                if (!tt_peek_ptr(m.mod_vals.modv_bvals + j, &bvp_raw) || !bvp_raw) break;
+                const BERVAL_ *bvp = (const BERVAL_ *)bvp_raw;
                 if (!tt_mem_readable(bvp, sizeof(BERVAL_))) continue;
                 BERVAL_ bv{};
                 memcpy(&bv, bvp, sizeof(bv));
-                if (bv.bv_val && bv.bv_len && tt_mem_readable(bv.bv_val, bv.bv_len))
+                if (bv.bv_val && bv.bv_len && tt_mem_readable(bv.bv_val, bv.bv_len) &&
+                    tt::try_vec_grow(snap.vals, snap.vals.size() + 1u))
                     snap.vals.push_back(bytes_to_hex_u16((const BYTE *)bv.bv_val, bv.bv_len));
             }
         }
+        if (!tt::try_vec_grow(out, out.size() + 1u)) break;
         out.push_back(std::move(snap));
     }
     return out;
@@ -3118,10 +3166,11 @@ static WINAPI HRESULT tt_LdapGetValues(void *hLdap, void *pEntry, const WCHAR *p
                                        WCHAR ***pppszValues, int *pnCount)
 {
     (void)hLdap;
-    if (pppszValues && tt_mem_writable(pppszValues, sizeof(*pppszValues))) *pppszValues = nullptr;
+    bool want_out = pppszValues && tt_mem_writable(pppszValues, sizeof(*pppszValues));
+    if (want_out) *pppszValues = nullptr;
     if (pnCount && tt_mem_writable(pnCount, sizeof(int))) *pnCount = 0;
     std::u16string aname;
-    if (!pszAttr || !read_wstr(pszAttr, aname, 256)) return E_INVALIDARG_;
+    if (!pszAttr || !read_wstr_unbounded(pszAttr, aname)) return E_INVALIDARG_;
     std::vector<std::u16string> vals;
     pthread_mutex_lock(&g_ldap_mu);
     const DirEntry *e = lookup_entry_locked(pEntry);
@@ -3131,14 +3180,28 @@ static WINAPI HRESULT tt_LdapGetValues(void *hLdap, void *pEntry, const WCHAR *p
     }
     pthread_mutex_unlock(&g_ldap_mu);
     if (vals.empty()) return S_OK_;
-    auto **arr = (WCHAR **)tt_AllocADsMem((DWORD)((vals.size() + 1) * sizeof(WCHAR *)));
-    if (!arr) return E_OUTOFMEMORY_;
-    for (size_t i = 0; i < vals.size(); i++) arr[i] = alloc_ads_u16(vals[i]);
-    arr[vals.size()] = nullptr;
-    if (pppszValues && tt_mem_writable(pppszValues, sizeof(*pppszValues))) *pppszValues = arr;
-    else {
-        for (size_t i = 0; i < vals.size(); i++) tt_FreeADsStr(arr[i]);
-        tt_FreeADsMem(arr);
+    if (want_out) {
+        size_t slots = 0, arr_bytes = 0;
+        if (!tt::checked_add(vals.size(), (size_t)1, &slots) ||
+            !tt::checked_mul(slots, sizeof(WCHAR *), &arr_bytes) ||
+            arr_bytes > UINT32_MAX)
+            return E_OUTOFMEMORY_;
+        auto **arr = (WCHAR **)tt_AllocADsMem((DWORD)arr_bytes);
+        if (!arr) return E_OUTOFMEMORY_;
+        for (size_t i = 0; i < vals.size(); i++) {
+            arr[i] = alloc_ads_u16(vals[i]);
+            if (!arr[i]) {
+                for (size_t j = 0; j < i; j++) tt_FreeADsStr(arr[j]);
+                tt_FreeADsMem(arr);
+                return E_OUTOFMEMORY_;
+            }
+        }
+        arr[vals.size()] = nullptr;
+        if (tt_mem_writable(pppszValues, sizeof(*pppszValues))) *pppszValues = arr;
+        else {
+            for (size_t i = 0; i < vals.size(); i++) tt_FreeADsStr(arr[i]);
+            tt_FreeADsMem(arr);
+        }
     }
     if (pnCount && tt_mem_writable(pnCount, sizeof(int))) *pnCount = (int)vals.size();
     return S_OK_;
@@ -3154,7 +3217,7 @@ static WINAPI HRESULT tt_LdapGetValuesLen(void *hLdap, void *pEntry, const WCHAR
     if (want_out) *pppBvals = nullptr;
     if (pnCount && tt_mem_writable(pnCount, sizeof(int))) *pnCount = 0;
     std::u16string aname;
-    if (!pszAttr || !read_wstr(pszAttr, aname, 256)) return E_INVALIDARG_;
+    if (!pszAttr || !read_wstr_unbounded(pszAttr, aname)) return E_INVALIDARG_;
     std::vector<std::u16string> vals;
     pthread_mutex_lock(&g_ldap_mu);
     const DirEntry *e = lookup_entry_locked(pEntry);
@@ -3165,20 +3228,34 @@ static WINAPI HRESULT tt_LdapGetValuesLen(void *hLdap, void *pEntry, const WCHAR
     pthread_mutex_unlock(&g_ldap_mu);
     if (vals.empty()) return S_OK_;
     if (want_out) {
-        auto **arr = (BERVAL_ **)tt_AllocADsMem((DWORD)((vals.size() + 1) * sizeof(BERVAL_ *)));
+        size_t slots = 0, arr_bytes = 0;
+        if (!tt::checked_add(vals.size(), (size_t)1, &slots) ||
+            !tt::checked_mul(slots, sizeof(BERVAL_ *), &arr_bytes) ||
+            arr_bytes > UINT32_MAX)
+            return E_OUTOFMEMORY_;
+        auto **arr = (BERVAL_ **)tt_AllocADsMem((DWORD)arr_bytes);
         if (!arr) return E_OUTOFMEMORY_;
+        auto free_partial = [&](size_t n) {
+            for (size_t j = 0; j < n; j++) tt_BerBvFree(arr[j]);
+            tt_FreeADsMem(arr);
+        };
         for (size_t i = 0; i < vals.size(); i++) {
             std::string a = tt_u16_to_ascii(vals[i]);
+            size_t bv_bytes = 0;
+            if (!tt::checked_add(a.size(), (size_t)1, &bv_bytes) || bv_bytes > UINT32_MAX) {
+                free_partial(i);
+                return E_OUTOFMEMORY_;
+            }
             arr[i] = (BERVAL_ *)tt_AllocADsMem(sizeof(BERVAL_));
-            if (!arr[i]) { tt_LdapValueFreeLen(arr); return E_OUTOFMEMORY_; }
+            if (!arr[i]) { free_partial(i); return E_OUTOFMEMORY_; }
             arr[i]->bv_len = (ULONG)a.size();
-            arr[i]->bv_val = (char *)tt_AllocADsMem((DWORD)(a.size() + 1));
-            if (!arr[i]->bv_val) { tt_LdapValueFreeLen(arr); return E_OUTOFMEMORY_; }
-            memcpy(arr[i]->bv_val, a.data(), a.size() + 1);
+            arr[i]->bv_val = (char *)tt_AllocADsMem((DWORD)bv_bytes);
+            if (!arr[i]->bv_val) { free_partial(i + 1); return E_OUTOFMEMORY_; }
+            memcpy(arr[i]->bv_val, a.data(), bv_bytes);
         }
         arr[vals.size()] = nullptr;
         if (tt_mem_writable(pppBvals, sizeof(*pppBvals))) *pppBvals = arr;
-        else tt_LdapValueFreeLen(arr);
+        else free_partial(vals.size());
     }
     if (pnCount && tt_mem_writable(pnCount, sizeof(int))) *pnCount = (int)vals.size();
     return S_OK_;
@@ -3217,8 +3294,8 @@ static WINAPI HRESULT tt_LdapReadAttributeFast(void *hLdap, const WCHAR *dn, con
     if (want_out) *ppValues = nullptr;
     if (pnCount && tt_mem_writable(pnCount, sizeof(int))) *pnCount = 0;
     std::u16string d, a;
-    if (dn) read_wstr(dn, d, 16384);
-    if (!attr || !read_wstr(attr, a, 256)) return E_INVALIDARG_;
+    if (dn && !read_wstr_unbounded(dn, d)) return E_INVALIDARG_;
+    if (!attr || !read_wstr_unbounded(attr, a)) return E_INVALIDARG_;
     std::vector<std::u16string> vals;
     pthread_mutex_lock(&sp->mu);
     auto it = sp->entries.find(u16_lower(d));
@@ -3229,15 +3306,27 @@ static WINAPI HRESULT tt_LdapReadAttributeFast(void *hLdap, const WCHAR *dn, con
     pthread_mutex_unlock(&sp->mu);
     if (vals.empty()) return E_ADS_PROPERTY_NOT_FOUND_;
     if (want_out) {
-        auto **arr = (WCHAR **)tt_AllocADsMem((DWORD)((vals.size() + 1) * sizeof(WCHAR *)));
+        size_t slots = 0, arr_bytes = 0;
+        if (!tt::checked_add(vals.size(), (size_t)1, &slots) ||
+            !tt::checked_mul(slots, sizeof(WCHAR *), &arr_bytes) ||
+            arr_bytes > UINT32_MAX)
+            return E_OUTOFMEMORY_;
+        auto **arr = (WCHAR **)tt_AllocADsMem((DWORD)arr_bytes);
         if (!arr) return E_OUTOFMEMORY_;
         for (size_t i = 0; i < vals.size(); i++) {
             arr[i] = alloc_ads_u16(vals[i]);
-            if (!arr[i]) { tt_LdapValueFree(arr); return E_OUTOFMEMORY_; }
+            if (!arr[i]) {
+                for (size_t j = 0; j < i; j++) tt_FreeADsStr(arr[j]);
+                tt_FreeADsMem(arr);
+                return E_OUTOFMEMORY_;
+            }
         }
         arr[vals.size()] = nullptr;
         if (tt_mem_writable(ppValues, sizeof(*ppValues))) *ppValues = arr;
-        else tt_LdapValueFree(arr);
+        else {
+            for (size_t i = 0; i < vals.size(); i++) tt_FreeADsStr(arr[i]);
+            tt_FreeADsMem(arr);
+        }
     }
     if (pnCount && tt_mem_writable(pnCount, sizeof(int))) *pnCount = (int)vals.size();
     return S_OK_;
@@ -3602,11 +3691,20 @@ static WINAPI HRESULT tt_SchemaGetStringsFromStringTable(void *hSchema, const DW
     auto sp = find_schema(hSchema);
     if (!sp) return E_INVALIDARG_;
     if (dwCount == 0) return S_OK_;
-    if (dwCount > 65536u) return E_OUTOFMEMORY_;
-    if (!pdwIds || !tt_mem_readable(pdwIds, (size_t)dwCount * sizeof(DWORD))) return E_POINTER_;
-    std::vector<DWORD> ids(pdwIds, pdwIds + dwCount);
+    size_t ids_bytes = 0, arr_slots = 0, arr_bytes = 0;
+    if (!pdwIds || !tt::checked_mul((size_t)dwCount, sizeof(DWORD), &ids_bytes) ||
+        !tt_mem_readable(pdwIds, ids_bytes))
+        return E_POINTER_;
+    if (!tt::checked_add((size_t)dwCount, (size_t)1, &arr_slots) ||
+        !tt::checked_mul(arr_slots, sizeof(WCHAR *), &arr_bytes) ||
+        arr_bytes > UINT32_MAX)
+        return E_OUTOFMEMORY_;
+    std::vector<DWORD> ids;
+    if (!tt::try_vec_grow(ids, dwCount)) return E_OUTOFMEMORY_;
+    ids.resize(dwCount);
+    if (!tt_peek_copy(ids.data(), pdwIds, ids_bytes)) return E_POINTER_;
     std::vector<std::u16string> snap;
-    snap.reserve(dwCount);
+    if (!tt::try_vec_grow(snap, dwCount)) return E_OUTOFMEMORY_;
     pthread_mutex_lock(&sp->mu);
     for (DWORD id : ids) {
         if (id < sp->props.size()) snap.push_back(sp->props[id].name);
@@ -3615,9 +3713,16 @@ static WINAPI HRESULT tt_SchemaGetStringsFromStringTable(void *hSchema, const DW
         else snap.emplace_back();
     }
     pthread_mutex_unlock(&sp->mu);
-    auto **arr = (WCHAR **)tt_AllocADsMem((DWORD)((size_t)(dwCount + 1) * sizeof(WCHAR *)));
+    auto **arr = (WCHAR **)tt_AllocADsMem((DWORD)arr_bytes);
     if (!arr) return E_OUTOFMEMORY_;
-    for (DWORD i = 0; i < dwCount; i++) arr[i] = alloc_ads_u16(snap[i]);
+    for (DWORD i = 0; i < dwCount; i++) {
+        arr[i] = alloc_ads_u16(snap[i]);
+        if (!arr[i]) {
+            for (DWORD j = 0; j < i; j++) tt_FreeADsStr(arr[j]);
+            tt_FreeADsMem(arr);
+            return E_OUTOFMEMORY_;
+        }
+    }
     arr[dwCount] = nullptr;
     *pppszStrings = arr;
     return S_OK_;
@@ -3887,7 +3992,7 @@ static std::u16string adsvalue_to_u16(const ADSVALUE_ &v)
     case ADSTYPE_NUMERIC_STRING_:
     case ADSTYPE_OBJECT_CLASS_: {
         std::u16string s;
-        if (v.DNString) read_wstr(v.DNString, s, 16384);
+        if (v.DNString) read_wstr_unbounded(v.DNString, s);
         return s;
     }
     case ADSTYPE_BOOLEAN_:
@@ -3924,26 +4029,32 @@ struct AdsAttrSnap {
 static std::vector<AdsAttrSnap> snapshot_ads_attr_info(const ADS_ATTR_INFO_ *attrs, DWORD num_attrs)
 {
     std::vector<AdsAttrSnap> out;
-    if (!attrs || !num_attrs || num_attrs > 4096u ||
-        !tt_mem_readable(attrs, (size_t)num_attrs * sizeof(ADS_ATTR_INFO_)))
+    size_t attrs_bytes = 0;
+    if (!attrs || !num_attrs ||
+        !tt::checked_mul((size_t)num_attrs, sizeof(ADS_ATTR_INFO_), &attrs_bytes) ||
+        !tt_mem_readable(attrs, attrs_bytes))
         return out;
     for (DWORD i = 0; i < num_attrs; i++) {
         ADS_ATTR_INFO_ ai{};
         memcpy(&ai, attrs + i, sizeof(ai));
         std::u16string name;
-        if (!ai.pszAttrName || !read_wstr(ai.pszAttrName, name, 256) || name.empty()) continue;
+        if (!ai.pszAttrName || !read_wstr_unbounded(ai.pszAttrName, name) || name.empty()) continue;
         AdsAttrSnap snap;
         snap.name = name;
         snap.lo = u16_lower(name);
         snap.control_code = ai.dwControlCode;
-        if (ai.pADsValues && ai.dwNumValues && ai.dwNumValues <= 65536u &&
-            tt_mem_readable(ai.pADsValues, (size_t)ai.dwNumValues * sizeof(ADSVALUE_))) {
+        size_t vals_bytes = 0;
+        if (ai.pADsValues && ai.dwNumValues &&
+            tt::checked_mul((size_t)ai.dwNumValues, sizeof(ADSVALUE_), &vals_bytes) &&
+            tt_mem_readable(ai.pADsValues, vals_bytes) &&
+            tt::try_vec_grow(snap.vals, ai.dwNumValues)) {
             for (DWORD j = 0; j < ai.dwNumValues; j++) {
                 ADSVALUE_ v{};
                 memcpy(&v, ai.pADsValues + j, sizeof(v));
                 snap.vals.push_back(adsvalue_to_u16(v));
             }
         }
+        if (!tt::try_vec_grow(out, out.size() + 1u)) break;
         out.push_back(std::move(snap));
     }
     return out;
