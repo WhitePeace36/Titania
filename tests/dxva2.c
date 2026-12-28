@@ -327,7 +327,7 @@ static void test_monitors(void)
     CHECK(primary != NULL);
     CHECK(GetNumberOfPhysicalMonitorsFromHMONITOR(primary, &n) && n == 1);
     SetLastError(0);
-    CHECK(!GetNumberOfPhysicalMonitorsFromHMONITOR((HMONITOR)0x7777, &n) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(!GetNumberOfPhysicalMonitorsFromHMONITOR((HMONITOR)0x7777, &n) && GetLastError() == ERROR_INVALID_MONITOR_HANDLE);
     CHECK(!GetNumberOfPhysicalMonitorsFromHMONITOR(primary, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(!GetPhysicalMonitorsFromHMONITOR(primary, 0, pm) && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(GetPhysicalMonitorsFromHMONITOR(primary, 1, pm) && pm[0].hPhysicalMonitor && pm[0].szPhysicalMonitorDescription[0]);

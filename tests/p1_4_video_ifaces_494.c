@@ -612,8 +612,7 @@ static void test_dxva2_ifaces(void)
         CHECK((caps.DeviceCaps & DXVA2_VPDev_SoftwareDevice) != 0);
 
         DXVA2_ValueRange rng = { { 0 } };
-        CHECKHR(IDirectXVideoProcessor_GetProcAmpRange(vp, DXVA2_ProcAmp_Brightness, &rng), S_OK);
-        CHECK(rng.MinValue.Value == -100 && rng.MaxValue.Value == 100);
+        CHECKHR(IDirectXVideoProcessor_GetProcAmpRange(vp, DXVA2_ProcAmp_Brightness, &rng), D3DERR_INVALIDCALL);
         CHECKHR(IDirectXVideoProcessor_GetProcAmpRange(vp, 0x999, &rng), E_INVALIDARG);
         CHECKHR(IDirectXVideoProcessor_GetFilterPropertyRange(vp, DXVA2_NoiseFilterLumaLevel, &rng), S_OK);
         CHECKHR(IDirectXVideoProcessor_GetFilterPropertyRange(vp, 99, &rng), E_INVALIDARG);

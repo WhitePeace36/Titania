@@ -215,7 +215,7 @@ TT_GUID(MF_PD_ASF_DATA_START_OFFSET, 0xe7d5b3e7, 0x1f29, 0x45d3, 0x88, 0x22, 0x3
 TT_GUID(MF_PD_ASF_DATA_LENGTH, 0xe7d5b3e8, 0x1f29, 0x45d3, 0x88, 0x22, 0x3e, 0x78, 0xfa, 0xe2, 0x72, 0xed);
 
 constexpr DWORD DEFAULT_PACKET_SIZE = 5000, MIN_PACKET_SIZE = 64, MAX_PACKET_SIZE = 65535;
-constexpr size_t HEADER_OBJECT_FIXED = 30, DATA_OBJECT_HEADER = 50, MAX_HEADER_BYTES = 16u << 20;
+constexpr size_t HEADER_OBJECT_FIXED = 30, DATA_OBJECT_HEADER = 50;
 constexpr WORD MAX_STREAM_NUMBER = 127;
 constexpr DWORD ASF_STATUSFLAGS_INCOMPLETE = 1;
 constexpr int ASF_STATUS_ALLDATAUNITS = 2;
@@ -1380,7 +1380,7 @@ public:
         uint8_t res1, res2;
         if (!read_guid(r, &g) || !r.read_u64(&size) || !r.read_u32(&count) || !r.read_u8(&res1) || !r.read_u8(&res2))
             return MF_E_ASF_PARSINGINCOMPLETE_;
-        if (!guid_eq(g, ASF_Header_Object) || size < HEADER_OBJECT_FIXED || size > MAX_HEADER_BYTES) return MF_E_ASF_INVALIDDATA_;
+        if (!guid_eq(g, ASF_Header_Object) || size < HEADER_OBJECT_FIXED) return MF_E_ASF_INVALIDDATA_;
         if (size > n) return MF_E_ASF_PARSINGINCOMPLETE_;
         tt::ByteReader objs(p + HEADER_OBJECT_FIXED, (size_t)size - HEADER_OBJECT_FIXED);
         Profile *prof = new (std::nothrow) Profile;
@@ -1551,8 +1551,10 @@ public:
         memcpy(&g, data, 16);
         memcpy(&hsize, data + 16, 8);
         { tt::AppCall app; buf->Unlock(); }
-        if (!guid_eq(g, ASF_Header_Object) || hsize < HEADER_OBJECT_FIXED || hsize > MAX_HEADER_BYTES) return MF_E_ASF_INVALIDDATA_;
-        *size = hsize + DATA_OBJECT_HEADER;
+        uint64_t total = 0;
+        if (!guid_eq(g, ASF_Header_Object) || hsize < HEADER_OBJECT_FIXED ||
+            !tt::checked_add(hsize, (uint64_t)DATA_OBJECT_HEADER, &total)) return MF_E_ASF_INVALIDDATA_;
+        *size = total;
         return S_OK;
     }
     HRESULT WINAPI ParseHeader(IMFMediaBuffer_ *buf, QWORD offset) override
@@ -1567,7 +1569,7 @@ public:
         std::unique_ptr<tt::TryBuf> copy(new (std::nothrow) tt::TryBuf());
         bool oom = !copy;
         tt::UnwindUndo copy_u(copy.get(), [](void *p) { delete static_cast<tt::TryBuf *>(p); });
-        size_t take = cur < MAX_HEADER_BYTES + DATA_OBJECT_HEADER ? (size_t)cur : MAX_HEADER_BYTES + DATA_OBJECT_HEADER;
+        size_t take = (size_t)cur;
         if (!oom && take && data && tt_mem_readable(data, take)) {
             if (!copy->append(data, take)) oom = true;   /* parse a private copy, unlocked */
         }

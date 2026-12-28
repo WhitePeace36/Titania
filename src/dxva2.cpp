@@ -307,20 +307,12 @@ inline void fill_sw_vp_caps(DXVA2_VideoProcessorCaps_ *c)
     c->VideoProcessorOperations = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020 | 0x0040 | 0x0080 | 0x1000;
 }
 
-inline bool fill_procamp_range(UINT cap, DXVA2_ValueRange_ *r)
+inline HRESULT sw_vp_procamp_range(UINT cap)
 {
-    switch (cap) {
-    case 0x1: /* DXVA2_ProcAmp_Brightness */
-        *r = { { 0, -100 }, { 0, 100 }, { 0, 0 }, { 0x1999, 0 } }; return true;
-    case 0x2: /* DXVA2_ProcAmp_Contrast */
-        *r = { { 0, 0 }, { 0, 10 }, { 0, 1 }, { 0x028f, 0 } }; return true;
-    case 0x4: /* DXVA2_ProcAmp_Hue */
-        *r = { { 0, -180 }, { 0, 180 }, { 0, 0 }, { 0x1999, 0 } }; return true;
-    case 0x8: /* DXVA2_ProcAmp_Saturation */
-        *r = { { 0, 0 }, { 0, 10 }, { 0, 1 }, { 0x028f, 0 } }; return true;
-    default:
-        return false;
-    }
+    /* DXVA2_VideoProcSoftwareDevice reports ProcAmpControlCaps == 0 (Win11 26100 -> D3DERR_INVALIDCALL). */
+    if (cap == 0x1u || cap == 0x2u || cap == 0x4u || cap == 0x8u)
+        return (HRESULT)0x8876086Cu; /* D3DERR_INVALIDCALL */
+    return E_INVALIDARG;
 }
 
 inline bool fill_filter_range(UINT setting, DXVA2_ValueRange_ *r)
@@ -563,7 +555,7 @@ public:
     HRESULT WINAPI GetProcAmpRange(UINT ProcAmpCap, DXVA2_ValueRange_ *pRange) override
     {
         if (!pRange || !tt_mem_writable(pRange, sizeof(*pRange))) return E_POINTER;
-        return fill_procamp_range(ProcAmpCap, pRange) ? S_OK : E_INVALIDARG;
+        return sw_vp_procamp_range(ProcAmpCap);
     }
     HRESULT WINAPI GetFilterPropertyRange(UINT FilterSetting, DXVA2_ValueRange_ *pRange) override
     {
@@ -862,7 +854,7 @@ public:
         memcpy(&vd, desc, sizeof(vd));
         if (!(*pg == DXVA2_VideoProcSoftwareDevice_) || !vd.SampleWidth || !vd.SampleHeight || !vd.Format)
             return E_INVALIDARG;
-        return tt_dxva2::fill_procamp_range(cap, (tt_dxva2::DXVA2_ValueRange_ *)range) ? S_OK : E_INVALIDARG;
+        return tt_dxva2::sw_vp_procamp_range(cap);
     }
     HRESULT WINAPI GetFilterPropertyRange(const GUID &g, const void *desc, UINT rt, UINT setting, void *range) override
     {
@@ -1230,7 +1222,7 @@ static WINAPI BOOL tt_GetNumberOfPhysicalMonitorsFromHMONITOR(HMONITOR m, DWORD 
 {
     if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(n, sizeof(*n))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (!valid_monitor(m)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!valid_monitor(m)) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
     *n = 1;
     return TRUE;
 }
@@ -1238,7 +1230,7 @@ static WINAPI BOOL tt_GetPhysicalMonitorsFromHMONITOR(HMONITOR m, DWORD size, PH
 {
     if (!out || size != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(out, sizeof *out)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (!valid_monitor(m)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!valid_monitor(m)) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
     uintptr_t h = 0;
     {
         tt::ScopedLock l(phys_lock);

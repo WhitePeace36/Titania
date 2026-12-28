@@ -436,7 +436,10 @@ static void test_vfw_and_video(void)
             T_ICCOMPRESS icc = { 0, &bi_yuv, yuv_buf, &bi_rgb, rgb_in, NULL, NULL, 0, 0, 0, NULL, NULL };
             CHECK(dp((DWORD_PTR)did, NULL, ICM_COMPRESS_, (LPARAM)&icc, sizeof(icc)) == 0, "iyuv_32 compress");
             T_ICDECOMPRESS icd = { 0, &bi_yuv, yuv_buf, &bi_rgb, rgb_out, 0 };
+            CHECK((DWORD)dp((DWORD_PTR)did, NULL, ICM_DECOMPRESS_, (LPARAM)&icd, sizeof(icd)) == (DWORD)-100, "iyuv_32 decompress before begin -> ICERR_ERROR");
+            CHECK(dp((DWORD_PTR)did, NULL, 0x400C /* ICM_DECOMPRESS_BEGIN */, (LPARAM)&bi_yuv, (LPARAM)&bi_rgb) == 0, "iyuv_32 decompress begin");
             CHECK(dp((DWORD_PTR)did, NULL, ICM_DECOMPRESS_, (LPARAM)&icd, sizeof(icd)) == 0, "iyuv_32 decompress");
+            CHECK(dp((DWORD_PTR)did, NULL, 0x400E /* ICM_DECOMPRESS_END */, 0, 0) == 0, "iyuv_32 decompress end");
             int db = (int)rgb_out[0] - 40, dg = (int)rgb_out[1] - 180, dr = (int)rgb_out[2] - 200;
             CHECK(db > -12 && db < 12 && dg > -12 && dg < 12 && dr > -12 && dr < 12,
                   "iyuv_32 round-trip rgb=(%u,%u,%u)", rgb_out[2], rgb_out[1], rgb_out[0]);

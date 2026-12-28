@@ -96,18 +96,25 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             if (!src.empty()) memcpy(yuv.data(), src.data(), std::min(src.size(), yuv.size()));
             std::vector<uint8_t> rgb(rgb_bytes, 0);
 
-            ICDECOMPRESS_ icd{};
-            icd.lpbiInput = &bi_in; icd.lpInput = yuv.data();
-            icd.lpbiOutput = &bi_out; icd.lpOutput = rgb.data();
-            tt_iyuv32_DriverProc(0x49595501, nullptr, ICM_DECOMPRESS_, (LPARAM)&icd, sizeof icd);
+            DWORD_PTR id = (DWORD_PTR)tt_iyuv32_DriverProc(0, nullptr, DRV_OPEN_, 0, 0);
+            if (id) {
+                ICDECOMPRESS_ icd{};
+                icd.lpbiInput = &bi_in; icd.lpInput = yuv.data();
+                icd.lpbiOutput = &bi_out; icd.lpOutput = rgb.data();
+                if (tt_iyuv32_DriverProc(id, nullptr, ICM_DECOMPRESS_BEGIN_, (LPARAM)&bi_in, (LPARAM)&bi_out) == ICERR_OK_) {
+                    tt_iyuv32_DriverProc(id, nullptr, ICM_DECOMPRESS_, (LPARAM)&icd, sizeof icd);
+                    tt_iyuv32_DriverProc(id, nullptr, ICM_DECOMPRESS_END_, 0, 0);
+                }
 
-            std::vector<uint8_t> yuv2((size_t)need, 0);
-            DWORD fl = 0, ck = 0;
-            ICCOMPRESS_ icc{};
-            icc.lpbiInput = &bi_out; icc.lpInput = rgb.data();
-            icc.lpbiOutput = &bi_in; icc.lpOutput = yuv2.data();
-            icc.lpdwFlags = &fl; icc.lpckid = &ck;
-            tt_iyuv32_DriverProc(0x49595501, nullptr, ICM_COMPRESS_, (LPARAM)&icc, sizeof icc);
+                std::vector<uint8_t> yuv2((size_t)need, 0);
+                DWORD fl = 0, ck = 0;
+                ICCOMPRESS_ icc{};
+                icc.lpbiInput = &bi_out; icc.lpInput = rgb.data();
+                icc.lpbiOutput = &bi_in; icc.lpOutput = yuv2.data();
+                icc.lpdwFlags = &fl; icc.lpckid = &ck;
+                tt_iyuv32_DriverProc(id, nullptr, ICM_COMPRESS_, (LPARAM)&icc, sizeof icc);
+                tt_iyuv32_DriverProc(id, nullptr, DRV_CLOSE_, 0, 0);
+            }
         }
     }
     return 0;

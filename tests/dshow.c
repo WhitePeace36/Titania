@@ -2948,19 +2948,23 @@ static void test_msvfw32(void)
                     LPBITMAPINFO dec_bmi = (LPBITMAPINFO)GlobalLock(hdec);
                     CHECK(dec_bmi != NULL && dec_bmi->bmiHeader.biCompression == BI_RGB &&
                           dec_bmi->bmiHeader.biWidth == 4 && dec_bmi->bmiHeader.biHeight == 4 &&
-                          dec_bmi->bmiHeader.biBitCount == 24);
-                    const BYTE *dec_bits = (const BYTE *)dec_bmi + dec_bmi->bmiHeader.biSize;
-                    /* Bottom row (y=0) = pal[2] = BGR(180,220,10); top row (y=3) = pal[1] = BGR(50,100,200) */
-                    CHECK(dec_bits[0] == 180 && dec_bits[1] == 220 && dec_bits[2] == 10);
-                    CHECK(dec_bits[3 * 12 + 0] == 50 && dec_bits[3 * 12 + 1] == 100 && dec_bits[3 * 12 + 2] == 200);
+                          dec_bmi->bmiHeader.biBitCount == 8);
+                    if (dec_bmi && dec_bmi->bmiHeader.biBitCount == 8) {
+                        DWORD ncol = dec_bmi->bmiHeader.biClrUsed ? dec_bmi->bmiHeader.biClrUsed : 256;
+                        const BYTE *dec_bits = (const BYTE *)dec_bmi + dec_bmi->bmiHeader.biSize + ncol * sizeof(RGBQUAD);
+                        /* Bottom row (y=0) = index 2 = BGR(180,220,10); top row (y=3) = index 1 = BGR(50,100,200) */
+                        CHECK(dec_bits[0] == 2 && dec_bits[3 * 4 + 0] == 1);
+                        CHECK(dec_bmi->bmiColors[2].rgbBlue == 180 && dec_bmi->bmiColors[2].rgbGreen == 220 && dec_bmi->bmiColors[2].rgbRed == 10);
+                        CHECK(dec_bmi->bmiColors[1].rgbBlue == 50 && dec_bmi->bmiColors[1].rgbGreen == 100 && dec_bmi->bmiColors[1].rgbRed == 200);
+                    }
                     GlobalUnlock(hdec);
                     GlobalFree(hdec);
                 }
-                /* ICGetDisplayFormat on RLE8 header */
-                BITMAPINFOHEADER disp_out;
+                /* ICGetDisplayFormat on RLE8 header (Win11 msrle32 outputs 8bpp BI_RGB + 256-color palette) */
+                struct { BITMAPINFOHEADER h; RGBQUAD pal[256]; } disp_out;
                 memset(&disp_out, 0, sizeof(disp_out));
-                HIC hdisp = fn_ICGetDisplayFormat(NULL, &comp_bmi->bmiHeader, &disp_out, 32, 0, 0);
-                CHECK(hdisp != NULL && disp_out.biCompression == BI_RGB && disp_out.biBitCount == 32 && disp_out.biWidth == 4);
+                HIC hdisp = fn_ICGetDisplayFormat(NULL, &comp_bmi->bmiHeader, &disp_out.h, 32, 0, 0);
+                CHECK(hdisp != NULL && disp_out.h.biCompression == BI_RGB && disp_out.h.biBitCount == 8 && disp_out.h.biWidth == 4);
                 if (hdisp) CHECK(fn_ICClose(hdisp) == ICERR_OK);
 
                 GlobalUnlock(hcomp);

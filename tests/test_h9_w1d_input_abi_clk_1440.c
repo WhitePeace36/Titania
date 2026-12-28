@@ -273,7 +273,7 @@ static void test_hot_clocks(void)
 
             MMTIME mmt;
             memset(&mmt, 0xCC, sizeof mmt);
-            CHECK(pTgst(NULL, sizeof mmt) == MMSYSERR_INVALPARAM, "timeGetSystemTime(NULL) -> INVALPARAM");
+            CHECK(pTgst(NULL, sizeof mmt) == TIMERR_STRUCT, "timeGetSystemTime(NULL) -> TIMERR_STRUCT");
             CHECK(pTgst(&mmt, 4) == 0 && mmt.wType == 0xCCCCCCCCu, "timeGetSystemTime short size leaves buffer untouched");
             CHECK(pTgst(&mmt, sizeof mmt) == 0 && mmt.wType == TIME_MS, "timeGetSystemTime TIME_MS");
             CHECK(abs((int32_t)(mmt.u.ms - GetTickCount())) < 500, "timeGetSystemTime ms matches GetTickCount");

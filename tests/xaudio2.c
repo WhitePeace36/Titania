@@ -1138,8 +1138,8 @@ static void test_hrtfapo(HMODULE dll, create_t xcreate)
     if (!create) return;
     IXAPO *x = (IXAPO *)1;
     IHrtfParams *par = NULL;
-    /* CreateHrtfApo: argument checks */
-    CHECK(create(NULL, NULL) == E_POINTER);
+    /* CreateHrtfApo: argument checks (Win11 26100: NULL out -> E_INVALIDARG) */
+    CHECK(create(NULL, NULL) == E_INVALIDARG);
     HRTF_DECAY dd = { 0, 12.0f, -96.0f, 1.0f, FLT_MAX };
     HRTF_INIT init = { &dd, NULL };
     dd.maxGain = 13.0f;
@@ -1358,7 +1358,7 @@ static void test_hrtfapo(HMODULE dll, create_t xcreate)
         if (pMinFrames) CHECK(pMinFrames() == 1024);
         if (pCreateDS) {
             IXAPO *dsx = (IXAPO *)1;
-            CHECK(pCreateDS(NULL, 0, NULL) == E_POINTER);
+            CHECK(pCreateDS(NULL, 0, NULL) == E_INVALIDARG);
             CHECK(pCreateDS(NULL, 3, &dsx) == E_INVALIDARG && dsx == NULL);
             dsx = (IXAPO *)1;
             CHECK(pCreateDS(NULL, 0xFFFFFFFFu, &dsx) == E_INVALIDARG && dsx == NULL);

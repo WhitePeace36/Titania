@@ -1313,7 +1313,7 @@ static void test_stick_wheel_winmm(void)
     CHECK(joySetThreshold(1, 70000) == MMSYSERR_INVALPARAM);
     CHECK(joySetThreshold(1, 100) == JOYERR_NOERROR);
     CHECK(joyGetThreshold(1, &th) == JOYERR_NOERROR && th == 100);
-    CHECK(joyGetThreshold(16, &th) == JOYERR_PARMS);
+    CHECK(joyGetThreshold(16, &th) == MMSYSERR_INVALPARAM);
     /* capture: MM_JOY2MOVE and MM_JOY2BUTTONDOWN to a window */
     WNDCLASSW wc = { 0, wndproc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"gijoy" };
     RegisterClassW(&wc);

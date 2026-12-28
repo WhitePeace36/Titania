@@ -378,7 +378,8 @@ HRESULT WINAPI HrtfApo::QueryInterface(const GUID &iid, void **out)
  * gain at 1 m, no cutoff; omnidirectional */
 static HRESULT WINAPI tt_CreateHrtfApo(const HrtfApoInit *init, IXAPO **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     HrtfDistanceDecay dd = { 0, HRTF_MAX_GAIN_LIMIT, HRTF_MIN_GAIN_LIMIT, 1.0f, 3.402823466e+38f };
     HrtfApoInit init_s = {};
@@ -422,7 +423,8 @@ static HRESULT WINAPI tt_CreateHrtfApo(const HrtfApoInit *init, IXAPO **out)
 
 static HRESULT WINAPI tt_CreateHrtfApoWithDatasetType(const HrtfApoInit *init, UINT32 datasetType, IXAPO **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (datasetType > 2) return E_INVALIDARG;
     return tt_CreateHrtfApo(init, out);

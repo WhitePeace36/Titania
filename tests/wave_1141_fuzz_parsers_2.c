@@ -273,7 +273,7 @@ static void test_msvfw32_mrle_siblings(void)
               "msvfw32 rejects top-down BI_RLE8 get_format");
 
         bad.biHeight = 4;
-        CHECK(pICSendMessage(hic, ICM_DECOMPRESS_GET_FORMAT, (DWORD_PTR)&bad, 0) == (LRESULT)sizeof(BITMAPINFOHEADER),
+        CHECK(pICSendMessage(hic, ICM_DECOMPRESS_GET_FORMAT, (DWORD_PTR)&bad, 0) == (LRESULT)(sizeof(BITMAPINFOHEADER) + 256 * sizeof(RGBQUAD)),
               "msvfw32 accepts valid bottom-up BI_RLE8+8bpp get_format");
     }
 

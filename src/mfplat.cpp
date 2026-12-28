@@ -1392,9 +1392,9 @@ const GUID media_subtype_base = { 0, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0
 
 static WINAPI HRESULT tt_MFInitMediaTypeFromWaveFormatEx(IMFMediaType_ *type, const WAVEFORMATEX_ *wfx, UINT size)
 {
-    if (!type) return E_POINTER;
+    if (!type || !wfx) return E_POINTER;
     /* a whole WAVEFORMATEX (no 16-byte PCMWAVEFORMAT) whose cbSize fits in size (Win11 26100) */
-    if (!wfx || size < sizeof(WAVEFORMATEX_) || !tt_mem_readable(wfx, sizeof(WAVEFORMATEX_)))
+    if (size < sizeof(WAVEFORMATEX_) || !tt_mem_readable(wfx, sizeof(WAVEFORMATEX_)))
         return E_INVALIDARG;
     WAVEFORMATEX_ wfx_s = {};
     memcpy(&wfx_s, wfx, sizeof(wfx_s));

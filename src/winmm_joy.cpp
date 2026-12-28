@@ -270,7 +270,7 @@ static WINAPI UINT tt_joyGetPos(UINT id, JOYINFO *info) { return pos(id, info); 
 static WINAPI UINT tt_joyGetThreshold(UINT id, UINT *t)
 {
     if (!t || !tt_mem_writable(t, sizeof *t)) return MMSYSERR_INVALPARAM;
-    if (id >= MAX_JOY) return JOYERR_PARMS;
+    if (id >= MAX_JOY) return MMSYSERR_INVALPARAM;
     UINT out = 0;
     {
         tt::ScopedLock l(lock);

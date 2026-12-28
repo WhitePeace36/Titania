@@ -265,18 +265,19 @@ static bool rle8_decode(const uint8_t *src, size_t src_len, uint8_t *dst, uint32
         } else if (c1 == 1) {
             break;
         } else if (c1 == 2) {
-            if (pos + 2 > src_len) return false;
+            if (pos + 2 > src_len) break;
             uint32_t dx = src[pos++], dy = src[pos++];
             x = (dx <= w && x <= w - dx) ? (x + dx) : w;
             y = (dy <= h && y <= h - dy) ? (y + dy) : h;
         } else {
             uint32_t count = c1;
             size_t padded = (count + 1u) & ~(size_t)1u;
-            if (pos + padded > src_len) return false;
+            size_t avail = std::min<size_t>(count, src_len - pos);
             if (y < h) {
                 uint8_t *row = dst + (size_t)y * dst_stride;
-                for (uint32_t i = 0; i < count && x < w; i++, x++) row[x] = src[pos + i];
+                for (size_t i = 0; i < avail && x < w; i++, x++) row[x] = src[pos + i];
             }
+            if (padded > src_len - pos) break;
             pos += padded;
         }
     }
@@ -306,7 +307,7 @@ static bool rle4_decode(const uint8_t *src, size_t src_len, uint8_t *dst, uint32
         } else if (c1 == 1) {
             break;
         } else if (c1 == 2) {
-            if (pos + 2 > src_len) return false;
+            if (pos + 2 > src_len) break;
             uint32_t dx = src[pos++], dy = src[pos++];
             x = (dx <= w && x <= w - dx) ? (x + dx) : w;
             y = (dy <= h && y <= h - dy) ? (y + dy) : h;
@@ -314,11 +315,13 @@ static bool rle4_decode(const uint8_t *src, size_t src_len, uint8_t *dst, uint32
             uint32_t count = c1;
             size_t bytes = (count + 1u) / 2u;
             size_t padded = (bytes + 1u) & ~(size_t)1u;
-            if (pos + padded > src_len) return false;
-            for (uint32_t i = 0; i < count; i++, x++) {
+            size_t avail_bytes = std::min<size_t>(bytes, src_len - pos);
+            size_t avail_px = std::min<size_t>(count, avail_bytes * 2u);
+            for (size_t i = 0; i < avail_px; i++, x++) {
                 uint8_t b = src[pos + (i >> 1)];
                 put4(x, y, (i & 1u) ? (uint8_t)(b & 0x0Fu) : (uint8_t)(b >> 4));
             }
+            if (padded > src_len - pos) break;
             pos += padded;
         }
     }
@@ -596,7 +599,9 @@ static LRESULT iyuv_compress_ok(const BITMAPINFOHEADER_ &in, const BITMAPINFOHEA
 {
     uint32_t iw = 0, ih = 0;
     if (!dib_dims(in, &iw, &ih)) return ICERR_BADFORMAT_;
-    if (in.biCompression != BI_RGB_ || (in.biBitCount != 24 && in.biBitCount != 32)) return ICERR_BADFORMAT_;
+    bool in_yuv = is_iyuv_fcc(in.biCompression) && in.biBitCount == 12;
+    bool in_rgb = (in.biCompression == BI_RGB_ && (in.biBitCount == 24 || in.biBitCount == 32));
+    if (!in_yuv && !in_rgb) return ICERR_BADFORMAT_;
     if ((iw & 1u) || (ih & 1u)) return ICERR_BADFORMAT_;
     if (!out) return ICERR_OK_;
     uint32_t ow = 0, oh = 0;
@@ -605,17 +610,45 @@ static LRESULT iyuv_compress_ok(const BITMAPINFOHEADER_ &in, const BITMAPINFOHEA
     return ICERR_OK_;
 }
 
+struct IyuvInst {
+    std::atomic<bool> decomp_begun{ false };
+};
+static pthread_mutex_t g_iyuv_mtx = PTHREAD_MUTEX_INITIALIZER;
+static std::map<DWORD_PTR, std::shared_ptr<IyuvInst>> g_iyuv_insts;
+static std::atomic<uint32_t> g_iyuv_next_id{ 0x49595501u };
+
+static std::shared_ptr<IyuvInst> iyuv_lookup(DWORD_PTR id)
+{
+    tt::ScopedLock l(g_iyuv_mtx);
+    auto it = g_iyuv_insts.find(id);
+    return it == g_iyuv_insts.end() ? nullptr : it->second;
+}
+
 static LRESULT WINAPI tt_iyuv32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1, LPARAM lp2)
 {
-    (void)id;
     switch (msg) {
     case DRV_LOAD_: case DRV_ENABLE_: case DRV_DISABLE_: case DRV_FREE_:
-    case DRV_CLOSE_: case DRV_CONFIGURE_: case DRV_INSTALL_: case DRV_REMOVE_:
+    case DRV_CONFIGURE_: case DRV_INSTALL_: case DRV_REMOVE_:
         return 1;
     case DRV_QUERYCONFIGURE_:
         return 0;
-    case DRV_OPEN_:
-        return 0x49595501;
+    case DRV_OPEN_: {
+        auto inst = tt::try_make_shared<IyuvInst>();
+        if (!inst) return 0;
+        DWORD_PTR new_id = (DWORD_PTR)g_iyuv_next_id.fetch_add(1, std::memory_order_relaxed);
+        tt::ScopedLock l(g_iyuv_mtx);
+        g_iyuv_insts[new_id] = std::move(inst);
+        return (LRESULT)new_id;
+    }
+    case DRV_CLOSE_: {
+        std::shared_ptr<IyuvInst> inst;
+        {
+            tt::ScopedLock l(g_iyuv_mtx);
+            auto it = g_iyuv_insts.find(id);
+            if (it != g_iyuv_insts.end()) { inst = std::move(it->second); g_iyuv_insts.erase(it); }
+        }
+        return 1;
+    }
     case ICM_GETINFO_:
         return fill_icinfo(lp1, lp2, FCC_IYUV_, 0, "IYUV", "Intel IYUV codec", "iyuv_32.dll");
     case ICM_DECOMPRESS_QUERY_: {
@@ -645,11 +678,21 @@ static LRESULT WINAPI tt_iyuv32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPARA
         memcpy((void *)lp2, &out, sizeof(out));
         return ICERR_OK_;
     }
-    case ICM_DECOMPRESS_BEGIN_:
-        return tt_iyuv32_DriverProc(id, nullptr, ICM_DECOMPRESS_QUERY_, lp1, lp2);
+    case ICM_DECOMPRESS_BEGIN_: {
+        LRESULT qr = tt_iyuv32_DriverProc(id, nullptr, ICM_DECOMPRESS_QUERY_, lp1, lp2);
+        if (qr == ICERR_OK_) {
+            if (auto inst = iyuv_lookup(id)) inst->decomp_begun.store(true, std::memory_order_release);
+        }
+        return qr;
+    }
     case ICM_DECOMPRESS_END_:
+        if (auto inst = iyuv_lookup(id)) inst->decomp_begun.store(false, std::memory_order_release);
         return ICERR_OK_;
     case ICM_DECOMPRESS_: {
+        /* Win11 26100 iyuv_32.dll requires ICM_DECOMPRESS_BEGIN before ICM_DECOMPRESS (returns (DWORD)-100). */
+        auto inst = iyuv_lookup(id);
+        if (!inst || !inst->decomp_begun.load(std::memory_order_acquire))
+            return (LRESULT)(DWORD)ICERR_ERROR_;
         if (!lp1 || !tt_mem_readable((const void *)lp1, sizeof(ICDECOMPRESS_))) return ICERR_BADPARAM_;
         ICDECOMPRESS_ icd = {};
         memcpy(&icd, (const void *)lp1, sizeof(icd));
@@ -743,36 +786,67 @@ static LRESULT WINAPI tt_iyuv32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPARA
         BITMAPINFOHEADER_ in = {}, out = {};
         if (!read_bih(icc.lpbiInput, &in) || !read_bih(icc.lpbiOutput, &out)) return ICERR_BADFORMAT_;
         if (iyuv_compress_ok(in, &out) != ICERR_OK_) return ICERR_BADFORMAT_;
-        size_t src_bytes = 0, src_stride = 0;
         uint32_t w = 0, h = 0;
-        if (!dib_image_bytes(in, &src_bytes, &src_stride, &w, &h)) return ICERR_BADFORMAT_;
+        if (!dib_dims(in, &w, &h)) return ICERR_BADFORMAT_;
         uint64_t dst_bytes = 0;
         if (!iyuv_frame_bytes(w, h, &dst_bytes)) return ICERR_BADFORMAT_;
-        if (!tt_mem_readable(icc.lpInput, src_bytes) || !tt_mem_writable(icc.lpOutput, (size_t)dst_bytes))
-            return ICERR_BADPARAM_;
+        if (is_iyuv_fcc(in.biCompression)) {
+            if (in.biSizeImage != 0 && in.biSizeImage < dst_bytes) return ICERR_BADPARAM_;
+            if (!tt_mem_readable(icc.lpInput, (size_t)dst_bytes) || !tt_mem_writable(icc.lpOutput, (size_t)dst_bytes))
+                return ICERR_BADPARAM_;
+            const uint8_t *src = (const uint8_t *)icc.lpInput;
+            uint8_t *dst = (uint8_t *)icc.lpOutput;
+            bool swap_uv = (fcc_lower(in.biCompression) == FCC_YV12_) != (fcc_lower(out.biCompression) == FCC_YV12_);
+            if (!swap_uv) {
+                memmove(dst, src, (size_t)dst_bytes);
+            } else {
+                size_t y_sz = (size_t)w * h;
+                size_t uv_sz = (size_t)(w / 2u) * (h / 2u);
+                bool overlap = (uintptr_t)src < (uintptr_t)dst + (size_t)dst_bytes &&
+                               (uintptr_t)dst < (uintptr_t)src + (size_t)dst_bytes;
+                if (overlap) {
+                    uint8_t *tmp = (uint8_t *)malloc((size_t)dst_bytes);
+                    if (!tmp) return ICERR_MEMORY_;
+                    memcpy(tmp, src, y_sz);
+                    memcpy(tmp + y_sz, src + y_sz + uv_sz, uv_sz);
+                    memcpy(tmp + y_sz + uv_sz, src + y_sz, uv_sz);
+                    memcpy(dst, tmp, (size_t)dst_bytes);
+                    free(tmp);
+                } else {
+                    memcpy(dst, src, y_sz);
+                    memcpy(dst + y_sz, src + y_sz + uv_sz, uv_sz);
+                    memcpy(dst + y_sz + uv_sz, src + y_sz, uv_sz);
+                }
+            }
+        } else {
+            size_t src_bytes = 0, src_stride = 0;
+            if (!dib_image_bytes(in, &src_bytes, &src_stride, &w, &h)) return ICERR_BADFORMAT_;
+            if (!tt_mem_readable(icc.lpInput, src_bytes) || !tt_mem_writable(icc.lpOutput, (size_t)dst_bytes))
+                return ICERR_BADPARAM_;
 
-        const uint8_t *src = (const uint8_t *)icc.lpInput;
-        uint8_t *dst = (uint8_t *)icc.lpOutput;
-        uint8_t *ypl = dst;
-        uint8_t *p1  = dst + (size_t)w * h;
-        uint8_t *p2  = p1 + (size_t)(w / 2u) * (h / 2u);
-        bool yv12 = (fcc_lower(out.biCompression) == FCC_YV12_);
-        uint8_t *upl = yv12 ? p2 : p1;
-        uint8_t *vpl = yv12 ? p1 : p2;
-        bool src_td = in.biHeight < 0;
-        int bpp = in.biBitCount / 8;
-        uint32_t cw = w / 2u;
-        for (uint32_t y = 0; y < h; y++) {
-            uint32_t sy = src_td ? y : (h - 1u - y);
-            const uint8_t *srow = src + (size_t)sy * src_stride;
-            uint8_t *yr = ypl + (size_t)y * w;
-            for (uint32_t x = 0; x < w; x++) {
-                uint8_t yv, uv, vv;
-                bgr_to_yuv(srow[(size_t)x * bpp + 0], srow[(size_t)x * bpp + 1], srow[(size_t)x * bpp + 2], yv, uv, vv);
-                yr[x] = yv;
-                if ((y & 1u) == 0 && (x & 1u) == 0) {
-                    upl[(size_t)(y / 2u) * cw + (x / 2u)] = uv;
-                    vpl[(size_t)(y / 2u) * cw + (x / 2u)] = vv;
+            const uint8_t *src = (const uint8_t *)icc.lpInput;
+            uint8_t *dst = (uint8_t *)icc.lpOutput;
+            uint8_t *ypl = dst;
+            uint8_t *p1  = dst + (size_t)w * h;
+            uint8_t *p2  = p1 + (size_t)(w / 2u) * (h / 2u);
+            bool yv12 = (fcc_lower(out.biCompression) == FCC_YV12_);
+            uint8_t *upl = yv12 ? p2 : p1;
+            uint8_t *vpl = yv12 ? p1 : p2;
+            bool src_td = in.biHeight < 0;
+            int bpp = in.biBitCount / 8;
+            uint32_t cw = w / 2u;
+            for (uint32_t y = 0; y < h; y++) {
+                uint32_t sy = src_td ? y : (h - 1u - y);
+                const uint8_t *srow = src + (size_t)sy * src_stride;
+                uint8_t *yr = ypl + (size_t)y * w;
+                for (uint32_t x = 0; x < w; x++) {
+                    uint8_t yv, uv, vv;
+                    bgr_to_yuv(srow[(size_t)x * bpp + 0], srow[(size_t)x * bpp + 1], srow[(size_t)x * bpp + 2], yv, uv, vv);
+                    yr[x] = yv;
+                    if ((y & 1u) == 0 && (x & 1u) == 0) {
+                        upl[(size_t)(y / 2u) * cw + (x / 2u)] = uv;
+                        vpl[(size_t)(y / 2u) * cw + (x / 2u)] = vv;
+                    }
                 }
             }
         }
@@ -830,8 +904,8 @@ static const AvVfwMeta k_av_vfw[] = {
 
 static bool vfw_fcc_matches(AvVfwKind kind, DWORD comp)
 {
+    if (kind == AvVfwKind::CVID) return comp == FCC_CVID_; /* Win11 iccvid.dll requires lowercase 'cvid' */
     DWORD l = fcc_lower(comp);
-    if (kind == AvVfwKind::CVID) return l == FCC_CVID_;
     if (kind == AvVfwKind::IV50) return l == FCC_IV50_;
     return l == FCC_MSVC_ || l == FCC_CRAM_ || l == FCC_WHAM_;
 }

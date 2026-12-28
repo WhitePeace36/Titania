@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string>
 #include <string.h>
+#include <unordered_map>
 #include <vector>
 
 /* COM interfaces called across ABI boundary must NOT be in an anonymous namespace */
@@ -422,28 +423,237 @@ size_t find_close_tag(const std::string &xml, size_t start, const char *local_na
     return xml.size();
 }
 
-bool has_print_ticket_root(const std::string &xml)
+bool validate_print_ticket_xml(const std::string &xml)
 {
-    /* Require an actual XML opening tag <PrintTicket ...> or <prefix:PrintTicket ...> */
-    for (size_t pos = 0; (pos = xml.find('<', pos)) != std::string::npos; pos++) {
-        size_t i = pos + 1;
-        if (i >= xml.size() || xml[i] == '?' || xml[i] == '!' || xml[i] == '/') continue;
-        size_t gt = xml.find('>', i);
-        if (gt == std::string::npos) return false;
-        size_t sp = i;
-        while (sp < gt && xml[sp] != ' ' && xml[sp] != '\t' && xml[sp] != '\r' && xml[sp] != '\n' && xml[sp] != '/') sp++;
-        size_t tstart = i;
-        for (size_t k = sp; k > i; k--) {
-            if (xml[k - 1] == ':') { tstart = k; break; }
+    const size_t n = xml.size();
+    if (n == 0) return false;
+    /* 1. Valid UTF-8 + XML 1.0 legal character check (no NUL or illegal control chars) */
+    for (size_t i = 0; i < n; ) {
+        unsigned char c = (unsigned char)xml[i];
+        if (c < 0x80u) {
+            if (c < 0x20u && c != '\t' && c != '\n' && c != '\r') return false;
+            i++;
+        } else if (c >= 0xC2u && c <= 0xDFu) {
+            if (i + 1 >= n || ((unsigned char)xml[i + 1] & 0xC0u) != 0x80u) return false;
+            i += 2;
+        } else if (c >= 0xE0u && c <= 0xEFu) {
+            if (i + 2 >= n) return false;
+            unsigned char c1 = (unsigned char)xml[i + 1], c2 = (unsigned char)xml[i + 2];
+            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u) return false;
+            if (c == 0xE0u && c1 < 0xA0u) return false;
+            if (c == 0xEDu && c1 >= 0xA0u) return false; /* UTF-16 surrogate */
+            if (c == 0xEFu && c1 == 0xBFu && (c2 == 0xBEu || c2 == 0xBFu)) return false;
+            i += 3;
+        } else if (c >= 0xF0u && c <= 0xF4u) {
+            if (i + 3 >= n) return false;
+            unsigned char c1 = (unsigned char)xml[i + 1], c2 = (unsigned char)xml[i + 2], c3 = (unsigned char)xml[i + 3];
+            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u || (c3 & 0xC0u) != 0x80u) return false;
+            if (c == 0xF0u && c1 < 0x90u) return false;
+            if (c == 0xF4u && c1 >= 0x90u) return false;
+            i += 4;
+        } else {
+            return false;
         }
-        if (sp - tstart == 11 && xml.compare(tstart, 11, "PrintTicket") == 0) return true;
     }
-    return false;
+
+    auto is_ws = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    auto is_ns = [](unsigned char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c >= 0x80u;
+    };
+    auto is_nc = [&](unsigned char c) {
+        return is_ns(c) || (c >= '0' && c <= '9') || c == '-' || c == '.';
+    };
+    auto skip_ws = [&](size_t &p) { while (p < n && is_ws(xml[p])) p++; };
+    auto read_qname = [&](size_t &p, std::string &full, std::string &pfx, std::string &local) -> bool {
+        if (p >= n || !is_ns((unsigned char)xml[p])) return false;
+        size_t s = p;
+        size_t colon = std::string::npos;
+        while (p < n) {
+            unsigned char c = (unsigned char)xml[p];
+            if (c == ':') {
+                if (colon != std::string::npos) return false;
+                colon = p;
+                p++;
+                if (p >= n || !is_ns((unsigned char)xml[p])) return false;
+                continue;
+            }
+            if (!is_nc(c)) break;
+            p++;
+        }
+        full.assign(xml, s, p - s);
+        if (colon == std::string::npos) { pfx.clear(); local = full; }
+        else { pfx.assign(xml, s, colon - s); local.assign(xml, colon + 1, p - (colon + 1)); }
+        return !local.empty();
+    };
+    auto read_attr_val = [&](size_t &p, std::string &val) -> bool {
+        if (p >= n || (xml[p] != '"' && xml[p] != '\'')) return false;
+        char q = xml[p++];
+        size_t s = p;
+        while (p < n && xml[p] != q) {
+            if (xml[p] == '<') return false;
+            p++;
+        }
+        if (p >= n) return false;
+        val.assign(xml, s, p - s);
+        p++;
+        return true;
+    };
+
+    size_t p = 0;
+    bool seen_root = false;
+    bool at_prolog_start = true;
+    std::vector<std::string> stack;
+    std::unordered_map<std::string, std::string> root_ns;
+    auto find_ns = [&](const std::string &pfx) -> const std::string * {
+        auto it = root_ns.find(pfx);
+        return it == root_ns.end() ? nullptr : &it->second;
+    };
+
+    while (p < n) {
+        if (stack.empty()) {
+            skip_ws(p);
+            if (p != 0) at_prolog_start = false;
+            if (p >= n) break;
+            if (xml[p] != '<') return false;
+        } else if (xml[p] != '<') {
+            while (p < n && xml[p] != '<') {
+                if (xml[p] == ']' && p + 2 < n && xml[p + 1] == ']' && xml[p + 2] == '>') return false;
+                p++;
+            }
+            if (p >= n) break;
+        }
+
+        /* xml[p] == '<' */
+        if (p + 1 >= n) return false;
+        if (xml[p + 1] == '?') {
+            p += 2;
+            std::string target, tp, tl;
+            if (!read_qname(p, target, tp, tl) || !tp.empty()) return false;
+            bool is_xml_ci = (target.size() == 3 &&
+                              ((unsigned char)target[0] | 32u) == 'x' &&
+                              ((unsigned char)target[1] | 32u) == 'm' &&
+                              ((unsigned char)target[2] | 32u) == 'l');
+            if (is_xml_ci) {
+                if (!at_prolog_start || target != "xml") return false;
+                bool has_ver = false;
+                while (p < n) {
+                    size_t ws0 = p;
+                    skip_ws(p);
+                    if (p + 1 < n && xml[p] == '?' && xml[p + 1] == '>') { p += 2; break; }
+                    if (p == ws0) return false;
+                    std::string an, ap, al, av;
+                    if (!read_qname(p, an, ap, al) || !ap.empty()) return false;
+                    skip_ws(p);
+                    if (p >= n || xml[p] != '=') return false;
+                    p++;
+                    skip_ws(p);
+                    if (!read_attr_val(p, av)) return false;
+                    if (an == "version") { if (av != "1.0" && av != "1.1") return false; has_ver = true; }
+                    else if (an != "encoding" && an != "standalone") return false;
+                }
+                if (!has_ver) return false;
+                at_prolog_start = false;
+                continue;
+            }
+            at_prolog_start = false;
+            if (p < n && !is_ws(xml[p]) && !(p + 1 < n && xml[p] == '?' && xml[p + 1] == '>')) return false;
+            size_t end = xml.find("?>", p);
+            if (end == std::string::npos) return false;
+            p = end + 2;
+            continue;
+        }
+        at_prolog_start = false;
+        if (xml.compare(p, 4, "<!--") == 0) {
+            size_t end = xml.find("-->", p + 4);
+            if (end == std::string::npos) return false;
+            if (xml.find("--", p + 4) < end) return false;
+            p = end + 3;
+            continue;
+        }
+        if (xml.compare(p, 9, "<![CDATA[") == 0) {
+            if (stack.empty()) return false;
+            size_t end = xml.find("]]>", p + 9);
+            if (end == std::string::npos) return false;
+            p = end + 3;
+            continue;
+        }
+        if (xml[p + 1] == '/') {
+            if (stack.empty()) return false;
+            p += 2;
+            std::string cname, cp, cl;
+            if (!read_qname(p, cname, cp, cl)) return false;
+            skip_ws(p);
+            if (p >= n || xml[p] != '>') return false;
+            p++;
+            if (stack.back() != cname) return false;
+            stack.pop_back();
+            continue;
+        }
+
+        /* Start tag */
+        if (stack.empty() && seen_root) return false;
+        bool is_root = !seen_root;
+        p++;
+        std::string tname, tpfx, tloc;
+        if (!read_qname(p, tname, tpfx, tloc)) return false;
+        if (is_root && tloc != "PrintTicket") return false;
+
+        std::vector<std::pair<std::string, std::string>> attrs;
+        bool self_close = false;
+        for (;;) {
+            size_t ws0 = p;
+            skip_ws(p);
+            if (p >= n) return false;
+            if (xml[p] == '>') { p++; break; }
+            if (xml[p] == '/' && p + 1 < n && xml[p + 1] == '>') { p += 2; self_close = true; break; }
+            if (p == ws0) return false;
+            std::string an, ap, al, av;
+            if (!read_qname(p, an, ap, al)) return false;
+            skip_ws(p);
+            if (p >= n || xml[p] != '=') return false;
+            p++;
+            skip_ws(p);
+            if (!read_attr_val(p, av)) return false;
+            if (is_root) {
+                if (ap == "xmlns") root_ns[al] = av;
+                else if (an == "xmlns") root_ns[""] = av;
+            }
+            attrs.emplace_back(std::move(an), std::move(av));
+        }
+
+        if (is_root) {
+            seen_root = true;
+            if (const std::string *uri = find_ns(tpfx)) {
+                if (*uri != "http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework")
+                    return false;
+            }
+        }
+        if (tloc == "Value") {
+            for (const auto &kv : attrs) {
+                size_t c = kv.first.find(':');
+                if (c != std::string::npos && kv.first.compare(c + 1, std::string::npos, "type") == 0) {
+                    std::string apfx = kv.first.substr(0, c);
+                    if (const std::string *uri = find_ns(apfx)) {
+                        if (*uri != "http://www.w3.org/2001/XMLSchema-instance") return false;
+                    }
+                    size_t vc = kv.second.find(':');
+                    if (vc != std::string::npos) {
+                        std::string vpfx = kv.second.substr(0, vc);
+                        if (const std::string *vuri = find_ns(vpfx)) {
+                            if (*vuri != "http://www.w3.org/2001/XMLSchema") return false;
+                        }
+                    }
+                }
+            }
+        }
+        if (!self_close) stack.push_back(std::move(tname));
+    }
+    return seen_root && stack.empty();
 }
 
 bool apply_print_ticket_xml(const std::string &xml, tt_devmodew &dm, DWORD scope)
 {
-    if (!has_print_ticket_root(xml)) return false;
+    if (!validate_print_ticket_xml(xml)) return false;
 
     auto find_block = [&](const char *key, size_t *bs, size_t *be, const char *close_local) -> bool {
         size_t pos = xml.find(key);

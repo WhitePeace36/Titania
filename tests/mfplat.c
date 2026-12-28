@@ -145,7 +145,7 @@ static void test_media_types(void)
     CHECK(MFCreateWaveFormatExFromMFMediaType(u, &w, &size, 0) == S_OK && w->wFormatTag == WAVE_FORMAT_EXTENSIBLE && ((WAVEFORMATEXTENSIBLE *)w)->dwChannelMask == 0x3F);
     CoTaskMemFree(w);
     CHECK(MFCreateWaveFormatExFromMFMediaType(t, &w, &size, 0) == E_INVALIDARG);   /* video */
-    CHECK(MFInitMediaTypeFromWaveFormatEx(u, NULL, 0) == E_INVALIDARG);
+    CHECK(MFInitMediaTypeFromWaveFormatEx(u, NULL, 0) == E_POINTER);
     /* MFCalculateImageSize */
     CHECK(MFCalculateImageSize(&MFVideoFormat_RGB32, 64, 48, &v) == S_OK && v == 64 * 48 * 4);
     CHECK(MFCalculateImageSize(&MFVideoFormat_NV12, 64, 48, &v) == S_OK && v == 64 * 48 * 3 / 2);
@@ -687,7 +687,7 @@ static void test_reader(void)
         IMFSourceReader_Release(r);
     }
     CloseHandle(fs.f);
-    CHECK(MFCreateSourceReaderFromByteStream(NULL, NULL, &r) == E_POINTER);
+    CHECK(MFCreateSourceReaderFromByteStream(NULL, NULL, &r) == E_INVALIDARG);
 }
 
 /* ------------------------------------------------------------------ attribute blobs, wrapped types */

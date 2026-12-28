@@ -250,8 +250,9 @@ extern "C" WINAPI uint64_t tt_tick_fast_ms(void);
 /* MMTIME in milliseconds since system start (timeGetTime); a short size leaves it alone */
 static WINAPI UINT tt_timeGetSystemTime(UINT *mmt, UINT size)
 {
-    if (!mmt) return 11;   /* MMSYSERR_INVALPARAM */
+    if (!mmt) return 129;   /* TIMERR_STRUCT (Win11 26100) */
     if (size >= 12 /* sizeof(MMTIME) */) {
+        if (!tt_mem_writable(mmt, 12)) return 129;   /* TIMERR_STRUCT */
         mmt[0] = 1;   /* TIME_MS */
         mmt[1] = (DWORD)tt_tick_fast_ms();
     }
