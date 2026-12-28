@@ -195,7 +195,7 @@ static void test_h11c9_sib64(void)
     size_t len_inner = emit_wrapper_stub(g_eh_base + off_inner, &inner_cont_rel);
     size_t len_dtor  = emit_wrapper_stub(g_eh_base + off_dtor, NULL);
     emit_call_abs_ret(g_eh_base + off_catch, (const void *)on_inner_catch);
-    emit_call_abs_ret(g_eh_base + off_dtor_fn, (const void *)on_dtor_jump);
+    emit_jmp_abs(g_eh_base + off_dtor_fn, (const void *)on_dtor_jump);
     emit_jmp_abs(g_eh_base + off_fh3_jmp, fh3);
 
     g_stub_outer = (void (*)(void (*)(void)))(g_eh_base + off_outer);

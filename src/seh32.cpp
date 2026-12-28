@@ -405,9 +405,9 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
     tt::module_loc loc = tt::locate_module_by_addr(rec->ExceptionAddress);
     struct dl_find_object ho;   /* a fault of the runtime's own code (fault_handler) names the host object */
     if (!loc.found && (uintptr_t)rec->ExceptionAddress >= 0x10000 && _dl_find_object(rec->ExceptionAddress, &ho) == 0 && ho.dlfo_link_map) {
-        const char *name = ho.dlfo_link_map->l_name, *slash = name ? strrchr(name, '/') : NULL;
+        char hbuf[128];
         loc.found = true; loc.base = (uint8_t *)ho.dlfo_link_map->l_addr;
-        snprintf(loc.name, sizeof loc.name, "%s", slash ? slash + 1 : name && *name ? name : "titania");
+        snprintf(loc.name, sizeof loc.name, "%s", tt_host_object_name(ho.dlfo_link_map->l_name, ho.dlfo_map_start, hbuf, sizeof hbuf));
     }
     char by[128]; raise_caller(rec, ctx, by, sizeof by);
     const char *cname = tt_seh_code_name(rec->ExceptionCode);
@@ -588,32 +588,9 @@ struct seh32_fiber_state {
     tt_undo_list undos;   /* what runs on the fiber's own stack (seh.cpp) */
 };
 extern "C" void tt_undo_ready(void);   /* seh_host_unwind.cpp */
-static __attribute__((always_inline)) inline void swap_veh_calls(veh_call_stack &dst)
-{
-    size_t a = veh_calls.n, b = dst.n;
-    if (!(a | b)) return;
-    veh_calls.n = b;
-    dst.n = a;
-    if (!b) {
-        if (__builtin_expect(a == 1, 1)) dst.items[0] = veh_calls.items[0];
-        else memcpy(dst.items, veh_calls.items, a * sizeof(veh_call_frame));
-    } else if (!a) {
-        if (__builtin_expect(b == 1, 1)) veh_calls.items[0] = dst.items[0];
-        else memcpy(veh_calls.items, dst.items, b * sizeof(veh_call_frame));
-    } else {
-        size_t common = a < b ? a : b;
-        for (size_t i = 0; i < common; i++) {
-            veh_call_frame tmp = dst.items[i];
-            dst.items[i] = veh_calls.items[i];
-            veh_calls.items[i] = tmp;
-        }
-        if (a > b) memcpy(&dst.items[b], &veh_calls.items[b], (a - b) * sizeof(veh_call_frame));
-        else if (b > a) memcpy(&veh_calls.items[a], &dst.items[a], (b - a) * sizeof(veh_call_frame));
-    }
-}
 static __attribute__((always_inline)) inline void fiber_swap_fields(seh32_fiber_state *s)
 {
-    swap_veh_calls(s->veh_calls);
+    veh_calls.swap_with(s->veh_calls);
     std::swap(s->top_filter_frame, top_filter_frame);
     std::swap(s->top_filter_fn, top_filter_fn);
     std::swap(s->top_filter_depth, top_filter_depth);
@@ -1393,9 +1370,10 @@ static _Unwind_Reason_Code host_frame32(struct _Unwind_Context *uc, void *arg)
         Dl_info di;
         int r;
         if (dladdr((void *)ip, &di) && di.dli_fname) {
-            const char *fn = strrchr(di.dli_fname, '/');
+            char hbuf[128];
+            const char *fn = tt_host_object_name(di.dli_fname, di.dli_fbase, hbuf, sizeof hbuf);
             r = snprintf(w->line + *w->len, (size_t)(w->cap - *w->len), " <%s:%#lx %s>",
-                         fn ? fn + 1 : di.dli_fname, (unsigned long)(ip - (uintptr_t)di.dli_fbase),
+                         fn, (unsigned long)(ip - (uintptr_t)di.dli_fbase),
                          di.dli_sname ? di.dli_sname : "");
         } else {
             r = snprintf(w->line + *w->len, (size_t)(w->cap - *w->len), " <%#lx>", (unsigned long)ip);
@@ -1421,9 +1399,9 @@ static void log_host_crash32(int sig, siginfo_t *si, ucontext_t *uc, bool pe_thr
         p = crash32_hex(buf, sizeof buf, p, (uint32_t)pc);
         struct dl_find_object o;   /* which host object, without dladdr's lock */
         if (pc >= 0x10000 && _dl_find_object((void *)pc, &o) == 0 && o.dlfo_link_map) {
-            const char *name = o.dlfo_link_map->l_name, *slash = name ? strrchr(name, '/') : NULL;
+            char hbuf[128];
             p = crash32_str(buf, sizeof buf, p, " (");
-            p = crash32_str(buf, sizeof buf, p, slash ? slash + 1 : name && *name ? name : "titania");
+            p = crash32_str(buf, sizeof buf, p, tt_host_object_name(o.dlfo_link_map->l_name, o.dlfo_map_start, hbuf, sizeof hbuf));
             p = crash32_str(buf, sizeof buf, p, "+0x");
             p = crash32_hex(buf, sizeof buf, p, (uint32_t)(pc - (uintptr_t)o.dlfo_link_map->l_addr));
             p = crash32_str(buf, sizeof buf, p, ")");
@@ -1453,7 +1431,8 @@ static void log_host_crash32(int sig, siginfo_t *si, ucontext_t *uc, bool pe_thr
     alarm(2);
     Dl_info di = {};
     if (pc >= 0x10000 && dladdr((void *)pc, &di) && di.dli_fname) {
-        const char *fn = strrchr(di.dli_fname, '/'); fn = fn ? fn + 1 : di.dli_fname;
+        char hbuf[128];
+        const char *fn = tt_host_object_name(di.dli_fname, di.dli_fbase, hbuf, sizeof hbuf);
         tt_log("  sym: %s+%#lx %s\n", fn, (unsigned long)(pc - (uintptr_t)di.dli_fbase), di.dli_sname ? di.dli_sname : "?");
     }
     char line[1024]; int len = snprintf(line, sizeof line, "  trace:");
@@ -1487,9 +1466,9 @@ static void log_host_fault32(int sig, const siginfo_t *si, uintptr_t pc, const c
         p = crash32_hex(buf, sizeof buf, p, (uint32_t)pc);
         struct dl_find_object o;
         if (pc >= 0x10000 && _dl_find_object((void *)pc, &o) == 0 && o.dlfo_link_map) {
-            const char *name = o.dlfo_link_map->l_name, *slash = name ? strrchr(name, '/') : NULL;
+            char hbuf[128];
             p = crash32_str(buf, sizeof buf, p, " (");
-            p = crash32_str(buf, sizeof buf, p, slash ? slash + 1 : name && *name ? name : "titania");
+            p = crash32_str(buf, sizeof buf, p, tt_host_object_name(o.dlfo_link_map->l_name, o.dlfo_map_start, hbuf, sizeof hbuf));
             p = crash32_str(buf, sizeof buf, p, "+0x");
             p = crash32_hex(buf, sizeof buf, p, (uint32_t)(pc - (uintptr_t)o.dlfo_link_map->l_addr));
             p = crash32_str(buf, sizeof buf, p, ")");

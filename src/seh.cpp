@@ -1999,13 +1999,12 @@ static inline bool retriable_continue(CONTEXT *c, bool retriable, DWORD64 orig_r
     return true;
 }
 /* a host address for the logs: its object's name and the offset in it, NULL: not host code (no dladdr: lock-free) */
-static const char *host_object(DWORD64 pc, DWORD64 *off)
+static const char *host_object(DWORD64 pc, DWORD64 *off, char *buf, size_t cap)
 {
     struct dl_find_object o;
     if (pc < 0x10000 || _dl_find_object((void *)(uintptr_t)pc, &o) != 0 || !o.dlfo_link_map) return NULL;
-    const char *name = o.dlfo_link_map->l_name, *slash = name ? strrchr(name, '/') : NULL;
     *off = pc - (DWORD64)o.dlfo_link_map->l_addr;
-    return slash ? slash + 1 : name && *name ? name : "titania";
+    return tt_host_object_name(o.dlfo_link_map->l_name, o.dlfo_map_start, buf, cap);
 }
 static void log_exec_av_diag(const char *tag, const EXCEPTION_RECORD *rec)
 {
@@ -2121,7 +2120,8 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
     char by[128]; raise_caller(rec, ctx, by, sizeof by);
     const char *cname = tt_seh_code_name(rec->ExceptionCode);
     DWORD64 hoff = 0;   /* a fault of the runtime's own code (fault_handler) names the host object */
-    if (!loc.found) if (const char *h = host_object((DWORD64)rec->ExceptionAddress, &hoff)) { loc.found = true; snprintf(loc.name, sizeof loc.name, "%s", h); loc.base = (uint8_t *)rec->ExceptionAddress - hoff; }
+    char hbuf[128];
+    if (!loc.found) if (const char *h = host_object((DWORD64)rec->ExceptionAddress, &hoff, hbuf, sizeof hbuf)) { loc.found = true; snprintf(loc.name, sizeof loc.name, "%s", h); loc.base = (uint8_t *)rec->ExceptionAddress - hoff; }
     if (rec->ExceptionCode == (DWORD)STATUS_ACCESS_VIOLATION && rec->NumberParameters >= 2) {
         const void *fa = (const void *)(uintptr_t)rec->ExceptionInformation[1];
         tt_log("unhandled exception %#x (%s) at %p (%s+%#lx%s): %s of address %#llx\n",
@@ -2352,29 +2352,6 @@ struct seh_fiber_slot {
 };
 static __thread bool fiber_no_memory;   /* for the next switch: tests/callback_exceptions_1440.c */
 extern "C" void tt_undo_ready(void);   /* seh_host_unwind.cpp */
-static __attribute__((always_inline)) inline void swap_veh_calls(veh_call_stack &dst)
-{
-    size_t a = veh_calls.n, b = dst.n;
-    if (!(a | b)) return;
-    veh_calls.n = b;
-    dst.n = a;
-    if (!b) {
-        if (__builtin_expect(a == 1, 1)) dst.items[0] = veh_calls.items[0];
-        else memcpy(dst.items, veh_calls.items, a * sizeof(veh_call_frame));
-    } else if (!a) {
-        if (__builtin_expect(b == 1, 1)) veh_calls.items[0] = dst.items[0];
-        else memcpy(veh_calls.items, dst.items, b * sizeof(veh_call_frame));
-    } else {
-        size_t common = a < b ? a : b;
-        for (size_t i = 0; i < common; i++) {
-            veh_call_frame tmp = dst.items[i];
-            dst.items[i] = veh_calls.items[i];
-            veh_calls.items[i] = tmp;
-        }
-        if (a > b) memcpy(&dst.items[b], &veh_calls.items[b], (a - b) * sizeof(veh_call_frame));
-        else if (b > a) memcpy(&veh_calls.items[a], &dst.items[a], (b - a) * sizeof(veh_call_frame));
-    }
-}
 static __attribute__((always_inline)) inline void fiber_swap_fields(seh_fiber_slot *s)
 {
     int da = ddepth > 0 ? std::min((int)DSTACK_INLINE, ddepth) : 0;
@@ -2394,7 +2371,7 @@ static __attribute__((always_inline)) inline void fiber_swap_fields(seh_fiber_sl
     std::swap(s->special_run, tt_special_run);
     std::swap(s->host_fault_ctx, host_fault_ctx);
     std::swap(s->host_fault_resume, host_fault_resume);
-    swap_veh_calls(s->veh_calls);
+    veh_calls.swap_with(s->veh_calls);
     std::swap(s->top_filter_frame, top_filter_frame);
     std::swap(s->top_filter_fn, top_filter_fn);
     std::swap(s->top_filter_depth, top_filter_depth);
@@ -3656,7 +3633,8 @@ static size_t append_host_addr(char *buf, size_t n, size_t p, DWORD64 pc)   /* "
     p = crash_append_str(buf, n, p, " 0x");
     p = crash_append_hex(buf, n, p, pc);
     DWORD64 off = 0;
-    if (const char *obj = host_object(pc, &off)) {
+    char hbuf[128];
+    if (const char *obj = host_object(pc, &off, hbuf, sizeof hbuf)) {
         p = crash_append_str(buf, n, p, " (");
         p = crash_append_str(buf, n, p, obj);
         p = crash_append_str(buf, n, p, "+0x");
@@ -5057,9 +5035,9 @@ static void host_frame_safe(DWORD64 ip, char *line, int *len, int cap)
 #ifdef DLFO_STRUCT_HAS_EH_DBASE
     struct dl_find_object fo;
     if (_dl_find_object && !_dl_find_object((void *)ip, &fo) && fo.dlfo_link_map && fo.dlfo_link_map->l_name) {
-        const char *n = fo.dlfo_link_map->l_name, *fn = strrchr(n, '/');
+        char hbuf[128];
         p = crash_append_str(line, (size_t)cap, p, " <");
-        p = crash_append_str(line, (size_t)cap, p, *n ? (fn ? fn + 1 : n) : "titania");
+        p = crash_append_str(line, (size_t)cap, p, tt_host_object_name(fo.dlfo_link_map->l_name, fo.dlfo_map_start, hbuf, sizeof hbuf));
         p = crash_append_str(line, (size_t)cap, p, ":0x");
         p = crash_append_hex(line, (size_t)cap, p, ip - (DWORD64)(uintptr_t)fo.dlfo_map_start);
         p = crash_append_str(line, (size_t)cap, p, ">");
@@ -5091,9 +5069,10 @@ static _Unwind_Reason_Code host_frame(struct _Unwind_Context *uc, void *arg)
     } else {
         Dl_info di;
         if (*w->len < w->cap - 80 && dladdr((void *)ip, &di) && di.dli_fname) {
-            const char *fn = strrchr(di.dli_fname, 0x2f);
+            char hbuf[128];
+            const char *fn = tt_host_object_name(di.dli_fname, di.dli_fbase, hbuf, sizeof hbuf);
             int r = snprintf(w->line + *w->len, (size_t)(w->cap - *w->len), " <%s:%#lx %s>",
-                             fn ? fn + 1 : di.dli_fname, (unsigned long)(ip - (DWORD64)di.dli_fbase),
+                             fn, (unsigned long)(ip - (DWORD64)di.dli_fbase),
                              di.dli_sname ? di.dli_sname : "");
             if (r > 0) *w->len += r < w->cap - *w->len ? r : w->cap - *w->len - 1;
         }
@@ -5206,7 +5185,8 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_threa
         p = crash_append_str(buf, sizeof buf, p, pe_thread ? " in host code at 0x" : " in host code [host thread] at 0x");
         p = crash_append_hex(buf, sizeof buf, p, pc);
         DWORD64 off = 0;
-        if (const char *obj = host_object(pc, &off)) {
+        char hbuf[128];
+        if (const char *obj = host_object(pc, &off, hbuf, sizeof hbuf)) {
             p = crash_append_str(buf, sizeof buf, p, " (");
             p = crash_append_str(buf, sizeof buf, p, obj);
             p = crash_append_str(buf, sizeof buf, p, "+0x");
@@ -5273,7 +5253,8 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_threa
     }
     Dl_info di = {};
     if (pc >= 0x10000 && dladdr((void *)pc, &di) && di.dli_fname) {
-        const char *fn = strrchr(di.dli_fname, '/'); fn = fn ? fn + 1 : di.dli_fname;
+        char hbuf[128];
+        const char *fn = tt_host_object_name(di.dli_fname, di.dli_fbase, hbuf, sizeof hbuf);
         tt_log("  sym: %s+%#llx %s\n", fn, (unsigned long long)(pc - (size_t)di.dli_fbase),
                di.dli_sname ? di.dli_sname : "?");
     }
@@ -5281,10 +5262,12 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_threa
     if (pc < 0x10000 && tt_seh_safe_read((uintptr_t)rsp, &ret, sizeof ret)) {
         tt::module_loc loc = tt::locate_module_by_addr_signal((void *)ret);
         Dl_info rdi;   /* not a Windows module: the host library and its nearest symbol */
-        if (!loc.found && dladdr((void *)ret, &rdi) && rdi.dli_fname)
-            tt_log("  called from %#llx (%s+%#llx, %s)\n", (unsigned long long)ret, rdi.dli_fname,
+        if (!loc.found && dladdr((void *)ret, &rdi) && rdi.dli_fname) {
+            char hbuf[128];
+            tt_log("  called from %#llx (%s+%#llx, %s)\n", (unsigned long long)ret,
+                   tt_host_object_name(rdi.dli_fname, rdi.dli_fbase, hbuf, sizeof hbuf),
                    (unsigned long long)(ret - (size_t)rdi.dli_fbase), rdi.dli_sname ? rdi.dli_sname : "?");
-        else
+        } else
             tt_log("  called from %#llx (%s+%#llx)\n", (unsigned long long)ret, loc.found ? loc.name : "?", loc.found ? (unsigned long long)(ret - (DWORD64)loc.base) : 0ull);
     }
     char line[1024]; int len = snprintf(line, sizeof line, "  trace:");

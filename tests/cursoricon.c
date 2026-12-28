@@ -925,7 +925,7 @@ static void test_cursor_cache_swaps(void)
  * huge .ani rate jiffies without int overflow, extreme LookupIconIdFromDirectoryEx / hotspot scaling */
 static void test_fuzz_regressions(void)
 {
-    /* 1. DrawIconEx rejects negative and >1024 dimensions cleanly (bug: negative-size memcpy in make_dib) */
+    /* 1. DrawIconEx rejects negative and GDI-overflowing dimensions cleanly, while allowing >1024px valid sizes */
     {
         BYTE and_b[32] = { 0 }, xor_b[32] = { 0 };
         HICON ic = CreateIcon(inst, 4, 4, 1, 1, and_b, xor_b);
@@ -939,7 +939,10 @@ static void test_fuzz_regressions(void)
             SetLastError(0);
             CHECK(!DrawIconEx(dc, 0, 0, ic, 16, -4, 0, NULL, DI_NORMAL) && GetLastError() == ERROR_INVALID_PARAMETER);
             SetLastError(0);
-            CHECK(!DrawIconEx(dc, 0, 0, ic, 2048, 16, 0, NULL, DI_NORMAL) && GetLastError() == ERROR_INVALID_PARAMETER);
+            CHECK(!DrawIconEx(dc, 0, 0, ic, 65536, 65536, 0, NULL, DI_NORMAL) && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0);
+            CHECK(!DrawIconEx(dc, 0, 0, ic, 0x7FFFFFFF, 0x7FFFFFFF, 0, NULL, DI_NORMAL) && GetLastError() == ERROR_INVALID_PARAMETER);
+            CHECK(DrawIconEx(dc, 0, 0, ic, 2048, 16, 0, NULL, DI_NORMAL));
             CHECK(DrawIconEx(dc, 0, 0, ic, 8, 8, 0, NULL, DI_NORMAL));
             SelectObject(dc, old);
             DeleteObject(bm);

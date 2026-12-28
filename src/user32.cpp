@@ -6,6 +6,7 @@
 #include "user32_internal.h"
 #include "util/guest_copy.h"
 #include "util/keep_errno.h"
+#include "util/try_alloc.h"
 #include "monitor_list.h"
 #include "nls.h"
 #include <unordered_map>
@@ -1360,54 +1361,63 @@ RECT tt_user32::monitor_phys_rect(int idx)
         int w, h; phys_dim(tt_wl_monitor(0), &w, &h);
         return (RECT){ 0, 0, w, h };
     }
-    int cap = n > 16 ? 16 : n;
-    tt_monitor *ms[16];
-    int mw[16], mh[16], px[16], py[16];
-    bool placed[16] = {};
-    for (int k = 0; k < cap; k++) {
-        ms[k] = tt_wl_monitor(k);
-        phys_dim(ms[k], &mw[k], &mh[k]);
+    struct mon_node { tt_monitor *m; int w, h, px, py, q; bool placed; };
+    mon_node stack_nodes[16] = {};
+    std::vector<mon_node> heap_nodes;
+    mon_node *nd = stack_nodes;
+    int cap = n;
+    if (n > 16) {
+        if (tt::try_vec_grow(heap_nodes, (size_t)n)) {
+            heap_nodes.resize((size_t)n);
+            nd = heap_nodes.data();
+        } else {
+            cap = 16;
+        }
     }
-    px[0] = 0; py[0] = 0; placed[0] = true;
-    int q[16], qh = 0, qt = 0;
-    q[qt++] = 0;
+    for (int k = 0; k < cap; k++) {
+        nd[k].m = tt_wl_monitor(k);
+        phys_dim(nd[k].m, &nd[k].w, &nd[k].h);
+    }
+    nd[0].px = 0; nd[0].py = 0; nd[0].placed = true;
+    int qh = 0, qt = 0;
+    nd[qt++].q = 0;
     while (qh < qt) {
-        int a = q[qh++];
-        tt_monitor *ma = ms[a];
+        int a = nd[qh++].q;
+        tt_monitor *ma = nd[a].m;
         double sa = ma->scale > 0.0 ? ma->scale : 1.0;
         for (int b = 0; b < cap; b++) {
-            if (placed[b]) continue;
-            tt_monitor *mb = ms[b];
+            if (nd[b].placed) continue;
+            tt_monitor *mb = nd[b].m;
             bool v_ov = mb->y < ma->y + ma->logical_h && ma->y < mb->y + mb->logical_h;
             bool h_ov = mb->x < ma->x + ma->logical_w && ma->x < mb->x + mb->logical_w;
             if (v_ov && mb->x == ma->x + ma->logical_w) {
-                px[b] = px[a] + mw[a];
-                py[b] = (mb->y == ma->y) ? py[a]
-                      : (mb->y + mb->logical_h == ma->y + ma->logical_h) ? (py[a] + mh[a] - mh[b])
-                      : (py[a] + (int)lround((mb->y - ma->y) * sa));
-                placed[b] = true; q[qt++] = b;
+                nd[b].px = nd[a].px + nd[a].w;
+                nd[b].py = (mb->y == ma->y) ? nd[a].py
+                         : (mb->y + mb->logical_h == ma->y + ma->logical_h) ? (nd[a].py + nd[a].h - nd[b].h)
+                         : (nd[a].py + (int)lround((mb->y - ma->y) * sa));
+                nd[b].placed = true; nd[qt++].q = b;
             } else if (v_ov && mb->x + mb->logical_w == ma->x) {
-                px[b] = px[a] - mw[b];
-                py[b] = (mb->y == ma->y) ? py[a]
-                      : (mb->y + mb->logical_h == ma->y + ma->logical_h) ? (py[a] + mh[a] - mh[b])
-                      : (py[a] + (int)lround((mb->y - ma->y) * sa));
-                placed[b] = true; q[qt++] = b;
+                nd[b].px = nd[a].px - nd[b].w;
+                nd[b].py = (mb->y == ma->y) ? nd[a].py
+                         : (mb->y + mb->logical_h == ma->y + ma->logical_h) ? (nd[a].py + nd[a].h - nd[b].h)
+                         : (nd[a].py + (int)lround((mb->y - ma->y) * sa));
+                nd[b].placed = true; nd[qt++].q = b;
             } else if (h_ov && mb->y == ma->y + ma->logical_h) {
-                py[b] = py[a] + mh[a];
-                px[b] = (mb->x == ma->x) ? px[a]
-                      : (mb->x + mb->logical_w == ma->x + ma->logical_w) ? (px[a] + mw[a] - mw[b])
-                      : (px[a] + (int)lround((mb->x - ma->x) * sa));
-                placed[b] = true; q[qt++] = b;
+                nd[b].py = nd[a].py + nd[a].h;
+                nd[b].px = (mb->x == ma->x) ? nd[a].px
+                         : (mb->x + mb->logical_w == ma->x + ma->logical_w) ? (nd[a].px + nd[a].w - nd[b].w)
+                         : (nd[a].px + (int)lround((mb->x - ma->x) * sa));
+                nd[b].placed = true; nd[qt++].q = b;
             } else if (h_ov && mb->y + mb->logical_h == ma->y) {
-                py[b] = py[a] - mh[b];
-                px[b] = (mb->x == ma->x) ? px[a]
-                      : (mb->x + mb->logical_w == ma->x + ma->logical_w) ? (px[a] + mw[a] - mw[b])
-                      : (px[a] + (int)lround((mb->x - ma->x) * sa));
-                placed[b] = true; q[qt++] = b;
+                nd[b].py = nd[a].py - nd[b].h;
+                nd[b].px = (mb->x == ma->x) ? nd[a].px
+                         : (mb->x + mb->logical_w == ma->x + ma->logical_w) ? (nd[a].px + nd[a].w - nd[b].w)
+                         : (nd[a].px + (int)lround((mb->x - ma->x) * sa));
+                nd[b].placed = true; nd[qt++].q = b;
             }
         }
     }
-    if (idx < cap && placed[idx]) return (RECT){ px[idx], py[idx], px[idx] + mw[idx], py[idx] + mh[idx] };
+    if (idx < cap && nd[idx].placed) return (RECT){ nd[idx].px, nd[idx].py, nd[idx].px + nd[idx].w, nd[idx].py + nd[idx].h };
     tt_monitor *m = tt_wl_monitor(idx), *p = tt_wl_monitor(0);
     double s = p->scale > 0.0 ? p->scale : 1.0;
     int x = (int)lround((m->x - p->x) * s), y = (int)lround((m->y - p->y) * s);

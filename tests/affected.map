@@ -19378,3 +19378,11 @@ tests/test_h23_c3b_tail_1440.c        ^test_h23_c3b_tail_1440\b
 src/user32_msg.cpp                   ^test_h23_c4_timer_1440\b
 src/user32_display.cpp               ^test_h23_c4_timer_1440\b
 tests/test_h23_c4_timer_1440.c       ^test_h23_c4_timer_1440\b
+# test_p2_ui_seh_1440: P2/P3 UI & SEH fixes (monitor_phys_rect, DrawIconEx >1024, SEH l_name & swap_veh_calls, HeapCreateTagsW >64)
+src/user32.cpp                        ^test_p2_ui_seh_1440\b
+src/cursoricon.cpp                    ^test_p2_ui_seh_1440\b
+src/util/veh_common.h                 ^test_p2_ui_seh_1440\b
+src/seh.cpp                           ^test_p2_ui_seh_1440\b
+src/seh32.cpp                         ^test_p2_ui_seh_1440\b
+src/kernel32_nls_cal_ext.cpp          ^test_p2_ui_seh_1440\b
+tests/test_p2_ui_seh_1440.c           ^test_p2_ui_seh_1440\b

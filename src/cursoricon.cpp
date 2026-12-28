@@ -80,7 +80,7 @@ struct px_buf {
     bool assign_zero(size_t cnt) {
         if (!cnt) { ptr.reset(); n = 0; return true; }
         size_t bytes = 0;
-        if (!tt::checked_mul(cnt, sizeof(T), &bytes)) return false;
+        if (!tt::checked_mul(cnt, sizeof(T), &bytes) || !tt::can_alloc_hw(bytes)) return false;
         std::unique_ptr<T[]> p(new (std::nothrow) T[cnt]());
         if (!p) return false;
         ptr = std::move(p);
@@ -1567,7 +1567,13 @@ static WINAPI BOOL tt_DrawIconEx(HDC dc, int x, int y, HICON h, int cx, int cy, 
     if (cx < 0 || cy < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     if (!cx) cx = (flags & DI_DEFAULTSIZE) ? metric(o->is_icon ? 11 : 13) : o->w;
     if (!cy) cy = (flags & DI_DEFAULTSIZE) ? metric(o->is_icon ? 12 : 14) : o->h;
-    if (cx <= 0 || cy <= 0 || cx > 1024 || cy > 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (cx <= 0 || cy <= 0 || cx > 0x7FFFFFF || cy > 0x7FFFFFF) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    size_t npix = 0, dib_bytes = 0;
+    if (!tt::checked_mul((size_t)cx, (size_t)cy, &npix) || !tt::checked_mul(npix, sizeof(uint32_t), &dib_bytes) ||
+        dib_bytes > (size_t)INT_MAX) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     if (!(flags & DI_NORMAL)) return TRUE;   /* Win11: neither image nor mask asked for: nothing drawn, TRUE */
     icon_obj s;
     if (!clone_icon_obj(*o, &s, false) || !scale_icon(&s, cx, cy, true)) {
@@ -1583,59 +1589,78 @@ static WINAPI BOOL tt_DrawIconEx(HDC dc, int x, int y, HICON h, int cx, int cy, 
     HDC off = nullptr; HBITMAP offbm = nullptr; HGDIOBJ offold = nullptr;
     if (brush) {                                               /* flicker-free: compose on the brush first */
         off = api<ccdc_t>("gdi32", "CreateCompatibleDC")(dc);
-        offbm = make_dib(cx, cy, nullptr, nullptr);
+        offbm = off ? make_dib(cx, cy, nullptr, nullptr) : nullptr;
+        if (!off || !offbm) {
+            if (offbm) api<del_t>("gdi32", "DeleteObject")(offbm);
+            if (off) api<ddc_t>("gdi32", "DeleteDC")(off);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+        }
         offold = api<sel_t>("gdi32", "SelectObject")(off, offbm);
         RECT r = { 0, 0, cx, cy };
         api<int (WINAPI *)(HDC, const RECT *, HBRUSH)>("user32", "FillRect")(off, &r, brush);
         target = off; tx = ty = 0;
     }
     HDC mem = api<ccdc_t>("gdi32", "CreateCompatibleDC")(dc);
+    if (!mem) {
+        if (off) { api<sel_t>("gdi32", "SelectObject")(off, offold); api<del_t>("gdi32", "DeleteObject")(offbm); api<ddc_t>("gdi32", "DeleteDC")(off); }
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+    }
+    bool ok = true;
     if ((flags & DI_NORMAL) == DI_NORMAL && s.alpha) {
         px_buf<uint32_t> pm;
         if (!pm.assign_zero(s.argb.size())) {
-            api<ddc_t>("gdi32", "DeleteDC")(mem);
-            if (off) { api<sel_t>("gdi32", "SelectObject")(off, offold); api<del_t>("gdi32", "DeleteObject")(offbm); api<ddc_t>("gdi32", "DeleteDC")(off); }
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+            ok = false;
+        } else {
+            for (size_t i = 0; i < pm.size(); i++) {               /* AlphaBlend wants premultiplied pixels */
+                uint32_t p = s.argb[i], a = p >> 24;
+                pm[i] = (a << 24) | (((p >> 16 & 255) * a / 255) << 16) | (((p >> 8 & 255) * a / 255) << 8) | ((p & 255) * a / 255);
+            }
+            HBITMAP b = make_dib(cx, cy, pm.data(), nullptr);
+            if (!b) {
+                ok = false;
+            } else {
+                HGDIOBJ old = api<sel_t>("gdi32", "SelectObject")(mem, b);
+                typedef BOOL (WINAPI *ab_t)(HDC, int, int, int, int, HDC, int, int, int, int, DWORD);
+                api<ab_t>("gdi32", "GdiAlphaBlend")(target, tx, ty, cx, cy, mem, 0, 0, cx, cy, 0x01FF0000 /* AC_SRC_OVER, 255, AC_SRC_ALPHA */);
+                api<sel_t>("gdi32", "SelectObject")(mem, old);
+                api<del_t>("gdi32", "DeleteObject")(b);
+            }
         }
-        for (size_t i = 0; i < pm.size(); i++) {               /* AlphaBlend wants premultiplied pixels */
-            uint32_t p = s.argb[i], a = p >> 24;
-            pm[i] = (a << 24) | (((p >> 16 & 255) * a / 255) << 16) | (((p >> 8 & 255) * a / 255) << 8) | ((p & 255) * a / 255);
-        }
-        HBITMAP b = make_dib(cx, cy, pm.data(), nullptr);
-        HGDIOBJ old = api<sel_t>("gdi32", "SelectObject")(mem, b);
-        typedef BOOL (WINAPI *ab_t)(HDC, int, int, int, int, HDC, int, int, int, int, DWORD);
-        api<ab_t>("gdi32", "GdiAlphaBlend")(target, tx, ty, cx, cy, mem, 0, 0, cx, cy, 0x01FF0000 /* AC_SRC_OVER, 255, AC_SRC_ALPHA */);
-        api<sel_t>("gdi32", "SelectObject")(mem, old);
-        api<del_t>("gdi32", "DeleteObject")(b);
     } else {
         /* masks: white = keep (AND), image XORed on top, also where the mask keeps the background (a coloured pixel
          * there inverts it: Windows, Wine cursoricon.c tests; bug: zeroed) */
         px_buf<uint32_t> mask, img;
         if (!mask.assign_zero(s.argb.size()) || !img.assign_zero(s.argb.size())) {
-            api<ddc_t>("gdi32", "DeleteDC")(mem);
-            if (off) { api<sel_t>("gdi32", "SelectObject")(off, offold); api<del_t>("gdi32", "DeleteObject")(offbm); api<ddc_t>("gdi32", "DeleteDC")(off); }
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+            ok = false;
+        } else {
+            for (size_t i = 0; i < mask.size(); i++) {
+                mask[i] = s.and_mask[i] ? 0xFFFFFF : 0;
+                img[i] = !s.xor_mono.empty() ? (s.xor_mono[i] ? 0xFFFFFF : 0) : (s.argb[i] & 0xFFFFFF);
+            }
+            HBITMAP mb = make_dib(cx, cy, mask.data(), nullptr), ib = mb ? make_dib(cx, cy, img.data(), nullptr) : nullptr;
+            if (!mb || !ib) {
+                if (mb) api<del_t>("gdi32", "DeleteObject")(mb);
+                if (ib) api<del_t>("gdi32", "DeleteObject")(ib);
+                ok = false;
+            } else {
+                HGDIOBJ old = api<sel_t>("gdi32", "SelectObject")(mem, mb);
+                if (flags & DI_MASK) api<blt_t>("gdi32", "BitBlt")(target, tx, ty, cx, cy, mem, 0, 0, (flags & DI_IMAGE) ? 0x008800C6 /* SRCAND */ : 0x00CC0020 /* SRCCOPY */);
+                api<sel_t>("gdi32", "SelectObject")(mem, ib);
+                if (flags & DI_IMAGE) api<blt_t>("gdi32", "BitBlt")(target, tx, ty, cx, cy, mem, 0, 0, (flags & DI_MASK) ? 0x00660046 /* SRCINVERT */ : 0x00CC0020);
+                api<sel_t>("gdi32", "SelectObject")(mem, old);
+                api<del_t>("gdi32", "DeleteObject")(mb);
+                api<del_t>("gdi32", "DeleteObject")(ib);
+            }
         }
-        for (size_t i = 0; i < mask.size(); i++) {
-            mask[i] = s.and_mask[i] ? 0xFFFFFF : 0;
-            img[i] = !s.xor_mono.empty() ? (s.xor_mono[i] ? 0xFFFFFF : 0) : (s.argb[i] & 0xFFFFFF);
-        }
-        HBITMAP mb = make_dib(cx, cy, mask.data(), nullptr), ib = make_dib(cx, cy, img.data(), nullptr);
-        HGDIOBJ old = api<sel_t>("gdi32", "SelectObject")(mem, mb);
-        if (flags & DI_MASK) api<blt_t>("gdi32", "BitBlt")(target, tx, ty, cx, cy, mem, 0, 0, (flags & DI_IMAGE) ? 0x008800C6 /* SRCAND */ : 0x00CC0020 /* SRCCOPY */);
-        api<sel_t>("gdi32", "SelectObject")(mem, ib);
-        if (flags & DI_IMAGE) api<blt_t>("gdi32", "BitBlt")(target, tx, ty, cx, cy, mem, 0, 0, (flags & DI_MASK) ? 0x00660046 /* SRCINVERT */ : 0x00CC0020);
-        api<sel_t>("gdi32", "SelectObject")(mem, old);
-        api<del_t>("gdi32", "DeleteObject")(mb);
-        api<del_t>("gdi32", "DeleteObject")(ib);
     }
     api<ddc_t>("gdi32", "DeleteDC")(mem);
     if (off) {
-        api<blt_t>("gdi32", "BitBlt")(dc, x, y, cx, cy, off, 0, 0, 0x00CC0020);
+        if (ok) api<blt_t>("gdi32", "BitBlt")(dc, x, y, cx, cy, off, 0, 0, 0x00CC0020);
         api<sel_t>("gdi32", "SelectObject")(off, offold);
         api<del_t>("gdi32", "DeleteObject")(offbm);
         api<ddc_t>("gdi32", "DeleteDC")(off);
     }
+    if (!ok) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return TRUE;
 }
 

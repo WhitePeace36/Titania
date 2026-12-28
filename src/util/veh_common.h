@@ -13,6 +13,8 @@
 #include "guest_probe.h"
 #include "rwlock.h"
 #include "../console_session.h"
+#include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -298,6 +300,29 @@ struct veh_call_stack {
             else items[n++] = items[j];
         }
         __atomic_fetch_sub(&veh_reader_stripes[stripe].n[ep_bit], 1u, __ATOMIC_RELEASE);
+    }
+    __attribute__((always_inline)) inline void swap_with(veh_call_stack &dst)
+    {
+        size_t a = n, b = dst.n;
+        if (!(a | b)) return;
+        n = b;
+        dst.n = a;
+        if (!b) {
+            if (__builtin_expect(a == 1, 1)) dst.items[0] = items[0];
+            else memcpy(dst.items, items, a * sizeof(veh_call_frame));
+        } else if (!a) {
+            if (__builtin_expect(b == 1, 1)) items[0] = dst.items[0];
+            else memcpy(items, dst.items, b * sizeof(veh_call_frame));
+        } else {
+            size_t common = a < b ? a : b;
+            for (size_t i = 0; i < common; i++) {
+                veh_call_frame tmp = dst.items[i];
+                dst.items[i] = items[i];
+                items[i] = tmp;
+            }
+            if (a > b) memcpy(&dst.items[b], &items[b], (a - b) * sizeof(veh_call_frame));
+            else if (b > a) memcpy(&items[a], &dst.items[a], (b - a) * sizeof(veh_call_frame));
+        }
     }
 };
 static __thread veh_call_stack veh_calls;
@@ -791,4 +816,154 @@ static inline void tt_write_callers_address(void *const frames[2], ULONG n, void
         void *v = n > 1 ? frames[1] : nullptr;
         (void)tt_probe_write_val(callers_caller, v, &pst);
     }
+}
+
+/* ---- Async-signal-safe host object basename resolver (resolves /proc/self/fd/<N> & strips memfd:) ---- */
+static inline const char *tt_is_fd_path(const char *p)
+{
+    const char *num = nullptr;
+    if (!strncmp(p, "/proc/self/fd/", 14)) num = p + 14;
+    else if (!strncmp(p, "/dev/fd/", 8)) num = p + 8;
+    else if (!strncmp(p, "/proc/", 6)) {
+        const char *q = p + 6;
+        while (*q >= '0' && *q <= '9') q++;
+        if (q > p + 6 && !strncmp(q, "/fd/", 4)) num = q + 4;
+    }
+    if (!num || !*num) return nullptr;
+    for (const char *q = num; *q; q++) if (*q < '0' || *q > '9') return nullptr;
+    return num;
+}
+
+static inline uintptr_t tt_parse_hex_safe(const char *s, const char **end)
+{
+    uintptr_t v = 0;
+    while (*s) {
+        unsigned d;
+        if (*s >= '0' && *s <= '9') d = (unsigned)(*s - '0');
+        else if (*s >= 'a' && *s <= 'f') d = (unsigned)(*s - 'a' + 10);
+        else if (*s >= 'A' && *s <= 'F') d = (unsigned)(*s - 'A' + 10);
+        else break;
+        v = (v << 4) | d;
+        s++;
+    }
+    *end = s;
+    return v;
+}
+
+static inline const char *tt_extract_host_basename(const char *path, bool must_copy, const char *empty_fallback,
+                                                   char *out, size_t cap)
+{
+    size_t len = strlen(path);
+    bool stripped = false;
+    if (len >= 10 && !memcmp(path + len - 10, " (deleted)", 10)) { len -= 10; stripped = true; }
+    const char *base = path;
+    for (size_t i = len; i > 0; i--) { if (path[i - 1] == '/') { base = path + i; break; } }
+    size_t blen = (size_t)((path + len) - base);
+    if (!blen) return empty_fallback;
+    if (blen >= 6 && !memcmp(base, "memfd:", 6)) {
+        base += 6; blen -= 6;
+        if (!blen) return "memfd";
+    }
+    if (!must_copy && !stripped) return base;
+    if (!out || cap < 2) return must_copy ? empty_fallback : base;
+    size_t n = blen < cap - 1 ? blen : cap - 1;
+    memcpy(out, base, n);
+    out[n] = '\0';
+    return out;
+}
+
+static __attribute__((noinline, cold)) const char *tt_resolve_map_path_safe(const void *map_start, char *out, size_t cap)
+{
+    if (!map_start || !out || cap < 2) return nullptr;
+    int fd;
+    do { fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return nullptr;
+    const uintptr_t addr = (uintptr_t)map_start;
+    char chunk[256], line[512];
+    size_t llen = 0;
+    bool overflow = false;
+    const char *found = nullptr;
+    auto check_line = [&]() -> bool {
+        line[llen] = '\0';
+        const char *end = nullptr;
+        uintptr_t lo = tt_parse_hex_safe(line, &end);
+        if (!end || *end != '-') return false;
+        uintptr_t hi = tt_parse_hex_safe(end + 1, &end);
+        if (addr < lo || addr >= hi) return false;
+        const char *p = end;
+        for (int field = 0; field < 4; field++) {
+            while (*p == ' ' || *p == '\t') p++;
+            while (*p && *p != ' ' && *p != '\t') p++;
+        }
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '/')
+            found = tt_extract_host_basename(p, /*must_copy=*/true, nullptr, out, cap);
+        return true;
+    };
+    for (;;) {
+        ssize_t r = read(fd, chunk, sizeof chunk);
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r == 0) {
+            if (llen && !overflow) check_line();
+            break;
+        }
+        for (ssize_t i = 0; i < r; i++) {
+            if (chunk[i] == '\n') {
+                bool done = !overflow && check_line();
+                llen = 0; overflow = false;
+                if (done) { close(fd); return found; }
+            } else if (llen + 1 < sizeof line) {
+                line[llen++] = chunk[i];
+            } else {
+                overflow = true;
+            }
+        }
+    }
+    close(fd);
+    return found;
+}
+
+static __attribute__((noinline, cold)) const char *tt_resolve_readlink_safe(const char *fd_path, char *out, size_t cap)
+{
+    char tmp[512];
+    ssize_t r = readlink(fd_path, tmp, sizeof tmp - 1);
+    if (r <= 0) return nullptr;
+    tmp[r] = '\0';
+    return tt_extract_host_basename(tmp, /*must_copy=*/true, nullptr, out, cap);
+}
+
+static __attribute__((noinline, cold)) const char *tt_resolve_fd_name_safe(const char *fd_path, const char *fd_num,
+                                                                           const void *map_start, char *out, size_t cap)
+{
+    if (!out || cap < 2) return "memfd";
+    int saved_errno = errno;
+    char fd_copy[24];
+    size_t fnlen = strlen(fd_num);
+    if (fnlen >= sizeof fd_copy) fnlen = sizeof fd_copy - 1;
+    memcpy(fd_copy, fd_num, fnlen);
+    fd_copy[fnlen] = '\0';
+
+    const char *res = tt_resolve_map_path_safe(map_start, out, cap);
+    if (!res) res = tt_resolve_readlink_safe(fd_path, out, cap);
+    errno = saved_errno;
+    if (res) return res;
+    size_t pos = 0;
+    auto put = [&](const char *s, size_t n) {
+        size_t avail = cap - 1 - pos;
+        if (n > avail) n = avail;
+        if (n) { memcpy(out + pos, s, n); pos += n; }
+    };
+    put("[fd ", 4);
+    put(fd_copy, fnlen);
+    put("]", 1);
+    out[pos] = '\0';
+    return out;
+}
+
+static inline const char *tt_host_object_name(const char *name, const void *map_start, char *out, size_t cap)
+{
+    if (!name || !*name) return "titania";
+    if (const char *fd_num = tt_is_fd_path(name))
+        return tt_resolve_fd_name_safe(name, fd_num, map_start, out, cap);
+    return tt_extract_host_basename(name, /*must_copy=*/false, "titania", out, cap);
 }

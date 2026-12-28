@@ -2303,14 +2303,23 @@ static WINAPI DWORD tt_HeapCreateTagsW(HANDLE hHeap, DWORD dwFlags, const WCHAR 
         tt_set_last_error(ERR_INVALID_HANDLE_K2);
         return 0u;
     }
-    std::u16string prefix;
+    struct TagName25 { WCHAR buf[25]; };
+    WCHAR prefix[25] = {};
+    size_t pfx_len = 0;
+    auto set_prefix = [&](const std::u16string &s) {
+        pfx_len = s.size() > 24u ? 24u : s.size();
+        if (pfx_len) memcpy(prefix, s.data(), pfx_len * sizeof(WCHAR));
+        prefix[pfx_len] = 0;
+    };
+    std::u16string tmp;
     if (lpTagPrefix) {
-        if (!read_guest_wstr(lpTagPrefix, 256, prefix)) {
+        if (!read_guest_wstr(lpTagPrefix, 256, tmp)) {
             tt_set_last_error(ERR_NOACCESS_K2);
             return 0u;
         }
+        set_prefix(tmp);
     }
-    std::vector<std::u16string> names;
+    std::vector<TagName25> names;
     if (lpTagNames) {
         const WCHAR *p = lpTagNames;
         WCHAR first = 0;
@@ -2319,31 +2328,55 @@ static WINAPI DWORD tt_HeapCreateTagsW(HANDLE hHeap, DWORD dwFlags, const WCHAR 
             return 0u;
         }
         if (first == '!') {
-            std::u16string pfx;
-            if (!read_guest_wstr(p + 1, 256, pfx)) {
+            if (!read_guest_wstr(p + 1, 256, tmp)) {
                 tt_set_last_error(ERR_NOACCESS_K2);
                 return 0u;
             }
-            prefix = pfx;
-            p += 1 + pfx.size() + 1;
+            set_prefix(tmp);
+            p += 1 + tmp.size() + 1;
         }
-        for (size_t count = 0; count < 64u; count++) {
+        for (;;) {
             WCHAR ch = 0;
             if (!tt_probe_read_val(p, &ch)) {
                 tt_set_last_error(ERR_NOACCESS_K2);
                 return 0u;
             }
             if (ch == 0) break;
-            std::u16string nm;
-            if (!read_guest_wstr(p, 256, nm)) {
+            if (names.size() >= MAX_WIN32_HEAP_TAG_INDEX) {
+                tt_set_last_error(ERR_OUTOFMEMORY_K2);
+                return 0u;
+            }
+            if (!read_guest_wstr(p, 256, tmp)) {
                 tt_set_last_error(ERR_NOACCESS_K2);
                 return 0u;
             }
-            names.push_back(prefix.empty() ? nm : (prefix + nm));
-            p += nm.size() + 1;
+            if (!tt::try_vec_grow(names, names.size() + 1u)) {
+                tt_set_last_error(ERR_OUTOFMEMORY_K2);
+                return 0u;
+            }
+            TagName25 tag = {};
+            if (pfx_len) memcpy(tag.buf, prefix, pfx_len * sizeof(WCHAR));
+            size_t rem = 24u - pfx_len;
+            size_t nm_copy = tmp.size() > rem ? rem : tmp.size();
+            if (nm_copy) memcpy(tag.buf + pfx_len, tmp.data(), nm_copy * sizeof(WCHAR));
+            tag.buf[pfx_len + nm_copy] = 0;
+            names.push_back(tag);
+            p += tmp.size() + 1;
         }
     }
-    if (names.empty()) names.push_back(prefix.empty() ? u"Tag" : prefix);
+    if (names.empty()) {
+        if (!tt::try_vec_grow(names, 1u)) {
+            tt_set_last_error(ERR_OUTOFMEMORY_K2);
+            return 0u;
+        }
+        TagName25 tag = {};
+        if (pfx_len) {
+            memcpy(tag.buf, prefix, (pfx_len + 1u) * sizeof(WCHAR));
+        } else {
+            tag.buf[0] = 'T'; tag.buf[1] = 'a'; tag.buf[2] = 'g'; tag.buf[3] = 0;
+        }
+        names.push_back(tag);
+    }
 
     /* Pre-allocate guest tag strings outside g_heap_k2_lock (avoids AB-BA with HeapLock(GetProcessHeap())). */
     size_t added_bytes = 0;
@@ -2362,9 +2395,7 @@ static WINAPI DWORD tt_HeapCreateTagsW(HANDLE hHeap, DWORD dwFlags, const WCHAR 
             tt_set_last_error(ERR_OUTOFMEMORY_K2);
             return 0u;
         }
-        size_t copy_n = nm.size() > 24u ? 24u : nm.size();
-        if (copy_n) memcpy(gstr, nm.data(), copy_n * sizeof(WCHAR));
-        gstr[copy_n] = 0;
+        memcpy(gstr, nm.buf, sizeof(nm.buf));
         HeapTagEntry e = {};
         e.guest_name = gstr;
         added.push_back(e);
