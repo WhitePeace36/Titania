@@ -21,6 +21,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <dirent.h>
 #include <climits>
@@ -113,6 +114,12 @@ struct ADLContextImpl {
 static pthread_mutex_t adl_lock = PTHREAD_MUTEX_INITIALIZER;
 static ADLContextImpl *adl_contexts;   /* live contexts: a stale or foreign handle is rejected, not followed */
 static ADLContextImpl *adl_default;    /* ADL_Main_Control_Create's */
+static ADLContextImpl *adl_retired;    /* zero-ref contexts retired during tt_unwind_ending (reuses next) */
+
+static void adl_delete_list(ADLContextImpl *list)
+{
+    while (list) { ADLContextImpl *nx = list->next; delete list; list = nx; }
+}
 
 static ADLContextImpl *build(adl_malloc_t alloc)
 {
@@ -170,20 +177,28 @@ static void adl_release(void *p)
     if (!p) return;
     ADLContextImpl *c = static_cast<ADLContextImpl *>(p);
     bool del = false;
+    ADLContextImpl *retired = nullptr;
     {
         tt::ScopedLock l(adl_lock);
         if (--c->refs == 0) del = true;
+        retired = adl_retired;
+        adl_retired = nullptr;
     }
     if (del) delete c;
+    adl_delete_list(retired);
 }
-/* at_end=true unwind path: plain mutex lock without tt_nosuspend nesting (SIB-H14A-4). */
+/* at_end=true unwind path: plain mutex lock without tt_nosuspend nesting (SIB-H14A-4);
+ * defer delete intrusively during tt_unwind_ending to avoid glibc malloc arena deadlock. */
 static void adl_release_unwind(void *p)
 {
     if (!p) return;
     ADLContextImpl *c = static_cast<ADLContextImpl *>(p);
     bool del = false;
     tt_mutex_lock_plain(&adl_lock);
-    if (--c->refs == 0) del = true;
+    if (--c->refs == 0) {
+        if (tt_unwind_ending) { c->next = adl_retired; adl_retired = c; }
+        else del = true;
+    }
     tt_mutex_unlock_plain(&adl_lock);
     if (del) delete c;
 }
@@ -266,7 +281,7 @@ static CDECL int tt_ADL2_Main_Control_Create(adl_malloc_t alloc, int enum_connec
 static CDECL int tt_ADL2_Main_Control_Destroy(void *handle)
 {
     if (!handle) return ADL_ERR_NULL_POINTER;
-    ADLContextImpl *doomed = nullptr;
+    ADLContextImpl *doomed = nullptr, *retired = nullptr;
     {
         tt::ScopedLock l(adl_lock);
         ADLContextImpl *c = nullptr;
@@ -274,8 +289,10 @@ static CDECL int tt_ADL2_Main_Control_Destroy(void *handle)
         if (!c) return ADL_ERR_INVALID_PARAM;
         unlink_ctx_locked(c);
         if (--c->refs == 0) doomed = c;
+        retired = adl_retired; adl_retired = nullptr;
     }
     delete doomed;
+    adl_delete_list(retired);
     return ADL_OK;
 }
 /* ADL 1: one context; a second Create keeps it and succeeds, as AMD's DLL answers (bug: ADL_OK_WARNING sent
@@ -301,15 +318,17 @@ static CDECL int tt_ADL_Main_Control_Create(adl_malloc_t alloc, int enum_connect
 }
 static CDECL int tt_ADL_Main_Control_Destroy(void)
 {
-    ADLContextImpl *doomed = nullptr;
+    ADLContextImpl *doomed = nullptr, *retired = nullptr;
     {
         tt::ScopedLock l(adl_lock);
         ADLContextImpl *c = adl_default;
         if (!c) return ADL_OK;   /* nothing to release */
         unlink_ctx_locked(c);
         if (--c->refs == 0) doomed = c;
+        retired = adl_retired; adl_retired = nullptr;
     }
     delete doomed;
+    adl_delete_list(retired);
     return ADL_OK;
 }
 static CDECL int tt_ADL_Main_Control_Refresh(void) { Held h(nullptr); return h.c ? ADL_OK : h.err; }

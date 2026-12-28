@@ -827,7 +827,7 @@ void ctx_release_unwind(void *p)
 void dispatch_outputs_and_release(InteractionContext *ctx, INTERACTION_CONTEXT_OUTPUT_CALLBACK_ cb,
                                   void *client_data, std::vector<INTERACTION_CONTEXT_OUTPUT_> &outputs)
 {
-    tt::UnwindUndo ctx_undo(ctx, ctx_release_unwind, /*at_end=*/true);
+    tt::UnwindUndo ctx_undo(ctx, ctx_release_unwind);
     if (!outputs.empty() && cb && tt_code_callable((const void *)cb)) {
         auto *owned = new (std::nothrow) std::vector<INTERACTION_CONTEXT_OUTPUT_>(std::move(outputs));
         if (owned) {

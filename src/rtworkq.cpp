@@ -603,8 +603,16 @@ struct UserQueue {
     LONG shared_priority = 0;
     MmcssInfo mmcss;
     int mmcss_active = 0;     /* atomic mirror of mmcss.registered for lock-free fast path */
+    UserQueue *ho_next = nullptr;
+    uint8_t ho_kind = 0;      /* intrusive handover queue link (under ho_lock) */
     ~UserQueue() { free(shared_class); }
 };
+
+enum HandoverKind : uint8_t { HO_NONE = 0, HO_DRAIN = 1, HO_WINDOW = 2, HO_SERIAL = 3 };
+pthread_mutex_t ho_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t ho_cv = PTHREAD_COND_INITIALIZER;
+UserQueue *ho_head = nullptr, *ho_tail = nullptr;
+bool ho_started = false;
 
 pthread_mutex_t queues_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<UserQueue *> user_queues;
@@ -728,8 +736,10 @@ DWORD alloc_queue_id_locked(void)
     }
 }
 
+void ensure_handover_helper(void);
 DWORD publish_queue(UserQueue *q)
 {
+    ensure_handover_helper();
     tt::ScopedLock l(queues_lock);
     q->id = alloc_queue_id_locked();
     user_queues.push_back(q);
@@ -804,6 +814,92 @@ static bool rtwq_test_fail_handover(void)
     return on;
 }
 
+void drain_queue(void *p);
+bool start_window_thread(UserQueue *q);
+void serial_advance(UserQueue *sq);
+
+/* Dedicated host handover helper: started once on a clean thread so at_end=true TerminateThread unwinds
+ * never allocate (new Work) or spawn threads inside tt_unwind_ending / tt_nosuspend. */
+void *rtwq_handover_thread(void *)
+{
+    for (;;) {
+        UserQueue *uq = nullptr;
+        uint8_t kind = HO_NONE;
+        {
+            tt::ScopedLock l(ho_lock);
+            while (!ho_head) pthread_cond_wait(&ho_cv, &ho_lock);
+            uq = ho_head;
+            ho_head = uq->ho_next;
+            if (!ho_head) ho_tail = nullptr;
+            uq->ho_next = nullptr;
+            kind = uq->ho_kind;
+            uq->ho_kind = HO_NONE;
+        }
+        bool ok = false;
+        if (!tt_process_is_terminating() && !rtwq_test_fail_handover()) {
+            if (kind == HO_DRAIN) {
+                ok = queue_work_host(drain_queue, uq);
+            } else if (kind == HO_WINDOW) {
+                ok = queue_work_host([](void *o) {
+                    UserQueue *q = (UserQueue *)o;
+                    bool dead = false;
+                    { tt::ScopedLock l(q->m); dead = q->dead; }
+                    if (dead || tt_process_is_terminating() || rtwq_test_fail_handover() || !start_window_thread(q))
+                        unref_queue(q);
+                }, uq);
+            } else if (kind == HO_SERIAL) {
+                ok = queue_work_host([](void *o) {
+                    UserQueue *q = (UserQueue *)o;
+                    if (!tt_process_is_terminating()) serial_advance(q);
+                    unref_queue(q);
+                }, uq);
+            }
+        }
+        if (!ok) {
+            if (kind == HO_DRAIN || kind == HO_SERIAL) {
+                tt_mutex_lock_plain(&uq->m);
+                uq->draining = false;
+                if (uq->dead) pthread_cond_broadcast(&uq->idle);
+                tt_mutex_unlock_plain(&uq->m);
+            }
+            unref_queue_host_only(uq);
+        }
+    }
+    return nullptr;
+}
+
+void ensure_handover_helper(void)
+{
+    if (__atomic_load_n(&ho_started, __ATOMIC_ACQUIRE)) return;
+    tt::ScopedLock l(ho_lock);
+    if (ho_started || tt_process_is_terminating()) return;
+    pthread_t t;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&a, 256 << 10);
+    int rc = pthread_create(&t, &a, rtwq_handover_thread, nullptr);
+    pthread_attr_destroy(&a);
+    if (rc == 0) __atomic_store_n(&ho_started, true, __ATOMIC_RELEASE);
+}
+
+bool enqueue_handover_plain(UserQueue *uq, uint8_t kind)
+{
+    tt_mutex_lock_plain(&ho_lock);
+    if (!ho_started || uq->ho_kind != HO_NONE) {
+        tt_mutex_unlock_plain(&ho_lock);
+        return false;
+    }
+    uq->ho_kind = kind;
+    uq->ho_next = nullptr;
+    if (ho_tail) ho_tail->ho_next = uq;
+    else ho_head = uq;
+    ho_tail = uq;
+    pthread_cond_broadcast(&ho_cv);
+    tt_mutex_unlock_plain(&ho_lock);
+    return true;
+}
+
 void drain_queue(void *p)
 {
     UserQueue *q = (UserQueue *)p;
@@ -819,7 +915,7 @@ void drain_queue(void *p)
     tt::UnwindUndo host_ended(q, [](void *o) {
         if (!tt_unwind_ending) return;
         UserQueue *uq = (UserQueue *)o;
-        if (tt_process_is_terminating() || rtwq_test_fail_handover() || !queue_work_host(drain_queue, o)) {
+        if (tt_process_is_terminating() || rtwq_test_fail_handover() || !enqueue_handover_plain(uq, HO_DRAIN)) {
             tt_mutex_lock_plain(&uq->m);
             uq->draining = false;
             if (uq->dead) pthread_cond_broadcast(&uq->idle);
@@ -833,7 +929,6 @@ void drain_queue(void *p)
     unref_queue(q);
 }
 
-bool start_window_thread(UserQueue *q);
 void window_queue(void *p)
 {
     UserQueue *q = (UserQueue *)p;
@@ -845,7 +940,7 @@ void window_queue(void *p)
     tt::UnwindUndo host_ended(q, [](void *o) {
         if (!tt_unwind_ending) return;
         UserQueue *uq = (UserQueue *)o;
-        if (tt_process_is_terminating() || rtwq_test_fail_handover() || !start_window_thread(uq))
+        if (tt_process_is_terminating() || rtwq_test_fail_handover() || !enqueue_handover_plain(uq, HO_WINDOW))
             unref_queue_host_only(uq);
     }, true);
     const Win32 &w = w32();
@@ -876,6 +971,7 @@ void window_queue(void *p)
 WINAPI DWORD window_thread(void *q) { window_queue(q); return 0; }
 bool start_window_thread(UserQueue *q)
 {
+    ensure_handover_helper();
     DWORD err;
     HANDLE t = tt_thread_create_internal(0, window_thread, q, 0, nullptr, &err);
     if (t) tt_handle_close(t);
@@ -989,11 +1085,7 @@ public:
             tt_mutex_unlock_plain(&sq->m);
             if (tt_unwind_ending) {
                 if (need_worker) {
-                    if (!queue_work_host([](void *o) {
-                        UserQueue *q = (UserQueue *)o;
-                        if (!tt_process_is_terminating()) serial_advance(q);
-                        unref_queue(q);
-                    }, sq)) {
+                    if (rtwq_test_fail_handover() || !enqueue_handover_plain(sq, HO_SERIAL)) {
                         tt_mutex_lock_plain(&sq->m);
                         sq->draining = false;
                         if (sq->dead) pthread_cond_broadcast(&sq->idle);

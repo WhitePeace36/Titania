@@ -36,6 +36,7 @@ extern ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest);
 #include "util/byte_lock.h"
 #include "util/code_ptr.h"
 #include "util/handle_rights.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/exit_code.h"
 #include "util/completing.h"
@@ -2052,6 +2053,7 @@ struct mailslot_sync_wait {
     bool cancelled;
     bool linked;
     int refs;   /* protected by core->mu */
+    mailslot_sync_wait *next_retired = nullptr;
 };
 
 static constexpr uint32_t MAILSLOT_SHM_MAGIC = 0x4D534C54u; /* "MSLT" */
@@ -2139,6 +2141,7 @@ static pthread_mutex_t g_mailslot_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<mailslot_file_id, mailslot_core *, mailslot_file_id_hash> g_mailslots_by_id;
 static std::unordered_map<tt_object *, mailslot_handle *> g_mailslot_objs;
 static uint32_t g_mailslot_count = 0;
+static mailslot_sync_wait *g_mailslot_retired_sw = nullptr;
 
 static bool mailslot_server_alive_fd(int io_fd) { return io_fd >= 0 && tt_byte_held(io_fd, 1); }
 
@@ -2216,6 +2219,24 @@ static void mailslot_core_release(mailslot_core *c, bool plain = false)
     if (plain) tt_mutex_unlock_plain(&g_mailslot_lock);
     else pthread_mutex_unlock(&g_mailslot_lock);
     if (last) delete c;
+}
+
+static void mailslot_drain_retired_sw(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_mailslot_retired_sw, __ATOMIC_ACQUIRE), 1)) return;
+    mailslot_sync_wait *list = nullptr;
+    {
+        tt::ScopedLock lk(g_mailslot_lock);
+        list = g_mailslot_retired_sw;
+        __atomic_store_n(&g_mailslot_retired_sw, (mailslot_sync_wait *)nullptr, __ATOMIC_RELEASE);
+    }
+    while (list) {
+        mailslot_sync_wait *nx = list->next_retired;
+        mailslot_core *drop = list->core;
+        delete list;
+        if (drop) mailslot_core_release(drop);
+        list = nx;
+    }
 }
 
 static int64_t ms_to_nt_timeout(DWORD ms)
@@ -2641,7 +2662,11 @@ bool tt_mailslot_cancel_sync(uint64_t serial)
 
 void tt_mailslot_thread_gone(tt_thread *t)
 {
-    if (!t || !t->serial || !__atomic_load_n(&g_mailslot_count, __ATOMIC_ACQUIRE)) return;
+    if (!t || !t->serial) return;
+    if (!__atomic_load_n(&g_mailslot_count, __ATOMIC_ACQUIRE)) {
+        mailslot_drain_retired_sw();
+        return;
+    }
     uint64_t serial = t->serial;
     std::vector<mailslot_core *> cores;
     {
@@ -2682,6 +2707,7 @@ void tt_mailslot_thread_gone(tt_thread *t)
         for (mailslot_core *dc : drop_cores) mailslot_core_release(dc);
         mailslot_core_release(c);
     }
+    mailslot_drain_retired_sw();
 }
 
 void tt_mailslot_destroy_obj(tt_object *o)
@@ -2700,6 +2726,7 @@ void tt_mailslot_destroy_obj(tt_object *o)
     if (mh->srv_lock_fd >= 0) close(mh->srv_lock_fd);
     mailslot_core_release(mh->core);
     delete mh;
+    mailslot_drain_retired_sw();
 }
 
 bool tt_mailslot_export(tt_object *o, int *fd_out, std::string *path_out, uint32_t *flags_out)
@@ -3214,7 +3241,7 @@ static void mailslot_sync_undo(void *p)
     auto *sw = (mailslot_sync_wait *)p;
     if (!sw) return;
     mailslot_core *c = sw->core;
-    mailslot_core *drop = nullptr;
+    bool last = false;
     {
         tt::PlainLock l(c->mu);
         if (sw->linked) {
@@ -3224,12 +3251,17 @@ static void mailslot_sync_undo(void *p)
             sw->linked = false;
             sw->refs--;
         }
-        if (--sw->refs == 0) {
-            drop = sw->core;
-            delete sw;
-        }
+        last = (--sw->refs == 0);
     }
-    if (drop) mailslot_core_release(drop, true);
+    if (!last) return;
+    if (tt_unwind_ending) {
+        tt::PlainLock lk(g_mailslot_lock);
+        sw->next_retired = g_mailslot_retired_sw;
+        __atomic_store_n(&g_mailslot_retired_sw, sw, __ATOMIC_RELEASE);
+        return;
+    }
+    delete sw;
+    mailslot_core_release(c, true);
 }
 
 static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_core *c, void *buf, ULONG len,

@@ -22,6 +22,7 @@
 #include "util/apc_due.h"
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/code_ptr.h"
 #include "util/plain_lock.h"
@@ -7597,9 +7598,15 @@ static void fls_wait_runs(DWORD slot)
 }
 struct fls_free_ctx {
     FLS_INFO_CHUNK_ *ch;
+    fls_free_ctx *next_retired;
     unsigned in_c;
     void *vals[];
 };
+static fls_free_ctx *g_fls_retired_ctxs;
+static void fls_drain_retired(fls_free_ctx *list)
+{
+    while (list) { fls_free_ctx *nx = list->next_retired; free(list); list = nx; }
+}
 static void fls_free_finish(void *p)
 {
     if (!p) return;
@@ -7617,8 +7624,13 @@ static void fls_free_finish(void *p)
         tt::PlainLock l(tls_lock);
         __atomic_store_n(&ch->callbacks[in_c].callback, (void *)NULL, __ATOMIC_RELEASE);
         if (ch->count > 0) ch->count--;
+        if (ctx && tt_unwind_ending) {
+            ctx->next_retired = g_fls_retired_ctxs;
+            g_fls_retired_ctxs = ctx;
+            ctx = NULL;
+        }
     }
-    free(ctx);
+    if (ctx) free(ctx);
 }
 static bool fls_free_test_oom(void)
 {
@@ -7681,8 +7693,11 @@ static WINAPI BOOL tt_FlsFree(DWORD i)
         undo.end();
         __atomic_store_n(&ch->callbacks[in_c].callback, (void *)NULL, __ATOMIC_RELEASE);
         if (ch->count > 0) ch->count--;
+        fls_free_ctx *retired = g_fls_retired_ctxs;
+        g_fls_retired_ctxs = NULL;
         pthread_mutex_unlock(&tls_lock);
         free(ctx);
+        fls_drain_retired(retired);
         return TRUE;
     }
     pthread_mutex_unlock(&tls_lock);
@@ -7696,8 +7711,11 @@ static WINAPI BOOL tt_FlsFree(DWORD i)
     undo.end();
     __atomic_store_n(&ch->callbacks[in_c].callback, (void *)NULL, __ATOMIC_RELEASE);
     if (ch->count > 0) ch->count--;
+    fls_free_ctx *retired = g_fls_retired_ctxs;
+    g_fls_retired_ctxs = NULL;
     pthread_mutex_unlock(&tls_lock);
     free(ctx);
+    fls_drain_retired(retired);
     return TRUE;
 }
 /* Windows looks only at the range of the index, not whether it is allocated: 1 to FLS_MAX - 1 can be read and set, also

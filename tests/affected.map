@@ -19639,3 +19639,16 @@ src/wayland_input.cpp                 ^test_h24_wsi_rem_1440\b
 src/wayland_foreign.cpp               ^test_h24_wsi_rem_1440\b
 src/wlhints.cpp                       ^test_h24_wsi_rem_1440\b
 tests/test_h24_wsi_rem_1440.c         ^test_h24_wsi_rem_1440\b
+# test_h24_unwind_b4_1440: Bug Hunt 24 Wave B4 final 11 files at_end=true TerminateThread + SEH unwind
+src/amd_adl.cpp                       ^test_h24_unwind_b4_1440\b
+src/crypt32_ext.cpp                   ^test_h24_unwind_b4_1440\b
+src/dnsapi.cpp                        ^test_h24_unwind_b4_1440\b
+src/dpa.cpp                           ^test_h24_unwind_b4_1440\b
+src/fwpuclnt.cpp                      ^test_h24_unwind_b4_1440\b
+src/kernel32_p3_ext.cpp               ^test_h24_unwind_b4_1440\b
+src/msacm.cpp                         ^test_h24_unwind_b4_1440\b
+src/ninput.cpp                        ^test_h24_unwind_b4_1440\b
+src/rtworkq.cpp                       ^test_h24_unwind_b4_1440\b
+src/security_access.cpp               ^test_h24_unwind_b4_1440\b
+src/sync.cpp                          ^test_h24_unwind_b4_1440\b
+tests/test_h24_unwind_b4_1440.c       ^test_h24_unwind_b4_1440\b

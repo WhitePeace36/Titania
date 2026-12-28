@@ -11,6 +11,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
+#include "util/plain_lock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "com.h"
@@ -65,10 +66,31 @@ typedef int (WINAPI *enum_t)(void *, void *);
 typedef void *(WINAPI *merge_t)(UINT, void *, void *, LPARAM);
 typedef HRESULT (WINAPI *dpa_stream_t)(DPASTREAMINFO_ *, void *, void *);
 
-struct LiveArr { uint32_t pins; bool destroyed; };
+struct LiveArr { uint32_t pins; bool destroyed; bool retired; };
 pthread_mutex_t g_dpa_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<void *, LiveArr> g_dpa_live;
 std::unordered_map<void *, LiveArr> g_dsa_live;
+bool g_dpa_dirty = false;
+bool g_dsa_dirty = false;
+
+void dpa_sweep_locked(void)
+{
+    if (!g_dpa_dirty) return;
+    g_dpa_dirty = false;
+    for (auto it = g_dpa_live.begin(); it != g_dpa_live.end(); ) {
+        if (it->second.retired && it->second.pins == 0) it = g_dpa_live.erase(it);
+        else ++it;
+    }
+}
+void dsa_sweep_locked(void)
+{
+    if (!g_dsa_dirty) return;
+    g_dsa_dirty = false;
+    for (auto it = g_dsa_live.begin(); it != g_dsa_live.end(); ) {
+        if (it->second.retired && it->second.pins == 0) it = g_dsa_live.erase(it);
+        else ++it;
+    }
+}
 
 void dpa_free_raw(DPA *d)
 {
@@ -87,11 +109,13 @@ void dsa_free_raw(DSA *d)
 void dpa_unpin_undo(void *p)
 {
     if (!p) return;
-    tt::ScopedLock l(g_dpa_lock);
+    tt::PlainLock l(g_dpa_lock);
     auto it = g_dpa_live.find(p);
     if (it != g_dpa_live.end() && it->second.pins > 0) {
-        if (--it->second.pins == 0 && it->second.destroyed && tt_unwind_ending)
-            g_dpa_live.erase(it);
+        if (--it->second.pins == 0 && it->second.destroyed && tt_unwind_ending) {
+            it->second.retired = true;
+            g_dpa_dirty = true;
+        }
     }
 }
 void dpa_free_undo(void *p)
@@ -101,7 +125,7 @@ void dpa_free_undo(void *p)
     {
         tt::ScopedLock l(g_dpa_lock);
         auto it = g_dpa_live.find(p);
-        if (it != g_dpa_live.end() && it->second.pins == 0 && it->second.destroyed) {
+        if (it != g_dpa_live.end() && it->second.pins == 0 && it->second.destroyed && !it->second.retired) {
             g_dpa_live.erase(it);
             do_free = true;
         }
@@ -111,11 +135,13 @@ void dpa_free_undo(void *p)
 void dsa_unpin_undo(void *p)
 {
     if (!p) return;
-    tt::ScopedLock l(g_dpa_lock);
+    tt::PlainLock l(g_dpa_lock);
     auto it = g_dsa_live.find(p);
     if (it != g_dsa_live.end() && it->second.pins > 0) {
-        if (--it->second.pins == 0 && it->second.destroyed && tt_unwind_ending)
-            g_dsa_live.erase(it);
+        if (--it->second.pins == 0 && it->second.destroyed && tt_unwind_ending) {
+            it->second.retired = true;
+            g_dsa_dirty = true;
+        }
     }
 }
 void dsa_free_undo(void *p)
@@ -125,7 +151,7 @@ void dsa_free_undo(void *p)
     {
         tt::ScopedLock l(g_dpa_lock);
         auto it = g_dsa_live.find(p);
-        if (it != g_dsa_live.end() && it->second.pins == 0 && it->second.destroyed) {
+        if (it != g_dsa_live.end() && it->second.pins == 0 && it->second.destroyed && !it->second.retired) {
             g_dsa_live.erase(it);
             do_free = true;
         }
@@ -143,7 +169,7 @@ struct DpaPin {
         if (!p) return;
         tt::ScopedLock l(g_dpa_lock);
         auto it = g_dpa_live.find(p);
-        if (it != g_dpa_live.end()) {
+        if (it != g_dpa_live.end() && !it->second.retired) {
             it->second.pins++;
             d = p;
             free_undo.held(p);
@@ -189,7 +215,7 @@ struct DsaPin {
         if (!p) return;
         tt::ScopedLock l(g_dpa_lock);
         auto it = g_dsa_live.find(p);
-        if (it != g_dsa_live.end()) {
+        if (it != g_dsa_live.end() && !it->second.retired) {
             it->second.pins++;
             d = p;
             free_undo.held(p);
@@ -272,7 +298,7 @@ static WINAPI DPA *tt_DPA_CreateEx(int grow, HANDLE heap)
     DPA *d = (DPA *)heap_alloc(h, sizeof *d);
     if (!d) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     d->grow = grow > 0 ? grow : 8; d->heap = h;
-    { tt::ScopedLock l(g_dpa_lock); g_dpa_live[d] = { 0, false }; }
+    { tt::ScopedLock l(g_dpa_lock); dpa_sweep_locked(); g_dpa_live[d] = { 0, false, false }; }
     return d;
 }
 static WINAPI DPA *tt_DPA_Create(int grow) { return tt_DPA_CreateEx(grow, nullptr); }
@@ -692,7 +718,7 @@ static WINAPI DSA *tt_DSA_Create(int size, int grow)
     DSA *d = (DSA *)mem_alloc(sizeof *d);
     if (!d) return nullptr;
     d->item_size = size; d->grow = grow > 0 ? grow : 1;
-    { tt::ScopedLock l(g_dpa_lock); g_dsa_live[d] = { 0, false }; }
+    { tt::ScopedLock l(g_dpa_lock); dsa_sweep_locked(); g_dsa_live[d] = { 0, false, false }; }
     return d;
 }
 static WINAPI BOOL tt_DSA_Destroy(DSA *d)

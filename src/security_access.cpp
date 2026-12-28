@@ -1362,7 +1362,7 @@ static BOOL create_process_token(HANDLE tok, const WCHAR *app, WCHAR *cmd, void 
     }
     token *held = t.t;
     t.t = nullptr;
-    tt::UnwindUndo tok_undo(held, [](void *p) { token_unref((token *)p); }, true);
+    tt::UnwindUndo tok_undo(held, [](void *p) { token_unref((token *)p); });
     tt::UnwindUndo sp_undo([]() -> void * { return spawn_token; }, [](void *p) { spawn_token = (token *)p; });
     token *saved = spawn_token;
     spawn_token = held;

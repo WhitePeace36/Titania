@@ -15,6 +15,7 @@
 #include "util/guest_probe.h"
 #include "util/read_once.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
 #include "util/io_threads.h"
@@ -1885,6 +1886,7 @@ struct FwpSubPtr {
 struct ActiveSubCb {
     FwpSubPtr sub;
     std::thread::id tid;
+    ActiveSubCb *next_retired = nullptr;
 };
 
 struct SubscriptionRec {
@@ -2042,6 +2044,7 @@ PendingChange make_pc_change(UINT32 type, const ProviderContextRec &r)
 struct FwpEngine {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t sub_cv = PTHREAD_COND_INITIALIZER;
+    ActiveSubCb *retired_cbs = nullptr;
     uintptr_t next_handle = 0x10000;
     uint64_t next_filter_id = 1;
     UINT32 next_callout_id = 1;
@@ -2968,11 +2971,19 @@ void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
         tt::UnwindUndo cb_unwind(nullptr, [](void *p) {
             if (!p) return;
             auto *r = static_cast<ActiveSubCb *>(p);
-            { tt::PlainLock g(engine().lock); sub_cb_done_locked(engine(), r); }
-            delete r;
+            const bool ending = tt_unwind_ending;
+            {
+                tt::PlainLock g(engine().lock);
+                sub_cb_done_locked(engine(), r);
+                if (ending) { r->next_retired = engine().retired_cbs; engine().retired_cbs = r; }
+            }
+            if (!ending) delete r;
         }, true);
+        ActiveSubCb *retired = nullptr;
         {
             tt::ScopedLock g(eng.lock);
+            retired = eng.retired_cbs;
+            eng.retired_cbs = nullptr;
             if (!n.sub->unsubscribed && n.sub->callback) {
                 rec = new (std::nothrow) ActiveSubCb{ n.sub, self };
                 if (rec) {
@@ -2983,6 +2994,7 @@ void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
                 }
             }
         }
+        while (retired) { ActiveSubCb *nx = retired->next_retired; delete retired; retired = nx; }
         if (!rec) continue;
         if (tt_code_callable(cb)) {
             tt::AppCall app;
