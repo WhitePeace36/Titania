@@ -19453,3 +19453,8 @@ src/kernel32_nls_cal_ext.cpp          ^test_h24_core_1440\b
 src/ntdll_ldr.cpp                     ^test_h24_core_1440\b
 src/wnf.cpp                           ^test_h24_core_1440\b
 tests/test_h24_core_1440.c            ^test_h24_core_1440\b
+# test_h24_wsi_p0_1440: Hunt-24 GFX/WSI P0 (#1 DComp AppCall/lock/UnwindUndo, #2 Vulkan WSI_PENDING races) + P1 (#3 vk_nosuspend)
+src/dcomp.cpp                         ^test_h24_wsi_p0_1440\b
+src/dcomp_animator.inc                ^test_h24_wsi_p0_1440\b
+src/vulkan.cpp                        ^test_h24_wsi_p0_1440\b
+tests/test_h24_wsi_p0_1440.c          ^test_h24_wsi_p0_1440\b

@@ -37,21 +37,51 @@ void wake_animator()
     __atomic_add_fetch(&animator_calls, 1, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&animator_sleeps, __ATOMIC_SEQ_CST)) tt_futex_wake(&animator_calls, 1);
 }
-/* under the lock, on a thread of the program that composed t (or could not yet) with dev's context c: the animator goes on from here */
-void animate(Target *t, void *dev, Ctx &c, void **old_adev)
+/* Under lock: decide whether animate needs off-lock COM queries (DEV_GetCreationFlags / MT protection).
+ * Fast path when adev matches and t->may == YES: wakes animator directly under lock with zero guest COM calls. */
+bool animate_need_locked(Target *t, ComNode *dev_node, const Ctx &c, AnimateNeed *need)
 {
-    if (t->adev != dev) {
-        ref(dev); *old_adev = t->adev; t->adev = dev;
-        bool single = vf<UINT (WINAPI *)(void *)>(dev, DEV_GetCreationFlags)(dev) & 1 /* D3D11_CREATE_DEVICE_SINGLETHREADED */;
+    void *dev = com_ptr(dev_node);
+    if (com_ptr(t->adev) != dev) {
+        need->flags = true;
+        need->check_prot = !c.in;
+        need->enable_prot = true;
+        return true;
+    }
+    if (t->may == Target::ASK) {
+        need->check_prot = !c.in;
+        need->enable_prot = true;
+        return true;
+    }
+    if (t->may == Target::OFF) {
+        need->check_prot = !c.in;
+        need->enable_prot = false;
+        return true;
+    }
+    if (t->may == Target::YES) {
+        if (animator_runs) wake_animator();
+        else __atomic_store_n(&animator_wanted, true, __ATOMIC_RELAXED);
+    }
+    return false;
+}
+/* Under lock, after off-lock COM queries in compose(): commit adev/may and wake animator without any guest COM calls. */
+void animate_commit_locked(Target *t, ComNode *dev_node, const Ctx &c, bool probed_flags, bool single, bool is_prot, ComNode **old_adev)
+{
+    void *dev = com_ptr(dev_node);
+    if (com_ptr(t->adev) != dev) {
+        if (!probed_flags) return;   /* another thread switched adev meanwhile; next compose re-probes */
+        *old_adev = t->adev;
+        t->adev = com_pin(dev_node);
         t->may = single || !c.mt ? Target::NEVER : Target::ASK;
         if (t->may == Target::NEVER) TT_TRACE("dcomp: target %p: a single-threaded D3D11 device: animations move at the program's commits and presents only\n", (void *)t);
     }
-    if (t->may == Target::ASK || (t->may == Target::OFF && c.is_protected())) {
-        if (!c.is_protected()) c.protect(TRUE);   /* (c itself did not enter and will not leave) */
-        t->may = Target::YES;
-        /* its thread may release the last reference after the program let go of d3d11.dll */
-        __atomic_store_n(&pin_wanted, *(void **)c.ctx, __ATOMIC_RELAXED);
-        __atomic_store_n(&animator_wanted, true, __ATOMIC_RELAXED);
+    if (t->may == Target::ASK || (t->may == Target::OFF && is_prot)) {
+        if (is_prot) {
+            t->may = Target::YES;
+            /* its thread may release the last reference after the program let go of d3d11.dll */
+            __atomic_store_n(&pin_wanted, *(void **)c.ctx, __ATOMIC_RELAXED);
+            __atomic_store_n(&animator_wanted, true, __ATOMIC_RELAXED);
+        }
     }
     if (t->may != Target::YES) return;
     if (animator_runs) wake_animator();
@@ -78,43 +108,55 @@ bool has_size(Target *t, bool *gone)
  * instead would cost that thread one Present of the old chain's teardown (30-114 ms measured under GPU load). */
 bool animator_switch(Target *t)
 {
-    void *o[3], *dev;
+    void *o[3] = {};
+    ComNode *dev = NULL;
     UINT cw, ch;
+    tt::UnwindUndo pres_u((void *)nullptr, target_drop_presenting, true);
     {
         Lock l;
         if (t->may != Target::YES || !t->chain || t->waitable || t->dead || !client_size(t, &cw, &ch)) return true;
         if (t->presenting || t->claims) return false;
         o[0] = t->rtv; o[1] = t->bb; o[2] = t->chain;
         t->rtv = t->bb = t->chain = NULL;   /* (chain_dev stays for the pipe) */
-        dev = t->chain_dev; ref(dev);
+        dev = com_pin(t->chain_dev);
         t->presenting = t->by_animator = t->switching = true;
+        pres_u.held(t);
     }
+    tt::UnwindUndo dev_u(dev, com_unpin_cb);
+    tt::UnwindUndo o2_u(o[2], d11_rel_unwind), o1_u(o[1], d11_rel_unwind), o0_u(o[0], d11_rel_unwind);
     int64_t t0 = tt_debug ? (int64_t)tt_qpc_100ns() : 0;
+    tt::UnwindUndo keep_u((void *)(uintptr_t)1, [](void *) { tt_vk_keep_child(NULL); });
     tt_vk_keep_child(t->hwnd);
-    for (int i = 0; i < 3; i++) rel(o[i]);
+    o0_u.end(); rel(o[0]);
+    o1_u.end(); rel(o[1]);
+    o2_u.end(); rel(o[2]);
     int64_t t1 = tt_debug ? (int64_t)tt_qpc_100ns() : 0;
-    HANDLE latency;
-    void *chain = new_chain(t, dev, cw, ch, true, t->alpha, &latency);   /* (else the next compose tries, in the context) */
+    HANDLE latency = NULL;
+    void *chain = new_chain(t, com_ptr(dev), cw, ch, true, t->alpha, &latency);   /* (else the next compose tries, in the context) */
+    keep_u.end();
     tt_vk_keep_child(NULL);
     TT_TRACE("dcomp: window %p: the old swapchain went in %.1f ms (frames on the GPU), the animator's came in %.1f ms\n", t->hwnd, (t1 - t0) / 1e4, ((int64_t)tt_qpc_100ns() - t1) / 1e4);
     {
         Lock l;
-        if (chain && !t->dead && t->chain_dev == dev) { t->chain = chain; t->latency = latency; t->waitable = true; t->cw = cw; t->ch = ch; chain = NULL; latency = NULL; }
+        if (chain && !t->dead && com_ptr(t->chain_dev) == com_ptr(dev)) { t->chain = chain; t->latency = latency; t->waitable = true; t->cw = cw; t->ch = ch; chain = NULL; latency = NULL; }
     }
-    rel(chain);
+    tt::UnwindUndo ch_u(chain, d11_rel_unwind);
     if (latency) k32_close(latency);
-    rel(dev);
+    ch_u.end(); rel(chain);
+    dev_u.end(); com_unpin(dev);
     {
         Lock l;
         t->presenting = t->by_animator = t->switching = false;   /* (a compose left meanwhile: pending, done by animator_show next) */
+        pres_u.held(nullptr);
         wake_idle();
     }
     return true;
 }
-/* the frame at time frame for t (held), unless somebody composed it already; dev: the device the animator may use for it */
-void animator_show(Target *t, void *dev, int64_t frame, int64_t period)
+/* the frame at time frame for t (held), unless somebody composed it already; dev_node: the device the animator may use for it */
+void animator_show(Target *t, ComNode *dev_node, int64_t frame, int64_t period)
 {
-    void *chain = NULL, *other = NULL;
+    void *chain = NULL;
+    ComNode *other = NULL;
     if (!animator_switch(t)) return;   /* (not on the old chain: its present in the context would wait for the GPU) */
     /* its last frames still on the GPU (a program that keeps it busy): wait for one before the context is entered, not
      * in the Present inside it, where the program's threads would wait as well; first for those of program threads that
@@ -133,16 +175,21 @@ void animator_show(Target *t, void *dev, int64_t frame, int64_t period)
             if (!own) __atomic_sub_fetch(&t->debt, 1, __ATOMIC_RELAXED);
         }
     }
+    tt::UnwindUndo wait_u(wait, [](void *p) { if (p && !tt_unwind_ending) k32_close((HANDLE)p); });
+    tt::UnwindUndo pres_u((void *)nullptr, target_drop_presenting, true);
+    tt::UnwindUndo chain_u((void *)nullptr, rel_chain_unwind);
+    tt::UnwindUndo other_u((void *)nullptr, com_unpin_cb);
     for (int i = 0; i < 10; i++) {   /* (not then: the program composes all the time, and those frames are animated too) */
         if (i) usleep(200);
-        Ctx c(dev);
+        Ctx c(com_ptr(dev_node));
         if (c.in && pthread_mutex_trylock(&lock)) continue;
         if (c.in) {
             bool driven = t->steady && t->presented > frame - period * 3 / 2;   /* the program's own presents show every frame: this one too, or it is ours next time */
-            if (!t->dead && t->may == Target::YES && t->adev == dev && !t->presenting && !t->claims && (t->pending || (t->scene.next <= frame && t->frame < frame - period / 2 && !driven))) {
+            if (!t->dead && t->may == Target::YES && com_ptr(t->adev) == com_ptr(dev_node) && !t->presenting && !t->claims && (t->pending || (t->scene.next <= frame && t->frame < frame - period / 2 && !driven))) {
                 t->pending = false;
-                chain = compose_with(t, dev, c, &other, true);
-                if (other) t->may = Target::ASK;   /* content of a device it was not let into: the program's next Commit or Present composes */
+                chain = compose_with(t, dev_node, c, &other, true, pres_u);
+                if (chain) chain_u.held(chain);
+                if (other) { other_u.held(other); t->may = Target::ASK; }   /* content of a device it was not let into: the program's next Commit or Present composes */
             }
             pthread_mutex_unlock(&lock);
             if (chain) present_chain(t, chain, 0);   /* (the vblank wait below paces) */
@@ -154,18 +201,21 @@ void animator_show(Target *t, void *dev, int64_t frame, int64_t period)
         break;
     }
     if (wait) {
+        wait_u.end();
         if (!chain) k32_release_sem(wait, 1, NULL);   /* (no frame: the count back) */
         k32_close(wait);
     }
-    rel(other); rel(chain);
+    other_u.end(); com_unpin(other);
+    chain_u.end(); rel(chain);
     if (!chain) return;
     Lock l;
     t->presenting = t->by_animator = false;
+    pres_u.held(nullptr);
     wake_idle();
 }
 WINAPI DWORD animator_main(void *)
 {
-    struct Due { Target *t; void *dev; };
+    struct Due { Target *t; ComNode *dev; };
     std::vector<Due> due;
     pthread_mutex_lock(&lock);
     for (;;) {
@@ -181,7 +231,7 @@ WINAPI DWORD animator_main(void *)
             if (n == never) continue;
             if (!has_size(t, &gone)) { hidden |= !gone; continue; }
             next = std::min(next, n);
-            if (n <= st.next) { t->holds++; ref(t->adev); due.push_back({ t, t->adev }); }
+            if (n <= st.next) { t->holds++; due.push_back({ t, com_pin(t->adev) }); }
         }
         if (next == never && !hidden) break;
         pthread_mutex_unlock(&lock);
@@ -205,7 +255,7 @@ WINAPI DWORD animator_main(void *)
         }
         for (Due &d : due) {
             animator_show(d.t, d.dev, st.next, period);
-            rel(d.dev);
+            com_unpin(d.dev);
             TargetJunk junk;
             Target *del = NULL;
             { Lock l; del = d.t->drop(&junk); }

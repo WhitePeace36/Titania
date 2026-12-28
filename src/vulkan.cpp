@@ -1611,7 +1611,7 @@ void tt_vk_keep_child(HWND h)
 static __attribute__((noinline, cold)) VkResult surface_table_full(VkInstance inst, VkSurfaceKHR *out)
 {
     tt_log("vulkan: more than 256 live surfaces: vkCreateWin32SurfaceKHR refused\n");
-    if (PFN_vkDestroySurfaceKHR fn = __atomic_load_n(&tt_real_vkDestroySurfaceKHR, __ATOMIC_ACQUIRE)) fn(inst, *out, NULL);
+    if (PFN_vkDestroySurfaceKHR fn = __atomic_load_n(&tt_real_vkDestroySurfaceKHR, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; fn(inst, *out, NULL); }
     *out = VK_NULL_HANDLE;
     return VK_ERROR_OUT_OF_HOST_MEMORY;
 }
@@ -2283,7 +2283,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroySurfaceKHR(VkInstance i, VkSurface
         wsi_surface_destroyed(s);
         surface_unmap(s, &wls, &ww, &child);
     }
-    if (PFN_vkDestroySurfaceKHR fn = __atomic_load_n(&tt_real_vkDestroySurfaceKHR, __ATOMIC_ACQUIRE)) fn(i, s, NULL);
+    if (PFN_vkDestroySurfaceKHR fn = __atomic_load_n(&tt_real_vkDestroySurfaceKHR, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; fn(i, s, NULL); }
     if (child) {
         if (keep && !tt_wl_vulkan_surface_dead(wls)) kept_child = child;
         else tt_wl_child_destroy(child);
@@ -6920,6 +6920,7 @@ struct wsi_chain { VkSwapchainKHR sc; VkDevice dev; VkSurfaceKHR surface; HWND h
     bool blt;               /* D3D9/D3D11 bit-block swapchain (D9-1 glass alpha eligible) */
     bool blend;             /* created with VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR */
     bool glass_dirty;       /* window glass toggled after creation: trigger VK_SUBOPTIMAL_KHR */
+    uint8_t canceled;       /* WSI_PENDING canceled mid-create: 1=surface destroyed, 2=device destroyed */
 };
 static std::deque<wsi_chain> wsi_chains;
 static unsigned wsi_chains_gen;
@@ -7028,7 +7029,7 @@ static void wsi_window_destroying(HWND hwnd)
     {
         tt::ScopedLock l(wsi_lock);
         for (auto &c : wsi_chains)
-            if (c.sc && c.sc != WSI_PENDING && c.hwnd == hwnd) { c.destroyed = true; any = true; }
+            if (c.sc && c.hwnd == hwnd) { c.destroyed = true; any = true; }
     }
     if (any) {
         __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_SEQ_CST);
@@ -7154,7 +7155,7 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
             return VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
         }
         /* the old swapchain is retired whether or not the new one is made (Vulkan spec) */
-        if (ci->oldSwapchain)
+        if (ci->oldSwapchain && ci->oldSwapchain != WSI_PENDING)
             for (auto &c : wsi_chains) if (c.sc == ci->oldSwapchain && c.dev == dev) c.retired = true;
         /* (a leaked swapchain's slot is reused once its window goes, unless it presents to a kept
          * surface of that window: wsi_window_gone must still find it) */
@@ -7167,7 +7168,7 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
             wsi_chains.emplace_back();   /* std::deque never invalidates pointers to existing elements */
             slot = &wsi_chains.back();
         }
-        *slot = { WSI_PENDING, dev, ci->surface, hwnd, wls, child, ci->imageExtent.width, ci->imageExtent.height, min_w, min_h, max_w, max_h, false, false, false, false, false, false, 0, d3d, false, ci->presentMode, 0, 0, NULL, false, dcomp_blend, blt, blend, false };
+        *slot = { WSI_PENDING, dev, ci->surface, hwnd, wls, child, ci->imageExtent.width, ci->imageExtent.height, min_w, min_h, max_w, max_h, false, false, false, false, false, false, 0, d3d, false, ci->presentMode, 0, 0, NULL, false, dcomp_blend, blt, blend, false, 0 };
         if (slot_evicted) __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
     }
     if (__builtin_expect(evicted != NULL, 0)) { vk_nosuspend ns; vk_gamma_free(evicted); }
@@ -7200,14 +7201,36 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
     VkSwapchainKHR sc_local = VK_NULL_HANDLE;
     VkResult r;
     { vk_nosuspend ns; r = real_cs(dev, pass_ci, NULL, &sc_local); }
+    bool pre_canceled = false;
+    if (gamma && r == VK_SUCCESS && slot) {
+        tt::ScopedLock l(wsi_lock);
+        pre_canceled = slot->canceled != 0;
+    }
     vk_gamma *ramp = NULL;
-    if (gamma && r == VK_SUCCESS) { vk_nosuspend ns; ramp = wsi_gamma_new(dev, pass_ci, sc_local); }
+    if (gamma && r == VK_SUCCESS && !pre_canceled) { vk_nosuspend ns; ramp = wsi_gamma_new(dev, pass_ci, sc_local); }
+    uint8_t canceled = 0;
     if (slot) {
         tt::ScopedLock l(wsi_lock);
-        slot->gamma = ramp;
-        slot->gamma_no = gamma_on || !gamma_takes;
-        slot->sc = r == VK_SUCCESS ? sc_local : VK_NULL_HANDLE;
+        canceled = slot->canceled;
+        if (canceled || r != VK_SUCCESS) {
+            *slot = {};
+        } else {
+            slot->gamma = ramp;
+            slot->gamma_no = gamma_on || !gamma_takes;
+            slot->sc = sc_local;
+        }
         __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
+    }
+    if (canceled) {
+        if (canceled == 1) {
+            vk_nosuspend ns;
+            if (ramp) vk_gamma_free(ramp);
+            if (r == VK_SUCCESS && sc_local != VK_NULL_HANDLE)
+                if (auto dfn = __atomic_load_n(&tt_real_vkDestroySwapchainKHR, __ATOMIC_ACQUIRE)) dfn(dev, sc_local, NULL);
+        } else if (ramp) {
+            vk_gamma_unref(ramp);
+        }
+        return canceled == 2 ? VK_ERROR_DEVICE_LOST : VK_ERROR_SURFACE_LOST_KHR;
     }
     if (r == VK_SUCCESS && !tt_poke_copy(out, &sc_local, sizeof sc_local)) {
         vk_gamma *drop_ramp = slot ? NULL : ramp;
@@ -7243,7 +7266,7 @@ extern unsigned tt_wl_wsi_dead_gen;   /* wayland_popup.cpp: bumped for every sur
 static void wsi_destroy_swapchain(VkDevice dev, VkSwapchainKHR s)
 {
     vk_gamma *ramp = NULL;
-    if (s) {
+    if (s && s != WSI_PENDING) {
         tt::ScopedLock l(wsi_lock);
         for (auto &c : wsi_chains) if (c.sc == s && c.dev == dev) { ramp = c.gamma; c = {}; }
         __atomic_store_n(&wsi_top_sc, (VkSwapchainKHR)0, __ATOMIC_RELAXED);
@@ -7272,7 +7295,11 @@ static void wsi_device_destroyed(VkDevice dev)
 {
     wsi_free_ramps(dev, VK_NULL_HANDLE);
     tt::ScopedLock l(wsi_lock);
-    for (auto &c : wsi_chains) if (c.sc && c.dev == dev) c = {};
+    for (auto &c : wsi_chains) {
+        if (!c.sc || c.dev != dev) continue;
+        if (c.sc == WSI_PENDING) { c.destroyed = true; c.retired = true; c.canceled = 2; }
+        else c = {};
+    }
     __atomic_store_n(&wsi_top_sc, (VkSwapchainKHR)0, __ATOMIC_RELAXED);
     __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&tt_wl_wsi_dead_gen, 1, __ATOMIC_RELEASE);
@@ -7282,7 +7309,16 @@ static void wsi_surface_destroyed(VkSurfaceKHR s)
     wsi_free_ramps(VK_NULL_HANDLE, s);
     tt::ScopedLock l(wsi_lock);
     bool any = false;
-    for (auto &c : wsi_chains) if (c.sc && c.surface == s) { c = {}; any = true; }
+    for (auto &c : wsi_chains) {
+        if (!c.sc || c.surface != s) continue;
+        if (c.sc == WSI_PENDING) {
+            c.destroyed = true; c.retired = true;
+            if (!c.canceled) c.canceled = 1;
+        } else {
+            c = {};
+        }
+        any = true;
+    }
     if (any) {
         __atomic_store_n(&wsi_top_sc, (VkSwapchainKHR)0, __ATOMIC_RELAXED);
         __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
@@ -8158,11 +8194,11 @@ std::vector<uint64_t> device_modifiers(VkPhysicalDevice pd, VkFormat f)
     if (!fp2) return {};
     VkDrmFormatModifierPropertiesListEXT ml = { VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT };
     VkFormatProperties2 fp = { VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &ml };
-    fp2(pd, f, &fp);
+    { vk_nosuspend ns; fp2(pd, f, &fp); }
     if (!ml.drmFormatModifierCount) return {};
     std::vector<VkDrmFormatModifierPropertiesEXT> p(ml.drmFormatModifierCount);
     ml.pDrmFormatModifierProperties = p.data();
-    fp2(pd, f, &fp);
+    { vk_nosuspend ns; fp2(pd, f, &fp); }
     std::vector<uint64_t> r;
     size_t n = std::min<size_t>(ml.drmFormatModifierCount, p.size());
     for (size_t i = 0; i < n; i++)
@@ -8284,6 +8320,7 @@ void rswap_free(rswap *r, VkDevice dev)
     sync_teardown(r);
     if (r->sock >= 0) close(r->sock);   /* the owner drops the buffers */
     if (!r->d || !r->d->destroyed.load(std::memory_order_acquire)) {
+        vk_nosuspend ns;
         auto destroy_img = __atomic_load_n(&tt_real_vkDestroyImage, __ATOMIC_ACQUIRE);
         auto free_mem = __atomic_load_n(&tt_real_vkFreeMemory, __ATOMIC_ACQUIRE);
         for (rimage &i : r->images) { if (i.image) destroy_img(dev, i.image, NULL); if (i.mem) free_mem(dev, i.mem, NULL); }
@@ -8293,7 +8330,8 @@ void rswap_free(rswap *r, VkDevice dev)
 }
 bool make_images(rswap *r, VkDevice dev, const VkSwapchainCreateInfoKHR *ci, const std::vector<uint64_t> &mods, uint32_t drm, uint32_t count)
 {
-    VkPhysicalDeviceMemoryProperties mp; __atomic_load_n(&tt_real_vkGetPhysicalDeviceMemoryProperties, __ATOMIC_ACQUIRE)(r->d->pd, &mp);
+    VkPhysicalDeviceMemoryProperties mp;
+    { vk_nosuspend ns; __atomic_load_n(&tt_real_vkGetPhysicalDeviceMemoryProperties, __ATOMIC_ACQUIRE)(r->d->pd, &mp); }
     VkImageFormatListCreateInfo fl_snap = {};
     bool have_fl = false;
     for (const VkBaseInStructure *s = (const VkBaseInStructure *)ci->pNext; s;) {
@@ -8317,30 +8355,34 @@ bool make_images(rswap *r, VkDevice dev, const VkSwapchainCreateInfoKHR *ci, con
         ic.sharingMode = ci->imageSharingMode; ic.queueFamilyIndexCount = ci->queueFamilyIndexCount; ic.pQueueFamilyIndices = ci->pQueueFamilyIndices;
         ic.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         rimage im = { VK_NULL_HANDLE, VK_NULL_HANDLE, true, 0, 0, 0 };
-        VkResult res = __atomic_load_n(&tt_real_vkCreateImage, __ATOMIC_ACQUIRE)(dev, &ic, NULL, &im.image);
-        if (res != VK_SUCCESS) { TT_TRACE("remote swapchain: vkCreateImage(format %d, %zu modifiers) -> %d\n", ci->imageFormat, mods.size(), res); return false; }
-        if (!vk_vec_grow(r->images, 1)) {
-            __atomic_load_n(&tt_real_vkDestroyImage, __ATOMIC_ACQUIRE)(dev, im.image, NULL);
-            return false;
-        }
-        r->images.push_back(im);
-        rimage &i = r->images.back();
-        if (n == 1 && test_fail_images > 0) { test_fail_images--; return false; }   /* test hook: with one image already at the owner */
-        VkMemoryRequirements req; __atomic_load_n(&tt_real_vkGetImageMemoryRequirements, __ATOMIC_ACQUIRE)(dev, i.image, &req);
-        uint32_t type = UINT32_MAX;
-        for (uint32_t t = 0; t < mp.memoryTypeCount && type == UINT32_MAX; t++) if ((req.memoryTypeBits & (1u << t)) && (mp.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) type = t;
-        for (uint32_t t = 0; t < mp.memoryTypeCount && type == UINT32_MAX; t++) if (req.memoryTypeBits & (1u << t)) type = t;
-        VkMemoryDedicatedAllocateInfo ded = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, NULL, i.image, VK_NULL_HANDLE };
-        VkExportMemoryAllocateInfo exp = { VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &ded, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
-        VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &exp, req.size, type };
-        if (type == UINT32_MAX || __atomic_load_n(&tt_real_vkAllocateMemory, __ATOMIC_ACQUIRE)(dev, &ai, NULL, &i.mem) != VK_SUCCESS || __atomic_load_n(&tt_real_vkBindImageMemory, __ATOMIC_ACQUIRE)(dev, i.image, i.mem, 0) != VK_SUCCESS) return false;
-        VkMemoryGetFdInfoKHR gi = { VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, NULL, i.mem, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
         int fd = -1;
-        if (r->d->get_memory_fd(dev, &gi, &fd) != VK_SUCCESS) return false;
         VkImageDrmFormatModifierPropertiesEXT mprop = { VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT };
-        r->d->get_modifier(dev, i.image, &mprop);
-        VkImageSubresource sub = { VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, 0, 0 };
-        VkSubresourceLayout lay; __atomic_load_n(&tt_real_vkGetImageSubresourceLayout, __ATOMIC_ACQUIRE)(dev, i.image, &sub, &lay);
+        VkSubresourceLayout lay = {};
+        {
+            vk_nosuspend ns;
+            VkResult res = __atomic_load_n(&tt_real_vkCreateImage, __ATOMIC_ACQUIRE)(dev, &ic, NULL, &im.image);
+            if (res != VK_SUCCESS) { TT_TRACE("remote swapchain: vkCreateImage(format %d, %zu modifiers) -> %d\n", ci->imageFormat, mods.size(), res); return false; }
+            if (!vk_vec_grow(r->images, 1)) {
+                __atomic_load_n(&tt_real_vkDestroyImage, __ATOMIC_ACQUIRE)(dev, im.image, NULL);
+                return false;
+            }
+            r->images.push_back(im);
+            rimage &i = r->images.back();
+            if (n == 1 && test_fail_images > 0) { test_fail_images--; return false; }   /* test hook: with one image already at the owner */
+            VkMemoryRequirements req; __atomic_load_n(&tt_real_vkGetImageMemoryRequirements, __ATOMIC_ACQUIRE)(dev, i.image, &req);
+            uint32_t type = UINT32_MAX;
+            for (uint32_t t = 0; t < mp.memoryTypeCount && type == UINT32_MAX; t++) if ((req.memoryTypeBits & (1u << t)) && (mp.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) type = t;
+            for (uint32_t t = 0; t < mp.memoryTypeCount && type == UINT32_MAX; t++) if (req.memoryTypeBits & (1u << t)) type = t;
+            VkMemoryDedicatedAllocateInfo ded = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, NULL, i.image, VK_NULL_HANDLE };
+            VkExportMemoryAllocateInfo exp = { VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &ded, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
+            VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &exp, req.size, type };
+            if (type == UINT32_MAX || __atomic_load_n(&tt_real_vkAllocateMemory, __ATOMIC_ACQUIRE)(dev, &ai, NULL, &i.mem) != VK_SUCCESS || __atomic_load_n(&tt_real_vkBindImageMemory, __ATOMIC_ACQUIRE)(dev, i.image, i.mem, 0) != VK_SUCCESS) return false;
+            VkMemoryGetFdInfoKHR gi = { VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, NULL, i.mem, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
+            if (r->d->get_memory_fd(dev, &gi, &fd) != VK_SUCCESS) return false;
+            r->d->get_modifier(dev, i.image, &mprop);
+            VkImageSubresource sub = { VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, 0, 0 };
+            __atomic_load_n(&tt_real_vkGetImageSubresourceLayout, __ATOMIC_ACQUIRE)(dev, i.image, &sub, &lay);
+        }
         tt_xp_msg m = {}; m.op = XP_BUFFER; m.id = n; m.w = r->w; m.h = r->h; m.format = drm;
         m.offset = (uint32_t)lay.offset; m.stride = (uint32_t)lay.rowPitch; m.modifier = mprop.drmFormatModifier;
         bool sent = tt_xp_send(r->sock, &m, sizeof m, fd);
@@ -8624,8 +8666,9 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
         if (blend) {   /* (the driver's own list: ours says opaque only) */
             VkSurfaceCapabilitiesKHR caps = {};
             dev_ref d = dev_of(dev);
-            blend = d && __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, __ATOMIC_ACQUIRE)(d->pd, ci->surface, &caps) == VK_SUCCESS &&
-                    (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR);
+            VkResult cr = VK_ERROR_INITIALIZATION_FAILED;
+            if (d) { vk_nosuspend ns; cr = __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, __ATOMIC_ACQUIRE)(d->pd, ci->surface, &caps); }
+            blend = cr == VK_SUCCESS && (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR);
         }
         VkSwapchainKHR old_shadow = VK_NULL_HANDLE;
         if (rswap_ref old = rswap_of(ci->oldSwapchain, dev)) old_shadow = old->shadow;
@@ -8684,10 +8727,13 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
     bool ok = false, full = false; uint32_t attempts = 0;
     for (size_t t = 0; t < tries.size() && !ok && !r->lost; t++) {
         if (t) {   /* what the attempt before left: here and at the owner */
-            auto destroy_img = __atomic_load_n(&tt_real_vkDestroyImage, __ATOMIC_ACQUIRE);
-            auto free_mem = __atomic_load_n(&tt_real_vkFreeMemory, __ATOMIC_ACQUIRE);
             size_t prev_n = r->images.size();
-            for (rimage &i : r->images) { if (i.image) destroy_img(dev, i.image, NULL); if (i.mem) free_mem(dev, i.mem, NULL); }
+            {
+                vk_nosuspend ns;
+                auto destroy_img = __atomic_load_n(&tt_real_vkDestroyImage, __ATOMIC_ACQUIRE);
+                auto free_mem = __atomic_load_n(&tt_real_vkFreeMemory, __ATOMIC_ACQUIRE);
+                for (rimage &i : r->images) { if (i.image) destroy_img(dev, i.image, NULL); if (i.mem) free_mem(dev, i.mem, NULL); }
+            }
             r->images.clear();
             tt_xp_msg m = {}; m.op = XP_FREE;
             for (size_t i = 0; i < prev_n; i++) { m.id = (uint32_t)i; tt_xp_send(sock, &m, sizeof m, -1); }
@@ -8703,12 +8749,13 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
     if (ok && owner_sync && r->d->sync_fd && tt_xp_explicit_sync()) sync_setup(r);
     VkExportFenceCreateInfo fe = { VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO, NULL, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
     VkFenceCreateInfo fc = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, r->sync ? &fe : NULL };
-    if (ok) ok = !r->lost && __atomic_load_n(&tt_real_vkCreateFence, __ATOMIC_ACQUIRE)(dev, &fc, NULL, &r->fence) == VK_SUCCESS;
+    if (ok && !r->lost) { vk_nosuspend ns; ok = __atomic_load_n(&tt_real_vkCreateFence, __ATOMIC_ACQUIRE)(dev, &fc, NULL, &r->fence) == VK_SUCCESS; }
+    else ok = false;
     /* the shadow: a minimal host swapchain on the headless surface */
     VkSwapchainCreateInfoKHR sc = *ci;
     sc.imageExtent = { 1, 1 };
     if (rswap_ref old = rswap_of(ci->oldSwapchain, dev)) sc.oldSwapchain = old->shadow;
-    if (ok) ok = __atomic_load_n(&tt_real_vkCreateSwapchainKHR, __ATOMIC_ACQUIRE)(dev, &sc, NULL, &r->shadow) == VK_SUCCESS;
+    if (ok) { vk_nosuspend ns; ok = __atomic_load_n(&tt_real_vkCreateSwapchainKHR, __ATOMIC_ACQUIRE)(dev, &sc, NULL, &r->shadow) == VK_SUCCESS; }
     if (!ok) { bool gone = r->lost; rswap_free(r, dev); return gone ? VK_ERROR_SURFACE_LOST_KHR : VK_ERROR_OUT_OF_DEVICE_MEMORY; }   /* the owner went away meanwhile, or no images */
     VkSwapchainKHR shadow = r->shadow;
     { tt::ScopedLock l(vk_lock); rswaps.push_back(r); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); }
@@ -10213,7 +10260,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroyDevice(VkDevice dev, const VkAlloc
 #endif
     /* Keep per-device dispatch table alive until remote_device_destroyed finishes rswap_free (H13G-1). */
     dev_dispatch_forget(dev);
-    if (PFN_vkDestroyDevice fn = __atomic_load_n(&tt_real_vkDestroyDevice, __ATOMIC_ACQUIRE)) fn(dev, NULL);
+    if (PFN_vkDestroyDevice fn = __atomic_load_n(&tt_real_vkDestroyDevice, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; fn(dev, NULL); }
 #ifndef __x86_64__
     /* Release freed host driver/LLVM 1 MiB sub-heaps back to the OS on 32-bit so repeated
      * device creation/destruction does not strand hundreds of MiB in glibc arenas. */
@@ -11013,6 +11060,193 @@ int tt_xp_test(HWND hwnd, int what)
         if (tt_wl_h15a_input_test(hwnd)) bits |= 0x08;
         if (tt_wl_h15a_popup_test(hwnd)) bits |= 0x10;
         if (tt_wl_h15a_clip_test()) bits |= 0x20;
+        return bits;
+    }
+    if (what == 16) {
+        /* H24 #2 (WSI_PENDING slot races) & #3 (vk_nosuspend around ICD calls) deterministic unit checks. */
+        int bits = 0;
+        VkDevice d1 = (VkDevice)(uintptr_t)0x240011, d2 = (VkDevice)(uintptr_t)0x240022;
+        VkSurfaceKHR s1 = (VkSurfaceKHR)(uintptr_t)0x240111, s2 = (VkSurfaceKHR)(uintptr_t)0x240222, s3 = (VkSurfaceKHR)(uintptr_t)0x240333;
+        VkSwapchainKHR sc1 = (VkSwapchainKHR)(uintptr_t)0x241111, sc2 = (VkSwapchainKHR)(uintptr_t)0x242222, sc3 = (VkSwapchainKHR)(uintptr_t)0x243333;
+        static int h24_phase, h24_dsc_cnt, h24_ns_bad;
+        static VkDevice h24_d1, h24_d2;
+        static VkSurfaceKHR h24_s1, h24_s2;
+        static VkSwapchainKHR h24_sc1, h24_sc2, h24_sc3, h24_live2;
+        static HWND h24_hwnd;
+        h24_d1 = d1; h24_d2 = d2; h24_s1 = s1; h24_s2 = s2;
+        h24_sc1 = sc1; h24_sc2 = sc2; h24_sc3 = sc3; h24_live2 = VK_NULL_HANDLE;
+        h24_hwnd = hwnd; h24_dsc_cnt = 0; h24_ns_bad = 0;
+        auto mock_dsc = +[](VkDevice, VkSwapchainKHR, const VkAllocationCallbacks *) {
+            if (tt_nosuspend <= 0) h24_ns_bad++;
+            h24_dsc_cnt++;
+        };
+        auto mock_cs = +[](VkDevice dev, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *, VkSwapchainKHR *out) -> VkResult {
+            if (tt_nosuspend <= 0) h24_ns_bad++;
+            if (h24_phase == 1 && ci->surface == h24_s1) {
+                /* Surface destroyed while slot 1 is WSI_PENDING, then another create allocates live sc2 */
+                wsi_surface_destroyed(h24_s1);
+                VkSwapchainCreateInfoKHR ci2 = *ci;
+                ci2.surface = h24_s2;
+                wsi_create_swapchain(h24_d2, &ci2, &h24_live2, NULL, false);
+                *out = h24_sc1;
+                return VK_SUCCESS;
+            }
+            if (h24_phase == 2 && ci->surface == h24_s1) {
+                /* Device destroyed while slot 1 is WSI_PENDING, then another create allocates live sc2 */
+                wsi_device_destroyed(h24_d1);
+                VkSwapchainCreateInfoKHR ci2 = *ci;
+                ci2.surface = h24_s2;
+                wsi_create_swapchain(h24_d2, &ci2, &h24_live2, NULL, false);
+                *out = h24_sc1;
+                return VK_SUCCESS;
+            }
+            if (h24_phase == 3 && ci->surface == h24_s1) {
+                /* DestroyWindow races with WSI_PENDING on headless surface */
+                wsi_window_destroying(h24_hwnd);
+                *out = h24_sc3;
+                return VK_SUCCESS;
+            }
+            *out = h24_sc2;
+            return VK_SUCCESS;
+        };
+        auto saved_cs = __atomic_exchange_n(&tt_real_vkCreateSwapchainKHR, mock_cs, __ATOMIC_ACQ_REL);
+        auto saved_dsc = __atomic_exchange_n(&tt_real_vkDestroySwapchainKHR, mock_dsc, __ATOMIC_ACQ_REL);
+        surface_map(s1, hwnd, NULL, NULL, false);
+        surface_map(s2, hwnd, NULL, NULL, false);
+        surface_map(s3, hwnd, NULL, NULL, false);
+        VkSwapchainCreateInfoKHR ci = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
+        ci.surface = s1; ci.imageExtent = { 64, 64 }; ci.imageFormat = VK_FORMAT_B8G8R8A8_UNORM; ci.minImageCount = 2;
+        /* Bit 0: surface destroyed during WSI_PENDING -> slot not stolen by live sc2, sc1 destroyed, returns SURFACE_LOST */
+        h24_phase = 1; h24_dsc_cnt = 0; h24_live2 = VK_NULL_HANDLE;
+        VkSwapchainKHR out1 = VK_NULL_HANDLE;
+        VkResult r1 = wsi_create_swapchain(d1, &ci, &out1, NULL, false);
+        bool sc2_intact = false;
+        {
+            tt::ScopedLock l(wsi_lock);
+            for (const auto &c : wsi_chains)
+                if (c.sc == sc2 && c.dev == d2 && c.surface == s2 && !c.canceled) sc2_intact = true;
+            for (const auto &c : wsi_chains)
+                if (c.sc == sc1 || c.sc == WSI_PENDING) sc2_intact = false;
+        }
+        if (r1 == VK_ERROR_SURFACE_LOST_KHR && h24_live2 == sc2 && sc2_intact && h24_dsc_cnt == 1) bits |= 0x01;
+        wsi_destroy_swapchain(d2, sc2);
+        /* Bit 1: device destroyed during WSI_PENDING -> slot not stolen by live sc2, sc1 NOT destroyed on dead dev, returns DEVICE_LOST */
+        h24_phase = 2; h24_dsc_cnt = 0; h24_live2 = VK_NULL_HANDLE;
+        VkResult r2 = wsi_create_swapchain(d1, &ci, &out1, NULL, false);
+        sc2_intact = false;
+        {
+            tt::ScopedLock l(wsi_lock);
+            for (const auto &c : wsi_chains)
+                if (c.sc == sc2 && c.dev == d2 && c.surface == s2 && !c.canceled) sc2_intact = true;
+            for (const auto &c : wsi_chains)
+                if (c.sc == sc1 || c.sc == WSI_PENDING) sc2_intact = false;
+        }
+        if (r2 == VK_ERROR_DEVICE_LOST && h24_live2 == sc2 && sc2_intact && h24_dsc_cnt == 0) bits |= 0x02;
+        wsi_destroy_swapchain(d2, sc2);
+        /* Bit 2: wsi_window_destroying during WSI_PENDING marks slot->destroyed so published headless swapchain reports lost */
+        h24_phase = 3;
+        VkSwapchainKHR out3 = VK_NULL_HANDLE;
+        VkResult r3 = wsi_create_swapchain(d1, &ci, &out3, NULL, false);
+        int pmode = (r3 == VK_SUCCESS && out3 == sc3) ? wsi_mark_presented_slow(&out3, 1) : 0;
+        if (pmode == 2) bits |= 0x04;
+        wsi_destroy_swapchain(d1, sc3);
+        void *uwls = NULL; struct tt_wl_window *uww = NULL; struct tt_wl_child *uchild = NULL;
+        surface_unmap(s1, &uwls, &uww, &uchild);
+        surface_unmap(s2, &uwls, &uww, &uchild);
+        surface_unmap(s3, &uwls, &uww, &uchild);
+        __atomic_store_n(&tt_real_vkCreateSwapchainKHR, saved_cs, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_real_vkDestroySwapchainKHR, saved_dsc, __ATOMIC_RELEASE);
+
+        /* Bit 3 & 4: vk_nosuspend verified inside vkDestroySurfaceKHR, surface_table_full, rswap_free, make_images, vkDestroyDevice */
+        static int h24_ns_hits;
+        h24_ns_hits = 0; h24_ns_bad = 0;
+        auto m_dsurf = +[](VkInstance, VkSurfaceKHR, const VkAllocationCallbacks *) { if (tt_nosuspend > 0) h24_ns_hits++; else h24_ns_bad++; };
+        auto m_dimg = +[](VkDevice, VkImage, const VkAllocationCallbacks *) { if (tt_nosuspend > 0) h24_ns_hits++; else h24_ns_bad++; };
+        auto m_fmem = +[](VkDevice, VkDeviceMemory, const VkAllocationCallbacks *) { if (tt_nosuspend > 0) h24_ns_hits++; else h24_ns_bad++; };
+        auto m_dfen = +[](VkDevice, VkFence, const VkAllocationCallbacks *) { if (tt_nosuspend > 0) h24_ns_hits++; else h24_ns_bad++; };
+        auto m_ddev = +[](VkDevice, const VkAllocationCallbacks *) { if (tt_nosuspend > 0) h24_ns_hits++; else h24_ns_bad++; };
+        auto m_mp = +[](VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *p) {
+            if (tt_nosuspend > 0) h24_ns_hits++; else h24_ns_bad++;
+            memset(p, 0, sizeof *p); p->memoryTypeCount = 1; p->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        };
+        auto m_cimg = +[](VkDevice, const VkImageCreateInfo *, const VkAllocationCallbacks *, VkImage *o) -> VkResult {
+            if (tt_nosuspend > 0) h24_ns_hits++; else h24_ns_bad++;
+            *o = (VkImage)(uintptr_t)0x24AA; return VK_SUCCESS;
+        };
+        auto m_req = +[](VkDevice, VkImage, VkMemoryRequirements *r) {
+            if (tt_nosuspend > 0) h24_ns_hits++; else h24_ns_bad++;
+            *r = { 4096, 4096, 1 };
+        };
+        auto m_amem = +[](VkDevice, const VkMemoryAllocateInfo *, const VkAllocationCallbacks *, VkDeviceMemory *o) -> VkResult {
+            if (tt_nosuspend > 0) h24_ns_hits++; else h24_ns_bad++;
+            *o = (VkDeviceMemory)(uintptr_t)0x24BB; return VK_SUCCESS;
+        };
+        auto m_bind = +[](VkDevice, VkImage, VkDeviceMemory, VkDeviceSize) -> VkResult {
+            if (tt_nosuspend > 0) h24_ns_hits++; else h24_ns_bad++;
+            return VK_SUCCESS;
+        };
+        auto m_gfd = +[](VkDevice, const VkMemoryGetFdInfoKHR *, int *fd) -> VkResult {
+            if (tt_nosuspend > 0) h24_ns_hits++; else h24_ns_bad++;
+            *fd = memfd_create("h24_vk", MFD_CLOEXEC); return *fd >= 0 ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        auto m_gmod = +[](VkDevice, VkImage, VkImageDrmFormatModifierPropertiesEXT *p) -> VkResult {
+            if (tt_nosuspend > 0) h24_ns_hits++; else h24_ns_bad++;
+            p->drmFormatModifier = 0; return VK_SUCCESS;
+        };
+        auto m_lay = +[](VkDevice, VkImage, const VkImageSubresource *, VkSubresourceLayout *l) {
+            if (tt_nosuspend > 0) h24_ns_hits++; else h24_ns_bad++;
+            *l = { 0, 4096, 256, 0, 0 };
+        };
+        auto sv_dsurf = __atomic_exchange_n(&tt_real_vkDestroySurfaceKHR, m_dsurf, __ATOMIC_ACQ_REL);
+        auto sv_dimg = __atomic_exchange_n(&tt_real_vkDestroyImage, m_dimg, __ATOMIC_ACQ_REL);
+        auto sv_fmem = __atomic_exchange_n(&tt_real_vkFreeMemory, m_fmem, __ATOMIC_ACQ_REL);
+        auto sv_dfen = __atomic_exchange_n(&tt_real_vkDestroyFence, m_dfen, __ATOMIC_ACQ_REL);
+        auto sv_ddev = __atomic_exchange_n(&tt_real_vkDestroyDevice, m_ddev, __ATOMIC_ACQ_REL);
+        auto sv_mp = __atomic_exchange_n(&tt_real_vkGetPhysicalDeviceMemoryProperties, m_mp, __ATOMIC_ACQ_REL);
+        auto sv_cimg = __atomic_exchange_n(&tt_real_vkCreateImage, m_cimg, __ATOMIC_ACQ_REL);
+        auto sv_req = __atomic_exchange_n(&tt_real_vkGetImageMemoryRequirements, m_req, __ATOMIC_ACQ_REL);
+        auto sv_amem = __atomic_exchange_n(&tt_real_vkAllocateMemory, m_amem, __ATOMIC_ACQ_REL);
+        auto sv_bind = __atomic_exchange_n(&tt_real_vkBindImageMemory, m_bind, __ATOMIC_ACQ_REL);
+        auto sv_lay = __atomic_exchange_n(&tt_real_vkGetImageSubresourceLayout, m_lay, __ATOMIC_ACQ_REL);
+
+        VkSurfaceKHR tmp_s = (VkSurfaceKHR)(uintptr_t)0x2499;
+        surface_table_full((VkInstance)(uintptr_t)0x2401, &tmp_s);
+        tt_vk_special_vkDestroySurfaceKHR((VkInstance)(uintptr_t)0x2401, (VkSurfaceKHR)(uintptr_t)0x2498, NULL);
+        void *fake_ddev_mem = NULL;
+        tt_vk_special_vkDestroyDevice((VkDevice)&fake_ddev_mem, NULL);
+        if (h24_ns_hits == 3 && h24_ns_bad == 0 && tt_nosuspend == 0) bits |= 0x08;
+
+        int sp[2] = { -1, -1 };
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp) == 0) {
+            dev_rec *dr = new (std::nothrow) dev_rec();
+            rswap *rs = new (std::nothrow) rswap();
+            if (dr && rs) {
+                dr->dev = d1; dr->pd = (VkPhysicalDevice)(uintptr_t)0x2402;
+                dr->get_memory_fd = m_gfd; dr->get_modifier = m_gmod;
+                rs->dev = d1; rs->d = dev_ref(dr); rs->sock = sp[0]; rs->w = 64; rs->h = 64;
+                rs->fence = (VkFence)(uintptr_t)0x24CC;
+                std::vector<uint64_t> mods = { 0 };
+                h24_ns_hits = 0; h24_ns_bad = 0;
+                bool mi_ok = make_images(rs, d1, &ci, mods, 0x34325258u, 1);
+                rswap_free(rs, d1);   /* closes sp[0] and destroys image/mem/fence under vk_nosuspend */
+                /* make_images hits 8 ICD fns + rswap_free hits 3 ICD fns = 11 total */
+                if (mi_ok && h24_ns_hits == 11 && h24_ns_bad == 0 && tt_nosuspend == 0) bits |= 0x10;
+            } else {
+                close(sp[0]); delete rs; dev_unref(dr);
+            }
+            close(sp[1]);
+        }
+        __atomic_store_n(&tt_real_vkDestroySurfaceKHR, sv_dsurf, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_real_vkDestroyImage, sv_dimg, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_real_vkFreeMemory, sv_fmem, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_real_vkDestroyFence, sv_dfen, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_real_vkDestroyDevice, sv_ddev, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_real_vkGetPhysicalDeviceMemoryProperties, sv_mp, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_real_vkCreateImage, sv_cimg, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_real_vkGetImageMemoryRequirements, sv_req, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_real_vkAllocateMemory, sv_amem, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_real_vkBindImageMemory, sv_bind, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_real_vkGetImageSubresourceLayout, sv_lay, __ATOMIC_RELEASE);
         return bits;
     }
     int drm = sync_drm(), r = 0;
