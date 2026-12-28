@@ -4,6 +4,7 @@
 #include "proclist.h"
 #include "util/rwlock.h"
 #include "util/k32_alloc.h"
+#include "util/box_vec.h"
 #include "util/code_ptr.h"
 #include "util/take_msg.h"
 #include "util/win_id.h"
@@ -181,11 +182,12 @@ static void broadcast_local_targets(std::vector<HWND> &list)
 static WINAPI __attribute__((noinline, cold)) void broadcast_send(UINT m, WPARAM w, LPARAM l, uint8_t from, UINT flags, UINT timeout)
 {
     if (!is_broadcast_msg(m)) return;
-    std::vector<HWND> list;
-    broadcast_local_targets(list);
-    foreign_toplevels(list);
+    tt::BoxVec<HWND> list;
+    if (!list.v) return;
+    broadcast_local_targets(*list.v);
+    foreign_toplevels(*list.v);
     LRESULT r;
-    for (HWND h : list) send_message_ex(h, m, w, l, from, flags, timeout, &r);
+    for (HWND h : *list.v) send_message_ex(h, m, w, l, from, flags, timeout, &r);
 }
 /* 0 with the error of a message that is refused for its number or, below WM_USER, for its pointer */
 static WINAPI __attribute__((noinline, cold)) BOOL refuse_message(UINT m)
@@ -360,10 +362,11 @@ static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, UL
     if (cb && !tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (is_broadcast_hwnd(h)) {                   /* HWND_BROADCAST / HWND_TOPMOST: every top-level window */
         if (!is_broadcast_msg(m)) return TRUE;
-        std::vector<HWND> list;
-        broadcast_local_targets(list);
-        foreign_toplevels(list);
-        for (HWND t : list) send_async(t, m, w, l, cb, data, kind, from, true);
+        tt::BoxVec<HWND> list;
+        if (!list.v) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        broadcast_local_targets(*list.v);
+        foreign_toplevels(*list.v);
+        for (HWND t : *list.v) send_async(t, m, w, l, cb, data, kind, from, true);
         return TRUE;
     }
     tt_window *win = tt_window_get(h);

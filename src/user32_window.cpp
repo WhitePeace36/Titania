@@ -3,6 +3,7 @@
 #include "controls_ref.h"
 #include "user_focus.h"
 #include "proclist.h"
+#include "util/box_vec.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/rwlock.h"
@@ -3914,25 +3915,33 @@ static WINAPI BOOL tt_EnumWindows(wndenum_fn fn, LPARAM lp)
     if (__builtin_expect(tt_debug >= 1, 0))
         tt_diag_record_enumwin_caller(__builtin_return_address(0));
     if (!tt_code_callable((const void *)fn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::vector<HWND> list;
-    pthread_mutex_lock(&win_lock); sorted_children(NULL, list); pthread_mutex_unlock(&win_lock);
-    size_t local = list.size();
-    foreign_toplevels(list);
-    for (size_t i = 0; i < list.size(); i++) if ((i < local ? tt_window_get(list[i]) != NULL : tt_xwin_owner(list[i], NULL) != 0) && !fn(list[i], lp)) return FALSE;
+    tt::BoxVec<HWND> list(false);   /* preserve i386 fs:0 across WNDENUMPROC */
+    if (!list.v) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    pthread_mutex_lock(&win_lock); sorted_children(NULL, *list.v); pthread_mutex_unlock(&win_lock);
+    size_t local = list.v->size();
+    foreign_toplevels(*list.v);
+    for (size_t i = 0; i < list.v->size(); i++) {
+        HWND h = (*list.v)[i];
+        if ((i < local ? tt_window_get(h) != NULL : tt_xwin_owner(h, NULL) != 0) && !fn(h, lp)) return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_EnumThreadWindows(DWORD tid, wndenum_fn fn, LPARAM lp)
 {
     if (!tt_code_callable((const void *)fn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::vector<HWND> all, list;
+    tt::BoxVec<HWND> list(false);   /* preserve i386 fs:0 across WNDENUMPROC */
+    if (!list.v) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     tid = tt_linux_id(tid);
-    pthread_mutex_lock(&win_lock);
-    sorted_children(NULL, all); sorted_children(NULL, all, true);
-    for (HWND h : all) { tt_window *w = tt_window_get(h); if (w && w->thread && (DWORD)w->thread->tid == tid) list.push_back(h); }
-    pthread_mutex_unlock(&win_lock);
-    size_t local = list.size();
-    if (list.empty()) foreign_thread_toplevels(tid, list);   /* a thread of another process */
-    if (list.empty()) {
+    {
+        std::vector<HWND> all;
+        pthread_mutex_lock(&win_lock);
+        sorted_children(NULL, all); sorted_children(NULL, all, true);
+        for (HWND h : all) { tt_window *w = tt_window_get(h); if (w && w->thread && (DWORD)w->thread->tid == tid) list.v->push_back(h); }
+        pthread_mutex_unlock(&win_lock);
+    }
+    size_t local = list.v->size();
+    if (list.v->empty()) foreign_thread_toplevels(tid, *list.v);   /* a thread of another process */
+    if (list.v->empty()) {
         bool alive = false;
         if (tid) {
             tt::ScopedRdLock rlk(tt_threads_lock);
@@ -3946,7 +3955,10 @@ static WINAPI BOOL tt_EnumThreadWindows(DWORD tid, wndenum_fn fn, LPARAM lp)
         if (!alive) tt_set_last_error(ERROR_INVALID_PARAMETER);
         return TRUE;
     }
-    for (size_t i = 0; i < list.size(); i++) if ((i < local ? tt_window_get(list[i]) != NULL : tt_xwin_owner(list[i], NULL) != 0) && !fn(list[i], lp)) return FALSE;
+    for (size_t i = 0; i < list.v->size(); i++) {
+        HWND h = (*list.v)[i];
+        if ((i < local ? tt_window_get(h) != NULL : tt_xwin_owner(h, NULL) != 0) && !fn(h, lp)) return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_EnumChildWindows(HWND p, wndenum_fn fn, LPARAM lp)
@@ -3954,25 +3966,28 @@ static WINAPI BOOL tt_EnumChildWindows(HWND p, wndenum_fn fn, LPARAM lp)
     if (!p || p == tt_GetDesktopWindow()) return tt_EnumWindows(fn, lp);
     if (!tt_window_get(p) && !tt_xwin_owner(p, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!tt_code_callable((const void *)fn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::vector<HWND> list;
+    tt::BoxVec<HWND> list(false);   /* preserve i386 fs:0 across WNDENUMPROC */
+    if (!list.v) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (tt_window_get(p)) {
-        pthread_mutex_lock(&win_lock); descendants(p, list); pthread_mutex_unlock(&win_lock);
+        pthread_mutex_lock(&win_lock); descendants(p, *list.v); pthread_mutex_unlock(&win_lock);
         /* children in other processes (SetParent across processes) and theirs: after our own */
-        std::vector<HWND> roots = list; roots.insert(roots.begin(), p);
+        std::vector<HWND> roots = *list.v; roots.insert(roots.begin(), p);
         for (HWND r : roots) {
             std::vector<HWND> xs; xchildren_of(r, xs);
             for (HWND x : xs) {
-                list.push_back(x);
+                list.v->push_back(x);
                 std::vector<xm_win> sub; foreign_descendants(x, sub);
-                for (const xm_win &w : sub) list.push_back(w.hwnd);
+                for (const xm_win &w : sub) list.v->push_back(w.hwnd);
             }
         }
     } else if (tt_xwin_owner(p, NULL)) {
         std::vector<xm_win> sub; foreign_descendants(p, sub);
-        for (const xm_win &w : sub) list.push_back(w.hwnd);
+        for (const xm_win &w : sub) list.v->push_back(w.hwnd);
     } else { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (list.empty()) return FALSE;   /* no children: FALSE, as Windows (user32:win:401) */
-    for (HWND h : list) if ((tt_window_get(h) || tt_xwin_owner(h, NULL)) && !fn(h, lp)) return FALSE;
+    if (list.v->empty()) return FALSE;   /* no children: FALSE, as Windows (user32:win:401) */
+    for (HWND h : *list.v) {
+        if ((tt_window_get(h) || tt_xwin_owner(h, NULL)) && !fn(h, lp)) return FALSE;
+    }
     return TRUE;
 }
 

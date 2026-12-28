@@ -2111,7 +2111,7 @@ static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail, bool dib_section, size
     memcpy(&w, bi + 4, 4);
     memcpy(&h, bi + 8, 4);
     int64_t abs_h = h < 0 ? -(int64_t)h : (int64_t)h;
-    if (w <= 0 || abs_h <= 0 || w > 32768 || abs_h > 32768) return NULL;
+    if (w <= 0 || abs_h <= 0) return NULL;
     DWORD colors = used ? used : (bpp <= 8 ? 1u << bpp : 0);
     uint64_t mask_end = (comp == 6 /* BI_ALPHABITFIELDS */ && (bpp == 16 || bpp == 32)) ? 56 :
                         (comp == 3 /* BI_BITFIELDS */ && (bpp == 16 || bpp == 32)) ? 52 : 40;
@@ -2123,7 +2123,7 @@ static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail, bool dib_section, size
     uint64_t img_bytes = 0;
     if (uncomp) {
         uint64_t stride = (((uint64_t)w * bpp + 31u) / 32u) * 4u;
-        if (!tt::checked_mul(stride, (uint64_t)abs_h, &img_bytes) || off + img_bytes > avail)
+        if (!tt::checked_mul(stride, (uint64_t)abs_h, &img_bytes) || img_bytes > avail - off)
             return NULL;
     }
     HDC dc = ((getdc_t)tt_builtin_lookup("user32", "GetDC"))(NULL);

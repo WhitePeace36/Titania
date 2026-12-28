@@ -271,13 +271,24 @@ static WINAPI GpStatus tt_GdipGetPathGradientSurroundColorsWithCount(GpBrush *b,
 static WINAPI GpStatus tt_GdipSetPathGradientSurroundColorsWithCount(GpBrush *b, const ARGB *c, INT *n)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!gp_obj_valid(b, GP_KIND_BRUSH) || !is_path(b) || !c || !tt_mem_readable(n, sizeof(*n)) || *n <= 0 || *n > b->pg_points ||
-        !tt_mem_readable(c, (size_t)*n * sizeof(*c))) return InvalidParameter;
-    INT k = *n;
+    if (!gp_obj_valid(b, GP_KIND_BRUSH) || !is_path(b) || !c || !n) return InvalidParameter;
+    INT k = 0;
+    if (!tt_peek_copy(&k, n, sizeof(k)) || k <= 0 || k > b->pg_points) return InvalidParameter;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)k, sizeof(*c), &bytes) || bytes > UINT32_MAX) return OutOfMemory;
+    if (!tt_probe_read_array(c, (size_t)k, sizeof(*c))) return InvalidParameter;
+    if (!tt::try_alloc_probe(bytes)) return OutOfMemory;
+    std::vector<ARGB> snap((size_t)k);
+    if (!tt_peek_copy(snap.data(), c, bytes)) return InvalidParameter;
     /* Windows keeps one colour when all are the same */
     bool same = true;
-    for (INT i = 1; i < k; i++) if (c[i] != c[0]) same = false;
-    b->surround.assign(c, c + (same ? 1 : k));
+    for (INT i = 1; i < k; i++) if (snap[i] != snap[0]) { same = false; break; }
+    if (same) {
+        if (!tt::try_vec_grow(b->surround, 1)) return OutOfMemory;
+        b->surround.assign(1, snap[0]);
+    } else {
+        b->surround.swap(snap);
+    }
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetPathGradientWrapMode(GpBrush *b, INT *w) { if (!is_path(b) || !w) return InvalidParameter; *w = b->wrap; return Ok; }
@@ -677,6 +688,7 @@ static WINAPI GpStatus tt_GdipSetImageAttributesRemapTable(GpImageAttributes *a,
         if (!map || !n) return InvalidParameter;
         if ((uint64_t)n * 2u * sizeof(*map) > UINT32_MAX) return OutOfMemory;
         if (!tt_probe_read_array(map, (size_t)n, 2u * sizeof(*map))) return InvalidParameter;
+        if (!tt::try_vec_grow(d.remap, n)) return OutOfMemory;
         d.remap.clear();
         for (UINT i = 0; i < n; i++) d.remap.push_back({ map[2 * i], map[2 * i + 1] });
     }

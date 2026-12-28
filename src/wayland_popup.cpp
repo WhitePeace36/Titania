@@ -386,6 +386,20 @@ static struct wl_surface *top_parent_content(struct tt_wl_window *parent)
     for (auto *c = parent->gl_children; c; c = c->next) if (c->sub && (!gl || c->z >= gl_z)) { gl_z = c->z; gl = c->s; }
     return gl ? gl : top;
 }
+/* under the lock: place gl_children above anchor in ascending c->z order (preserving tt_wl_child_presented raises) */
+static void restack_gl_children_above_locked(struct tt_wl_window *ww, struct wl_surface *anchor)
+{
+    if (!anchor) return;
+    for (int64_t done = -1;;) {
+        struct tt_wl_child *low = NULL;
+        for (auto *c = ww->gl_children; c; c = c->next)
+            if (c->sub && (int64_t)c->z > done && (!low || c->z < low->z)) low = c;
+        if (!low) break;
+        wl_subsurface_place_above(low->sub, anchor);
+        anchor = low->s;
+        done = low->z;
+    }
+}
 /* under the lock: a content subsurface of parent was raised; its shadows go back above it (owned windows are above
  * their owner). The caller commits parent */
 static void restack_child_subsurfaces_locked(struct tt_wl_window *parent)
@@ -2014,7 +2028,7 @@ void tt_wl::ensure_vk_surface(struct tt_wl_window *ww)
         wl_surface_set_user_data(ww->vk_surface, ww);
         wl_subsurface_set_position(ww->vk_sub, 0, 0);
         wl_subsurface_set_desync(ww->vk_sub);
-        for (auto *c = ww->gl_children; c; c = c->next) if (c->sub) wl_subsurface_place_above(c->sub, top_content(ww));
+        restack_gl_children_above_locked(ww, top_content(ww));
         restack_child_subsurfaces_locked(ww);
         if (ww->is_popup) apply_popup_input_region(ww);   /* empty region (click-through / tooltip) goes onto vs too */
         else if (ww->in_on) send_input_region(ww);
@@ -2150,7 +2164,7 @@ static struct wl_surface *create_extra(struct tt_wl_window *ww, bool wsi)
         wl_subsurface_set_desync(x->sub);
         wl_subsurface_set_position(x->sub, ww->vk_x, ww->vk_y);
         if (below) wl_subsurface_place_above(x->sub, below);   /* under frames of other processes' child windows */
-        for (auto *c = ww->gl_children; c; c = c->next) if (c->sub) wl_subsurface_place_above(c->sub, x->s);
+        restack_gl_children_above_locked(ww, x->s);
         restack_child_subsurfaces_locked(ww);
     }
     update_vk_viewport(ww);
@@ -2298,7 +2312,7 @@ void tt_wl_vulkan_presented(struct tt_wl_window *ww, void *wls)
         else for (auto *x = ww->vk_extras; x; x = x->next) if (x->s == wls) { sub = x->sub; if (sub) x->z = ++ww->vk_z_next; break; }
         if (sub) {
             if (top) wl_subsurface_place_above(sub, top);
-            for (auto *c = ww->gl_children; c; c = c->next) if (c->sub) wl_subsurface_place_above(c->sub, (struct wl_surface *)wls);
+            restack_gl_children_above_locked(ww, (struct wl_surface *)wls);
             restack_child_subsurfaces_locked(ww);
             /* the vblank feedback follows the presenter: one pending on the surface below never fires (fb_finish ignores it) */
             if (ww->fb_content && ww->fb_content->s != wls) ww->fb_content = NULL;

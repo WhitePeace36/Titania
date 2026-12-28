@@ -11,6 +11,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/sid.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include <limits.h>
@@ -1826,10 +1827,12 @@ static WINAPI BOOL tt_RegisterUserApiHook(const void *new_hook)
 {
     if (!new_hook || !tt_mem_readable(new_hook, sizeof(DWORD))) return FALSE;
     DWORD sz = 0;
-    memcpy(&sz, new_hook, sizeof sz);
-    if (sz < sizeof(DWORD) || sz > 4096 || !tt_mem_readable(new_hook, sz)) return FALSE;
-    std::vector<uint8_t> copy(sz);
-    memcpy(copy.data(), new_hook, sz);
+    if (!tt_peek_copy(&sz, new_hook, sizeof sz)) return FALSE;
+    if (sz < sizeof(DWORD) || !tt_mem_readable(new_hook, sz)) return FALSE;
+    std::vector<uint8_t> copy;
+    if (!tt::try_vec_grow(copy, sz)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    copy.resize(sz);
+    if (!tt_peek_copy(copy.data(), new_hook, sz)) return FALSE;
     tt::ScopedLock l(uext_lock);
     g_user_api_hook_bytes = std::move(copy);
     g_user_api_hook_set = true;

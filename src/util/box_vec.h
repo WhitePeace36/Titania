@@ -11,8 +11,8 @@ namespace tt {
 template <class T> struct BoxVec {
     std::vector<T> *v;
     UnwindUndo u;
-    __attribute__((always_inline)) BoxVec() : v(new (std::nothrow) std::vector<T>()),
-        u(v, [](void *p) { delete static_cast<std::vector<T> *>(p); }, false) {}
+    __attribute__((always_inline)) BoxVec(bool record = true) : v(new (std::nothrow) std::vector<T>()),
+        u(v, [](void *p) { delete static_cast<std::vector<T> *>(p); }, false, record) {}
     __attribute__((always_inline)) ~BoxVec() { u.end(); delete v; }
     BoxVec(const BoxVec &) = delete;
     BoxVec &operator=(const BoxVec &) = delete;

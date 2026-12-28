@@ -2314,10 +2314,20 @@ static VkBool32 VKAPI_PTR utils_tramp(VkDebugUtilsMessageSeverityFlagBitsEXT s, 
 #ifndef __x86_64__   /* the callback data (object names with 64-bit handles) in the Windows layout */
     vk32_arena ar; vk32_arena_init(&ar);
     const VkDebugUtilsMessengerCallbackDataEXT *wd = (const VkDebugUtilsMessengerCallbackDataEXT *)vk32_to_win(&ar, VK32_S_VkDebugUtilsMessengerCallbackDataEXT, d, 1);
-    VkBool32 r = ar.oom ? VK_FALSE : ((ms_utils_cb)w->cb)(s, t, wd, w->user);   /* no message rather than a partial one */
-    vk32_arena_free(&ar);
+    vk32_chunk *chunks = ar.chunks;
+    ar.chunks = NULL;
+    auto free_chunks = [](void *p) {
+        for (vk32_chunk *c = (vk32_chunk *)p; c;) { vk32_chunk *n = c->next; free(c); c = n; }
+    };
+    if (ar.oom) { free_chunks(chunks); return VK_FALSE; }   /* no message rather than a partial one */
+    tt::UnwindUndo undo(chunks, free_chunks);
+    VkBool32 r;
+    { tt::AppCall app; r = ((ms_utils_cb)w->cb)(s, t, wd, w->user); }
+    undo.end();
+    free_chunks(chunks);
     return r;
 #else
+    tt::AppCall app;
     return ((ms_utils_cb)w->cb)(s, t, d, w->user);
 #endif
 }
@@ -2326,6 +2336,7 @@ static VkBool32 VKAPI_PTR report_tramp(VkDebugReportFlagsEXT f, VkDebugReportObj
     cb_wrap *w = ((cb_wrap*)u);
     if (!w || !tt_code_callable(w->cb)) return VK_FALSE;
     tt_ensure_thread();
+    tt::AppCall app;
     return ((ms_report_cb)w->cb)(f, ot, o, l, c, p, m, w->user);
 }
 static VKT_WINAPI VkResult tt_vk_special_vkCreateDebugUtilsMessengerEXT(VkInstance i, const VkDebugUtilsMessengerCreateInfoEXT *ci, const VkAllocationCallbacks *a, VkDebugUtilsMessengerEXT *out)

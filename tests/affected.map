@@ -19268,3 +19268,14 @@ src/user32_xlate.cpp                  ^test_h23_sys_c1_1440\b
 tests/test_h23_sys_c1_1440.c          ^test_h23_sys_c1_1440\b
 src/loader.cpp                       ^test_bodycam_eac_1440\b
 tests/test_bodycam_eac_1440.c        ^test_bodycam_eac_1440\b
+# test_h23_s2_p0_1440: Bug Hunt 23 Slice 2 P0 + UI/WSI fixes
+src/vulkan.cpp                        ^test_h23_s2_p0_1440\b
+src/user32_window.cpp                 ^test_h23_s2_p0_1440\b
+src/gdiplus_brush.cpp                 ^test_h23_s2_p0_1440\b
+src/user32_msg.cpp                    ^test_h23_s2_p0_1440\b
+src/gdi_text.cpp                      ^test_h23_s2_p0_1440\b
+src/wayland_popup.cpp                 ^test_h23_s2_p0_1440\b
+src/user32_input.cpp                  ^test_h23_s2_p0_1440\b
+src/user32_ui_ext.cpp                 ^test_h23_s2_p0_1440\b
+src/util/box_vec.h                    ^test_h23_s2_p0_1440\b
+tests/test_h23_s2_p0_1440.c           ^test_h23_s2_p0_1440\b

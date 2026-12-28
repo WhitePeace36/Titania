@@ -14,6 +14,7 @@
  */
 #include "gdi_internal.h"
 #include "util/ascii.h"
+#include "util/box_vec.h"
 #include "util/code_ptr.h"
 #include "util/guest_probe.h"
 #include "util/dib.h"
@@ -4380,10 +4381,12 @@ static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bo
     if (want) { own = *want; own.lfFaceName[31] = 0; want = &own; }   /* before the lock: it can fault */
     int charset = want ? want->lfCharSet : 1;
     if (!valid_charset_filter(charset)) charset = 1;   /* an unknown charset: DEFAULT_CHARSET */
-    std::string filter;
-    if (want && want->lfFaceName[0]) { tt::U8 f(want->lfFaceName); filter = lower_u(f.c_str()); }
-    std::vector<enum_entry> out;
+    tt::BoxVec<enum_entry> out_box;
+    if (!out_box.v) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     {
+        std::string filter;
+        if (want && want->lfFaceName[0]) { tt::U8 f(want->lfFaceName); filter = lower_u(f.c_str()); }
+        std::vector<enum_entry> &out = *out_box.v;
         gdi_guard g;
         filter = lower_u(english_name(filter));
         auto picked = [&](const enum_family &fam, const enum_face &e) {
@@ -4500,7 +4503,7 @@ static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bo
         }
     }
     int r = 1;
-    for (const enum_entry &e : out) {
+    for (const enum_entry &e : *out_box.v) {
         if (direct_guest) { tt::AppCall app; r = fn(&e.elf, &e.ntm, e.font_type, l); }
         else r = fn(&e.elf, &e.ntm, e.font_type, l);
         if (!r) break;

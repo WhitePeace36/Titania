@@ -8453,6 +8453,7 @@ finally:
     shutil.rmtree(td, ignore_errors=True)
 print("TEST_BODYCAM_EAC_1440 OK")
 '
+run "test_h23_s2_p0_1440 (Bug Hunt 23 Slice 2 P0 + UI/WSI: Vulkan debug AppCall/arena, Enum*Windows SEH + W11IMP-CU-5 focus_within, GDI+ surround TOCTOU, broadcast SEH/longjmp, EnumFontFamiliesEx SEH, uncapped BMP >32768 & RegisterUserApiHook >4096)" "TEST_H23_S2_P0_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h23_s2_p0_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
