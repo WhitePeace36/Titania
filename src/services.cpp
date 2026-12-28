@@ -3545,13 +3545,32 @@ static BOOL control(HANDLE h, DWORD code, DWORD *out, bool *filled = nullptr, bo
     if (!need) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!service_has(s, need)) return FALSE;
     if (s.builtin >= 0) {
-        if (code == 1 /* SERVICE_CONTROL_STOP */ && !builtins[s.builtin].running && (builtins[s.builtin].controls & 1)) {
-            const std_svc &b = builtins[s.builtin];
+        const std_svc &b = builtins[s.builtin];
+        if (v.st.state == SVC_STOPPED) {
+            emit(v.st);
+            tt_set_last_error(ERROR_SERVICE_NOT_ACTIVE);
+            return FALSE;
+        }
+        if (code == 4 /* INTERROGATE */) {
+            emit(v.st);
+            return TRUE;
+        }
+        bool ok_code = (code == 1 && (v.st.controls & 1 /* ACCEPT_STOP */)) ||
+                       ((code == 2 || code == 3) && (v.st.controls & 2 /* ACCEPT_PAUSE_CONTINUE */)) ||
+                       (code == 6 && (v.st.controls & 8 /* ACCEPT_PARAMCHANGE */)) ||
+                       (code >= 7 && code <= 10 && (v.st.controls & 0x10 /* ACCEPT_NETBINDCHANGE */)) ||
+                       (code >= 128 && code <= 255);
+        if (!ok_code) {
+            emit(v.st);
+            tt_set_last_error(ERROR_INVALID_SERVICE_CONTROL);
+            return FALSE;
+        }
+        if (code == 1 /* SERVICE_CONTROL_STOP */ && !b.running) {
             DWORD saved_err = tt_get_last_error();
             {
                 db_lock lk;
                 if (read_status(b.name).state != SVC_RUNNING && !__atomic_load_n(&builtin_started[s.builtin], __ATOMIC_ACQUIRE)) {
-                    v.st.state = SVC_STOPPED; v.st.controls = 0; v.st.pid = 0; v.shared = false;
+                    v.st.type = b.type; v.st.state = SVC_STOPPED; v.st.controls = 0; v.st.pid = 0; v.shared = false;
                     emit(v.st); tt_set_last_error(ERROR_SERVICE_NOT_ACTIVE); return FALSE;
                 }
                 __atomic_store_n(&builtin_started[s.builtin], false, __ATOMIC_RELEASE);
@@ -3560,6 +3579,7 @@ static BOOL control(HANDLE h, DWORD code, DWORD *out, bool *filled = nullptr, bo
             }
             tt_set_last_error(saved_err);
             kick_watches();
+            v.st.type = b.type;
             v.st.state = SVC_STOPPED;
             v.st.controls = 0;
             v.st.pid = 0;
@@ -3568,7 +3588,6 @@ static BOOL control(HANDLE h, DWORD code, DWORD *out, bool *filled = nullptr, bo
             return TRUE;
         }
         emit(v.st);
-        if (code == 4 /* INTERROGATE */) return TRUE;
         tt_set_last_error(ERROR_ACCESS_DENIED);   /* system services: not ours to stop */
         return FALSE;
     }

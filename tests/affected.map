@@ -19964,3 +19964,9 @@ src/ntdll_ldr.cpp                     ^test_h26_core_1440\b
 src/kernel32_win10_txf.cpp            ^test_h26_core_1440\b
 src/actctx.cpp                        ^test_h26_core_1440\b
 tests/test_h26_core_1440.c            ^test_h26_core_1440\b
+# test_p7f_seq_fuzz_services_1440: Phase 7.2 Stateful Differential Sequence Fuzzer for SCM & Standard Win11 Services
+src/services.cpp                      ^test_p7f_seq_fuzz_services_1440\b
+src/registry.cpp                      ^test_p7f_seq_fuzz_services_1440\b
+gen/skeleton.txt                      ^test_p7f_seq_fuzz_services_1440\b
+tests/seq_fuzz/seq_fuzz_common.h      ^test_p7f_seq_fuzz_services_1440\b
+tests/test_p7f_seq_fuzz_services_1440.c ^test_p7f_seq_fuzz_services_1440\b
