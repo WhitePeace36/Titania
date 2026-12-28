@@ -780,7 +780,7 @@ static void test_opcservices(void)
     rsrc.zip_buf = zip_buf;
     rsrc.zip_len = wdst.zip_pos;
     rsrc.protect_on_eof = pkg_out_page;
-    hr = fvt->ReadPackageFromStream(fac, (IStream *)&rsrc, 0, pkg_out_page);
+    hr = fvt->ReadPackageFromStream(fac, (IStream *)&rsrc, 1 /* OPC_VALIDATE_ON_LOAD */, pkg_out_page);
     CHECK(hr == E_POINTER, "ReadPackageFromStream post-AppCall RO out hr=0x%08lx", (unsigned long)hr);
     VirtualFree(pkg_out_page, 0, MEM_RELEASE);
     VirtualFree(zip_buf, 0, MEM_RELEASE);

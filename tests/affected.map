@@ -19012,3 +19012,9 @@ src/wbemdisp.cpp                      ^test_fuzz_r13_1440\b
 src/gamingtcui.cpp                    ^test_fuzz_r13_1440\b
 src/winrt_gamebar.cpp                 ^test_fuzz_r13_1440\b
 tests/test_fuzz_r13_1440.c            ^test_fuzz_r13_1440\b
+
+# test_fuzz_f30_1440: Pass-1 Win11 26100 Wave F30 (opcservices, winrt_classes_ext, windows_storage)
+src/opcservices.cpp                   ^test_fuzz_f30_1440\b
+src/winrt_classes_ext.cpp             ^test_fuzz_f30_1440\b
+src/windows_storage.cpp               ^test_fuzz_f30_1440\b
+tests/test_fuzz_f30_1440.c            ^test_fuzz_f30_1440\b

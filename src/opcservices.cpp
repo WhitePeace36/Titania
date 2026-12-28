@@ -83,6 +83,12 @@ enum : DWORD {
     OPC_STREAM_IO_WRITE_ = 2,
 };
 
+enum : DWORD {
+    OPC_READ_DEFAULT_     = 0x00000000u,
+    OPC_VALIDATE_ON_LOAD_ = 0x00000001u,
+    OPC_CACHE_ON_ACCESS_  = 0x00000002u,
+};
+
 enum : int32_t {
     OPC_COMPRESSION_NONE_      = -1,
     OPC_COMPRESSION_NORMAL_    = 0,
@@ -1858,31 +1864,101 @@ HRESULT WINAPI OpcPartEnumObj::Clone(IOpcPartEnumerator **enumerator)
     return S_OK;
 }
 
+static HRESULT populate_package_from_stream(IStream_ *stream, OpcPartSetObj *parts, OpcRelationshipSetObj *rels);
+
 class OpcPackageObj final : public tt::Com<OpcPackageObj, IOpcPackage> {
     OpcPartSetObj *parts_;
     OpcRelationshipSetObj *rels_;
+    pthread_mutex_t load_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t load_cv_ = PTHREAD_COND_INITIALIZER;
+    enum LoadState : int { LOADED = 0, PENDING = 1, LOADING = 2 };
+    int load_state_ = LOADED;
+    bool has_loader_ = false;
+    pthread_t loader_thr_{};
+    HRESULT load_hr_ = S_OK;
+    tt::ComBoxNode<IStream_> *pending_stream_ = nullptr;
+
+    HRESULT ensure_loaded()
+    {
+        tt::ComBoxNode<IStream_> *stm = nullptr;
+        pthread_t self = pthread_self();
+        {
+            tt::ScopedLock l(load_lock_);
+            while (load_state_ == LOADING) {
+                if (has_loader_ && pthread_equal(loader_thr_, self)) return E_FAIL;
+                pthread_cond_wait(&load_cv_, &load_lock_);
+            }
+            if (load_state_ == LOADED) return load_hr_;
+            stm = pending_stream_;
+            pending_stream_ = nullptr;
+            load_state_ = LOADING;
+            has_loader_ = true;
+            loader_thr_ = self;
+        }
+        /* Drop load_lock_ across guest IStream::Read AppCalls; UnwindUndo clears LOADING and releases stm on SEH unwind. */
+        tt::UnwindUndo stm_undo(stm, [](void *p) {
+            if (p) static_cast<tt::ComBoxNode<IStream_> *>(p)->release();
+        });
+        tt::UnwindUndo load_undo(this, [](void *p) {
+            auto *o = static_cast<OpcPackageObj *>(p);
+            tt::ScopedLock l(o->load_lock_);
+            o->load_hr_ = E_FAIL;
+            o->load_state_ = LOADED;
+            o->has_loader_ = false;
+            pthread_cond_broadcast(&o->load_cv_);
+        });
+        HRESULT hr = stm ? populate_package_from_stream(stm->ptr, parts_, rels_) : E_FAIL;
+        load_undo.end();
+        {
+            tt::ScopedLock l(load_lock_);
+            load_hr_ = hr;
+            load_state_ = LOADED;
+            has_loader_ = false;
+            pthread_cond_broadcast(&load_cv_);
+        }
+        stm_undo.end();
+        if (stm) stm->release();
+        return hr;
+    }
 
 public:
-    OpcPackageObj(OpcPartSetObj *p, OpcRelationshipSetObj *r) : parts_(p), rels_(r) {}
-    ~OpcPackageObj() { rels_->Release(); parts_->Release(); }
+    OpcPackageObj(OpcPartSetObj *p, OpcRelationshipSetObj *r, tt::ComBoxNode<IStream_> *lazy_stm = nullptr)
+        : parts_(p), rels_(r), load_state_(lazy_stm ? PENDING : LOADED), pending_stream_(lazy_stm)
+    {}
+    ~OpcPackageObj()
+    {
+        tt::ComBoxNode<IStream_> *stm = pending_stream_;
+        pending_stream_ = nullptr;
+        if (stm) stm->release();
+        rels_->Release();
+        parts_->Release();
+        pthread_cond_destroy(&load_cv_);
+        pthread_mutex_destroy(&load_lock_);
+    }
 
-    static HRESULT create(OpcPackageObj **out)
+    static HRESULT create(OpcPackageObj **out, tt::ComBoxNode<IStream_> *lazy_stm = nullptr)
     {
         IOpcUri *root = nullptr;
         HRESULT hr = OpcUriObj::create_root(&root);
-        if (hr < 0) return hr;
+        if (hr < 0) { if (lazy_stm) lazy_stm->release(); return hr; }
         auto *parts = new (std::nothrow) OpcPartSetObj();
         auto *rels = new (std::nothrow) OpcRelationshipSetObj(root);
         root->Release();
         if (!parts || !rels) {
             if (parts) parts->Release();
             if (rels) rels->Release();
+            if (lazy_stm) lazy_stm->release();
             return E_OUTOFMEMORY;
         }
-        auto *pkg = new (std::nothrow) OpcPackageObj(parts, rels);
-        if (!pkg) { rels->Release(); parts->Release(); return E_OUTOFMEMORY; }
+        auto *pkg = new (std::nothrow) OpcPackageObj(parts, rels, lazy_stm);
+        if (!pkg) { rels->Release(); parts->Release(); if (lazy_stm) lazy_stm->release(); return E_OUTOFMEMORY; }
         *out = pkg;
         return S_OK;
+    }
+
+    HRESULT load_eager(IStream_ *stream)
+    {
+        return populate_package_from_stream(stream, parts_, rels_);
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IOpcPackage }); }
@@ -1890,16 +1966,34 @@ public:
     HRESULT WINAPI GetPartSet(IOpcPartSet **part_set) override
     {
         if (!probe_out(part_set)) return E_POINTER;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        HRESULT hr = ensure_loaded();
+        if (hr < 0) return hr;
         parts_->AddRef();
-        *part_set = parts_;
+        IOpcPartSet *out = parts_;
+        if (!tt_poke_copy(part_set, &out, sizeof out)) {
+            parts_->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 
     HRESULT WINAPI GetRelationshipSet(IOpcRelationshipSet **relationship_set) override
     {
         if (!probe_out(relationship_set)) return E_POINTER;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        HRESULT hr = ensure_loaded();
+        if (hr < 0) return hr;
         rels_->AddRef();
-        *relationship_set = rels_;
+        IOpcRelationshipSet *out = rels_;
+        if (!tt_poke_copy(relationship_set, &out, sizeof out)) {
+            rels_->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -2413,11 +2507,45 @@ public:
         return write_zip_entries(stream, entries);
     }
 
-    HRESULT WINAPI ReadPackageFromStream(IStream_ *stream, DWORD, IOpcPackage **package) override
+    HRESULT WINAPI ReadPackageFromStream(IStream_ *stream, DWORD flags, IOpcPackage **package) override
     {
         if (!probe_out(package)) return E_POINTER;
         if (!stream) return E_POINTER;
+        if (!tt_probe_com_iface(stream, 4, true)) return E_INVALIDARG;
 
+        if (flags & OPC_VALIDATE_ON_LOAD_) {
+            OpcPackageObj *pkg = nullptr;
+            HRESULT hr = OpcPackageObj::create(&pkg);
+            if (hr < 0) return hr;
+            tt::CallRefs refs;
+            refs.hold(pkg);
+            hr = pkg->load_eager(stream);
+            if (hr < 0) return hr;
+            IOpcPackage *out_pkg = pkg;
+            if (!tt_poke_copy(package, &out_pkg, sizeof out_pkg)) return E_POINTER;
+            refs.give(pkg);
+            return S_OK;
+        }
+
+        /* Win11 26100 (OPC_READ_DEFAULT): defer ZIP/EOCD/part parsing until first package access. */
+        auto *snode = tt::ComBoxNode<IStream_>::retain(stream);
+        if (!snode) return E_OUTOFMEMORY;
+        OpcPackageObj *pkg = nullptr;
+        HRESULT hr = OpcPackageObj::create(&pkg, snode);
+        if (hr < 0) return hr;
+        IOpcPackage *out_pkg = pkg;
+        if (!tt_poke_copy(package, &out_pkg, sizeof out_pkg)) {
+            pkg->Release();
+            return E_POINTER;
+        }
+        return S_OK;
+    }
+
+    HRESULT WINAPI CreateDigitalSignatureManager(IOpcPackage *package, void **signature_manager) override;
+};
+
+static HRESULT populate_package_from_stream(IStream_ *stream, OpcPartSetObj *partset, OpcRelationshipSetObj *pkg_rels)
+{
         tt::TryBuf data;
         HRESULT hr = read_stream_all(stream, data);
         if (hr < 0) return hr;
@@ -2530,19 +2658,13 @@ public:
             return std::string();
         };
 
-        OpcPackageObj *pkg = nullptr;
-        hr = OpcPackageObj::create(&pkg);
-        if (hr < 0) return hr;
-        IOpcPartSet *partset = nullptr;
-        pkg->GetPartSet(&partset);
-
         std::vector<const ZipEntry *> rels_entries;
         for (const auto &e : entries) {
             if (tt_ascii_ieq(e.name.c_str(), "[Content_Types].xml")) continue;
             std::u16string uname = tt_utf8_to_u16(e.name);
             IOpcPartUri *puri = nullptr;
             hr = OpcUriObj::create_part_u16(uname, &puri);
-            if (hr < 0) { partset->Release(); pkg->Release(); return hr; }
+            if (hr < 0) return hr;
 
             BOOL is_rel = FALSE;
             puri->IsRelationshipsPartUri(&is_rel);
@@ -2560,7 +2682,7 @@ public:
             IOpcPart *part = nullptr;
             hr = partset->CreatePart(puri, (const WCHAR *)ctype_u16.c_str(), e.compression, &part);
             puri->Release();
-            if (hr < 0) { partset->Release(); pkg->Release(); return hr; }
+            if (hr < 0) return hr;
 
             if (e.raw.size() > 0) {
                 IStream_ *cst = nullptr;
@@ -2571,7 +2693,7 @@ public:
                 }
             }
             part->Release();
-            if (hr < 0) { partset->Release(); pkg->Release(); return hr; }
+            if (hr < 0) return hr;
         }
 
         /* Populate relationship sets from any .rels entries in the archive. */
@@ -2590,7 +2712,8 @@ public:
                     }
                     src_part->Release();
                 } else {
-                    pkg->GetRelationshipSet(&rs);
+                    pkg_rels->AddRef();
+                    rs = pkg_rels;
                 }
                 if (rs) {
                     std::string xml((const char *)re->raw.data(), re->raw.size());
@@ -2601,18 +2724,8 @@ public:
             }
             ruri->Release();
         }
-
-        partset->Release();
-        IOpcPackage *out_pkg = pkg;
-        if (!tt_poke_copy(package, &out_pkg, sizeof out_pkg)) {
-            pkg->Release();
-            return E_POINTER;
-        }
         return S_OK;
-    }
-
-    HRESULT WINAPI CreateDigitalSignatureManager(IOpcPackage *package, void **signature_manager) override;
-};
+}
 
 /* ================================================================== Digital Signature Manager */
 
@@ -3415,16 +3528,21 @@ public:
         if (!signaturePartName || (count && !newSignatureXml)) return E_POINTER;
         if (!tt_probe_com_iface(signaturePartName, 34, true)) return E_INVALIDARG;
         if (count && !tt_mem_readable(newSignatureXml, count)) return E_POINTER;
+        /* Win11 26100: check signature origin before part lookup (unsigned package -> OPC_E_DS_UNSIGNED_PACKAGE). */
+        IOpcPartUri *origin_uri = nullptr;
+        HRESULT hr = find_origin_uri(&origin_uri);
+        if (hr < 0) return hr;
+        if (hr != S_OK || !origin_uri) return OPC_E_DS_UNSIGNED_PACKAGE_;
+        tt::CallRefs refs;
+        refs.hold(origin_uri);
         std::string xml;
         if (count) {
             if (!tt::try_str_reset_resize(xml, count)) return E_OUTOFMEMORY;
-            memcpy(&xml[0], newSignatureXml, count);
+            if (!tt_peek_copy(&xml[0], newSignatureXml, count)) return E_POINTER;
         }
         IOpcPartSet *ps = nullptr;
-        HRESULT hr;
         { tt::AppCall app; hr = pkg_->GetPartSet(&ps); }
         if (hr < 0 || !ps) return hr;
-        tt::CallRefs refs;
         refs.hold(ps);
         IOpcPart *part = nullptr;
         { tt::AppCall app; hr = ps->GetPart(signaturePartName, &part); }
@@ -3441,7 +3559,11 @@ public:
         if (digitalSignature) {
             auto *so = new (std::nothrow) OpcDigitalSignatureObj(signaturePartName, std::move(xml));
             if (!so) return E_OUTOFMEMORY;
-            *digitalSignature = so;
+            IOpcDigitalSignature *out = so;
+            if (!tt_poke_copy(digitalSignature, &out, sizeof out)) {
+                so->Release();
+                return E_POINTER;
+            }
         }
         return S_OK;
     }

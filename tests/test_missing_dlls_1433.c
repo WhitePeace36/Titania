@@ -526,7 +526,7 @@ static void test_opcservices(void)
         const uint32_t buncomp[4] = { 100u*1024u*1024u, 100u*1024u*1024u, 100u*1024u*1024u, 100u*1024u*1024u };
         IStream *bomb = build_stored_zip(bnames, bdatas, blens, buncomp, 4);
         IOpcPackage_t *bpkg = NULL;
-        hr = fac->lpVtbl->ReadPackageFromStream(fac, bomb, 0, &bpkg);
+        hr = fac->lpVtbl->ReadPackageFromStream(fac, bomb, 1 /* OPC_VALIDATE_ON_LOAD */, &bpkg);
         CHECK(hr == (HRESULT)0x80511002 && bpkg == NULL, "ZIP bomb hr=%#lx (expected OPC_E_ZIP_CORRUPTED_ARCHIVE)", hr);
         IStream_Release(bomb);
     }
@@ -535,7 +535,7 @@ static void test_opcservices(void)
     {
         g_bad_read_mode = 0;
         IOpcPackage_t *bpkg = NULL;
-        hr = fac->lpVtbl->ReadPackageFromStream(fac, &g_bad_stm, 0, &bpkg);
+        hr = fac->lpVtbl->ReadPackageFromStream(fac, &g_bad_stm, 1 /* OPC_VALIDATE_ON_LOAD */, &bpkg);
         CHECK(hr == E_FAIL && bpkg == NULL, "over-reporting stream hr=%#lx", hr);
     }
 

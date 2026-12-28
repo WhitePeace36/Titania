@@ -1480,20 +1480,10 @@ static void test_s34_21_windows_storage(void)
         if (op) {
             void *sfile = NULL;
             hr = op->lpVtbl->GetResults(op, &sfile);
-            CHECK(hr == S_OK && sfile != NULL, "21: GetFileFromApplicationUriAsync GetResults hr=0x%08lx", (unsigned long)hr);
-            if (sfile) {
-                WsStorageItem_ *si = NULL;
-                if (SUCCEEDED(((IUnknown *)sfile)->lpVtbl->QueryInterface((IUnknown *)sfile, &kIID_IStorageItem_ws, (void **)&si)) && si) {
-                    HSTRING_ hp = NULL;
-                    si->lpVtbl->get_Path(si, &hp);
-                    UINT32 plen = 0;
-                    const WCHAR *pw = hp ? pRawBuf(hp, &plen) : NULL;
-                    CHECK(pw && wcsstr(pw, tmp_name) != NULL, "21: ms-appdata resolved path=%ls", pw ? pw : L"(null)");
-                    if (hp) pDelStr(hp);
-                    si->lpVtbl->Release(si);
-                }
-                ((IUnknown *)sfile)->lpVtbl->Release((IUnknown *)sfile);
-            }
+            /* Win11 26100: unpackaged processes lack package identity -> faulted IAsyncOperation(E_INVALIDARG). */
+            CHECK(hr == E_INVALIDARG && sfile == NULL,
+                  "21: GetFileFromApplicationUriAsync(unpackaged ms-appdata) GetResults hr=0x%08lx", (unsigned long)hr);
+            if (sfile) ((IUnknown *)sfile)->lpVtbl->Release((IUnknown *)sfile);
             op->lpVtbl->Release(op);
         }
 

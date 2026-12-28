@@ -55,6 +55,7 @@
 #define ERROR_NOT_FOUND 1168u
 #endif
 using HKEY_ws = void *;
+long tt_com_apartment(void); /* src/misc.cpp */
 
 #define WS_FN(dll, name, ...) \
     using name##_t = __VA_ARGS__; \
@@ -1073,6 +1074,46 @@ struct BasicPropertiesObj final : IBasicProperties_ws {
         return S_OK;
     }
 };
+
+static bool ws_has_package_identity()
+{
+    auto pkg_fn = (LONG (WINAPI *)(UINT32 *, WCHAR *))tt_builtin_lookup("kernelbase", "GetCurrentPackageFullName");
+    if (!pkg_fn) return false;
+    UINT32 plen = 0;
+    LONG pr = pkg_fn(&plen, nullptr);
+    return pr == 0 || pr == 122 /* ERROR_INSUFFICIENT_BUFFER */;
+}
+
+static bool ws_is_appdata_uri(const std::u16string &raw)
+{
+    size_t scheme_end = raw.find(u"://");
+    if (scheme_end != 10) return false;
+    static constexpr char16_t kAppData[] = u"ms-appdata";
+    for (size_t i = 0; i < 10; i++) {
+        char16_t c = raw[i];
+        if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
+        if (c != kAppData[i]) return false;
+    }
+    return true;
+}
+
+static constexpr HRESULT RPC_E_WRONG_THREAD_WS = (HRESULT)0x8001010Eu;
+static constexpr GUID IID_IMarshal_ws = { 0x00000003, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+
+static bool ws_streamed_handler_wrong_thread(tt::IUnknown *handler)
+{
+    /* Win11 26100: classic STA callers without IMarshal on the streamed-file delegate fault with RPC_E_WRONG_THREAD. */
+    if (tt_com_apartment() <= 0) return false;
+    void *m = nullptr;
+    HRESULT qhr = E_NOINTERFACE;
+    GUID iid = IID_IMarshal_ws;
+    { tt::AppCall app; qhr = handler->QueryInterface(iid, &m); }
+    if (SUCCEEDED(qhr) && m) {
+        tt::com_release_safe(static_cast<tt::IUnknown *>(m));
+        return false;
+    }
+    return true;
+}
 
 /* Resolve ms-appx://, ms-appx-web://, and ms-appdata://local|roaming|temp|localcache/ URIs to local Windows paths. */
 static bool resolve_app_uri(const std::u16string &raw, std::u16string &out_win_path)
@@ -3798,6 +3839,15 @@ class StorageFileFactory final : public tt::IActivationFactory {
             std::u16string raw, win_path;
             HRESULT hr = extract_uri_string(uri, raw);
             if (FAILED(hr)) return hr;
+            /* Win11 26100: ms-appdata:// requires package identity; unpackaged processes return faulted E_INVALIDARG op. */
+            if (ws_is_appdata_uri(raw) && !ws_has_package_identity()) {
+                auto *res = new (std::nothrow) CompletedOpenReadOp(nullptr, E_INVALIDARG, IID_IAsyncOp_StorageFile_ws,
+                    u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
+                if (!res) return E_OUTOFMEMORY;
+                tt::IInspectable *out_op = res;
+                if (!tt_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; }
+                return S_OK;
+            }
             if (!resolve_app_uri(raw, win_path)) return E_INVALIDARG;
             HSTRING hp = nullptr;
             hr = tt_hstring_create(win_path.c_str(), &hp);
@@ -3816,33 +3866,55 @@ class StorageFileFactory final : public tt::IActivationFactory {
             if (!buf || !len || !dataRequested) return E_INVALIDARG;
             std::u16string dn((const char16_t *)buf, len);
             if (!tt_is_safe_win_child_name(dn)) return E_INVALIDARG;
-            if (!tt_probe_com_slots(dataRequested, { 1, 2, 3 }, false)) return E_INVALIDARG;
+            if (!tt_probe_com_slots(dataRequested, { 0, 1, 2, 3 }, false)) return E_INVALIDARG;
+            if (ws_streamed_handler_wrong_thread(dataRequested)) {
+                auto *res = new (std::nothrow) CompletedOpenReadOp(nullptr, RPC_E_WRONG_THREAD_WS, IID_IAsyncOp_StorageFile_ws,
+                    u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
+                if (!res) return E_OUTOFMEMORY;
+                tt::IInspectable *out_op = res;
+                if (!tt_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; }
+                return S_OK;
+            }
             if (!tt::com_addref_safe(dataRequested)) return E_INVALIDARG;
             auto *sf = new (std::nothrow) StorageItemObj(std::move(dn), 0x80u, 0,
                 static_cast<IStreamedFileDataRequestedHandler_ws *>(dataRequested));
             if (!sf) { tt::com_release_safe(dataRequested); return E_OUTOFMEMORY; }
-            *op = new (std::nothrow) CompletedOpenReadOp(sf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
+            auto *res = new (std::nothrow) CompletedOpenReadOp(sf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
                 u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
             sf->Release();
-            return *op ? S_OK : E_OUTOFMEMORY;
+            if (!res) return E_OUTOFMEMORY;
+            tt::IInspectable *out_op = res;
+            if (!tt_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; }
+            return S_OK;
         }
         HRESULT WINAPI ReplaceWithStreamedFileAsync(IStorageFile_ws *fileToReplace, tt::IUnknown *dataRequested, tt::IInspectable *, tt::IInspectable **op) override
         {
             if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
             *op = nullptr;
             if (!fileToReplace || !dataRequested) return E_INVALIDARG;
-            if (!tt_probe_com_slots(dataRequested, { 1, 2, 3 }, false)) return E_INVALIDARG;
+            if (!tt_probe_com_slots(dataRequested, { 0, 1, 2, 3 }, false)) return E_INVALIDARG;
             std::u16string target_path;
             if (!ws_extract_storage_item_path(fileToReplace, target_path) || target_path.empty())
                 return E_INVALIDARG;
+            if (ws_streamed_handler_wrong_thread(dataRequested)) {
+                auto *res = new (std::nothrow) CompletedOpenReadOp(nullptr, RPC_E_WRONG_THREAD_WS, IID_IAsyncOp_StorageFile_ws,
+                    u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
+                if (!res) return E_OUTOFMEMORY;
+                tt::IInspectable *out_op = res;
+                if (!tt_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; }
+                return S_OK;
+            }
             if (!tt::com_addref_safe(dataRequested)) return E_INVALIDARG;
             auto *sf = new (std::nothrow) StorageItemObj(std::move(target_path), 0x80u, 0,
                 static_cast<IStreamedFileDataRequestedHandler_ws *>(dataRequested));
             if (!sf) { tt::com_release_safe(dataRequested); return E_OUTOFMEMORY; }
-            *op = new (std::nothrow) CompletedOpenReadOp(sf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
+            auto *res = new (std::nothrow) CompletedOpenReadOp(sf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
                 u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
             sf->Release();
-            return *op ? S_OK : E_OUTOFMEMORY;
+            if (!res) return E_OUTOFMEMORY;
+            tt::IInspectable *out_op = res;
+            if (!tt_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; }
+            return S_OK;
         }
         HRESULT WINAPI CreateStreamedFileFromUriAsync(HSTRING displayName, IUriRuntimeClass_ws *uri, tt::IInspectable *, tt::IInspectable **op) override
         {

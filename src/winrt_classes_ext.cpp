@@ -18956,7 +18956,9 @@ public:
         *value = c;
         return S_OK;
     }
-    HRESULT WINAPI SetToMin() override { __atomic_store_n(&dt_.UniversalTime, (int64_t)0, __ATOMIC_RELEASE); return S_OK; }
+    /* Win11 26100: Gregorian Calendar::SetToMin sets 0001-01-01T00:00:00Z (-504911232000000000 100ns ticks from 1601-01-01Z). */
+    static constexpr int64_t kCalendarMinUniversalTime = -504911232000000000LL;
+    HRESULT WINAPI SetToMin() override { __atomic_store_n(&dt_.UniversalTime, kCalendarMinUniversalTime, __ATOMIC_RELEASE); return S_OK; }
     HRESULT WINAPI SetToMax() override { __atomic_store_n(&dt_.UniversalTime, INT64_MAX, __ATOMIC_RELEASE); return S_OK; }
     HRESULT WINAPI get_Languages(IVectorView_<HSTRING> **value) override
     {

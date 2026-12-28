@@ -933,8 +933,8 @@ static void test_winrt_ext(void)
                 /* ICalendar vtable: 6=Clone, 7=SetToMin, 8=SetToMax, 9..15=props/getters, 16=GetDateTime, 17=SetDateTime, 18=SetToNow */
                 CHECK(((getdt_t)cvt[16])(cal, &dt0) == S_OK && dt0 > 130000000000000000LL,
                       "4a: initial Calendar::GetDateTime > 0 (got %lld)", (long long)dt0);
-                CHECK(((setmin_t)cvt[7])(cal) == S_OK && ((getdt_t)cvt[16])(cal, &dt_min) == S_OK && dt_min == 0,
-                      "4a: Calendar::SetToMin -> 0");
+                CHECK(((setmin_t)cvt[7])(cal) == S_OK && ((getdt_t)cvt[16])(cal, &dt_min) == S_OK && dt_min == -504911232000000000LL,
+                      "4a: Calendar::SetToMin -> Gregorian 0001-01-01Z (got %lld)", (long long)dt_min);
                 FILETIME ft; GetSystemTimeAsFileTime(&ft);
                 int64_t sys_ft = ((int64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
                 CHECK(((setnow_t)cvt[18])(cal) == S_OK && ((getdt_t)cvt[16])(cal, &dt_now) == S_OK &&
