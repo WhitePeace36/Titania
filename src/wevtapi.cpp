@@ -975,13 +975,17 @@ void set_extended_status(const std::u16string &msg)
     }
     for (auto &s : *g_ext_status) {
         if (s.tid == tid) {
-            s.msg = msg;
+            if (tt::try_str_reserve(s.msg, msg.size())) s.msg = msg;
             pthread_mutex_unlock(&g_status_lock);
             return;
         }
     }
-    if (g_ext_status->size() >= 32) g_ext_status->erase(g_ext_status->begin());
-    g_ext_status->push_back({ tid, msg });
+    std::u16string copy;
+    if (tt::try_str_reserve(copy, msg.size()) &&
+        tt::try_vec_grow(*g_ext_status, g_ext_status->size() + 1u)) {
+        copy = msg;
+        g_ext_status->push_back({ tid, std::move(copy) });
+    }
     pthread_mutex_unlock(&g_status_lock);
 }
 

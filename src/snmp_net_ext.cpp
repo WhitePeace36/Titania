@@ -3627,7 +3627,11 @@ static bool snmp_push_trap(const AsnObjectIdentifier_ *ent, DWORD gen, DWORD spe
     }
     auto &st = snmp_state();
     tt::ScopedLock lk(st.mu);
-    if (st.trap_queue.size() >= 64) st.trap_queue.pop_front();
+    size_t map_b = 0, need = 0;
+    if (!tt::checked_mul(st.trap_queue.size() / 8u + 16u, sizeof(void *), &map_b) ||
+        __builtin_add_overflow(std::max<size_t>(512u, sizeof(SnmpTrapRecord)), map_b, &need) ||
+        !tt::try_alloc_probe(need))
+        return false;
     st.trap_queue.push_back(std::move(rec));
     return true;
 }
@@ -5463,12 +5467,19 @@ static WINAPI DWORD tt_SnmpSendMsg(HANDLE sess, HANDLE src, HANDLE dst, HANDLE c
         wsnmp_set_err_locked(st, sess, SNMPAPI_TL_UNDELIVERABLE_);
         return SNMPAPI_FAILURE_;
     }
+    size_t map_b = 0, need = 0;
+    if (!tt::checked_mul(sit->second.inbox.size() / 8u + 16u, sizeof(void *), &map_b) ||
+        __builtin_add_overflow(std::max<size_t>(512u, sizeof(WinSnmpQueuedMsg)), map_b, &need) ||
+        __builtin_add_overflow(need, cit->second.data.size(), &need) ||
+        !tt::try_alloc_probe(need)) {
+        wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+        return SNMPAPI_FAILURE_;
+    }
     WinSnmpQueuedMsg qm;
     qm.src_addr = src ? st.entities[src].addr : std::string("127.0.0.1");
     qm.dst_addr = dit->second.addr;
     qm.context = cit->second.data;
     qm.pdu = pit->second;
-    if (sit->second.inbox.size() >= 64) sit->second.inbox.pop_front();
     sit->second.inbox.push_back(std::move(qm));
     return SNMPAPI_SUCCESS_;
 }
@@ -6472,23 +6483,34 @@ static WINAPI HRESULT tt_WSDCopyNameList(const WSD_NAME_LIST_ *src, WSD_NAME_LIS
     *dst = nullptr;
     if (!src) return HR_E_INVALIDARG_;
     WSD_NAME_LIST_ *head = nullptr, *tail = nullptr;
-    const WSD_NAME_LIST_ *cur = src;
-    size_t count = 0;
+    const WSD_NAME_LIST_ *cur = src, *slow = src;
+    bool step_slow = false;
     while (cur) {
-        if (++count > 4096u || !tt_mem_readable(cur, sizeof(*cur))) {
+        if (!tt_mem_readable(cur, sizeof(*cur))) {
             if (head) tt_WSDFreeLinkedMemory(head);
             return HR_E_INVALIDARG_;
         }
+        WSD_NAME_LIST_ snap{};
+        memcpy(&snap, cur, sizeof snap);
         auto *node = (WSD_NAME_LIST_ *)tt_WSDAllocateLinkedMemory(head, sizeof(WSD_NAME_LIST_));
         if (!node) { if (head) tt_WSDFreeLinkedMemory(head); return HR_E_OUTOFMEM_; }
         if (!head) head = node;
-        if (cur->Element) {
-            node->Element = wsd_clone_name(head, cur->Element);
+        if (snap.Element) {
+            node->Element = wsd_clone_name(head, snap.Element);
             if (!node->Element) { tt_WSDFreeLinkedMemory(head); return HR_E_INVALIDARG_; }
         }
         if (tail) tail->Next = node;
         tail = node;
-        cur = cur->Next;
+        cur = snap.Next;
+        if (step_slow && slow) {
+            if (!tt_mem_readable(slow, sizeof(*slow))) { tt_WSDFreeLinkedMemory(head); return HR_E_INVALIDARG_; }
+            slow = slow->Next;
+        }
+        step_slow = !step_slow;
+        if (cur && cur == slow) {
+            tt_WSDFreeLinkedMemory(head);
+            return HR_E_INVALIDARG_;
+        }
     }
     *dst = head;
     return 0;

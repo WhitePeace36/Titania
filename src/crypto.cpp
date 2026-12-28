@@ -1811,6 +1811,10 @@ static WINAPI BOOL tt_CryptSetKeyParam(ULONG_PTR kk, DWORD param, const BYTE *d,
         }
         /* KP_X: generate or import DH private exponent and compute public Y = G^X mod P */
         std::vector<unsigned char> x_in;
+        struct CleanseU8Vec {
+            std::vector<unsigned char> &v;
+            ~CleanseU8Vec() { if (!v.empty()) OPENSSL_cleanse(v.data(), v.size()); }
+        } w_x{ x_in };
         if (d) {
             if (!tt_mem_readable(d, sizeof(CRYPT_DATA_BLOB_))) return fail(ERROR_INVALID_PARAMETER);
             CRYPT_DATA_BLOB_ blob = {}; memcpy(&blob, d, sizeof blob);

@@ -20138,3 +20138,11 @@ src/cfgmgr32_ext.cpp                  ^test_h29_ndr_crs1_1440\b
 src/ws2_32.cpp                        ^test_h29_ndr_crs1_1440\b
 src/ws2_32_ext.cpp                    ^test_h29_ndr_crs1_1440\b
 tests/test_h29_ndr_crs1_1440.c        ^test_h29_ndr_crs1_1440\b
+# test_h29_sec_caps_wipe_1440: Bug Hunt 29 taskschd UnwindUndo/atsvc, PFX/DH wipe, uncapped snmp/wsd/webauthn/wevtapi
+src/taskschd_engine.cpp               ^test_h29_sec_caps_wipe_1440\b
+src/crypt_keys.cpp                    ^test_h29_sec_caps_wipe_1440\b
+src/crypto.cpp                        ^test_h29_sec_caps_wipe_1440\b
+src/snmp_net_ext.cpp                  ^test_h29_sec_caps_wipe_1440\b
+src/webauthn.cpp                      ^test_h29_sec_caps_wipe_1440\b
+src/wevtapi.cpp                       ^test_h29_sec_caps_wipe_1440\b
+tests/test_h29_sec_caps_wipe_1440.c   ^test_h29_sec_caps_wipe_1440\b

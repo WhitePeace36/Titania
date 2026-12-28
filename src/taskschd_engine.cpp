@@ -27,12 +27,14 @@
 #include "util/com_slots.h"
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
+#include "util/nosuspend.h"
 #include "util/oleaut_decl.h"
 #include "util/poll_eintr.h"
 #include "util/random.h"
 #include "util/sid.h"
 #include "util/time64.h"
 #include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "util/wipe.h"
 #include <dirent.h>
@@ -247,6 +249,7 @@ struct AsyncAction {
     HANDLE thread = nullptr;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    std::atomic<bool> signaled{ false };
     std::atomic<bool> done{ false };
     bool stop = false;
     bool completed = false;
@@ -258,6 +261,7 @@ struct AsyncAction {
         pthread_mutex_destroy(&mu);
     }
     void signal_done(HRESULT hr) {
+        if (signaled.exchange(true, std::memory_order_acq_rel)) return;
         done_hr = hr;
         done.store(true, std::memory_order_release);
         if (done_fd >= 0) {
@@ -308,81 +312,139 @@ struct TaskHandlerStatusImpl final : tt_ts_com::ITaskHandlerStatus_ {
 
 struct AsyncThreadArg {
     std::shared_ptr<AsyncAction> act;
+    WCHAR *wt = nullptr;
+    WCHAR *wb = nullptr;
+    WCHAR *wclsid = nullptr;
+    WCHAR *wdata = nullptr;
+    BSTR bdata = nullptr;
+    tt_ts_com::ITaskHandler_ *handler = nullptr;
+    TaskHandlerStatusImpl *status = nullptr;
+    void (WINAPI *co_uninit)(void) = nullptr;
+    bool need_uninit = false;
+    ~AsyncThreadArg() {
+        free(wt);
+        free(wb);
+        free(wclsid);
+        free(wdata);
+    }
 };
+
+/* at_end=true: strictly signal-only (zero delete/free/COM Release/SysFreeString/locks). */
+static void async_signal_on_end(void *p)
+{
+    auto *box = static_cast<AsyncThreadArg *>(p);
+    if (box->act) box->act->signal_done((HRESULT)0x8000FFFFu /* E_UNEXPECTED */);
+}
+
+/* at_end=false: runs on SEH unwind / longjmp at tt_nosuspend == 0 to release all boxed resources. */
+static void async_unwind_cleanup(void *p)
+{
+    auto *box = static_cast<AsyncThreadArg *>(p);
+    BSTR bdata = box->bdata; box->bdata = nullptr;
+    TaskHandlerStatusImpl *status = box->status; box->status = nullptr;
+    tt_ts_com::ITaskHandler_ *handler = box->handler; box->handler = nullptr;
+    auto co_uninit = box->need_uninit ? box->co_uninit : nullptr;
+    box->need_uninit = false;
+    if (bdata) tt_SysFreeString(bdata);
+    if (status) status->Release();
+    delete box;
+    if (handler) tt::com_release_safe(handler);
+    if (co_uninit) co_uninit();
+}
 
 static WINAPI DWORD async_action_thread(void *param)
 {
-    auto *targ = static_cast<AsyncThreadArg *>(param);
-    std::shared_ptr<AsyncAction> act = std::move(targ->act);
-    delete targ;
+    auto *box = static_cast<AsyncThreadArg *>(param);
+    /* Order matters: res_u (outer, at_end=false) runs AFTER sig_u (inner, at_end=true) on SEH unwind
+     * so box->act is still live when sig_u signals done_fd; on TerminateThread only sig_u runs. */
+    tt::UnwindUndo res_u(box, async_unwind_cleanup, /*at_end=*/false);
+    tt::UnwindUndo sig_u(box, async_signal_on_end, /*at_end=*/true);
+    HRESULT hr = S_OK;
 
-    if (act->kind == AsyncAction::SHOW_MESSAGE) {
+    if (box->act->kind == AsyncAction::SHOW_MESSAGE) {
         auto mb = fn<int (WINAPI *)(HWND, const WCHAR *, const WCHAR *, UINT)>("user32", "MessageBoxW");
         if (!mb) {
-            act->signal_done((HRESULT)0x80004001u);
-            return 0;
+            hr = (HRESULT)0x80004001u;
+        } else {
+            box->wt = tt_u2w(box->act->a1.c_str(), -1);
+            box->wb = tt_u2w(box->act->a2.c_str(), -1);
+            mb(nullptr, box->wb, box->wt, 0 /* MB_OK */);
         }
-        tt::U16 wt(act->a1.c_str()), wb(act->a2.c_str());
-        mb(nullptr, wb.c_str(), wt.c_str(), 0 /* MB_OK */);
-        act->signal_done(S_OK);
-        return 0;
-    }
+    } else {
+        auto co_init = fn<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx");
+        auto co_uninit = fn<void (WINAPI *)(void)>("ole32", "CoUninitialize");
+        auto clsid_from_str = fn<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromString");
+        auto co_create = fn<HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
+        if (!co_init || !co_uninit || !clsid_from_str || !co_create) {
+            hr = (HRESULT)0x80004001u;
+        } else {
+            box->co_uninit = co_uninit;
+            HRESULT init_hr = co_init(nullptr, 0 /* COINIT_MULTITHREADED */);
+            box->need_uninit = (init_hr == S_OK || init_hr == S_FALSE);
 
-    auto co_init = fn<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx");
-    auto co_uninit = fn<void (WINAPI *)(void)>("ole32", "CoUninitialize");
-    auto clsid_from_str = fn<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromString");
-    auto co_create = fn<HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
-    if (!co_init || !co_uninit || !clsid_from_str || !co_create) {
-        act->signal_done((HRESULT)0x80004001u);
-        return 0;
-    }
-    HRESULT init_hr = co_init(nullptr, 0 /* COINIT_MULTITHREADED */);
-    bool need_uninit = (init_hr == S_OK || init_hr == S_FALSE);
-
-    tt::U16 wclsid(act->a1.c_str());
-    GUID clsid{};
-    HRESULT hr = clsid_from_str(wclsid.c_str(), &clsid);
-    if (hr >= 0) {
-        tt_ts_com::ITaskHandler_ *handler = nullptr;
-        GUID iid_th = tt_ts_com::IID_ITaskHandler_;
-        hr = co_create(&clsid, nullptr, 0x17 /* CLSCTX_ALL */, &iid_th, (void **)&handler);
-        if (hr >= 0 && handler) {
-            if (!tt_probe_com_slots(handler, { 3, 4 }, true)) {
-                tt::com_release_safe(handler);
-                hr = E_NOINTERFACE;
-            } else {
-                auto *status = new (std::nothrow) TaskHandlerStatusImpl(act);
-                if (!status) {
-                    tt::com_release_safe(handler);
-                    hr = E_OUTOFMEMORY;
-                } else {
-                    tt::U16 wdata(act->a2.c_str());
-                    BSTR bdata = act->a2.empty() ? nullptr : tt_SysAllocString(wdata.c_str());
-                    { tt::AppCall app; hr = handler->Start(status, bdata); }
-                    if (bdata) tt_SysFreeString(bdata);
-                    if (hr >= 0) {
-                        bool stopped = false;
-                        {
-                            tt::ScopedLock l(act->mu);
-                            while (!act->completed && !act->stop)
-                                tt_cond_wait(&act->cv, &act->mu, nullptr);
-                            if (act->completed) hr = act->completed_hr;
-                            else stopped = true;
-                        }
-                        if (stopped) {
-                            HRESULT stop_hr = SCHED_S_TASK_TERMINATED;
-                            { tt::AppCall app; handler->Stop(&stop_hr); }
-                            hr = stop_hr;
+            box->wclsid = tt_u2w(box->act->a1.c_str(), -1);
+            GUID clsid{};
+            hr = box->wclsid ? clsid_from_str(box->wclsid, &clsid) : E_OUTOFMEMORY;
+            free(box->wclsid); box->wclsid = nullptr;
+            if (hr >= 0) {
+                GUID iid_th = tt_ts_com::IID_ITaskHandler_;
+                hr = co_create(&clsid, nullptr, 0x17 /* CLSCTX_ALL */, &iid_th, (void **)&box->handler);
+                if (hr >= 0 && box->handler) {
+                    if (!tt_probe_com_slots(box->handler, { 3, 4 }, true)) {
+                        auto *h = box->handler; box->handler = nullptr;
+                        tt::com_release_safe(h);
+                        hr = E_NOINTERFACE;
+                    } else {
+                        box->status = new (std::nothrow) TaskHandlerStatusImpl(box->act);
+                        if (!box->status) {
+                            auto *h = box->handler; box->handler = nullptr;
+                            tt::com_release_safe(h);
+                            hr = E_OUTOFMEMORY;
+                        } else {
+                            if (!box->act->a2.empty()) {
+                                box->wdata = tt_u2w(box->act->a2.c_str(), -1);
+                                box->bdata = box->wdata ? tt_SysAllocString(box->wdata) : nullptr;
+                                free(box->wdata); box->wdata = nullptr;
+                            }
+                            { tt::AppCall app; hr = box->handler->Start(box->status, box->bdata); }
+                            if (box->bdata) { BSTR b = box->bdata; box->bdata = nullptr; tt_SysFreeString(b); }
+                            if (hr >= 0) {
+                                bool stopped = false;
+                                {
+                                    tt::ScopedLock l(box->act->mu);
+                                    while (!box->act->completed && !box->act->stop)
+                                        tt_cond_wait(&box->act->cv, &box->act->mu, nullptr);
+                                    if (box->act->completed) hr = box->act->completed_hr;
+                                    else stopped = true;
+                                }
+                                if (stopped) {
+                                    HRESULT stop_hr = SCHED_S_TASK_TERMINATED;
+                                    { tt::AppCall app; box->handler->Stop(&stop_hr); }
+                                    hr = stop_hr;
+                                }
+                            }
+                            auto *st = box->status; box->status = nullptr;
+                            st->Release();
+                            auto *h = box->handler; box->handler = nullptr;
+                            tt::com_release_safe(h);
                         }
                     }
-                    status->Release();
-                    tt::com_release_safe(handler);
                 }
+            }
+            if (box->need_uninit) {
+                box->need_uninit = false;
+                box->co_uninit();
             }
         }
     }
-    if (need_uninit) co_uninit();
-    act->signal_done(hr);
+
+    {
+        tt::NoSuspend ns;
+        sig_u.end();
+        box->act->signal_done(hr);
+    }
+    res_u.end();
+    delete box;
     return 0;
 }
 
@@ -1282,13 +1344,14 @@ WINAPI void rpc_NetrJobAdd(RPC_MESSAGE_ *msg)
         err = 87 /* ERROR_INVALID_PARAMETER */;
     } else {
         tt::ScopedLock lk(g_at_lock);
-        if (!ensure_at_jobs_locked() || g_at_jobs->size() >= 4096) {
+        if (!ensure_at_jobs_locked() || g_at_jobs->size() >= (size_t)UINT32_MAX ||
+            !tt::try_alloc_probe(sizeof(AtJob) + 64u)) {
             err = 8 /* ERROR_NOT_ENOUGH_MEMORY */;
         } else {
             if (!g_at_next_id) g_at_next_id = 1;
             while (g_at_jobs->count(g_at_next_id)) { if (!++g_at_next_id) g_at_next_id = 1; }
             job_id = g_at_next_id++;
-            (*g_at_jobs)[job_id] = AtJob{ job_id, jtime, dom, dow, fl, cmd };
+            (*g_at_jobs)[job_id] = AtJob{ job_id, jtime, dom, dow, fl, std::move(cmd) };
         }
     }
     NdrWriter w;
@@ -1346,9 +1409,21 @@ WINAPI void rpc_NetrJobEnum(RPC_MESSAGE_ *msg)
     if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
 
     std::vector<AtJob> all;
+    bool oom = false;
     {
         tt::ScopedLock lk(g_at_lock);
-        if (ensure_at_jobs_locked()) for (const auto &kv : *g_at_jobs) all.push_back(kv.second);
+        if (ensure_at_jobs_locked()) {
+            if (!tt::try_vec_grow(all, g_at_jobs->size())) oom = true;
+            else for (const auto &kv : *g_at_jobs) all.push_back(kv.second);
+        }
+    }
+    if (oom) {
+        NdrWriter w;
+        w.u32(0); w.u32(0); w.u32(0);
+        if (resume_ref) { w.u32(w.new_ref()); w.u32(resume); } else w.u32(0);
+        w.u32(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+        rpc_send_reply(msg, w);
+        return;
     }
     uint32_t total = (uint32_t)all.size();
     std::vector<AtJob> out;

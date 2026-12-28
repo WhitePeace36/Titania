@@ -630,6 +630,10 @@ static WINAPI BOOL tt_PFXExportCertStoreEx(void *store, BLOB *out, const WCHAR *
         } else if (x) sk_X509_push(ca, x);
     }
     std::vector<BYTE> der;
+    struct CleanseVec {
+        std::vector<BYTE> &v;
+        ~CleanseVec() { if (!v.empty()) OPENSSL_cleanse(v.data(), v.size()); }
+    } w_der{ der };
     if (ok) {
         PKCS12 *p12 = nullptr;
         if (!key && !keycert && sk_X509_num(ca) == 0) {
@@ -645,8 +649,12 @@ static WINAPI BOOL tt_PFXExportCertStoreEx(void *store, BLOB *out, const WCHAR *
                                 NID_aes_256_cbc, NID_aes_256_cbc, PKCS12_DEFAULT_ITER, PKCS12_DEFAULT_ITER, 0);
         }
         unsigned char *d = NULL; int l = p12 ? i2d_PKCS12(p12, &d) : 0;
-        if (l > 0) der.assign(d, d + l); else { ok = FALSE; err = NTE_FAIL_; }
-        OPENSSL_free(d); PKCS12_free(p12);
+        if (l > 0 && d) {
+            if (tt::try_vec_grow(der, (size_t)l)) der.assign(d, d + l);
+            else { ok = FALSE; err = 8 /* ERROR_NOT_ENOUGH_MEMORY */; }
+        } else { ok = FALSE; err = NTE_FAIL_; }
+        if (d) { if (l > 0) OPENSSL_cleanse(d, (size_t)l); OPENSSL_free(d); }
+        PKCS12_free(p12);
     }
     sk_X509_free(ca);
     if (key) EVP_PKEY_free(key);

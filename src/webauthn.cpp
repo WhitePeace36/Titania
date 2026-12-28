@@ -22,6 +22,7 @@
 #include "util/guid.h"
 #include "util/random.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -329,13 +330,14 @@ bool is_cancelled(const GUID &id)
     return false;
 }
 
-void record_cancelled(const GUID &id)
+bool record_cancelled(const GUID &id)
 {
     tt::ScopedLock l(g_wa_lock);
     for (const GUID &g : g_cancelled_ids)
-        if (tt_guid_eq(g, id)) return;
-    if (g_cancelled_ids.size() >= 256) g_cancelled_ids.erase(g_cancelled_ids.begin());
+        if (tt_guid_eq(g, id)) return true;
+    if (!tt::try_vec_grow(g_cancelled_ids, g_cancelled_ids.size() + 1u)) return false;
     g_cancelled_ids.push_back(id);
+    return true;
 }
 
 bool platform_auth_enabled()
@@ -1047,7 +1049,7 @@ static WINAPI HRESULT tt_WebAuthNCancelCurrentOperation(const GUID *pCancellatio
     GUID id = {};
     memcpy(&id, pCancellationId, sizeof id);
     asm volatile("" : "+m"(id));
-    record_cancelled(id);
+    if (!record_cancelled(id)) return HR_E_OUTOFMEMORY_;
     return HR_OK_;
 }
 
