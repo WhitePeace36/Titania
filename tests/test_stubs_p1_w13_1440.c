@@ -671,7 +671,10 @@ typedef struct {
     ULONG   (WINAPI *Release)(void *);
     void   *pad0[5];
     HRESULT (WINAPI *GetAttributes)(void *, void **);
-    void   *pad1[15];
+    void   *pad1[6];
+    HRESULT (WINAPI *SetInputType)(void *, DWORD, void *, DWORD);
+    HRESULT (WINAPI *SetOutputType)(void *, DWORD, void *, DWORD);
+    void   *pad2[7];
     HRESULT (WINAPI *ProcessInput)(void *, DWORD, void *, DWORD);
     HRESULT (WINAPI *ProcessOutput)(void *, DWORD, DWORD, MFT_OUT_BUF *, DWORD *);
 } MftVt;
@@ -693,13 +696,16 @@ static void test_dmo_mft_w13(void)
     HMODULE hmf = LoadLibraryA("mfplat.dll");
     typedef HRESULT (WINAPI *fn_cs)(void **);
     typedef HRESULT (WINAPI *fn_cmb)(DWORD, void **);
+    typedef HRESULT (WINAPI *fn_cmt)(void **);
     fn_cs pCS = hmf ? (fn_cs)(void *)GetProcAddress(hmf, "MFCreateSample") : NULL;
     fn_cmb pCMB = hmf ? (fn_cmb)(void *)GetProcAddress(hmf, "MFCreateMemoryBuffer") : NULL;
-    CHECK(pCS && pCMB, "mfplat sample helpers");
-    if (pCS && pCMB) {
-        void *in_s = NULL, *in_b = NULL, *out_s = NULL, *out_b = NULL;
+    fn_cmt pCMT = hmf ? (fn_cmt)(void *)GetProcAddress(hmf, "MFCreateMediaType") : NULL;
+    CHECK(pCS && pCMB && pCMT, "mfplat sample helpers");
+    if (pCS && pCMB && pCMT) {
+        void *in_s = NULL, *in_b = NULL, *out_s = NULL, *out_b = NULL, *mt = NULL;
         pCS(&in_s); pCMB(64, &in_b);
         pCS(&out_s); pCMB(64, &out_b);
+        pCMT(&mt);
         const MfBufVt *ibv = *(const MfBufVt **)in_b;
         const MfSampleVt *isv = *(const MfSampleVt **)in_s;
         BYTE *ptr = NULL;
@@ -714,9 +720,17 @@ static void test_dmo_mft_w13(void)
         const MfSampleVt *osv = *(const MfSampleVt **)out_s;
         osv->AddBuffer(out_s, out_b);
 
-        CHECK(mv->ProcessInput(mft, 0, in_s, 0) == S_OK, "Mft ProcessInput");
+        /* Win11 26100 (Wave F9 #40c): unset input/output media types return MF_E_TRANSFORM_TYPE_NOT_SET */
         MFT_OUT_BUF odb = { 0, out_s, 0, NULL };
         DWORD st = 0;
+        CHECK(mv->ProcessInput(mft, 0, in_s, 0) == (HRESULT)0xC00D6D60, "Mft ProcessInput unset type");
+        CHECK(mv->ProcessOutput(mft, 0, 1, &odb, &st) == (HRESULT)0xC00D6D60, "Mft ProcessOutput unset type");
+
+        CHECK(mt != NULL && mv->SetInputType(mft, 0, mt, 0) == S_OK, "Mft SetInputType");
+        CHECK(mt != NULL && mv->SetOutputType(mft, 0, mt, 0) == S_OK, "Mft SetOutputType");
+
+        CHECK(mv->ProcessInput(mft, 0, in_s, 0) == S_OK, "Mft ProcessInput");
+        st = 0;
         hr = mv->ProcessOutput(mft, 0, 1, &odb, &st);
         CHECK(hr == S_OK, "Mft ProcessOutput hr=0x%08lx", (unsigned long)hr);
         if (hr == S_OK) {
@@ -729,6 +743,7 @@ static void test_dmo_mft_w13(void)
             CHECK(osv->GetSampleTime(out_s, &ots) == S_OK && ots == 123456, "Mft output ts=%lld", (long long)ots);
             CHECK(osv->GetSampleDuration(out_s, &odur) == S_OK && odur == 33333, "Mft output dur=%lld", (long long)odur);
         }
+        if (mt) ((IUnknown *)mt)->lpVtbl->Release((IUnknown *)mt);
         ((IUnknown *)in_b)->lpVtbl->Release((IUnknown *)in_b);
         ((IUnknown *)in_s)->lpVtbl->Release((IUnknown *)in_s);
         ((IUnknown *)out_b)->lpVtbl->Release((IUnknown *)out_b);
