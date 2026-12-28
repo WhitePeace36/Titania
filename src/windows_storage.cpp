@@ -1099,6 +1099,18 @@ static bool ws_is_appdata_uri(const std::u16string &raw)
 
 static constexpr HRESULT RPC_E_WRONG_THREAD_WS = (HRESULT)0x8001010Eu;
 static constexpr GUID IID_IMarshal_ws = { 0x00000003, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+template <class T> struct WsUnwindBox {
+    T *ptr = nullptr;
+    tt::UnwindUndo undo;
+    static void drop(void *p) { delete static_cast<T *>(p); }
+    __attribute__((always_inline)) WsUnwindBox() : ptr(new (std::nothrow) T()), undo(ptr, drop, false) {}
+    ~WsUnwindBox() { undo.end(); delete ptr; }
+    T *operator->() const { return ptr; }
+    T &operator*() const { return *ptr; }
+    explicit operator bool() const { return ptr != nullptr; }
+    WsUnwindBox(const WsUnwindBox &) = delete;
+    WsUnwindBox &operator=(const WsUnwindBox &) = delete;
+};
 
 static bool ws_streamed_handler_wrong_thread(tt::IUnknown *handler)
 {
@@ -3864,8 +3876,11 @@ class StorageFileFactory final : public tt::IActivationFactory {
             uint32_t len = 0;
             const WCHAR *buf = displayName ? tt_hstring_buffer(displayName, &len) : nullptr;
             if (!buf || !len || !dataRequested) return E_INVALIDARG;
-            std::u16string dn((const char16_t *)buf, len);
-            if (!tt_is_safe_win_child_name(dn)) return E_INVALIDARG;
+            WsUnwindBox<std::u16string> dn;
+            if (!dn) return E_OUTOFMEMORY;
+            if (!tt::try_str_reset_resize(*dn, len)) return E_OUTOFMEMORY;
+            memcpy(&(*dn)[0], buf, (size_t)len * sizeof(char16_t));
+            if (!tt_is_safe_win_child_name(*dn)) return E_INVALIDARG;
             if (!tt_probe_com_slots(dataRequested, { 0, 1, 2, 3 }, false)) return E_INVALIDARG;
             if (ws_streamed_handler_wrong_thread(dataRequested)) {
                 auto *res = new (std::nothrow) CompletedOpenReadOp(nullptr, RPC_E_WRONG_THREAD_WS, IID_IAsyncOp_StorageFile_ws,
@@ -3876,7 +3891,7 @@ class StorageFileFactory final : public tt::IActivationFactory {
                 return S_OK;
             }
             if (!tt::com_addref_safe(dataRequested)) return E_INVALIDARG;
-            auto *sf = new (std::nothrow) StorageItemObj(std::move(dn), 0x80u, 0,
+            auto *sf = new (std::nothrow) StorageItemObj(std::move(*dn), 0x80u, 0,
                 static_cast<IStreamedFileDataRequestedHandler_ws *>(dataRequested));
             if (!sf) { tt::com_release_safe(dataRequested); return E_OUTOFMEMORY; }
             auto *res = new (std::nothrow) CompletedOpenReadOp(sf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
@@ -3893,8 +3908,9 @@ class StorageFileFactory final : public tt::IActivationFactory {
             *op = nullptr;
             if (!fileToReplace || !dataRequested) return E_INVALIDARG;
             if (!tt_probe_com_slots(dataRequested, { 0, 1, 2, 3 }, false)) return E_INVALIDARG;
-            std::u16string target_path;
-            if (!ws_extract_storage_item_path(fileToReplace, target_path) || target_path.empty())
+            WsUnwindBox<std::u16string> target_path;
+            if (!target_path) return E_OUTOFMEMORY;
+            if (!ws_extract_storage_item_path(fileToReplace, *target_path) || target_path->empty())
                 return E_INVALIDARG;
             if (ws_streamed_handler_wrong_thread(dataRequested)) {
                 auto *res = new (std::nothrow) CompletedOpenReadOp(nullptr, RPC_E_WRONG_THREAD_WS, IID_IAsyncOp_StorageFile_ws,
@@ -3905,7 +3921,7 @@ class StorageFileFactory final : public tt::IActivationFactory {
                 return S_OK;
             }
             if (!tt::com_addref_safe(dataRequested)) return E_INVALIDARG;
-            auto *sf = new (std::nothrow) StorageItemObj(std::move(target_path), 0x80u, 0,
+            auto *sf = new (std::nothrow) StorageItemObj(std::move(*target_path), 0x80u, 0,
                 static_cast<IStreamedFileDataRequestedHandler_ws *>(dataRequested));
             if (!sf) { tt::com_release_safe(dataRequested); return E_OUTOFMEMORY; }
             auto *res = new (std::nothrow) CompletedOpenReadOp(sf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
@@ -3923,12 +3939,15 @@ class StorageFileFactory final : public tt::IActivationFactory {
             uint32_t len = 0;
             const WCHAR *buf = displayName ? tt_hstring_buffer(displayName, &len) : nullptr;
             if (!buf || !len) return E_INVALIDARG;
-            std::u16string dn((const char16_t *)buf, len);
-            if (!tt_is_safe_win_child_name(dn)) return E_INVALIDARG;
+            WsUnwindBox<std::u16string> dn;
+            if (!dn) return E_OUTOFMEMORY;
+            if (!tt::try_str_reset_resize(*dn, len)) return E_OUTOFMEMORY;
+            memcpy(&(*dn)[0], buf, (size_t)len * sizeof(char16_t));
+            if (!tt_is_safe_win_child_name(*dn)) return E_INVALIDARG;
             std::u16string raw;
             HRESULT hr = extract_uri_string(uri, raw);
             if (FAILED(hr)) return hr;
-            auto *sf = new (std::nothrow) StorageItemObj(std::move(dn), 0x80u, 0, nullptr, std::move(raw));
+            auto *sf = new (std::nothrow) StorageItemObj(std::move(*dn), 0x80u, 0, nullptr, std::move(raw));
             if (!sf) return E_OUTOFMEMORY;
             *op = new (std::nothrow) CompletedOpenReadOp(sf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
                 u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
@@ -3940,12 +3959,14 @@ class StorageFileFactory final : public tt::IActivationFactory {
             if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
             *op = nullptr;
             if (!fileToReplace) return E_INVALIDARG;
-            std::u16string target_path, raw;
-            if (!ws_extract_storage_item_path(fileToReplace, target_path) || target_path.empty())
+            WsUnwindBox<std::u16string> target_path;
+            if (!target_path) return E_OUTOFMEMORY;
+            if (!ws_extract_storage_item_path(fileToReplace, *target_path) || target_path->empty())
                 return E_INVALIDARG;
+            std::u16string raw;
             HRESULT hr = extract_uri_string(uri, raw);
             if (FAILED(hr)) return hr;
-            auto *sf = new (std::nothrow) StorageItemObj(std::move(target_path), 0x80u, 0, nullptr, std::move(raw));
+            auto *sf = new (std::nothrow) StorageItemObj(std::move(*target_path), 0x80u, 0, nullptr, std::move(raw));
             if (!sf) return E_OUTOFMEMORY;
             *op = new (std::nothrow) CompletedOpenReadOp(sf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
                 u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");

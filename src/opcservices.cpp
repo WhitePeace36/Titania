@@ -38,6 +38,19 @@ namespace tt_opc {
 
 using BSTR_ = WCHAR *;
 template <class T> static inline bool probe_out(T **p) { return tt_probe_out_ptr((void **)p); }
+/* Heap-backed RAII box freed on normal exit OR SEH/longjmp unwind (never points at a stack frame, no leak on undo OOM). */
+template <class T> struct UnwindBox {
+    T *ptr = nullptr;
+    tt::UnwindUndo undo;
+    static void drop(void *p) { delete static_cast<T *>(p); }
+    __attribute__((always_inline)) UnwindBox() : ptr(new (std::nothrow) T()), undo(ptr, drop, false) {}
+    ~UnwindBox() { undo.end(); delete ptr; }
+    T *operator->() const { return ptr; }
+    T &operator*() const { return *ptr; }
+    explicit operator bool() const { return ptr != nullptr; }
+    UnwindBox(const UnwindBox &) = delete;
+    UnwindBox &operator=(const UnwindBox &) = delete;
+};
 
 TT_GUID(CLSID_OpcFactory,                0x6B2D6BA0, 0x9F3E, 0x4F27, 0x92, 0x0B, 0x31, 0x3C, 0xC4, 0x26, 0xA3, 0x9E);
 TT_GUID(IID_IUri,                        0xA39EE748, 0x6A27, 0x4817, 0xA6, 0xF2, 0x13, 0x91, 0x4B, 0xEF, 0x58, 0x90);
@@ -1154,21 +1167,19 @@ class OpcRelationshipObj final : public tt::Com<OpcRelationshipObj, IOpcRelation
     DWORD mode_;
 
 public:
-    OpcRelationshipObj(std::u16string id, std::u16string type, IOpcUri *src, IUri *tgt_owned, DWORD mode)
-        : id_(std::move(id)), type_(std::move(type)), source_(src), target_(tgt_owned), mode_(mode)
+    OpcRelationshipObj(const std::u16string &id, const std::u16string &type, IOpcUri *src, IUri *tgt_owned, DWORD mode)
+        : id_(id), type_(type), source_(src), target_(tgt_owned), mode_(mode)
     {
         if (source_) source_->AddRef();
     }
-    static OpcRelationshipObj *create(std::u16string id, std::u16string type, IOpcUri *src, IUri *tgt, DWORD mode)
+    static OpcRelationshipObj *create(const std::u16string &id, const std::u16string &type, IOpcUri *src, IUri *tgt, DWORD mode)
     {
-        tt::CallRefs refs;
-        if (tgt) {
-            if (!tt::com_addref_safe(tgt)) return nullptr;
-            refs.hold(tgt, [](void *p) { tt::com_release_safe(static_cast<IUri *>(p)); });
+        if (tgt && !tt::com_addref_safe(tgt)) return nullptr;
+        auto *obj = new (std::nothrow) OpcRelationshipObj(id, type, src, tgt, mode);
+        if (!obj) {
+            if (tgt) tt::com_release_safe(tgt);
+            return nullptr;
         }
-        auto *obj = new (std::nothrow) OpcRelationshipObj(std::move(id), std::move(type), src, tgt, mode);
-        if (!obj) return nullptr;
-        if (tgt) refs.give(tgt);
         return obj;
     }
     ~OpcRelationshipObj()
@@ -1321,7 +1332,10 @@ public:
         tt::CallRefs self;
         AddRef();
         self.hold(this);
-        std::u16string stype, sid;
+        struct RelStrings { std::u16string stype, sid, cand_id; };
+        UnwindBox<RelStrings> rs;
+        if (!rs) return E_OUTOFMEMORY;
+        std::u16string &stype = rs->stype, &sid = rs->sid, &cand_id = rs->cand_id;
         if (!tt_read_guest_wstr(type, stype)) return E_INVALIDARG;
         bool has_id = (id != nullptr);
         if (has_id) {
@@ -1342,7 +1356,7 @@ public:
 
         /* Allocate and AddRef target_uri outside lock_ to avoid guest re-entrancy deadlocks. */
         for (;;) {
-            std::u16string cand_id = sid;
+            cand_id = sid;
             if (!has_id) {
                 tt::ScopedLock l(lock_);
                 for (;;) {
@@ -1882,6 +1896,17 @@ class OpcPackageObj final : public tt::Com<OpcPackageObj, IOpcPackage> {
     {
         tt::ComBoxNode<IStream_> *stm = nullptr;
         pthread_t self = pthread_self();
+        /* Register load_undo (at_end=true) before load_lock_ so held()/end() are atomic with load_state_ under load_lock_. */
+        tt::UnwindUndo load_undo((void *)nullptr, [](void *p) {
+            if (!p) return;
+            auto *o = static_cast<OpcPackageObj *>(p);
+            tt_mutex_lock_plain(&o->load_lock_);
+            o->load_hr_ = E_FAIL;
+            o->load_state_ = LOADED;
+            o->has_loader_ = false;
+            pthread_cond_broadcast(&o->load_cv_);
+            tt_mutex_unlock_plain(&o->load_lock_);
+        }, /*at_end=*/true);
         {
             tt::ScopedLock l(load_lock_);
             while (load_state_ == LOADING) {
@@ -1894,27 +1919,20 @@ class OpcPackageObj final : public tt::Com<OpcPackageObj, IOpcPackage> {
             load_state_ = LOADING;
             has_loader_ = true;
             loader_thr_ = self;
+            load_undo.held(this);
         }
-        /* Drop load_lock_ across guest IStream::Read AppCalls; UnwindUndo clears LOADING and releases stm on SEH unwind. */
+        /* Drop load_lock_ across guest IStream::Read AppCalls; stm_undo releases stm on SEH unwind. */
         tt::UnwindUndo stm_undo(stm, [](void *p) {
             if (p) static_cast<tt::ComBoxNode<IStream_> *>(p)->release();
         });
-        tt::UnwindUndo load_undo(this, [](void *p) {
-            auto *o = static_cast<OpcPackageObj *>(p);
-            tt::ScopedLock l(o->load_lock_);
-            o->load_hr_ = E_FAIL;
-            o->load_state_ = LOADED;
-            o->has_loader_ = false;
-            pthread_cond_broadcast(&o->load_cv_);
-        });
         HRESULT hr = stm ? populate_package_from_stream(stm->ptr, parts_, rels_) : E_FAIL;
-        load_undo.end();
         {
             tt::ScopedLock l(load_lock_);
             load_hr_ = hr;
             load_state_ = LOADED;
             has_loader_ = false;
             pthread_cond_broadcast(&load_cv_);
+            load_undo.end();
         }
         stm_undo.end();
         if (stm) stm->release();
@@ -2117,7 +2135,13 @@ static HRESULT write_zip_entries(IStream_ *dst, const std::vector<ZipEntry> &ent
         uint16_t flags, method;
         uint32_t crc, comp_sz, uncomp_sz, lfh_off;
     };
-    std::vector<CdRec> cd;
+    struct ZipWriteBufs {
+        std::vector<CdRec> cd;
+        tt::TryBuf comp;
+    };
+    UnwindBox<ZipWriteBufs> zb;
+    if (!zb) return E_OUTOFMEMORY;
+    std::vector<CdRec> &cd = zb->cd;
     cd.reserve(entries.size());
     uint64_t off = 0;
 
@@ -2128,7 +2152,8 @@ static HRESULT write_zip_entries(IStream_ *dst, const std::vector<ZipEntry> &ent
         uint16_t method = 0, flags = 0;
         const uint8_t *payload = raw_p;
         size_t payload_sz = e.raw.size();
-        tt::TryBuf comp;
+        tt::TryBuf &comp = zb->comp;
+        comp = tt::TryBuf();
 
         if (e.compression != OPC_COMPRESSION_NONE_) {
             int zlvl = Z_DEFAULT_COMPRESSION;
@@ -2378,12 +2403,21 @@ public:
         if (pkg_rels) hold_com(pkg_rels);
         if (!tt_probe_com_iface(pkg_rels, 10, true)) return E_FAIL;
 
-        std::vector<ZipEntry> entries;
-        std::string ct_xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
-                             "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">";
+        struct WriteState {
+            std::vector<ZipEntry> entries;
+            std::string ct_xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                                 "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">";
+            std::u16string raw_u16, rraw;
+            std::string uri_u8, rname;
+            ZipEntry ze;
+        };
+        UnwindBox<WriteState> ws;
+        if (!ws) return E_OUTOFMEMORY;
+        std::vector<ZipEntry> &entries = ws->entries;
+        std::string &ct_xml = ws->ct_xml;
         bool has_rels = false;
 
-        auto collect_rels = [&](IOpcRelationshipSet *rs, const std::string &zip_path) -> HRESULT {
+        auto collect_rels = [&](IOpcRelationshipSet *rs, std::string_view zip_path) -> HRESULT {
             if (!tt_probe_com_iface(rs, 10, true)) return E_FAIL;
             IOpcRelationshipEnumerator *re = nullptr;
             HRESULT rhr = E_FAIL;
@@ -2399,14 +2433,14 @@ public:
             { tt::AppCall app; rhr = rs->GetRelationshipsContentStream(&rst); }
             if (rhr < 0) return rhr;
             if (rst) hold_com(rst);
-            ZipEntry ze;
-            ze.name = zip_path;
-            ze.compression = OPC_COMPRESSION_NORMAL_;
-            rhr = read_stream_all(rst, ze.raw);
+            ws->ze = ZipEntry{};
+            ws->ze.name.assign(zip_path.data(), zip_path.size());
+            ws->ze.compression = OPC_COMPRESSION_NORMAL_;
+            rhr = read_stream_all(rst, ws->ze.raw);
             if (rst) refs.undo(rst);
             if (rhr < 0) return rhr;
             has_rels = true;
-            entries.push_back(std::move(ze));
+            entries.push_back(std::move(ws->ze));
             return S_OK;
         };
 
@@ -2446,20 +2480,19 @@ public:
             if (cst) hold_com(cst);
 
             if (hr >= 0) {
-                std::u16string raw_u16;
-                if (get_uri_raw_u16(puri, raw_u16) && !raw_u16.empty()) {
-                    std::string uri_u8 = tt_u16_to_utf8(raw_u16);
-                    std::string zname = (uri_u8[0] == '/') ? uri_u8.substr(1) : uri_u8;
-                    ZipEntry ze;
-                    ze.name = zname;
-                    ze.compression = comp;
-                    hr = read_stream_all(cst, ze.raw);
+                ws->raw_u16.clear();
+                if (get_uri_raw_u16(puri, ws->raw_u16) && !ws->raw_u16.empty()) {
+                    ws->uri_u8 = tt_u16_to_utf8(ws->raw_u16);
+                    ws->ze = ZipEntry{};
+                    ws->ze.name = (ws->uri_u8[0] == '/') ? ws->uri_u8.substr(1) : ws->uri_u8;
+                    ws->ze.compression = comp;
+                    hr = read_stream_all(cst, ws->ze.raw);
                     if (hr >= 0) {
                         std::u16string ctype_u16;
                         if (ctype_w) tt_read_guest_wstr(ctype_w, ctype_u16);
-                        entries.push_back(std::move(ze));
+                        entries.push_back(std::move(ws->ze));
                         ct_xml.append("<Override PartName=\"");
-                        append_xml_escaped(ct_xml, uri_u8);
+                        append_xml_escaped(ct_xml, ws->uri_u8);
                         ct_xml.append("\" ContentType=\"");
                         append_xml_escaped(ct_xml, tt_u16_to_utf8(ctype_u16));
                         ct_xml.append("\"/>");
@@ -2473,11 +2506,11 @@ public:
                         if (tt_probe_com_iface(puri, 29, true)) { tt::AppCall app; uhr = puri->GetRelationshipsPartUri(&ruri); }
                         if (ruri) hold_com(ruri);
                         if (uhr == S_OK && ruri) {
-                            std::u16string rraw;
-                            if (get_uri_raw_u16(ruri, rraw) && !rraw.empty()) {
-                                std::string rname = tt_u16_to_utf8(rraw);
-                                if (!rname.empty() && rname[0] == '/') rname.erase(0, 1);
-                                hr = collect_rels(prels, rname);
+                            ws->rraw.clear();
+                            if (get_uri_raw_u16(ruri, ws->rraw) && !ws->rraw.empty()) {
+                                ws->rname = tt_u16_to_utf8(ws->rraw);
+                                if (!ws->rname.empty() && ws->rname[0] == '/') ws->rname.erase(0, 1);
+                                hr = collect_rels(prels, ws->rname);
                             }
                         }
                         if (ruri) refs.undo(ruri);
@@ -2498,11 +2531,11 @@ public:
             ct_xml.append("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>");
         }
         ct_xml.append("</Types>");
-        ZipEntry ct;
-        ct.name = "[Content_Types].xml";
-        ct.compression = OPC_COMPRESSION_NORMAL_;
-        if (!ct.raw.append(ct_xml.data(), ct_xml.size())) return E_OUTOFMEMORY;
-        entries.insert(entries.begin(), std::move(ct));
+        ws->ze = ZipEntry{};
+        ws->ze.name = "[Content_Types].xml";
+        ws->ze.compression = OPC_COMPRESSION_NORMAL_;
+        if (!ws->ze.raw.append(ct_xml.data(), ct_xml.size())) return E_OUTOFMEMORY;
+        entries.insert(entries.begin(), std::move(ws->ze));
 
         return write_zip_entries(stream, entries);
     }
@@ -2546,7 +2579,9 @@ public:
 
 static HRESULT populate_package_from_stream(IStream_ *stream, OpcPartSetObj *partset, OpcRelationshipSetObj *pkg_rels)
 {
-        tt::TryBuf data;
+        UnwindBox<tt::TryBuf> data_box;
+        if (!data_box) return E_OUTOFMEMORY;
+        tt::TryBuf &data = *data_box;
         HRESULT hr = read_stream_all(stream, data);
         if (hr < 0) return hr;
         if (data.size() < 22) return OPC_E_ZIP_MISSING_EOCD_;
@@ -2778,10 +2813,20 @@ class OpcDigitalSignatureObj final : public tt::Com<OpcDigitalSignatureObj, IOpc
     tt::ComBox<IOpcPartUri> uri_;
     std::string xml_;
 
+    OpcDigitalSignatureObj(tt::ComBoxNode<IOpcPartUri> *uri_node, std::string &&xml)
+        : uri_(uri_node), xml_(std::move(xml)) {}
+
 public:
-    OpcDigitalSignatureObj(IOpcPartUri *uri, std::string xml) : xml_(std::move(xml))
+    static OpcDigitalSignatureObj *create(IOpcPartUri *uri, std::string &xml)
     {
-        if (uri) uri_ = tt::ComBox<IOpcPartUri>(tt::ComBoxNode<IOpcPartUri>::retain(uri));
+        tt::ComBoxNode<IOpcPartUri> *node = nullptr;
+        if (uri) {
+            node = tt::ComBoxNode<IOpcPartUri>::retain(uri);
+            if (!node) return nullptr;
+        }
+        auto *obj = new (std::nothrow) OpcDigitalSignatureObj(node, std::move(xml));
+        if (!obj && node) node->release();
+        return obj;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IOpcDigitalSignature }); }
@@ -3130,10 +3175,11 @@ class OpcDigitalSignatureManagerObj final : public tt::Com<OpcDigitalSignatureMa
         tt::CallRefs refs;
         refs.hold(st);
         { tt::AppCall app; st->Seek(0, 0, nullptr); }
-        tt::TryBuf raw;
-        hr = read_stream_all(st, raw);
+        UnwindBox<tt::TryBuf> raw;
+        if (!raw) return E_OUTOFMEMORY;
+        hr = read_stream_all(st, *raw);
         if (hr < 0) return hr;
-        xml_out.assign((const char *)raw.data(), raw.size());
+        xml_out.assign((const char *)raw->data(), raw->size());
         return S_OK;
     }
 
@@ -3154,6 +3200,9 @@ public:
     HRESULT WINAPI GetSignatureOriginPartName(IOpcPartUri **signatureOriginPartName) override
     {
         if (!probe_out(signatureOriginPartName)) return E_POINTER;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         IOpcPartUri *found = nullptr;
         HRESULT hr = find_origin_uri(&found);
         if (hr == S_OK && found) {
@@ -3161,14 +3210,15 @@ public:
             return S_OK;
         }
         if (hr < 0) return hr;
-        tt::ComBox<IOpcPartUri> ov;
+        UnwindBox<tt::ComBox<IOpcPartUri>> ov;
+        if (!ov) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(lock_);
-            ov = origin_override_;
+            *ov = origin_override_;
         }
-        if (ov) {
-            if (!tt::com_addref_safe(ov.get())) return E_FAIL;
-            *signatureOriginPartName = ov.get();
+        if (*ov) {
+            if (!tt::com_addref_safe(ov->get())) return E_FAIL;
+            *signatureOriginPartName = ov->get();
         }
         return S_OK;
     }
@@ -3176,6 +3226,9 @@ public:
     HRESULT WINAPI SetSignatureOriginPartName(IOpcPartUri *signatureOriginPartName) override
     {
         if (signatureOriginPartName && !tt_probe_com_iface(signatureOriginPartName, 34, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         IOpcPartUri *existing = nullptr;
         HRESULT hr = find_origin_uri(&existing);
         if (existing) tt::com_release_safe(existing);
@@ -3196,12 +3249,19 @@ public:
     HRESULT WINAPI GetSignatureEnumerator(IOpcDigitalSignatureEnumerator **signatureEnumerator) override
     {
         if (!probe_out(signatureEnumerator)) return E_POINTER;
-        std::vector<tt::ComBox<IOpcDigitalSignature>> sigs;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        struct EnumBufs {
+            std::vector<tt::ComBox<IOpcDigitalSignature>> sigs;
+            std::string xml;
+        };
+        UnwindBox<EnumBufs> eb;
+        if (!eb) return E_OUTOFMEMORY;
         IOpcPartUri *origin_uri = nullptr;
         HRESULT hr = find_origin_uri(&origin_uri);
         if (hr < 0) return hr;
         if (hr == S_OK && origin_uri) {
-            tt::CallRefs refs;
             refs.hold(origin_uri);
             IOpcPartSet *ps = nullptr;
             { tt::AppCall app; hr = pkg_->GetPartSet(&ps); }
@@ -3240,18 +3300,18 @@ public:
                             { tt::AppCall app; hr = ps->GetPart(sig_uri, &sig_part); }
                             if (hr < 0 || !sig_part) continue;
                             rref.hold(sig_part);
-                            std::string xml;
-                            if (read_part_xml(sig_part, xml) == S_OK) {
-                                auto *so = new (std::nothrow) OpcDigitalSignatureObj(sig_uri, std::move(xml));
+                            eb->xml.clear();
+                            if (read_part_xml(sig_part, eb->xml) == S_OK) {
+                                auto *so = OpcDigitalSignatureObj::create(sig_uri, eb->xml);
                                 if (!so) return E_OUTOFMEMORY;
-                                sigs.emplace_back(tt::ComBoxNode<IOpcDigitalSignature>::adopt(so));
+                                eb->sigs.emplace_back(tt::ComBoxNode<IOpcDigitalSignature>::adopt(so));
                             }
                         }
                     }
                 }
             }
         }
-        auto *en_obj = new (std::nothrow) OpcDigitalSignatureEnumeratorObj(std::move(sigs));
+        auto *en_obj = new (std::nothrow) OpcDigitalSignatureEnumeratorObj(std::move(eb->sigs));
         if (!en_obj) return E_OUTOFMEMORY;
         *signatureEnumerator = en_obj;
         return S_OK;
@@ -3261,11 +3321,13 @@ public:
     {
         if (!signaturePartName) return E_POINTER;
         if (!tt_probe_com_iface(signaturePartName, 34, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         IOpcPartUri *origin_uri = nullptr;
         HRESULT hr = find_origin_uri(&origin_uri);
         if (hr < 0) return hr;
         if (hr != S_OK || !origin_uri) return OPC_E_DS_UNSIGNED_PACKAGE_;
-        tt::CallRefs refs;
         refs.hold(origin_uri);
         IOpcPartSet *ps = nullptr;
         { tt::AppCall app; hr = pkg_->GetPartSet(&ps); }
@@ -3283,7 +3345,8 @@ public:
         { tt::AppCall app; hr = orels->GetEnumeratorForType((const WCHAR *)kSigRelType, &en); }
         if (hr < 0 || !en) return hr;
         refs.hold(en);
-        std::u16string match_id;
+        UnwindBox<std::u16string> match_id;
+        if (!match_id) return E_OUTOFMEMORY;
         for (;;) {
             BOOL has = FALSE;
             { tt::AppCall app; hr = en->MoveNext(&has); }
@@ -3307,20 +3370,20 @@ public:
                 WCHAR *rid = nullptr;
                 { tt::AppCall app; hr = rel->GetId(&rid); }
                 if (hr == S_OK && rid) {
-                    tt_read_guest_wstr(rid, match_id);
+                    tt_read_guest_wstr(rid, *match_id);
                     tt_CoTaskMemFree(rid);
                 }
                 break;
             }
         }
-        if (!match_id.empty()) {
+        if (!match_id->empty()) {
             tt::AppCall app;
-            orels->DeleteRelationship((const WCHAR *)match_id.c_str());
+            orels->DeleteRelationship((const WCHAR *)match_id->c_str());
         }
         BOOL exists = FALSE;
         { tt::AppCall app; hr = ps->PartExists(signaturePartName, &exists); }
         if (hr < 0) return hr;
-        if (!exists && match_id.empty()) return OPC_E_NO_SUCH_PART_;
+        if (!exists && match_id->empty()) return OPC_E_NO_SUCH_PART_;
         if (exists) { tt::AppCall app; hr = ps->DeletePart(signaturePartName); }
         return hr;
     }
@@ -3369,21 +3432,29 @@ public:
         if (!certificate || !signingOptions) return E_POINTER;
         if (!tt_mem_readable(certificate, sizeof(DWORD))) return E_POINTER;
         if (!tt_probe_com_slots(signingOptions, { 3, 5, 7, 18 })) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        struct SignBufs {
+            std::u16string sm, dm, id;
+            std::string xml;
+            tt::ComBox<IOpcPartUri> ov;
+        };
+        UnwindBox<SignBufs> bufs;
+        if (!bufs) return E_OUTOFMEMORY;
         WCHAR *sm_w = nullptr, *dm_w = nullptr, *id_w = nullptr;
         IOpcPartUri *sig_uri = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = signingOptions->GetSignatureMethod(&sm_w); }
-        std::u16string sm_u16, dm_u16, id_u16;
-        if (sm_w) { tt_read_guest_wstr(sm_w, sm_u16); tt_CoTaskMemFree(sm_w); }
-        if (hr < 0 || sm_u16.empty()) return OPC_E_DS_SIGNATURE_METHOD_NOT_SET_;
+        if (sm_w) { tt_read_guest_wstr(sm_w, bufs->sm); tt_CoTaskMemFree(sm_w); }
+        if (hr < 0 || bufs->sm.empty()) return OPC_E_DS_SIGNATURE_METHOD_NOT_SET_;
         { tt::AppCall app; hr = signingOptions->GetDefaultDigestMethod(&dm_w); }
-        if (dm_w) { tt_read_guest_wstr(dm_w, dm_u16); tt_CoTaskMemFree(dm_w); }
-        if (hr < 0 || dm_u16.empty()) return OPC_E_DS_DEFAULT_DIGEST_METHOD_NOT_SET_;
+        if (dm_w) { tt_read_guest_wstr(dm_w, bufs->dm); tt_CoTaskMemFree(dm_w); }
+        if (hr < 0 || bufs->dm.empty()) return OPC_E_DS_DEFAULT_DIGEST_METHOD_NOT_SET_;
         { tt::AppCall app; signingOptions->GetSignatureId(&id_w); }
-        if (id_w) { tt_read_guest_wstr(id_w, id_u16); tt_CoTaskMemFree(id_w); }
-        if (id_u16.empty()) id_u16 = u"idPackageSignature";
+        if (id_w) { tt_read_guest_wstr(id_w, bufs->id); tt_CoTaskMemFree(id_w); }
+        if (bufs->id.empty()) bufs->id = u"idPackageSignature";
         { tt::AppCall app; signingOptions->GetSignaturePartName(&sig_uri); }
-        tt::CallRefs refs;
         if (sig_uri) refs.hold(sig_uri);
 
         IOpcPartSet *ps = nullptr;
@@ -3393,18 +3464,21 @@ public:
 
         if (!sig_uri) {
             for (uint32_t seq = 1; ; seq++) {
-                std::string cand_u8 = "/package/services/digital-signature/xml-signature/sig" + std::to_string(seq) + ".xml";
+                char cand_buf[96];
+                snprintf(cand_buf, sizeof cand_buf, "/package/services/digital-signature/xml-signature/sig%u.xml", seq);
                 IOpcPartUri *cand = nullptr;
-                hr = OpcUriObj::create_part_u16(tt_utf8_to_u16(cand_u8), &cand);
+                hr = OpcUriObj::create_part_u16(tt_ascii_to_u16(cand_buf), &cand);
                 if (hr < 0) return hr;
+                tt::CallRefs cref;
+                cref.hold(cand);
                 BOOL ex = FALSE;
                 { tt::AppCall app; ps->PartExists(cand, &ex); }
                 if (!ex) {
+                    cref.give(cand);
                     sig_uri = cand;
                     refs.hold(sig_uri);
                     break;
                 }
-                tt::com_release_safe(cand);
                 if (seq == UINT32_MAX) return E_FAIL;
             }
         }
@@ -3413,14 +3487,13 @@ public:
         hr = find_origin_uri(&origin_uri);
         if (hr < 0) return hr;
         if (hr != S_OK || !origin_uri) {
-            tt::ComBox<IOpcPartUri> ov;
             {
                 tt::ScopedLock l(lock_);
-                ov = origin_override_;
+                bufs->ov = origin_override_;
             }
-            if (ov) {
-                if (!tt::com_addref_safe(ov.get())) return E_FAIL;
-                origin_uri = ov.get();
+            if (bufs->ov) {
+                if (!tt::com_addref_safe(bufs->ov.get())) return E_FAIL;
+                origin_uri = bufs->ov.get();
             }
             if (!origin_uri) {
                 hr = OpcUriObj::create_part_u16(kDefaultSigOriginUri, &origin_uri);
@@ -3452,14 +3525,14 @@ public:
         if (hr < 0 || !origin_part) return hr;
         refs.hold(origin_part);
 
-        std::string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
-                          "<Signature Id=\"";
-        append_xml_escaped(xml, tt_u16_to_utf8(id_u16));
-        xml += "\" xmlns=\"http://www.w3.org/2000/09/xmldsig#\">"
-               "<SignedInfo><CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/>"
-               "<SignatureMethod Algorithm=\"";
-        append_xml_escaped(xml, tt_u16_to_utf8(sm_u16));
-        xml += "\"/></SignedInfo><SignatureValue>AAAA</SignatureValue></Signature>";
+        bufs->xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                    "<Signature Id=\"";
+        append_xml_escaped(bufs->xml, tt_u16_to_utf8(bufs->id));
+        bufs->xml += "\" xmlns=\"http://www.w3.org/2000/09/xmldsig#\">"
+                     "<SignedInfo><CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/>"
+                     "<SignatureMethod Algorithm=\"";
+        append_xml_escaped(bufs->xml, tt_u16_to_utf8(bufs->sm));
+        bufs->xml += "\"/></SignedInfo><SignatureValue>AAAA</SignatureValue></Signature>";
 
         BOOL sex = FALSE;
         { tt::AppCall app; ps->PartExists(sig_uri, &sex); }
@@ -3472,7 +3545,7 @@ public:
         { tt::AppCall app; hr = sig_part->GetContentStream(&cst); }
         if (hr < 0 || !cst) return hr;
         refs.hold(cst);
-        { tt::AppCall app; hr = cst->Write(xml.data(), (ULONG)xml.size(), nullptr); }
+        { tt::AppCall app; hr = cst->Write(bufs->xml.data(), (ULONG)bufs->xml.size(), nullptr); }
         if (hr < 0) return hr;
 
         IOpcRelationshipSet *orels = nullptr;
@@ -3514,7 +3587,7 @@ public:
         }
 
         if (digitalSignature) {
-            auto *so = new (std::nothrow) OpcDigitalSignatureObj(sig_uri, std::move(xml));
+            auto *so = OpcDigitalSignatureObj::create(sig_uri, bufs->xml);
             if (!so) return E_OUTOFMEMORY;
             *digitalSignature = so;
         }
@@ -3528,17 +3601,20 @@ public:
         if (!signaturePartName || (count && !newSignatureXml)) return E_POINTER;
         if (!tt_probe_com_iface(signaturePartName, 34, true)) return E_INVALIDARG;
         if (count && !tt_mem_readable(newSignatureXml, count)) return E_POINTER;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         /* Win11 26100: check signature origin before part lookup (unsigned package -> OPC_E_DS_UNSIGNED_PACKAGE). */
         IOpcPartUri *origin_uri = nullptr;
         HRESULT hr = find_origin_uri(&origin_uri);
         if (hr < 0) return hr;
         if (hr != S_OK || !origin_uri) return OPC_E_DS_UNSIGNED_PACKAGE_;
-        tt::CallRefs refs;
         refs.hold(origin_uri);
-        std::string xml;
+        UnwindBox<std::string> xml;
+        if (!xml) return E_OUTOFMEMORY;
         if (count) {
-            if (!tt::try_str_reset_resize(xml, count)) return E_OUTOFMEMORY;
-            if (!tt_peek_copy(&xml[0], newSignatureXml, count)) return E_POINTER;
+            if (!tt::try_str_reset_resize(*xml, count)) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(&(*xml)[0], newSignatureXml, count)) return E_POINTER;
         }
         IOpcPartSet *ps = nullptr;
         { tt::AppCall app; hr = pkg_->GetPartSet(&ps); }
@@ -3554,10 +3630,10 @@ public:
         refs.hold(cst);
         { tt::AppCall app; hr = cst->SetSize(0); }
         if (hr >= 0) { tt::AppCall app; hr = cst->Seek(0, 0, nullptr); }
-        if (hr >= 0 && count) { tt::AppCall app; hr = cst->Write(xml.data(), count, nullptr); }
+        if (hr >= 0 && count) { tt::AppCall app; hr = cst->Write(xml->data(), count, nullptr); }
         if (hr < 0) return hr;
         if (digitalSignature) {
-            auto *so = new (std::nothrow) OpcDigitalSignatureObj(signaturePartName, std::move(xml));
+            auto *so = OpcDigitalSignatureObj::create(signaturePartName, *xml);
             if (!so) return E_OUTOFMEMORY;
             IOpcDigitalSignature *out = so;
             if (!tt_poke_copy(digitalSignature, &out, sizeof out)) {

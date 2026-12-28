@@ -19211,3 +19211,9 @@ tests/test_h22_media_slots_1440.c    ^test_h22_media_slots_1440\b
 src/p2_web_script_classes.cpp        ^test_h22_sax_err_1440\b
 src/p4_com_classes.cpp               ^test_h22_sax_err_1440\b
 tests/test_h22_sax_err_1440.c        ^test_h22_sax_err_1440\b
+# test_h23_rec_a_1440: Hunt 23 Slice A (P0-2/P0-3/P1-2 opcservices, P1-3 windows_storage, P1-4 d2d1_internal, P2-2 msxml)
+src/opcservices.cpp                  ^test_h23_rec_a_1440\b
+src/windows_storage.cpp              ^test_h23_rec_a_1440\b
+src/d2d1_internal.h                  ^test_h23_rec_a_1440\b
+src/msxml.cpp                        ^test_h23_rec_a_1440\b
+tests/test_h23_rec_a_1440.c          ^test_h23_rec_a_1440\b

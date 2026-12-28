@@ -821,6 +821,35 @@ static Factory *WINAPI __attribute__((noinline, cold)) flock_enter_ms(Factory *f
     publish();
     return prev;
 }
+/* Release drained guest font-face refs under UnwindUndo so an SEH unwind neither leaks the vector nor drops remaining refs. */
+struct FaceDrain {
+    std::vector<tt::IUnknown *> v;
+    size_t i = 0;
+};
+static void face_drain_run(void *p)
+{
+    auto *dr = static_cast<FaceDrain *>(p);
+    if (dr->i < dr->v.size()) {
+        tt::UnwindUndo u(dr, face_drain_run);
+        while (dr->i < dr->v.size()) {
+            tt::IUnknown *f = dr->v[dr->i++];
+            tt::com_release_safe(f);
+        }
+        u.end();
+    }
+    delete dr;
+}
+static void __attribute__((noinline, cold)) release_dropped_faces(std::vector<tt::IUnknown *> &src)
+{
+    auto *d = new (std::nothrow) FaceDrain();
+    if (!d) {
+        for (size_t i = 0; i < src.size(); i++) tt::com_release_safe(src[i]);
+        std::vector<tt::IUnknown *>().swap(src);
+        return;
+    }
+    d->v.swap(src);
+    face_drain_run(d);
+}
 static void WINAPI __attribute__((noinline, cold)) flock_leave_ms(Factory *f, Factory *prev, unsigned at)
 {
     std::vector<tt::IUnknown *> v;
@@ -832,7 +861,7 @@ static void WINAPI __attribute__((noinline, cold)) flock_leave_ms(Factory *f, Fa
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
     }
-    for (tt::IUnknown *p : v) tt::com_release_safe(p);
+    if (__builtin_expect(!v.empty(), 0)) release_dropped_faces(v);
 }
 /* the factory lock (multi-threaded factories) around everything that touches shared state */
 struct FLock {
@@ -876,7 +905,7 @@ struct FUnlock {
             if (saved_depth && !f->dropped_faces.empty()) v.swap(f->dropped_faces);
             for (uint32_t k = 0; k < saved_depth; k++) pthread_mutex_unlock(&f->lock);
         }
-        for (tt::IUnknown *p : v) tt::com_release_safe(p);
+        if (__builtin_expect(!v.empty(), 0)) release_dropped_faces(v);
     }
     ~FUnlock()
     {
@@ -1065,7 +1094,7 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
             std::vector<tt::IUnknown *> v;
             v.swap(faces);
             shelf_x = shelf_y = shelf_h = 0;
-            for (tt::IUnknown *f : v) tt::com_release_safe(f);
+            if (!v.empty()) release_dropped_faces(v);
         }
     }
     int tiles = 0;   /* image brush tiles being drawn: for a draw that may already have picked its mask */

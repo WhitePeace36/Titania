@@ -8653,6 +8653,10 @@ static bool xml_valid_trailing_misc(std::string_view tail, bool complete, bool &
                 i = e + 2;
                 continue;
             }
+            if (!complete && (i + 1 == n ||
+                (i + 2 == n && tail[i + 1] == '!') ||
+                (i + 3 == n && tail[i + 1] == '!' && tail[i + 2] == '-')))
+                return true;
             if (i + 1 < n && (isalpha((unsigned char)tail[i + 1]) || tail[i + 1] == '_' || tail[i + 1] == ':'))
                 is_elem = true;
             return false;
