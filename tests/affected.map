@@ -19579,3 +19579,11 @@ src/webservices_channel.cpp           ^test_h24_unwind_a_1440\b
 src/wintab32.cpp                      ^test_h24_unwind_a_1440\b
 src/ws2_32_ext.cpp                    ^test_h24_unwind_a_1440\b
 tests/test_h24_unwind_a_1440.c        ^test_h24_unwind_a_1440\b
+# test_h24_futex_b_1440: Wave B SUSP-FUTEX-1 stranded FUTEX_WAKE(1) locks
+src/audio.cpp                         ^test_h24_futex_b_1440\b
+src/process_suspend.cpp               ^test_h24_futex_b_1440\b
+src/seh.cpp                           ^test_h24_futex_b_1440\b
+src/seh32.cpp                         ^test_h24_futex_b_1440\b
+src/sync.cpp                          ^test_h24_futex_b_1440\b
+src/util/count_lock.h                 ^test_h24_futex_b_1440\b
+tests/test_h24_futex_b_1440.c         ^test_h24_futex_b_1440\b

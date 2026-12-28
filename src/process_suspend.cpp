@@ -591,12 +591,12 @@ static bool pc_no_stop(void *uc)
 #endif
     return in_ranges(ns->r, ns->n, pc);
 }
-static __thread uintptr_t tt_blocked_futex;   /* (uint32_t *)&m->__data.__lock | pshared_bit while blocked in tt_mutex_lock_blocked */
-/* Returns (uaddr | pshared_bit) if the stopped thread was waiting on a pthread_mutex futex whose FUTEX_WAKE(1)
- * could be stranded for a third waiter if this thread is parked or terminated before re-executing xchg (SUSP-FUTEX-1). */
+__attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* (uint32_t *)uaddr | pshared_bit while blocked in a FUTEX_WAKE(1) wait */
+/* Returns (uaddr | pshared_bit) if the stopped thread was waiting on a futex whose FUTEX_WAKE(1)
+ * could be stranded for another waiter if this thread is parked or terminated before re-acquiring (SUSP-FUTEX-1). */
 static uintptr_t blocked_futex_from_uc(void *ucv)
 {
-    if (tt_nosuspend == 1 && tt_ns_blocked && tt_blocked_futex) return tt_blocked_futex;
+    if (tt_blocked_futex && (tt_nosuspend == 0 || (tt_nosuspend == 1 && tt_ns_blocked))) return tt_blocked_futex;
     uintptr_t caller;
     if (!at_syscall(ucv, &caller)) return 0;
     const nostop_tab *ns = nostop_snapshot();
@@ -1902,12 +1902,16 @@ WINAPI void tt_unwind_list_full(void)
         fprintf(stderr, "titania: more than %zu nested locks: one stays held if its call is left by an exception\n", sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e);
 }
 static bool in_call_lock(void) { return tt_unwind_locks.n && (tt_unwind_locks.e[tt_unwind_locks.n - 1].frame & 3) == 1; }   /* (3: in a tt::CallOut) */
+extern __thread uint32_t *tt_srw_writer;   /* sync.cpp: the thread waits for a SRW lock as a writer; where its stop counts, NULL: no such wait */
+extern __thread uint32_t *tt_srw_writer_lock;   /* sync.cpp: SRWLOCK futex word matching tt_srw_writer */
 static void __attribute__((noreturn)) term_deferred_entry(void)
 {
     /* Block SIG_SUSPEND and clear stale region state so no queued SIG_SUSPEND or lock unlock
      * inside tt_thread_teardown can re-enter suspend_handler and park forever mid-teardown. */
     tt_nosuspend = tt_ns_blocked = tt_suspend_pending = 0;
     tt_blocked_futex = 0;
+    tt_srw_writer = NULL;
+    tt_srw_writer_lock = NULL;
     tt_unwind_guard = NULL;
     extern __thread uint32_t *tt_cond_wait_word;
     extern __thread bool tt_look_in_wait;
@@ -2024,7 +2028,6 @@ static void stop_over(tt_thread *t)
     __atomic_add_fetch(&tt_stops, 1, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&t->wake_seq, 1, __ATOMIC_SEQ_CST);
 }
-extern __thread uint32_t *tt_srw_writer;   /* sync.cpp: the thread waits for a SRW lock as a writer; where its stop counts, NULL: no such wait */
 /* stopped, and told to end or to give back its locks (term_deferred): true, the handler returns */
 static bool term_take(tt_thread *t, void *ucv, const pe_walk *pw)
 {
@@ -2034,7 +2037,7 @@ static bool term_take(tt_thread *t, void *ucv, const pe_walk *pw)
     __atomic_store_n(&t->susp_ack, __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
     if (in_finishing_call(ucv, pw)) { stop_over(t); tt_suspend_pending = 1; return true; }   /* on to its end (tt::CallEntry) */
-    if (tt_srw_writer) __atomic_add_fetch(tt_srw_writer, 1u, __ATOMIC_SEQ_CST);   /* for good: suspend_handler takes only its own back */
+    if (tt_srw_writer) { __atomic_add_fetch(tt_srw_writer, 1u, __ATOMIC_SEQ_CST); tt_srw_writer = NULL; tt_srw_writer_lock = NULL; }   /* for good: suspend_handler takes only its own back */
     /* out of SIG_SUSPEND to normal context before anything is taken apart */
     ucontext_t *uc = (ucontext_t *)ucv;
     sigaddset(&uc->uc_sigmask, SIG_SUSPEND);
@@ -2148,7 +2151,13 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     /* stopped asleep for a count lock: not counted meanwhile, as TerminateThread may leave it here for good */
     struct count_lock_out {
         uint32_t *l;
-        count_lock_out() : l(tt_nosuspend == 1 && tt_ns_blocked ? tt_count_lock_wait : NULL) { if (l) __atomic_sub_fetch(l, 2u, __ATOMIC_SEQ_CST); }
+        count_lock_out() : l(tt_nosuspend == 1 && tt_ns_blocked ? tt_count_lock_wait : NULL) {
+            if (l) {
+                uint32_t v = __atomic_sub_fetch(l, 2u, __ATOMIC_SEQ_CST);
+                if (!tt_blocked_futex && !(v & 1u) && v != 0)
+                    syscall(SYS_futex, l, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+            }
+        }
         ~count_lock_out() { if (l && tt_nosuspend == 1) __atomic_add_fetch(l, 2u, __ATOMIC_SEQ_CST); }   /* (0: it ends, term_deferred) */
     } count_out;
     /* WT-2b: stopped asleep in tt_cond_clockwait/tt_cond_wait_look: drop waiter counts while stopped so TerminateThread or SuspendThread leaves no stale wake */
@@ -2168,8 +2177,8 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         }
     } cond_out;
     struct writer_out {
-        uint32_t *n;
-        writer_out() : n(tt_srw_writer) { if (n) __atomic_add_fetch(n, 1u, __ATOMIC_SEQ_CST); }
+        uint32_t *n, *l;
+        writer_out() : n(tt_srw_writer), l(n ? tt_srw_writer_lock : NULL) { if (n) __atomic_add_fetch(n, 1u, __ATOMIC_SEQ_CST); }
         ~writer_out() { if (n) __atomic_sub_fetch(n, 1u, __ATOMIC_SEQ_CST); }
     } writer_stopped;
     pe_walk pw;
@@ -2217,6 +2226,10 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
 #endif
     { extern bool tt_wait_called(uintptr_t, uintptr_t); tt_win_stack_of(t)->idle = !tt_unwind_locks.n && !__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED) && (pe ? !pw.routine && tt_wait_called(pw.host_fn, pw.called) : pw.host_fn == 1); }
     if (uintptr_t pf = blocked_futex_from_uc(ucv)) wake_blocked_futex(pf);
+    if (uint32_t *srw = writer_stopped.l) {
+        if (syscall(SYS_futex, srw, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, NULL, 1u /* SRW_BIT_EXCL */) == 0)
+            syscall(SYS_futex, srw, FUTEX_WAKE_BITSET_PRIVATE, 0x7FFFFFFF, NULL, NULL, 2u /* SRW_BIT_SHARED */);
+    }
     __atomic_store_n(&t->susp_in, tt_unwind_locks.n ? 5 : 1, __ATOMIC_SEQ_CST);
     /* acknowledge the newest request each time round: a ResumeThread followed at once by another
      * SuspendThread can find this thread still here, and that suspender waits for its own ack */
@@ -2298,10 +2311,15 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
             tt_unwind_guard = NULL;
             cond_out.w = NULL;
             cond_out.look = false;
+            tt_blocked_futex = 0;
+            if (writer_stopped.n) {
+                writer_stopped.n = NULL;
+                tt_srw_writer = NULL;
+                tt_srw_writer_lock = NULL;
+            }
             if (tt_nosuspend == 1 && tt_ns_blocked) {
                 tt_nosuspend = tt_ns_blocked = 0;
                 tt_count_lock_wait = NULL;
-                tt_blocked_futex = 0;
             }
         }
         /* a context written back with the program counter it was shown: the overflow is still to come */
@@ -2351,7 +2369,9 @@ WINAPI bool tt_count_lock_stop(uint32_t *l)
 {
     if (!tt_stop_due()) return false;
     tt_ns_blocked--; tt_count_lock_wait = NULL;
-    __atomic_sub_fetch(l, 2u, __ATOMIC_RELAXED);
+    uint32_t v = __atomic_sub_fetch(l, 2u, __ATOMIC_SEQ_CST);
+    if (!(v & 1u) && v != 0)
+        syscall(SYS_futex, l, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
     tt_nosuspend_leave(); tt_nosuspend_enter();
     __atomic_add_fetch(l, 2u, __ATOMIC_RELAXED);
     return true;
@@ -2399,7 +2419,14 @@ WINAPI bool tt::CallMutex::wait()
         if (is_late) { late.fetch_add(2, std::memory_order_relaxed); tt_count_lock_wait = (uint32_t *)&late; }
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         bool stop = tt_stop_due();
-        if (!stop) tt_futex_wait((uint32_t *)&state, c, c == 4 ? &one_ms : NULL);
+        if (!stop) {
+            uintptr_t prev_futex = tt_blocked_futex;
+            tt_blocked_futex = (uintptr_t)&state;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_futex_wait((uint32_t *)&state, c, c == 4 ? &one_ms : NULL);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_blocked_futex = prev_futex;
+        }
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
         if (is_late) { tt_count_lock_wait = NULL; late.fetch_sub(2, std::memory_order_relaxed); }
         if (stop) return false;

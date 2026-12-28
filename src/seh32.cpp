@@ -48,6 +48,7 @@
 #include <link.h>
 #include <sys/auxv.h>
 #include <sys/syscall.h>
+#include <linux/futex.h>
 #include <unistd.h>
 #include <unwind.h>
 
@@ -380,14 +381,53 @@ static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *
     if (loc.found) snprintf(out, n, ", raised by %s+%#lx", loc.name, (unsigned long)(ret - (uintptr_t)loc.base));
     else snprintf(out, n, ", raised by %#lx", (unsigned long)ret);
 }
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;
+extern __thread uint32_t *tt_srw_writer;
+extern __thread uint32_t *tt_srw_writer_lock;
+struct nosuspend_region {
+    int count, blocked;
+    uintptr_t futex;
+    uint32_t *srw_writer, *srw_lock;
+};
+static inline nosuspend_region region_save(void)
+{
+    nosuspend_region r = { tt_nosuspend, tt_ns_blocked, tt_blocked_futex, tt_srw_writer, tt_srw_writer_lock };
+    tt_nosuspend = tt_ns_blocked = 0;
+    tt_blocked_futex = 0;
+    tt_srw_writer = NULL;
+    tt_srw_writer_lock = NULL;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (r.futex)
+        syscall(SYS_futex, (uint32_t *)(r.futex & ~(uintptr_t)1u), (r.futex & 1u) ? FUTEX_WAKE : FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+    if (r.srw_writer) {
+        __atomic_add_fetch(r.srw_writer, 1u, __ATOMIC_SEQ_CST);
+        if (r.srw_lock &&
+            syscall(SYS_futex, r.srw_lock, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, NULL, 1u /* SRW_BIT_EXCL */) == 0)
+            syscall(SYS_futex, r.srw_lock, FUTEX_WAKE_BITSET_PRIVATE, 0x7FFFFFFF, NULL, NULL, 2u /* SRW_BIT_SHARED */);
+    }
+    return r;
+}
+static inline void region_restore(const nosuspend_region &r, bool same_frame)
+{
+    if (same_frame) {
+        if (r.srw_writer) __atomic_sub_fetch(r.srw_writer, 1u, __ATOMIC_SEQ_CST);
+        tt_srw_writer_lock = r.srw_lock;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_srw_writer = r.srw_writer;
+        tt_blocked_futex = r.futex;
+    }
+    tt_nosuspend = r.count;
+    tt_ns_blocked = r.blocked;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+}
 enum class TopFilter { Ask, Skip };   /* (a type of its own: neither the exit code nor a bool can land there) */
-static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, const FLOATING_SAVE_AREA *orig_fp, DWORD exit_code, TopFilter filter)
+static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, const nosuspend_region &region, DWORD orig_eip, DWORD orig_esp, const FLOATING_SAVE_AREA *orig_fp, DWORD exit_code, TopFilter filter)
 {
     if (__builtin_expect(__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) != 0, 0))
         tt_exit_process((int)rec->ExceptionCode);
     EXCEPTION_POINTERS ep = { rec, ctx };
-    if (check_resource_write(rec)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); }
-    if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); } }   /* the debugger's second chance (seh.cpp) */
+    if (check_resource_write(rec)) { region_restore(region, ctx->Eip == orig_eip && ctx->Esp == orig_esp); restore_context(ctx, orig_fp); }
+    if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { region_restore(region, ctx->Eip == orig_eip && ctx->Esp == orig_esp); restore_context(ctx, orig_fp); } }   /* the debugger's second chance (seh.cpp) */
     else if (filter == TopFilter::Ask) {
         LONG tf = call_top_filter(&ep);
         if (tf == -1) {
@@ -396,10 +436,10 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
                 tt_RtlRaiseException(&nr);
             }
             call_veh(&vch_list, rec, ctx);
-            tt_nosuspend = region; tt_ns_blocked = blocked;
+            region_restore(region, ctx->Eip == orig_eip && ctx->Esp == orig_esp);
             restore_context(ctx, orig_fp);
         }   /* EXCEPTION_CONTINUE_EXECUTION */
-        else if (tf == 0 && tt_dbg_aedebug_launch() && tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); } }
+        else if (tf == 0 && tt_dbg_aedebug_launch() && tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { region_restore(region, ctx->Eip == orig_eip && ctx->Esp == orig_esp); restore_context(ctx, orig_fp); } }
     }
     { extern void tt_exit_decided(void); tt_exit_decided(); }   /* (seh.cpp) */
     tt::module_loc loc = tt::locate_module_by_addr(rec->ExceptionAddress);
@@ -737,8 +777,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
      * handed to an API) must not leave the counter raised while they run, or for the life of the thread when
      * one of them unwinds: SuspendThread then never really stopped this thread again. It goes back up only
      * when a handler continues the faulting code. */
-    struct { int count, blocked; } region = { tt_nosuspend, tt_ns_blocked };
-    tt_nosuspend = tt_ns_blocked = 0;
+    nosuspend_region region = region_save();
     if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
     { extern void tt_term_fault(void); tt_term_fault(); }
     /* (not OutputDebugString's own: debug_string logs the text; W+A calls in turn defeated the repeat suppression) */
@@ -760,21 +799,21 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
         static int dumps;   /* the calls that led to the first exceptions */
         if (rec->ExceptionCode != 0x406d1388u && getenv("TITANIA_RELAY") && __atomic_fetch_add(&dumps, 1, __ATOMIC_RELAXED) < 2) { extern void tt_relay_dump(int n); tt_relay_dump(80); }
     }
+    DWORD orig_eip = ctx->Eip, orig_esp = ctx->Esp;
     /* the debugger's first chance, before the vectored handlers (seh.cpp) */
     if (!skip_dbg && tt_dbg_on) {
-        if (tt_dbg_exception(rec, ctx, true, int3)) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked; bt_guard.pop(); restore_context(ctx, &orig_fp); }
+        if (tt_dbg_exception(rec, ctx, true, int3)) { region_restore(region, ctx->Eip == orig_eip && ctx->Esp == orig_esp); bt_guard.pop(); restore_context(ctx, &orig_fp); }
         ctx->ContextFlags &= ~0xF8000000u;   /* never leak CONTEXT_EXCEPTION_REQUEST/REPORTING into user handlers */
     }
-    DWORD orig_eip = ctx->Eip;
     void *veh_hit = nullptr;
     LONG veh_r = call_veh(&veh_list, rec, ctx, &veh_hit);
     if (__builtin_expect(tt_debug >= 2 && veh_hit &&
             (rec->ExceptionCode == 0xC0000096u || rec->ExceptionCode == 0x80000003u ||
              rec->ExceptionCode == 0x80000004u || (rec->ExceptionCode == 0xC0000005u && veh_r == -1)), 0))
         trace_veh_disp32(rec->ExceptionCode, orig_eip, ctx, veh_hit, veh_r);
-    if (veh_r == -1) { call_veh(&vch_list, rec, ctx); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; bt_guard.pop(); restore_context(ctx, &orig_fp); }
+    if (veh_r == -1) { call_veh(&vch_list, rec, ctx); region_restore(region, ctx->Eip == orig_eip && ctx->Esp == orig_esp); bt_guard.pop(); restore_context(ctx, &orig_fp); }
     if (const Chain c = chain_look(live); c != Chain::Good)
-        unhandled(rec, ctx, region.count, region.blocked, &orig_fp, c == Chain::Misaligned && int3 ? 0x4000001Fu : 0, TopFilter::Skip);
+        unhandled(rec, ctx, region, orig_eip, orig_esp, &orig_fp, c == Chain::Misaligned && int3 ? 0x4000001Fu : 0, TopFilter::Skip);
     EXCEPTION_REGISTRATION_RECORD *nested = nullptr;   /* frame of the handler a nested exception came from */
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
     DWORD exit_code = 0;
@@ -794,7 +833,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
             !safeseh_valid(handler_raw, &listed, &in_image, &no_seh) || (!in_image && tt_program_nx && tt_vm_program_no_image(handler_raw))) {
             rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
             /* (on the stack and readable: it is misaligned, or its handler is not in the table or in memory of the program: heap, stack, VirtualAlloc, a view) */
-            if ((tt_program_nx || no_seh || f == chain_head()) && frame_ok((EXCEPTION_REGISTRATION_RECORD *)((uintptr_t)f & ~(uintptr_t)3)) && tt_peek_ptr(&f->Handler, &handler_raw)) unhandled(rec, ctx, region.count, region.blocked, &orig_fp, int3 ? 0x4000001Fu : 0, TopFilter::Skip);
+            if ((tt_program_nx || no_seh || f == chain_head()) && frame_ok((EXCEPTION_REGISTRATION_RECORD *)((uintptr_t)f & ~(uintptr_t)3)) && tt_peek_ptr(&f->Handler, &handler_raw)) unhandled(rec, ctx, region, orig_eip, orig_esp, &orig_fp, int3 ? 0x4000001Fu : 0, TopFilter::Skip);
             break;
         }
         /* Match Win11 RtlDispatchException & tt_rtl_unwind_impl32: invoke valid frame f first;
@@ -817,19 +856,19 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
                 tt_RtlRaiseException(&nr);
             }
             call_veh(&vch_list, rec, ctx);
-            tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+            region_restore(region, ctx->Eip == orig_eip && ctx->Esp == orig_esp);
             bt_guard.pop();
             restore_context(ctx, &orig_fp);
         }
         if (r != ExceptionContinueSearch && r != ExceptionNestedException) {
-            if ((DWORD)r == HANDLER_IS_NO_CODE) unhandled(rec, ctx, region.count, region.blocked, &orig_fp, int3 ? 0x4000001Fu : 0, TopFilter::Skip);
+            if ((DWORD)r == HANDLER_IS_NO_CODE) unhandled(rec, ctx, region, orig_eip, orig_esp, &orig_fp, int3 ? 0x4000001Fu : 0, TopFilter::Skip);
             tt_log("exception handler %p returned invalid disposition %d\n", handler_raw, r);
         }
         if (!tt_peek_ptr(&f->Next, &next_raw)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
         if (next_raw != REG_END && (uintptr_t)next_raw <= (uintptr_t)f && !undo_entry(next_raw, live)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
         f = (EXCEPTION_REGISTRATION_RECORD *)next_raw;
     }
-    unhandled(rec, ctx, region.count, region.blocked, &orig_fp, exit_code, TopFilter::Ask);
+    unhandled(rec, ctx, region, orig_eip, orig_esp, &orig_fp, exit_code, TopFilter::Ask);
 }
 
 void tt_capture_fp_context32(CONTEXT *ctx)

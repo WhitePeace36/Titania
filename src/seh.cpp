@@ -41,6 +41,7 @@
 #include <sys/auxv.h>
 #include <unistd.h>
 #include <sys/syscall.h>
+#include <linux/futex.h>
 #include <asm/prctl.h>
 #include <algorithm>
 #include <unordered_map>
@@ -2072,9 +2073,48 @@ static void log_exec_av_diag(const char *tag, const EXCEPTION_RECORD *rec)
                    vb[8], vb[9], vb[10], vb[11], vb[12], vb[13], vb[14], vb[15]);
     }
 }
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;
+extern __thread uint32_t *tt_srw_writer;
+extern __thread uint32_t *tt_srw_writer_lock;
+struct nosuspend_region {
+    int count, blocked;
+    uintptr_t futex;
+    uint32_t *srw_writer, *srw_lock;
+};
+static inline nosuspend_region region_save(void)
+{
+    nosuspend_region r = { tt_nosuspend, tt_ns_blocked, tt_blocked_futex, tt_srw_writer, tt_srw_writer_lock };
+    tt_nosuspend = tt_ns_blocked = 0;
+    tt_blocked_futex = 0;
+    tt_srw_writer = NULL;
+    tt_srw_writer_lock = NULL;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (r.futex)
+        syscall(SYS_futex, (uint32_t *)(r.futex & ~(uintptr_t)1u), (r.futex & 1u) ? FUTEX_WAKE : FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+    if (r.srw_writer) {
+        __atomic_add_fetch(r.srw_writer, 1u, __ATOMIC_SEQ_CST);
+        if (r.srw_lock &&
+            syscall(SYS_futex, r.srw_lock, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, NULL, 1u /* SRW_BIT_EXCL */) == 0)
+            syscall(SYS_futex, r.srw_lock, FUTEX_WAKE_BITSET_PRIVATE, 0x7FFFFFFF, NULL, NULL, 2u /* SRW_BIT_SHARED */);
+    }
+    return r;
+}
+static inline void region_restore(const nosuspend_region &r, bool same_frame)
+{
+    if (same_frame) {
+        if (r.srw_writer) __atomic_sub_fetch(r.srw_writer, 1u, __ATOMIC_SEQ_CST);
+        tt_srw_writer_lock = r.srw_lock;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_srw_writer = r.srw_writer;
+        tt_blocked_futex = r.futex;
+    }
+    tt_nosuspend = r.count;
+    tt_ns_blocked = r.blocked;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+}
 extern bool tt_thread_start_frame_gone(void);   /* process.cpp */
 enum class TopFilter { Ask, Skip };   /* (a type of its own: neither the exit code nor a bool can land there) */
-static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, bool retriable = false, DWORD64 orig_rip = 0, DWORD64 orig_rsp = 0,
+static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, const nosuspend_region &region, bool retriable = false, DWORD64 orig_rip = 0, DWORD64 orig_rsp = 0,
                       DWORD exit_code = 0, TopFilter filter = TopFilter::Ask)
 {
     if (__builtin_expect(__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) != 0, 0))
@@ -2082,7 +2122,7 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
     pe_look();
     EXCEPTION_POINTERS ep = { rec, ctx };
     if (check_resource_write(rec)) {
-        tt_nosuspend = region; tt_ns_blocked = blocked;
+        region_restore(region, ctx->Rip == orig_rip && ctx->Rsp == orig_rsp);
         if (retriable_continue(ctx, retriable, orig_rip, orig_rsp)) return;
         continue_execution(ctx, rec);
     }
@@ -2092,7 +2132,7 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
      * goes to the debugger; DBG_CONTINUE goes on at the context, anything else ends the process */
     if (tt_dbg_on) {
         if (tt_dbg_exception(rec, ctx, false, false)) {
-            tt_nosuspend = region; tt_ns_blocked = blocked;
+            region_restore(region, ctx->Rip == orig_rip && ctx->Rsp == orig_rsp);
             if (retriable_continue(ctx, retriable, orig_rip, orig_rsp)) return;
             tt_RtlRestoreContext(ctx, NULL);
         }
@@ -2104,12 +2144,12 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
                 tt_RtlRaiseException(&nr);
             }
             call_veh(&vch_list, rec, ctx);
-            tt_nosuspend = region; tt_ns_blocked = blocked;
+            region_restore(region, ctx->Rip == orig_rip && ctx->Rsp == orig_rsp);
             if (retriable_continue(ctx, retriable, orig_rip, orig_rsp)) return;
             continue_execution(ctx, rec);
         } else if (tf == 0 && tt_dbg_aedebug_launch() && tt_dbg_on) {
             if (tt_dbg_exception(rec, ctx, false, false)) {
-                tt_nosuspend = region; tt_ns_blocked = blocked;
+                region_restore(region, ctx->Rip == orig_rip && ctx->Rsp == orig_rsp);
                 if (retriable_continue(ctx, retriable, orig_rip, orig_rsp)) return;
                 tt_RtlRestoreContext(ctx, NULL);
             }
@@ -2607,7 +2647,6 @@ static __attribute__((noinline, cold)) void log_dispatch(EXCEPTION_RECORD *rec, 
 /* phase 1's frame walk, after the vectored handlers: its contexts (several KB) are not yet on the stack while those run.
  * Split across dispatch_frames (df, ~1.4 KiB) and dispatch_frames_walk (ctx + next, ~2.6 KiB) so neither prologue
  * allocates >= 4 KiB and can skip a single-page PAGE_GUARD stack growth boundary (H17E-9-DISPATCH-FRAMES). */
-struct nosuspend_region { int count, blocked; };
 static __attribute__((noinline, cold)) void raise_noncontinuable_p1(void *addr, int level)
 {
     /* Win11 x64 raises it afresh (RtlRaiseStatus): software-originated, no nested record (x86 keeps one) */
@@ -2626,7 +2665,7 @@ static __attribute__((noinline)) void dispatch_frames_walk(EXCEPTION_RECORD *rec
         if (!g) return false;
         if (g->g) guard_catch(g->g, rec, orig, from);
         ddepth = level;
-        unhandled(rec, orig, region.count, region.blocked, retriable, orig_rip, orig_rsp, 0xC000041Du /* STATUS_FATAL_USER_CALLBACK_EXCEPTION */);
+        unhandled(rec, orig, region, retriable, orig_rip, orig_rsp, 0xC000041Du /* STATUS_FATAL_USER_CALLBACK_EXCEPTION */);
         return true;
     };
     /* A fault of host code: the host frames come first. A tt_seh_guard among them (host code only between the fault and
@@ -2689,7 +2728,7 @@ static __attribute__((noinline)) void dispatch_frames_walk(EXCEPTION_RECORD *rec
                     raise_noncontinuable_p1(rec->ExceptionAddress, level);
                 ddepth = level;
                 call_veh(&vch_list, rec, orig);
-                tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+                region_restore(region, orig->Rip == orig_rip && orig->Rsp == orig_rsp);
                 if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
                 bt_guard.pop();
                 continue_execution(orig, rec);
@@ -2747,7 +2786,7 @@ static __attribute__((noinline)) void dispatch_frames_walk(EXCEPTION_RECORD *rec
         same = true;
     }
     ddepth = level;
-    unhandled(rec, orig, region.count, region.blocked, retriable, orig_rip, orig_rsp, 0, filter);
+    unhandled(rec, orig, region, retriable, orig_rip, orig_rsp, 0, filter);
 }
 static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CONTEXT *orig, CONTEXT *resume, nosuspend_region region, bool retriable,
                                                       bool shown, DWORD64 orig_rip, DWORD64 orig_rsp, tt_exc_bt_guard &bt_guard)
@@ -2799,8 +2838,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
      * handed to an API) must not leave the counter raised while they run, or for the life of the thread when
      * one of them unwinds: SuspendThread then never really stopped this thread again. It goes back up only
      * when a handler continues the faulting code. */
-    nosuspend_region region = { tt_nosuspend, tt_ns_blocked };
-    tt_nosuspend = tt_ns_blocked = 0;
+    nosuspend_region region = region_save();
     CONTEXT *resume = host_resume;   /* (the record lies behind the context in the fault's frame only) */
     if (__builtin_expect(host_fault_ctx != NULL, 0)) {
         if (host_fault_ctx == orig && (uint8_t *)rec == (uint8_t *)orig + FAULT_FRAME_REC) resume = host_fault_resume;
@@ -2821,7 +2859,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
     /* a debugger's first chance, before the vectored handlers (KiDispatchException); DBG_CONTINUE goes on at the context */
     if (!skip_dbg && tt_dbg_on) {
         if (tt_dbg_exception(rec, orig, true, int3)) {
-            tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+            region_restore(region, orig->Rip == orig_rip && orig->Rsp == orig_rsp);
             if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
             bt_guard.pop();
             tt_RtlRestoreContext(orig, NULL);
@@ -2835,7 +2873,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
              rec->ExceptionCode == 0x80000004u || (rec->ExceptionCode == 0xC0000005u && veh_r == -1)), 0))
         trace_veh_disp(rec->ExceptionCode, orig_rip, orig, veh_hit, veh_r);
     if (veh_r == -1) {
-        call_veh(&vch_list, rec, orig); tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+        call_veh(&vch_list, rec, orig); region_restore(region, orig->Rip == orig_rip && orig->Rsp == orig_rsp);
         if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
         bt_guard.pop();
         continue_execution(orig, rec);
@@ -3329,8 +3367,7 @@ static void __attribute__((noinline, cold, noreturn)) raise_via_kued_avx512_save
 }
 static void __attribute__((noinline, cold)) raise_via_kued_dbg(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *ymmh)
 {
-    nosuspend_region region = { tt_nosuspend, tt_ns_blocked };
-    tt_nosuspend = tt_ns_blocked = 0;
+    nosuspend_region region = region_save();
     if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
     alignas(64) fault_frame dbg_ff = {};
     dbg_ff.ctx = *ctx;

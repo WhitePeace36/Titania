@@ -6034,6 +6034,7 @@ static WINAPI __attribute__((noinline, cold)) BOOL ms_cs_shutdown_orphaned(CRITI
     if (cs == (CRITICAL_SECTION *)tt_fast_peb_lock_ptr()) return FALSE;
     return tt_process_orphaned_cs_exit() ? TRUE : FALSE;
 }
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;
 TT_COLD_FN static TT_NOSP uintptr_t cs_enter_slow(uintptr_t csp, uintptr_t)
 {
     CRITICAL_SECTION *cs = (CRITICAL_SECTION *)csp;
@@ -6068,7 +6069,17 @@ TT_COLD_FN static TT_NOSP uintptr_t cs_enter_slow(uintptr_t csp, uintptr_t)
     }
     /* Drepper mutex: 2 = locked with waiters */
     if (c != 2) c = __atomic_exchange_n(f, 2, __ATOMIC_ACQUIRE);
-    while (c != 0) { ms_futex_wait(f, 2, NULL); c = __atomic_exchange_n(f, 2, __ATOMIC_ACQUIRE); }
+    if (c != 0) {
+        uintptr_t prev_futex = tt_blocked_futex;
+        tt_blocked_futex = ((uintptr_t)f & 3u) ? 0u : (uintptr_t)f;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        do {
+            ms_futex_wait(f, 2, NULL);
+            c = __atomic_exchange_n(f, 2, __ATOMIC_ACQUIRE);
+        } while (c != 0);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_blocked_futex = prev_futex;
+    }
     return 0;
 }
 TT_COLD_FN static uintptr_t cold_futex_wake_one(uintptr_t f, uintptr_t) { tt_futex_wake((uint32_t *)f, 1); return 0; }
@@ -6177,10 +6188,15 @@ static WINAPI NTSTATUS tt_RtlpWaitForCriticalSection(CRITICAL_SECTION *cs)
     if (!tt_probe_write_range(cs, sizeof(*cs), &st)) return st;
     cs_rtl_sem *s = cs_sem_get(cs);
     if (!s) return (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
+    uintptr_t prev_futex = tt_blocked_futex;
+    tt_blocked_futex = (uintptr_t)&s->count;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     for (;;) {
         uint32_t cur = __atomic_load_n(&s->count, __ATOMIC_ACQUIRE);
         if (cur > 0) {
             if (__atomic_compare_exchange_n(&s->count, &cur, cur - 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_blocked_futex = prev_futex;
                 cs_sem_release(s);
                 return 0;
             }
@@ -6286,9 +6302,16 @@ TT_COLD_FN static uintptr_t cold_srw_wait_shared_yield(uintptr_t a, uintptr_t v)
     tt_wait_syscall(SYS_futex, (uint32_t *)a, FUTEX_WAIT_BITSET_PRIVATE, (uint32_t)v, &ts, NULL, SRW_BIT_SHARED);
     return 0;
 }
+/* The threads stopped, some for good, while they wait for a SRW lock as a writer, by lock (two locks may share a place: then readers of
+ * one may pass its writers while a writer of the other is stopped). tt_srw_writer: the calling thread waits like that (process_suspend.cpp) */
+static uint32_t stopped_writers[256];
+static TT_AI uint32_t *stopped_writers_of(const uint32_t *s) { uintptr_t a = (uintptr_t)s; return &stopped_writers[(a >> 3 ^ a >> 11) & 255]; }
 TT_COLD_FN static uintptr_t cold_srw_wake_excl(uintptr_t a, uintptr_t)
 {
-    tt_wake_syscall(SYS_futex, (uint32_t *)a, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, NULL, SRW_BIT_EXCL);
+    uint32_t *s = (uint32_t *)a;
+    if (tt_wake_syscall(SYS_futex, s, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, NULL, SRW_BIT_EXCL) == 0 &&
+        __atomic_load_n(stopped_writers_of(s), __ATOMIC_ACQUIRE) != 0)
+        tt_wake_syscall(SYS_futex, s, FUTEX_WAKE_BITSET_PRIVATE, INT32_MAX, NULL, NULL, SRW_BIT_SHARED);
     return 0;
 }
 TT_COLD_FN static uintptr_t cold_srw_wake_shared(uintptr_t a, uintptr_t)
@@ -6302,18 +6325,23 @@ static WINAPI void tt_InitializeSRWLock(SRWLOCK *l) { TT_LEAF(); if (l) l->Ptr =
 /* Outlined contended SRWLOCK paths: ~400-iter (~4 us) spin before registering SRW_WWAIT_ONE /
  * SRW_SWAIT prevents short holds from triggering early writer sleeps that stall incoming readers,
  * while keeping uncontended AcquireSRWLockExclusive/Shared 3-instruction leaf fast paths (0 XMM spills). */
-/* The threads stopped, some for good, while they wait for a SRW lock as a writer, by lock (two locks may share a place: then readers of
- * one may pass its writers while a writer of the other is stopped). tt_srw_writer: the calling thread waits like that (process_suspend.cpp) */
-static uint32_t stopped_writers[256];
-static TT_AI uint32_t *stopped_writers_of(const uint32_t *s) { uintptr_t a = (uintptr_t)s; return &stopped_writers[(a >> 3 ^ a >> 11) & 255]; }
 __thread uint32_t *tt_srw_writer;
-static TT_AI uintptr_t srw_writer_done(void) { __atomic_store_n(&tt_srw_writer, (uint32_t *)NULL, __ATOMIC_RELEASE); return 0; }
+__thread uint32_t *tt_srw_writer_lock;
+static TT_AI uintptr_t srw_writer_done(void)
+{
+    __atomic_store_n(&tt_srw_writer, (uint32_t *)NULL, __ATOMIC_RELEASE);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    __atomic_store_n(&tt_srw_writer_lock, (uint32_t *)NULL, __ATOMIC_RELEASE);
+    return 0;
+}
 static TT_AI bool srw_waiter_stopped(const uint32_t *s, uint32_t v)
 {
     return !(v & (SRW_EXCL | SRW_SHARED_MASK)) && __atomic_load_n(stopped_writers_of(s), __ATOMIC_ACQUIRE) != 0;
 }
 TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_excl_slow(uintptr_t lp, uintptr_t)
 {
+    __atomic_store_n(&tt_srw_writer_lock, (uint32_t *)lp, __ATOMIC_RELAXED);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     __atomic_store_n(&tt_srw_writer, stopped_writers_of((const uint32_t *)lp), __ATOMIC_RELAXED);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* before the lock word shows it */
     uint32_t *s = (uint32_t *)lp;

@@ -43,6 +43,7 @@
 #include "util/io_threads.h"
 #include "util/leaf.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
 #include "mmcss.h"
 #include "com_server.h"
 #include "util/com_alloc.h"
@@ -1689,7 +1690,17 @@ struct ClientLock {
         for (;;) {
             if (__atomic_exchange_n(lk, 2u, __ATOMIC_ACQUIRE) == 0u) return;
             tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+                tt_ns_blocked--;
+                tt_nosuspend_leave(); tt_nosuspend_enter();
+                continue;
+            }
+            uintptr_t prev_futex = tt_blocked_futex;
+            tt_blocked_futex = (uintptr_t)lk;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             tt_futex_wait(lk, 2u, NULL);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_blocked_futex = prev_futex;
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
         }
     }
