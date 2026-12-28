@@ -1592,12 +1592,14 @@ static void jsproxy_tests(void)
           GetProcAddress(hjp, MAKEINTRESOURCEA(105)) != NULL &&
           GetProcAddress(hjp, MAKEINTRESOURCEA(106)) != NULL, "jsproxy ordinals 101..106");
 
-    /* Before init: InternetGetProxyInfo fails with ERROR_CAN_NOT_COMPLETE */
-    pDeinit(NULL, 0);
+    /* Win11 26100: legacy non-Ex jsproxy exports return FALSE leaving GLE untouched */
     LPSTR proxy = NULL; DWORD plen = 0;
-    SetLastError(0);
+    SetLastError(0x55AA1234u);
+    CHECK(!pDeinit(NULL, 0) && GetLastError() == 0x55AA1234u, "jsproxy non-Ex DeInit FALSE+GLE");
+    SetLastError(0x55AA1234u);
     CHECK(!pGetInfo("http://example.com/", 19, (LPSTR)"example.com", 11, &proxy, &plen) &&
-          GetLastError() == ERROR_CAN_NOT_COMPLETE, "jsproxy uninit err=%lu", GetLastError());
+          GetLastError() == 0x55AA1234u, "jsproxy non-Ex GetProxyInfo err=%lu", GetLastError());
+    pDeinitEx(NULL, 0);
 
     /* Rich PAC script exercising all built-in helpers */
     const char *pac =
@@ -1615,7 +1617,9 @@ static void jsproxy_tests(void)
     sb.dwStructSize = sizeof sb;
     sb.lpszScriptBuffer = (LPSTR)pac;
     sb.dwScriptBufferSize = (DWORD)strlen(pac) + 1;
-    CHECK(pInit(0, NULL, NULL, NULL, &sb), "InternetInitializeAutoProxyDll buffer");
+    SetLastError(0x55AA1234u);
+    CHECK(!pInit(0, NULL, NULL, NULL, &sb) && GetLastError() == 0x55AA1234u, "jsproxy non-Ex Init FALSE+GLE");
+    CHECK(pInitEx(0, NULL, NULL, NULL, &sb), "InternetInitializeAutoProxyDllEx buffer");
 
     struct { const char *url; const char *host; const char *want; } cases[] = {
         { "http://intranet/home", "intranet", "DIRECT" },
@@ -1628,13 +1632,13 @@ static void jsproxy_tests(void)
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         proxy = NULL; plen = 0;
-        CHECK(pGetInfo(cases[i].url, (DWORD)strlen(cases[i].url), (LPSTR)cases[i].host, (DWORD)strlen(cases[i].host), &proxy, &plen) &&
+        CHECK(pGetInfoEx(cases[i].url, (DWORD)strlen(cases[i].url), (LPSTR)cases[i].host, (DWORD)strlen(cases[i].host), &proxy, &plen) &&
               proxy != NULL && !strcmp(proxy, cases[i].want) && plen == (DWORD)strlen(cases[i].want) + 1,
               "PAC case %zu got '%s' len=%lu want '%s'", i, proxy ? proxy : "(null)", plen, cases[i].want);
         if (proxy) CHECK(GlobalFree(proxy) == NULL, "GlobalFree PAC output %zu", i);
     }
 
-    CHECK(pDeinit(NULL, 0), "InternetDeInitializeAutoProxyDll");
+    CHECK(pDeinitEx(NULL, 0), "InternetDeInitializeAutoProxyDllEx");
 
     /* H1, H2, M5: PAC ReDoS, deep recursion, huge string growth, and % / parseInt / to_string edge cases */
     {
@@ -1648,9 +1652,9 @@ static void jsproxy_tests(void)
         sb.dwStructSize = sizeof sb;
         sb.lpszScriptBuffer = (LPSTR)redos_pac;
         sb.dwScriptBufferSize = (DWORD)strlen(redos_pac) + 1;
-        CHECK(pInit(0, NULL, NULL, NULL, &sb), "H1 init ReDoS PAC");
+        CHECK(pInitEx(0, NULL, NULL, NULL, &sb), "H1 init ReDoS PAC");
         proxy = NULL; plen = 0;
-        CHECK(pGetInfo("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && proxy && !strcmp(proxy, "DIRECT"),
+        CHECK(pGetInfoEx("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && proxy && !strcmp(proxy, "DIRECT"),
               "H1 ReDoS PAC bounded '%s'", proxy ? proxy : "(null)");
         if (proxy) GlobalFree(proxy);
 
@@ -1663,9 +1667,9 @@ static void jsproxy_tests(void)
         snprintf(deep_pac + dp, sizeof deep_pac - (size_t)dp, "; return \"DIRECT\"; }");
         sb.lpszScriptBuffer = deep_pac;
         sb.dwScriptBufferSize = (DWORD)strlen(deep_pac) + 1;
-        CHECK(pInit(0, NULL, NULL, NULL, &sb), "H2a init depth-200 parens PAC");
+        CHECK(pInitEx(0, NULL, NULL, NULL, &sb), "H2a init depth-200 parens PAC");
         proxy = NULL; plen = 0;
-        CHECK(pGetInfo("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && proxy && !strcmp(proxy, "DIRECT"),
+        CHECK(pGetInfoEx("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && proxy && !strcmp(proxy, "DIRECT"),
               "H2a depth-200 parens succeeded '%s'", proxy ? proxy : "(null)");
         if (proxy) GlobalFree(proxy);
 
@@ -1682,10 +1686,10 @@ static void jsproxy_tests(void)
                 p += (size_t)sprintf(huge_parens + p, "; return \"DIRECT\"; }");
                 sb.lpszScriptBuffer = huge_parens;
                 sb.dwScriptBufferSize = (DWORD)(p + 1);
-                CHECK(pInit(0, NULL, NULL, NULL, &sb), "H2a init stack-exhaustion parens PAC");
+                CHECK(pInitEx(0, NULL, NULL, NULL, &sb), "H2a init stack-exhaustion parens PAC");
                 proxy = NULL; plen = 0;
                 SetLastError(0);
-                CHECK(!pGetInfo("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && GetLastError() == ERROR_CAN_NOT_COMPLETE,
+                CHECK(!pGetInfoEx("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && GetLastError() == ERROR_CAN_NOT_COMPLETE,
                       "H2a stack-exhaustion parens aborted cleanly");
                 if (proxy) GlobalFree(proxy);
                 free(huge_parens);
@@ -1697,9 +1701,9 @@ static void jsproxy_tests(void)
         snprintf(deep_pac + dp, sizeof deep_pac - (size_t)dp, " return \"BAD\"; return \"DIRECT\"; }");
         sb.lpszScriptBuffer = deep_pac;
         sb.dwScriptBufferSize = (DWORD)strlen(deep_pac) + 1;
-        CHECK(pInit(0, NULL, NULL, NULL, &sb), "H2b init depth-200 skip_stmt PAC");
+        CHECK(pInitEx(0, NULL, NULL, NULL, &sb), "H2b init depth-200 skip_stmt PAC");
         proxy = NULL; plen = 0;
-        CHECK(pGetInfo("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && proxy && !strcmp(proxy, "DIRECT"),
+        CHECK(pGetInfoEx("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && proxy && !strcmp(proxy, "DIRECT"),
               "H2b depth-200 skip_stmt succeeded '%s'", proxy ? proxy : "(null)");
         if (proxy) GlobalFree(proxy);
 
@@ -1714,10 +1718,10 @@ static void jsproxy_tests(void)
                 p += (size_t)sprintf(huge_ifs + p, " return \"BAD\"; return \"DIRECT\"; }");
                 sb.lpszScriptBuffer = huge_ifs;
                 sb.dwScriptBufferSize = (DWORD)(p + 1);
-                CHECK(pInit(0, NULL, NULL, NULL, &sb), "H2b init stack-exhaustion skip_stmt PAC");
+                CHECK(pInitEx(0, NULL, NULL, NULL, &sb), "H2b init stack-exhaustion skip_stmt PAC");
                 proxy = NULL; plen = 0;
                 SetLastError(0);
-                CHECK(!pGetInfo("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && GetLastError() == ERROR_CAN_NOT_COMPLETE,
+                CHECK(!pGetInfoEx("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && GetLastError() == ERROR_CAN_NOT_COMPLETE,
                       "H2b stack-exhaustion skip_stmt aborted cleanly");
                 if (proxy) GlobalFree(proxy);
                 free(huge_ifs);
@@ -1733,9 +1737,9 @@ static void jsproxy_tests(void)
             "}\n";
         sb.lpszScriptBuffer = (LPSTR)grow_pac;
         sb.dwScriptBufferSize = (DWORD)strlen(grow_pac) + 1;
-        CHECK(pInit(0, NULL, NULL, NULL, &sb), "H2c init string growth PAC");
+        CHECK(pInitEx(0, NULL, NULL, NULL, &sb), "H2c init string growth PAC");
         proxy = NULL; plen = 0;
-        CHECK(!pGetInfo("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && GetLastError() == ERROR_CAN_NOT_COMPLETE,
+        CHECK(!pGetInfoEx("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && GetLastError() == ERROR_CAN_NOT_COMPLETE,
               "H2c string growth aborted cleanly");
 
         /* M5: % with fractional divisor, zero, huge float to_string, invalid parseInt radix */
@@ -1753,13 +1757,13 @@ static void jsproxy_tests(void)
             "}\n";
         sb.lpszScriptBuffer = (LPSTR)math_pac;
         sb.dwScriptBufferSize = (DWORD)strlen(math_pac) + 1;
-        CHECK(pInit(0, NULL, NULL, NULL, &sb), "M5 init math edge PAC");
+        CHECK(pInitEx(0, NULL, NULL, NULL, &sb), "M5 init math edge PAC");
         proxy = NULL; plen = 0;
-        CHECK(pGetInfo("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && proxy && !strcmp(proxy, "DIRECT"),
+        CHECK(pGetInfoEx("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && proxy && !strcmp(proxy, "DIRECT"),
               "M5 math/parseInt edge cases '%s'", proxy ? proxy : "(null)");
         if (proxy) GlobalFree(proxy);
 
-        CHECK(pDeinit(NULL, 0), "Deinit after security tests");
+        CHECK(pDeinitEx(NULL, 0), "Deinit after security tests");
     }
 
     /* Ex fallback honoring http_proxy env when no script loaded */

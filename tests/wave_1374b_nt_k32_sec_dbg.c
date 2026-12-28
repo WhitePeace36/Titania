@@ -803,7 +803,9 @@ static void test_followups(HMODULE ntdll)
             ULONG buflen = 16384;
             IP_ADAPTER_ADDRESSES *aa = (IP_ADAPTER_ADDRESSES *)malloc(buflen);
             if (aa && GetAdaptersAddresses(AF_INET, 0, NULL, aa, &buflen) == ERROR_SUCCESS && aa->FriendlyName) {
-                DHCP_ARR_ sendp = { 0, NULL }, recvp = { 0, NULL };
+                typedef struct { ULONG Flags, OptionId; BOOL IsVendor; BYTE *Data; DWORD nBytesData; } DHCP_PRM_;
+                DHCP_PRM_ opt = { 0, 1 /* OPTION_SUBNET_MASK */, FALSE, NULL, 0 };
+                DHCP_ARR_ sendp = { 0, NULL }, recvp = { 1, &opt };
                 BYTE outb[64];
                 DWORD outsz = sizeof outb;
                 DWORD rc = fnDhcp(2 /* DHCPCAPI_REQUEST_SYNCHRONOUS */, NULL, aa->FriendlyName, NULL, sendp, recvp, outb, &outsz, NULL);

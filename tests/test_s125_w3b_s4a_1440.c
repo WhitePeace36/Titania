@@ -839,9 +839,9 @@ static void test_h20_s4_22_jsproxy(void)
     typedef BOOL (WINAPI *pInit)(DWORD, LPSTR, LPSTR, void *, DWORD_PTR);
     typedef BOOL (WINAPI *pGet)(LPCSTR, DWORD, LPCSTR, DWORD, LPSTR *, LPDWORD);
     typedef BOOL (WINAPI *pDeinit)(LPSTR, DWORD);
-    pInit fnInit = (pInit)GetProcAddress(hj, "InternetInitializeAutoProxyDll");
-    pGet fnGet = (pGet)GetProcAddress(hj, "InternetGetProxyInfo");
-    pDeinit fnDeinit = (pDeinit)GetProcAddress(hj, "InternetDeInitializeAutoProxyDll");
+    pInit fnInit = (pInit)GetProcAddress(hj, "InternetInitializeAutoProxyDllEx");
+    pGet fnGet = (pGet)GetProcAddress(hj, "InternetGetProxyInfoEx");
+    pDeinit fnDeinit = (pDeinit)GetProcAddress(hj, "InternetDeInitializeAutoProxyDllEx");
     CHECK(fnInit && fnGet && fnDeinit, "jsproxy exports");
     if (!fnInit || !fnGet || !fnDeinit) return;
 

@@ -356,9 +356,9 @@ static void test_h21_s4_34_jsproxy_locale(void)
     HMODULE hj = LoadLibraryA("jsproxy.dll");
     CHECK(hj != NULL, "LoadLibrary(jsproxy.dll)");
     if (!hj) return;
-    BOOL (WINAPI *fnInit)(DWORD, LPSTR, LPSTR, void *, DWORD_PTR) = (void *)GetProcAddress(hj, "InternetInitializeAutoProxyDll");
-    BOOL (WINAPI *fnGet)(LPCSTR, DWORD, LPCSTR, DWORD, LPSTR *, LPDWORD) = (void *)GetProcAddress(hj, "InternetGetProxyInfo");
-    BOOL (WINAPI *fnDeinit)(LPSTR, DWORD) = (void *)GetProcAddress(hj, "InternetDeInitializeAutoProxyDll");
+    BOOL (WINAPI *fnInit)(DWORD, LPSTR, LPSTR, void *, DWORD_PTR) = (void *)GetProcAddress(hj, "InternetInitializeAutoProxyDllEx");
+    BOOL (WINAPI *fnGet)(LPCSTR, DWORD, LPCSTR, DWORD, LPSTR *, LPDWORD) = (void *)GetProcAddress(hj, "InternetGetProxyInfoEx");
+    BOOL (WINAPI *fnDeinit)(LPSTR, DWORD) = (void *)GetProcAddress(hj, "InternetDeInitializeAutoProxyDllEx");
     if (!fnInit || !fnGet || !fnDeinit) { CHECK(0, "jsproxy exports"); return; }
 
     char tmpdir[MAX_PATH], path[MAX_PATH];

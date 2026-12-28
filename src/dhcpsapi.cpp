@@ -2,14 +2,19 @@
  * dhcpsapi.dll — DHCP Server Management API (Win26100 named export parity)
  */
 #include "titania.h"
+#include "util/guest_copy.h"
 #include <cstdint>
+#include <pthread.h>
 
 namespace {
 
-constexpr DWORD DHCP_ERR_SUCCESS_        = 0;
-constexpr DWORD DHCP_ERR_INVALID_PARAM_  = 87;
-constexpr DWORD DHCP_ERR_NOT_SUPPORTED_  = 50;
-constexpr DWORD DHCP_ERR_RPC_UNAVAIL_    = 1722; /* RPC_S_SERVER_UNAVAILABLE */
+constexpr DWORD DHCP_ERR_SUCCESS_          = 0;
+constexpr DWORD DHCP_ERR_INVALID_PARAM_    = 87;
+constexpr DWORD DHCP_ERR_NOT_SUPPORTED_    = 50;
+constexpr DWORD DHCP_ERR_RPC_UNAVAIL_      = 1722; /* RPC_S_SERVER_UNAVAILABLE */
+constexpr DWORD DHCP_ERR_EPT_NOT_REG_      = 1753; /* EPT_S_NOT_REGISTERED */
+constexpr DWORD DHCP_ERR_NULL_REF_PTR_     = 1780; /* RPC_X_NULL_REF_POINTER */
+constexpr DWORD DHCP_FLAGS_DONT_ACCESS_DS_ = 0x00000001;
 
 struct dhcp_ipv6_addr_ {
     uint64_t HighOrderBits;
@@ -17,6 +22,10 @@ struct dhcp_ipv6_addr_ {
 };
 static_assert(sizeof(dhcp_ipv6_addr_) == 16, "DHCP_IPV6_ADDRESS must be 16 bytes");
 
+pthread_mutex_t g_ds_mu = PTHREAD_MUTEX_INITIALIZER;
+uint32_t g_ds_init_ref = 0;
+uint64_t g_ds_init_gen = 0;
+thread_local uint64_t tls_dhcp_opts_gen = 0;
 thread_local DWORD tls_dhcp_thread_opts = 0;
 
 static void zero_ptr(void **p)
@@ -32,23 +41,83 @@ static void zero_u32(DWORD *p)
 
 /* ================================================================== DS / Thread / Memory / Helper APIs */
 
-static WINAPI DWORD tt_DhcpDsInit(void) { return DHCP_ERR_SUCCESS_; }
-static WINAPI void  tt_DhcpDsCleanup(void) {}
+static WINAPI DWORD tt_DhcpDsInit(void)
+{
+    tt::ScopedLock lk(g_ds_mu);
+    if (g_ds_init_ref == 0) g_ds_init_gen++;
+    g_ds_init_ref++;
+    return DHCP_ERR_SUCCESS_;
+}
+static WINAPI void tt_DhcpDsCleanup(void)
+{
+    tt::ScopedLock lk(g_ds_mu);
+    if (g_ds_init_ref > 0) g_ds_init_ref--;
+}
 static WINAPI DWORD tt_DhcpDsClearHostServerEntries(void) { return DHCP_ERR_SUCCESS_; }
 
+/* Win11 26100: thread options use a TLS slot allocated by DhcpDsInit(); before init
+ * (or on bad args) TlsGetValue/TlsSetValue fails with ERROR_INVALID_PARAMETER + GLE=87. */
 static WINAPI DWORD tt_DhcpGetThreadOptions(DWORD *flags, void *reserved)
 {
-    (void)reserved;
     NTSTATUS st = 0;
-    if (!flags || !tt_probe_write_range(flags, sizeof(DWORD), &st)) return DHCP_ERR_INVALID_PARAM_;
-    *flags = tls_dhcp_thread_opts;
+    if (!flags || reserved != nullptr || !tt_probe_write_range(flags, sizeof(DWORD), &st)) {
+        tt_set_last_error(DHCP_ERR_INVALID_PARAM_);
+        return DHCP_ERR_INVALID_PARAM_;
+    }
+    bool active = false;
+    uint64_t gen = 0;
+    {
+        tt::ScopedLock lk(g_ds_mu);
+        active = (g_ds_init_ref > 0);
+        gen = g_ds_init_gen;
+    }
+    if (!active) {
+        tt_set_last_error(DHCP_ERR_INVALID_PARAM_);
+        return DHCP_ERR_INVALID_PARAM_;
+    }
+    *flags = (tls_dhcp_opts_gen == gen) ? tls_dhcp_thread_opts : 0;
+    tt_set_last_error(0);
     return DHCP_ERR_SUCCESS_;
 }
 static WINAPI DWORD tt_DhcpSetThreadOptions(DWORD flags, void *reserved)
 {
-    (void)reserved;
+    if (reserved != nullptr || (flags & ~DHCP_FLAGS_DONT_ACCESS_DS_) != 0) {
+        tt_set_last_error(DHCP_ERR_INVALID_PARAM_);
+        return DHCP_ERR_INVALID_PARAM_;
+    }
+    bool active = false;
+    uint64_t gen = 0;
+    {
+        tt::ScopedLock lk(g_ds_mu);
+        active = (g_ds_init_ref > 0);
+        gen = g_ds_init_gen;
+    }
+    if (!active) {
+        tt_set_last_error(DHCP_ERR_INVALID_PARAM_);
+        return DHCP_ERR_INVALID_PARAM_;
+    }
+    tls_dhcp_opts_gen = gen;
     tls_dhcp_thread_opts = flags;
+    tt_set_last_error(0);
     return DHCP_ERR_SUCCESS_;
+}
+
+static WINAPI DWORD tt_DhcpGetVersion(LPWSTR server, DWORD *major, DWORD *minor)
+{
+    /* Win11 26100: i386 NdrClientCall2 checks [out, ref] pointers before binding (1780);
+     * x64 NdrClientCall3 binds local RPC endpoint first (1753 EPT_S_NOT_REGISTERED, GLE=0). */
+#ifndef __x86_64__
+    if (!major || !minor) return DHCP_ERR_NULL_REF_PTR_;
+#else
+    (void)major; (void)minor;
+#endif
+    if (server) {
+        WCHAR first = 0;
+        if (!tt_peek_copy(&first, server, sizeof(first))) return DHCP_ERR_INVALID_PARAM_;
+        if (first != 0) return DHCP_ERR_RPC_UNAVAIL_;
+    }
+    tt_set_last_error(0);
+    return DHCP_ERR_EPT_NOT_REG_;
 }
 
 static WINAPI void tt_DhcpRpcFreeMemory(void *buf) { (void)buf; }
@@ -227,7 +296,6 @@ DHCP_FN3(DhcpGetServerBindingInfoV6)
 DHCP_FN3(DhcpGetSubnetDelayOffer)
 DHCP_FN3(DhcpGetSubnetInfo)
 DHCP_FN3(DhcpGetSubnetInfoVQ)
-DHCP_FN3(DhcpGetVersion)
 DHCP_FN3(DhcpModifyClass)
 DHCP_FN3(DhcpModifyClassV6)
 DHCP_FN3(DhcpRemoveOptionValue)

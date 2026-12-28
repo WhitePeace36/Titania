@@ -849,9 +849,9 @@ static void test_h14p6a_smoke_shdocvw_qmgr_jsproxy_explorer(void)
             typedef BOOL (WINAPI *pInit_t)(DWORD, LPSTR, LPSTR, void *, void *);
             typedef BOOL (WINAPI *pDeInit_t)(LPSTR, DWORD);
             typedef BOOL (WINAPI *pGetProxy_t)(LPCSTR, DWORD, LPCSTR, DWORD, LPSTR *, LPDWORD);
-            pInit_t pInit = (pInit_t)GetProcAddress(jsp, "InternetInitializeAutoProxyDll");
-            pDeInit_t pDeInit = (pDeInit_t)GetProcAddress(jsp, "InternetDeInitializeAutoProxyDll");
-            pGetProxy_t pGP = (pGetProxy_t)GetProcAddress(jsp, "InternetGetProxyInfo");
+            pInit_t pInit = (pInit_t)GetProcAddress(jsp, "InternetInitializeAutoProxyDllEx");
+            pDeInit_t pDeInit = (pDeInit_t)GetProcAddress(jsp, "InternetDeInitializeAutoProxyDllEx");
+            pGetProxy_t pGP = (pGetProxy_t)GetProcAddress(jsp, "InternetGetProxyInfoEx");
             if (pInit && pGP) {
                 char tmpdir[MAX_PATH], pacfile[MAX_PATH];
                 if (GetTempPathA(MAX_PATH, tmpdir) && GetTempFileNameA(tmpdir, "pac", 0, pacfile)) {

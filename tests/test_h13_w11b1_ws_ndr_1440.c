@@ -963,9 +963,9 @@ static void test_jsproxy(void *noaccess)
     CHECK(hjp != NULL, "LoadLibrary(jsproxy.dll)");
     if (!hjp) return;
 
-    fn_InitAutoProxy pInit = (fn_InitAutoProxy)(void *)GetProcAddress(hjp, "InternetInitializeAutoProxyDll");
-    fn_DeInitAutoProxy pDeinit = (fn_DeInitAutoProxy)(void *)GetProcAddress(hjp, "InternetDeInitializeAutoProxyDll");
-    fn_GetProxyInfo pInfo = (fn_GetProxyInfo)(void *)GetProcAddress(hjp, "InternetGetProxyInfo");
+    fn_InitAutoProxy pInit = (fn_InitAutoProxy)(void *)GetProcAddress(hjp, "InternetInitializeAutoProxyDllEx");
+    fn_DeInitAutoProxy pDeinit = (fn_DeInitAutoProxy)(void *)GetProcAddress(hjp, "InternetDeInitializeAutoProxyDllEx");
+    fn_GetProxyInfo pInfo = (fn_GetProxyInfo)(void *)GetProcAddress(hjp, "InternetGetProxyInfoEx");
     CHECK(pInit && pDeinit && pInfo, "jsproxy exports");
     if (!pInit || !pDeinit || !pInfo) return;
 

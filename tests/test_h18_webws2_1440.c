@@ -266,9 +266,9 @@ static void test_jsproxy(void)
     typedef BOOL (WINAPI *pfn_init)(DWORD, char *, char *, void *, AUTOPROXY_BUF_T *);
     typedef BOOL (WINAPI *pfn_deinit)(char *, DWORD);
     typedef BOOL (WINAPI *pfn_info)(const char *, DWORD, char *, DWORD, char **, DWORD *);
-    pfn_init pInit = (pfn_init)(void *)GetProcAddress(h, "InternetInitializeAutoProxyDll");
-    pfn_deinit pDeinit = (pfn_deinit)(void *)GetProcAddress(h, "InternetDeInitializeAutoProxyDll");
-    pfn_info pInfo = (pfn_info)(void *)GetProcAddress(h, "InternetGetProxyInfo");
+    pfn_init pInit = (pfn_init)(void *)GetProcAddress(h, "InternetInitializeAutoProxyDllEx");
+    pfn_deinit pDeinit = (pfn_deinit)(void *)GetProcAddress(h, "InternetDeInitializeAutoProxyDllEx");
+    pfn_info pInfo = (pfn_info)(void *)GetProcAddress(h, "InternetGetProxyInfoEx");
     CHECK(pInit && pDeinit && pInfo, "jsproxy exports");
     if (!pInit || !pDeinit || !pInfo) { FreeLibrary(h); return; }
 

@@ -1948,7 +1948,7 @@ BOOL deinit_autoproxy_impl(char *mime, DWORD reserved)
     return TRUE;
 }
 
-BOOL get_proxy_info_impl(const char *url, DWORD url_len, char *host, DWORD host_len, char **out_proxy, DWORD *out_len, bool allow_env_fallback)
+BOOL get_proxy_info_impl(const char *url, DWORD url_len, char *host, DWORD host_len, char **out_proxy, DWORD *out_len)
 {
     if (!url || !out_proxy || !out_len ||
         !tt_mem_writable(out_proxy, sizeof *out_proxy) ||
@@ -2002,22 +2002,11 @@ BOOL get_proxy_info_impl(const char *url, DWORD url_len, char *host, DWORD host_
         bool ok = evaluate_pac_script(sv, url_s, host_s, result);
         if (script) script->release();
         if (!ok) {
-            if (allow_env_fallback) {
-                if (!proxy_from_env(url_s.view(), host_s.view(), result)) {
-                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-                    return FALSE;
-                }
-            } else {
-                tt_set_last_error(ERR_CAN_NOT_COMPLETE);
-                return FALSE;
-            }
-        }
-    } else {
-        if (script) script->release();
-        if (!allow_env_fallback) {
             tt_set_last_error(ERR_CAN_NOT_COMPLETE);
             return FALSE;
         }
+    } else {
+        if (script) script->release();
         if (!proxy_from_env(url_s.view(), host_s.view(), result)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
@@ -2042,17 +2031,22 @@ BOOL get_proxy_info_impl(const char *url, DWORD url_len, char *host, DWORD host_
 
 } // namespace
 
+/* Win11 26100 removed legacy non-Ex jsproxy autoproxy entrypoints: all 3 return FALSE
+ * without modifying LastError; keep the full PAC engine on the *Ex exports. */
 static WINAPI BOOL tt_InternetInitializeAutoProxyDll(DWORD version, char *tmpfile, char *mime, void *callbacks, AutoProxyScriptBuffer *buf)
 {
-    return init_autoproxy_impl(version, tmpfile, mime, callbacks, buf);
+    (void)version; (void)tmpfile; (void)mime; (void)callbacks; (void)buf;
+    return FALSE;
 }
 static WINAPI BOOL tt_InternetDeInitializeAutoProxyDll(char *mime, DWORD reserved)
 {
-    return deinit_autoproxy_impl(mime, reserved);
+    (void)mime; (void)reserved;
+    return FALSE;
 }
 static WINAPI BOOL tt_InternetGetProxyInfo(const char *url, DWORD url_len, char *host, DWORD host_len, char **out_proxy, DWORD *out_len)
 {
-    return get_proxy_info_impl(url, url_len, host, host_len, out_proxy, out_len, false);
+    (void)url; (void)url_len; (void)host; (void)host_len; (void)out_proxy; (void)out_len;
+    return FALSE;
 }
 static WINAPI BOOL tt_InternetInitializeAutoProxyDllEx(DWORD version, char *tmpfile, char *mime, void *callbacks, AutoProxyScriptBuffer *buf)
 {
@@ -2064,7 +2058,7 @@ static WINAPI BOOL tt_InternetDeInitializeAutoProxyDllEx(char *mime, DWORD reser
 }
 static WINAPI BOOL tt_InternetGetProxyInfoEx(const char *url, DWORD url_len, char *host, DWORD host_len, char **out_proxy, DWORD *out_len)
 {
-    return get_proxy_info_impl(url, url_len, host, host_len, out_proxy, out_len, true);
+    return get_proxy_info_impl(url, url_len, host, host_len, out_proxy, out_len);
 }
 
 TT_EXPORTS("jsproxy", jsproxy,

@@ -227,11 +227,11 @@ static void test_dhcpcsvc(void)
                          send_arr, recv_empty, NULL, &sz, NULL);
         CHECK(rc == ERROR_INVALID_PARAMETER, "DhcpRequestParams(NULL,0,empty) rc=%lu want 87", (unsigned long)rc);
 
-        /* Non-NULL buffer + nParams==0 still succeeds (wave_1374b compat) */
+        /* Win11 26100 (p8r7_win26100): non-NULL buffer + empty send/recd also returns ERROR_INVALID_PARAMETER */
         BYTE outb[64];
         sz = sizeof(outb);
         rc = fnReq(2, NULL, name, NULL, send_arr, recv_empty, outb, &sz, NULL);
-        CHECK(rc == ERROR_SUCCESS && sz == 0, "DhcpRequestParams(non-NULL,empty) rc=%lu sz=%lu", (unsigned long)rc, (unsigned long)sz);
+        CHECK(rc == ERROR_INVALID_PARAMETER, "DhcpRequestParams(non-NULL,empty) rc=%lu want 87", (unsigned long)rc);
 
         /* NULL buffer + nParams>0 size query still returns ERROR_MORE_DATA */
         T_DHCPCAPI_PARAMS p = { 0 };

@@ -793,7 +793,7 @@ static WINAPI DWORD tt_NetValidateName(LPCWSTR server, LPCWSTR name, LPCWSTR acc
 {
     DWORD err = 0;
     if (!is_local_server(server, &err)) return err;
-    if (!name) return ERROR_INVALID_PARAMETER;
+    if (!name) return 1780u /* RPC_X_NULL_REF_POINTER */;
     std::u16string nm, acct, pw;
     if (!read_guest_wstr(name, nm, 256) ||
         !read_guest_wstr(account, acct, 256) ||

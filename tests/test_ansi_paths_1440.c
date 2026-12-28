@@ -865,14 +865,14 @@ static void t_jsproxy(void)
     HMODULE m = LoadLibraryA("jsproxy.dll");
     char *proxy = NULL;
     DWORD n = 0;
-    PROC(BOOL, InternetInitializeAutoProxyDll, (DWORD, LPSTR, LPSTR, void *, void *));
-    PROC(BOOL, InternetDeInitializeAutoProxyDll, (LPSTR, DWORD));
-    PROC(BOOL, InternetGetProxyInfo, (LPCSTR, DWORD, LPSTR, DWORD, LPSTR *, DWORD *));
+    PROC(BOOL, InternetInitializeAutoProxyDllEx, (DWORD, LPSTR, LPSTR, void *, void *));
+    PROC(BOOL, InternetDeInitializeAutoProxyDllEx, (LPSTR, DWORD));
+    PROC(BOOL, InternetGetProxyInfoEx, (LPCSTR, DWORD, LPSTR, DWORD, LPSTR *, DWORD *));
     put(in_dir(L"p.pac"), pac, sizeof pac - 1);
-    CHECK(pInternetInitializeAutoProxyDll(0, (char *)A(in_dir(L"p.pac")), NULL, NULL, NULL), "InternetInitializeAutoProxyDll: %lu", GetLastError());
-    CHECK(pInternetGetProxyInfo("http://a.b/", 11, (char *)"a.b", 3, &proxy, &n) && proxy && !strcmp(proxy, "PROXY p:1"), "InternetGetProxyInfo: %s", proxy ? proxy : "none");
+    CHECK(pInternetInitializeAutoProxyDllEx(0, (char *)A(in_dir(L"p.pac")), NULL, NULL, NULL), "InternetInitializeAutoProxyDllEx: %lu", GetLastError());
+    CHECK(pInternetGetProxyInfoEx("http://a.b/", 11, (char *)"a.b", 3, &proxy, &n) && proxy && !strcmp(proxy, "PROXY p:1"), "InternetGetProxyInfoEx: %s", proxy ? proxy : "none");
     if (proxy) GlobalFree(proxy);
-    pInternetDeInitializeAutoProxyDll(NULL, 0);
+    pInternetDeInitializeAutoProxyDllEx(NULL, 0);
 }
 static void t_npptools(void)
 {
