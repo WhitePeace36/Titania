@@ -45,11 +45,18 @@ static int read_proc_self_env(const char *key, char *out, size_t out_sz)
     HANDLE f = CreateFileA("Z:\\proc\\self\\environ", GENERIC_READ, FILE_SHARE_READ,
                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE) return -1;
-    char *buf = (char *)malloc(131072);
+    DWORD cap = 16384, total = 0, got = 0;
+    char *buf = (char *)malloc(cap);
     if (!buf) { CloseHandle(f); return -1; }
-    DWORD total = 0, got = 0;
-    while (total < 131071 && ReadFile(f, buf + total, 131071 - total, &got, NULL) && got > 0)
+    while (ReadFile(f, buf + total, cap - 1 - total, &got, NULL) && got > 0) {
         total += got;
+        if (total >= cap - 1) {
+            DWORD ncap = cap <= 0x40000000u ? cap * 2 : 0;
+            char *nb = ncap ? (char *)realloc(buf, ncap) : NULL;
+            if (!nb) break;
+            buf = nb; cap = ncap;
+        }
+    }
     CloseHandle(f);
     buf[total] = '\0';
     size_t klen = strlen(key);

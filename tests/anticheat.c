@@ -18,6 +18,7 @@
  */
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 #include <tlhelp32.h>
@@ -48,18 +49,29 @@ static intptr_t raw(intptr_t nr, intptr_t a, intptr_t b, intptr_t c, intptr_t d,
 
 static char *slurp(const char *path, DWORD *len)   /* a /proc file through Z: */
 {
-    static char buf[2][65536];
+    static char *buf[2];
+    static DWORD cap[2];
     static int which;
-    char *b = buf[which++ & 1];
+    int slot = which++ & 1;
     HANDLE f = CreateFileA(path, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
     *len = 0;
     if (f == INVALID_HANDLE_VALUE) return NULL;
+    if (!buf[slot]) { cap[slot] = 65536; buf[slot] = (char *)malloc(cap[slot]); }
+    if (!buf[slot]) { CloseHandle(f); return NULL; }
     DWORD got = 0, n;
-    while (got < 65535 && ReadFile(f, b + got, 65535 - got, &n, NULL) && n) got += n;
+    while (ReadFile(f, buf[slot] + got, cap[slot] - 1 - got, &n, NULL) && n) {
+        got += n;
+        if (got >= cap[slot] - 1) {
+            DWORD ncap = cap[slot] <= 0x40000000u ? cap[slot] * 2 : 0;
+            char *nb = ncap ? (char *)realloc(buf[slot], ncap) : NULL;
+            if (!nb) break;
+            buf[slot] = nb; cap[slot] = ncap;
+        }
+    }
     CloseHandle(f);
-    b[got] = 0;
+    buf[slot][got] = 0;
     *len = got;
-    return b;
+    return buf[slot];
 }
 static const char *linux_env(const char *name)
 {
@@ -170,8 +182,13 @@ static void cmd_eos_boot(int on, int own_dir)
     char *argv[] = { rewritten ? "/proc/self/exe" : cmdl,
                      rewritten ? modpath : cmdl + c0len + 1,
                      mode, flag, NULL };
-    static char *envp[1024]; int n = 0;
-    for (char *p = env; p < env + elen && n < 1023; p += strlen(p) + 1) envp[n++] = p;
+    size_t env_n = 0;
+    for (char *p = env; p < env + elen; p += strlen(p) + 1) env_n++;
+    char **envp = (char **)malloc((env_n + 1) * sizeof *envp);
+    CHECK(envp != NULL);
+    if (!envp) return;
+    size_t n = 0;
+    for (char *p = env; p < env + elen && n < env_n; p += strlen(p) + 1) envp[n++] = p;
     envp[n] = NULL;
     fflush(stdout);
     intptr_t pid = raw(NR_fork, 0, 0, 0, 0, 0, 0);
@@ -186,6 +203,7 @@ static void cmd_eos_boot(int on, int own_dir)
     CHECK(raw(NR_wait4, pid, (intptr_t)&status, 0, 0, 0, 0) == pid);
     CHECK((status & 0x7f) == 0 && ((status >> 8) & 0xff) == 42);
     if (status != 42 << 8) printf("  the game process ended with wait status %#x\n", status);
+    free(envp);
 }
 
 /* Public Wine APIs (wine_get_version, wine_get_build_id, wine_get_host_version) are exposed to all callers

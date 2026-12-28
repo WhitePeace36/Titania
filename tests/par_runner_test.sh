@@ -403,6 +403,11 @@ for f in 'on KWin (Provide' 'on KWin fallback'; do
     ck "TITANIA_TEST_ONLY='tray_activation_517 $f' asks for D-Bus" 'TITANIA_TEST_ONLY=$(printf %s "$f" | sed "s/(/[(]/") sh -c "$(sed -n "/^# selected NAME/,/^# run name expected/p; /^picked() {/,/^have_dbus() {/{/^have_dbus/d;p}" tests/run_tests.sh)
         want dbus"'
 done
+# regression: run_tests.sh unexports TITANIA_TEST_ONLY after its lock re-exec so tests never inherit a huge filter
+ck "run_tests.sh keeps TITANIA_TEST_ONLY shell-local (not exported to tests)" '
+    TITANIA_TEST_ONLY="^hello |$(printf "%070000d" 0)" sh -c "
+        $(sed -n "/^_tt_only=/p; /^# selected NAME/,/^# run name expected/p" tests/run_tests.sh)
+        selected \"hello (CRT, printf, env, modules, exit code)\" && ! env | grep -q ^TITANIA_TEST_ONLY="'
 }
 
 sandbox() {

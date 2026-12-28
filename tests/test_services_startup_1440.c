@@ -773,14 +773,26 @@ static void test_perf4_delayed_check(void)
         snprintf(path, sizeof path, "Z:\\proc\\%lu\\environ", win_to_linux_pid(pid));
         FILE *f = fopen(path, "rb");
         if (f) {
-            char buf[8192];
-            size_t n = fread(buf, 1, sizeof buf - 1, f);
-            buf[n] = '\0';
+            size_t cap = 8192, n = 0, r;
+            char *buf = (char *)malloc(cap);
+            while (buf && (r = fread(buf + n, 1, cap - 1 - n, f)) > 0) {
+                n += r;
+                if (n >= cap - 1) {
+                    size_t ncap = cap <= 0x40000000u ? cap * 2 : 0;
+                    char *nb = ncap ? (char *)realloc(buf, ncap) : NULL;
+                    if (!nb) break;
+                    buf = nb; cap = ncap;
+                }
+            }
             fclose(f);
-            for (size_t i = 0; i < n; ) {
-                size_t len = strlen(buf + i);
-                if (!strcmp(buf + i, "TITANIA_SERVICE=netsvcs")) { found_env = 1; break; }
-                i += len + 1;
+            if (buf) {
+                buf[n] = '\0';
+                for (size_t i = 0; i < n; ) {
+                    size_t len = strlen(buf + i);
+                    if (!strcmp(buf + i, "TITANIA_SERVICE=netsvcs")) { found_env = 1; break; }
+                    i += len + 1;
+                }
+                free(buf);
             }
         }
     }

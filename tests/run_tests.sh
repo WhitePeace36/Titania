@@ -62,6 +62,8 @@ if [ -z "$TT_RUN_LOCKED" ]; then
     [ $rc = 0 ] || echo "   full output: $LOGS/run.log"
     exit $rc
 fi
+# TITANIA_TEST_ONLY is the runner's filter (can exceed 64 KiB from affected.py): keep it shell-local, never exported to tests
+_tt_only=${TITANIA_TEST_ONLY-}; unset TITANIA_TEST_ONLY; [ -n "$_tt_only" ] && TITANIA_TEST_ONLY=$_tt_only; unset _tt_only
 # Scratch folders of scripts and runs that a time limit killed: prefixes of thousands of files (they filled a disk's metadata). An hour
 # old: a script started by hand may be at work beside this run. Not those kept with KEEP=1, nor with a prefix in use
 left=$(grep -ohE '/[a-z0-9-]+\.XXXXXX' tests/*.sh | sort -u | sed 's|/||; s/X/?/g; s/^/-o -name /')

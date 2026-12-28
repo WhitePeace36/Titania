@@ -202,6 +202,9 @@ out=$(run "$H" TITANIA_BATTLEYE=1 TITANIA_SYSCALL_DISPATCH=0 -- anticheat.exe eo
 ck "with BattlEye on too: a bootstrapper image without the EasyAntiCheat directory is an ordinary program" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
 out=$(run "$H" TITANIA_BATTLEYE=1 -- anticheat.exe eos-parent "\"$(w "$T/game/eos_by_resource.exe")\" eos-boot 1 1" -)
 ck "with BattlEye on too: the EOS bootstrapper" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
+# regression: >64 KiB Linux environment (e.g. large TITANIA_TEST_ONLY) must not truncate /proc/self/environ (TITANIA_SPAWN_FD)
+out=$(TT_BIG_ENV=$(printf '%080000d' 0) run "$H" TITANIA_ANTICHEAT=1 -- anticheat.exe eos-parent "\"$(w "$T/game/start_protected_game.exe")\" eos-boot 1 1" -)
+ck "EOS bootstrapper with >64 KiB Linux environment" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
 # 10. BattlEye: the runtime's beclient bridge (laid out like Steam app 1161040: v1/lib64/wine/beclient_x64.dll and
 #     .so, the Linux client at the top) is preferred whenever the runtime is there (Proton's beclient=b,n); its Linux
 #     half finds the client through PROTON_BATTLEYE_RUNTIME, which Titania sets when it found the runtime in Steam
