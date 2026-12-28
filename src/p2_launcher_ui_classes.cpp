@@ -7865,21 +7865,30 @@ public:
     HRESULT WINAPI ClientToWindow(int32_t *cx, int32_t *cy) override { if (!tt_probe_write_obj(cx) || !tt_probe_write_obj(cy)) return E_POINTER; return S_OK; }
     HRESULT WINAPI PutProperty(BSTR prop, VARIANT val) override
     {
-        std::u16string k;
-        if (!tt_read_guest_wstr(prop, k)) return E_INVALIDARG;
+        auto *kp = new (std::nothrow) std::u16string();
+        if (!kp) return E_OUTOFMEMORY;
+        if (!tt_read_guest_wstr(prop, *kp)) { delete kp; return E_INVALIDARG; }
         SelfPin self_pin(this);
+        tt::UnwindUndo kp_undo(kp, [](void *p) { delete static_cast<std::u16string *>(p); });
         VARIANT copy; tt_VariantInit(&copy);
         HRESULT hr;
         { tt::AppCall app; hr = tt_VariantCopy(&copy, &val); }
-        if (hr < 0) return hr;
+        if (hr < 0) { kp_undo.end(); delete kp; return hr; }
         VariantBox *nb = new (std::nothrow) VariantBox(copy);
-        if (!nb) { { tt::AppCall app; tt_VariantClear(&copy); } return E_OUTOFMEMORY; }
+        if (!nb) {
+            kp_undo.end();
+            delete kp;
+            { tt::AppCall app; tt_VariantClear(&copy); }
+            return E_OUTOFMEMORY;
+        }
         VariantBox *old = nullptr;
         pthread_mutex_lock(&mu_);
-        auto it = props_.find(k);
+        auto it = props_.find(*kp);
         if (it != props_.end()) { old = it->second; it->second = nb; }
-        else props_[k] = nb;
+        else props_[std::move(*kp)] = nb;
         pthread_mutex_unlock(&mu_);
+        kp_undo.end();
+        delete kp;
         if (old) old->unpin();
         return S_OK;
     }
@@ -7887,13 +7896,15 @@ public:
     {
         if (!tt_probe_write_obj(out)) return E_POINTER;
         tt_VariantInit(out);
-        std::u16string k;
-        if (!tt_read_guest_wstr(prop, k)) return E_INVALIDARG;
         VariantBox *b = nullptr;
-        pthread_mutex_lock(&mu_);
-        auto it = props_.find(k);
-        if (it != props_.end()) { b = it->second; if (b) b->pin(); }
-        pthread_mutex_unlock(&mu_);
+        {
+            std::u16string k;
+            if (!tt_read_guest_wstr(prop, k)) return E_INVALIDARG;
+            pthread_mutex_lock(&mu_);
+            auto it = props_.find(k);
+            if (it != props_.end()) { b = it->second; if (b) b->pin(); }
+            pthread_mutex_unlock(&mu_);
+        }
         HRESULT hr = S_OK;
         if (b) {
             VarBoxPin pin(b);

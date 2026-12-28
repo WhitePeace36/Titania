@@ -7,10 +7,12 @@
 #include "cab.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
+#include "util/unwind_undo.h"
 #include <errno.h>
 #include <unistd.h>
 #include <zlib.h>
 #include <algorithm>
+#include <new>
 
 void tt_cab_from_fd(tt_cab &c, int fd, uint64_t base)
 {
@@ -187,13 +189,35 @@ bool tt_cab::extract(const std::function<bool(size_t, const uint8_t *, size_t, b
             return false;
         }
     }
+    struct ExtractState {
+        std::vector<size_t> list;
+        std::unique_ptr<tt_lzx> lzx;
+        z_stream zs{};
+        bool zinit = false;
+        std::vector<uint8_t> hist, in, split_in, outb;
+        std::vector<bool> done;
+        std::vector<segment> fallback_segs;
+        void reset_zlib() { if (zinit) { inflateEnd(&zs); zinit = false; zs = {}; } }
+        ~ExtractState() { reset_zlib(); }
+    };
+    auto *es = new (std::nothrow) ExtractState();
+    if (!es) { error = "out of memory"; return false; }
+    std::unique_ptr<ExtractState> es_own(es);
+    tt::UnwindUndo es_undo(es, [](void *p) { delete static_cast<ExtractState *>(p); });
+    if (!tt::try_vec_grow(es->outb, 32768 + 6144)) { error = "out of memory"; return false; }
+    es->outb.resize(32768 + 6144);
+
     bool ok = true;
     for (size_t fi = 0; fi < folders.size() && ok; fi++) {
         /* the files of this folder in folder order */
-        std::vector<size_t> list;
+        auto &list = es->list;
+        list.clear();
         for (size_t i = 0; i < files.size(); i++) {
             if (files[i].folder != fi) continue;
-            if (want.empty() || (i < want.size() && want[i])) list.push_back(i);
+            if (want.empty() || (i < want.size() && want[i])) {
+                if (!tt::try_vec_grow(list, list.size() + 1)) { error = "out of memory"; return false; }
+                list.push_back(i);
+            }
         }
         if (list.empty()) continue;
         std::stable_sort(list.begin(), list.end(), [this](size_t a, size_t b) { return files[a].offset < files[b].offset; });
@@ -205,16 +229,30 @@ bool tt_cab::extract(const std::function<bool(size_t, const uint8_t *, size_t, b
             error = type == 2 ? "Quantum-compressed cabinets are not supported" : "unknown cabinet compression";
             return false;
         }
-        tt_lzx lzx;
-        if (type == 3 && !lzx.init((fo.comp >> 8) & 0x1F)) { error = "bad LZX window size"; return false; }
-        z_stream zs = {};
-        bool zinit = false;
-        std::vector<uint8_t> hist;   /* MSZIP history: the last 32 KiB of output */
-        std::vector<uint8_t> in, split_in, outb(32768 + 6144);
+        es->reset_zlib();
+        es->lzx.reset();
+        if (type == 3) {
+            es->lzx.reset(new (std::nothrow) tt_lzx());
+            if (!es->lzx || !es->lzx->init((fo.comp >> 8) & 0x1F)) { error = "bad LZX window size"; return false; }
+        }
+        auto &hist = es->hist;
+        auto &in = es->in;
+        auto &split_in = es->split_in;
+        auto &outb = es->outb;
+        auto &done = es->done;
+        hist.clear(); in.clear(); split_in.clear();
+        if (!tt::try_vec_grow(done, list.size())) { error = "out of memory"; return false; }
+        done.assign(list.size(), false);
         uint64_t pos = 0;            /* pos: folder offset of the next output byte */
         size_t next = 0;             /* first file of list not yet finished */
-        std::vector<bool> done(list.size());
-        const auto &segs = fi < folder_segs.size() ? folder_segs[fi] : std::vector<segment>{ { this, fo.data_off, fo.ndata } };
+        const std::vector<segment> *segs_ptr;
+        if (fi < folder_segs.size()) {
+            segs_ptr = &folder_segs[fi];
+        } else {
+            es->fallback_segs.assign(1, { this, fo.data_off, fo.ndata });
+            segs_ptr = &es->fallback_segs;
+        }
+        const auto &segs = *segs_ptr;
         for (size_t si = 0; si < segs.size() && ok && next < list.size() && pos < need_end; si++) {
             const tt_cab *scab = segs[si].cab;
             uint64_t off = segs[si].data_off;
@@ -223,6 +261,7 @@ bool tt_cab::extract(const std::function<bool(size_t, const uint8_t *, size_t, b
                 if (!scab->read(off, dh, 8)) { error = "truncated data block"; ok = false; break; }
                 uint16_t clen = rd16(dh + 4), ulen = rd16(dh + 6);
                 off += 8 + scab->res_data;
+                if (!tt::try_vec_grow(in, clen)) { error = "out of memory"; ok = false; break; }
                 in.resize(clen);
                 if (clen && !scab->read(off, in.data(), clen)) { error = "truncated data block"; ok = false; break; }
                 off += clen;
@@ -245,17 +284,17 @@ bool tt_cab::extract(const std::function<bool(size_t, const uint8_t *, size_t, b
                     if (in_len != ulen) { error = "bad stored block"; ok = false; break; }
                     data = in_ptr;
                 } else if (type == 3) {
-                    if (ulen > 32768 || !lzx.frame(in_ptr, in_len, outb.data(), ulen)) { error = "corrupt LZX block"; ok = false; break; }
+                    if (ulen > 32768 || !es->lzx->frame(in_ptr, in_len, outb.data(), ulen)) { error = "corrupt LZX block"; ok = false; break; }
                     data = outb.data();
                 } else {
                     if (in_len < 2 || in_ptr[0] != 'C' || in_ptr[1] != 'K') { error = "bad MSZIP block signature"; ok = false; break; }
-                    if (!zinit) { if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) { error = "zlib"; ok = false; break; } zinit = true; }
-                    else inflateReset(&zs);
-                    if (!hist.empty()) inflateSetDictionary(&zs, hist.data(), (uInt)hist.size());
-                    zs.next_in = const_cast<Bytef *>(in_ptr + 2); zs.avail_in = (uInt)(in_len - 2);
-                    zs.next_out = outb.data(); zs.avail_out = (uInt)outb.size();
-                    int r = inflate(&zs, Z_FINISH);
-                    if ((r != Z_STREAM_END && r != Z_OK && r != Z_BUF_ERROR) || outb.size() - zs.avail_out != ulen) { error = "corrupt MSZIP block"; ok = false; break; }
+                    if (!es->zinit) { if (inflateInit2(&es->zs, -MAX_WBITS) != Z_OK) { error = "zlib"; ok = false; break; } es->zinit = true; }
+                    else inflateReset(&es->zs);
+                    if (!hist.empty()) inflateSetDictionary(&es->zs, hist.data(), (uInt)hist.size());
+                    es->zs.next_in = const_cast<Bytef *>(in_ptr + 2); es->zs.avail_in = (uInt)(in_len - 2);
+                    es->zs.next_out = outb.data(); es->zs.avail_out = (uInt)outb.size();
+                    int r = inflate(&es->zs, Z_FINISH);
+                    if ((r != Z_STREAM_END && r != Z_OK && r != Z_BUF_ERROR) || outb.size() - es->zs.avail_out != ulen) { error = "corrupt MSZIP block"; ok = false; break; }
                     data = outb.data();
                     if (ulen >= 32768) hist.assign(data + ulen - 32768, data + ulen);
                     else {
@@ -279,7 +318,7 @@ bool tt_cab::extract(const std::function<bool(size_t, const uint8_t *, size_t, b
                 pos = bend;
             }
         }
-        if (zinit) inflateEnd(&zs);
+        es->reset_zlib();
         /* zero-length files at the end, or a folder shorter than its files claim */
         for (size_t k = next; k < list.size() && ok; k++) {
             if (done[k]) continue;

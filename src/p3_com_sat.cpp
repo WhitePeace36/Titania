@@ -2851,7 +2851,7 @@ TT_GUID(IID_IHolder_,           0xBF6A1850, 0x2B45, 0x11CF, 0xBE, 0x10, 0x00, 0x
 struct MtxHolderImpl final : IHolder_ {
     LONG refs = 1;
     tt::IUnknown *driver;
-    explicit MtxHolderImpl(tt::IUnknown *d) : driver(d) { if (driver) { tt::AppCall app; driver->AddRef(); } }
+    explicit MtxHolderImpl(tt::IUnknown *d) : driver(d) {}
     ~MtxHolderImpl() { tt::com_release_safe(driver); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2896,8 +2896,20 @@ struct MtxDispenserManagerImpl final : IDispenserManager_ {
         if (!holder || !tt_mem_writable(holder, sizeof(*holder))) return E_INVALIDARG;
         *holder = nullptr;
         if (!driver || !tt_probe_com_slots(driver, {})) return E_INVALIDARG;
-        *holder = new (std::nothrow) MtxHolderImpl(driver);
-        return *holder ? S_OK : E_OUTOFMEMORY;
+        if (!tt::com_addref_safe(driver)) return E_INVALIDARG;
+        tt::UnwindUndo drv_undo(driver, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+        auto *h = new (std::nothrow) MtxHolderImpl(driver);
+        if (!h) {
+            drv_undo.end();
+            tt::com_release_safe(driver);
+            return E_OUTOFMEMORY;
+        }
+        drv_undo.end();
+        if (!tt_poke(holder, static_cast<IHolder_ *>(h))) {
+            h->Release();
+            return E_INVALIDARG;
+        }
+        return S_OK;
     }
     HRESULT WINAPI GetContext(ULONG_PTR *instId, ULONG_PTR *txId) override
     {

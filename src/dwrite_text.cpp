@@ -351,6 +351,12 @@ bool hb_shape_run(FaceData *d, const ShapeArgs &a, Shaped &out)
     hb_glyph_position_t *gp = hb.buffer_get_glyph_positions(b, NULL);
     hb_face_t *face = hb.font_get_face(font);
     bool gdef = hb.ot_layout_has_glyph_classes(face);
+    if (!tt::try_vec_grow(out.glyphs, n) || !tt::try_vec_grow(out.cluster, n) ||
+        !tt::try_vec_grow(out.adv, n) || !tt::try_vec_grow(out.dx, n) || !tt::try_vec_grow(out.dy, n) ||
+        !tt::try_vec_grow(out.mark, n) || !tt::try_vec_grow(out.unsafe, n)) {
+        hb.buffer_destroy(b);
+        return false;
+    }
     out.glyphs.resize(n); out.cluster.resize(n); out.adv.resize(n); out.dx.resize(n); out.dy.resize(n); out.mark.resize(n); out.unsafe.resize(n);
     for (unsigned k = 0; k < n; k++) {
         unsigned v = rev ? n - 1 - k : k;

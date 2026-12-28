@@ -147,21 +147,33 @@ struct FdiCopyCleanup {
     close_t cl = nullptr;
     INT_PTR hf = -1;
     std::vector<INT_PTR> handles;
+    std::vector<bool> started;
+    tt_cab c;
+    std::string cab_dir;
+    std::string path;
+    std::string disp_name;
 };
 void fdi_unwind_copy(void *p)
 {
     auto *cc = (FdiCopyCleanup *)p;
     if (!cc) return;
+    tt::UnwindUndo cont(cc, fdi_unwind_copy);
     close_t cl = cc->cl;
-    INT_PTR hf = cc->hf;
-    std::vector<INT_PTR> handles = std::move(cc->handles);
-    delete cc;
     if (tt_code_callable((const void *)cl)) {
-        for (INT_PTR fh : handles) {
+        while (!cc->handles.empty()) {
+            INT_PTR fh = cc->handles.back();
+            cc->handles.pop_back();
             if (fh && fh != -1) { tt::AppCall ac; cl(fh); }
         }
-        if (hf != -1) { tt::AppCall ac; cl(hf); }
+        if (cc->hf != -1) {
+            INT_PTR hf = cc->hf;
+            cc->hf = -1;
+            tt::AppCall ac;
+            cl(hf);
+        }
     }
+    cont.end();
+    delete cc;
 }
 
 } // namespace
@@ -217,7 +229,11 @@ static CDECL BOOL tt_FDIIsCabinet(void *h, INT_PTR hf, FDICABINETINFO_ *info)
     LONG base;
     { tt::AppCall ac; base = sk(hf, 0, 1 /* SEEK_CUR */); }
     if (base < 0) { tt_set_last_error(saved_err); return FALSE; }   /* Win11 26100 (S146-WO-34): bad seek leaves ERF untouched */
-    tt_cab c;
+    auto *cp = new (std::nothrow) tt_cab();
+    if (!cp) { tt_set_last_error(saved_err); set_erf(f, FDIERROR_ALLOC_FAIL); return FALSE; }
+    std::unique_ptr<tt_cab> cp_own(cp);
+    tt::UnwindUndo cab_undo(cp, [](void *p) { delete static_cast<tt_cab *>(p); });
+    tt_cab &c = *cp;
     cab_on_handle(c, sk, rd, hf, base);
     bool ok = c.open();
     { tt::AppCall ac; sk(hf, base, 0); }
@@ -240,32 +256,31 @@ static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, n
     tt::UnwindUndo use_undo(f, fdi_release_use);
     FdiUseDone use_done{f, use_undo};
     open_t op = f->open; rw_t rd = f->read, wr = f->write; close_t cl = f->close; seek_t sk = f->seek;
-    std::string cab_name, cab_dir;
-    if (!cabinet || !tt_read_guest_astr(cabinet, cab_name, 32768, false) ||
-        (cabpath && !tt_read_guest_astr(cabpath, cab_dir, 32768, false)) ||
-        !tt_code_callable((const void *)notify) || !tt_code_callable((const void *)op) ||
-        !tt_code_callable((const void *)rd) || !tt_code_callable((const void *)cl) ||
-        !tt_code_callable((const void *)sk)) {
-        set_erf(f, FDIERROR_CABINET_NOT_FOUND);
-        return FALSE;
+    auto *cc = new (std::nothrow) FdiCopyCleanup();
+    if (!cc) { set_erf(f, FDIERROR_ALLOC_FAIL); return FALSE; }
+    cc->cl = cl;
+    {
+        std::string cab_name;
+        if (!cabinet || !tt_read_guest_astr(cabinet, cab_name, 32768, false) ||
+            (cabpath && !tt_read_guest_astr(cabpath, cc->cab_dir, 32768, false)) ||
+            !tt_code_callable((const void *)notify) || !tt_code_callable((const void *)op) ||
+            !tt_code_callable((const void *)rd) || !tt_code_callable((const void *)cl) ||
+            !tt_code_callable((const void *)sk)) {
+            delete cc;
+            set_erf(f, FDIERROR_CABINET_NOT_FOUND);
+            return FALSE;
+        }
+        cc->path = cc->cab_dir + cab_name;
     }
-    std::string path = cab_dir + cab_name;
+    tt::UnwindUndo copy_undo(cc, fdi_unwind_copy);
     CabGuestBuf g_s1, g_s2, g_s3, g_notif, g_chunk;
-    char *g_path = g_s1.copy_a(path);
-    if (!g_path) { set_erf(f, FDIERROR_ALLOC_FAIL); return FALSE; }
+    char *g_path = g_s1.copy_a(cc->path);
+    if (!g_path) { copy_undo.end(); delete cc; set_erf(f, FDIERROR_ALLOC_FAIL); return FALSE; }
     INT_PTR hf;
     { tt::AppCall ac; hf = op(g_path, 0x8000 /* _O_BINARY | _O_RDONLY */, 0x0180 /* _S_IREAD | _S_IWRITE */); }
-    if (hf == -1) { set_erf(f, FDIERROR_CABINET_NOT_FOUND); return FALSE; }
-    auto *cc = new (std::nothrow) FdiCopyCleanup();
-    if (!cc) {
-        { tt::AppCall ac; cl(hf); }
-        set_erf(f, FDIERROR_ALLOC_FAIL);
-        return FALSE;
-    }
-    cc->cl = cl;
+    if (hf == -1) { copy_undo.end(); delete cc; set_erf(f, FDIERROR_CABINET_NOT_FOUND); return FALSE; }
     cc->hf = hf;
-    tt::UnwindUndo copy_undo(cc, fdi_unwind_copy);
-    tt_cab c;
+    tt_cab &c = cc->c;
     cab_on_handle(c, sk, rd, hf, 0);
     if (!c.open()) {
         copy_undo.end();
@@ -276,7 +291,7 @@ static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, n
     auto *gn = (FDINOTIFICATION_ *)g_notif.reserve(sizeof(FDINOTIFICATION_), true);
     char *g_next = g_s1.copy_a(c.next_cab);
     char *g_empty = g_s2.copy_a(std::string());
-    char *g_cpath = g_s3.copy_a(cab_dir);
+    char *g_cpath = g_s3.copy_a(cc->cab_dir);
     if (!gn || !g_next || !g_empty || !g_cpath) {
         copy_undo.end();
         fdi_unwind_copy(cc);
@@ -293,62 +308,87 @@ static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, n
         set_erf(f, FDIERROR_USER_ABORT);
         return FALSE;
     }
+    if (!tt::try_vec_grow(cc->handles, c.files.size()) || !tt::try_vec_grow(cc->started, c.files.size())) {
+        copy_undo.end();
+        fdi_unwind_copy(cc);
+        set_erf(f, FDIERROR_ALLOC_FAIL);
+        return FALSE;
+    }
     cc->handles.assign(c.files.size(), 0);
-    std::vector<bool> started(c.files.size());
-    bool abort = false, target_error = false;
-    auto announce = [&](size_t i) {
-        started[i] = true;
-        const tt_cab_file &cf = c.files[i];
-        std::string disp_name = (cf.attribs & 0x80) ? cf.name : std::string(tt::UA(cf.name.c_str(), tt_file_cp()).c_str());
-        auto *gm = (FDINOTIFICATION_ *)g_notif.reserve(sizeof(FDINOTIFICATION_), true);
-        char *g_disp = g_s1.copy_a(disp_name);
-        if (!gm || !g_disp) { abort = true; return; }
-        gm->cb = (LONG)cf.size; gm->psz1 = g_disp; gm->pv = user;
-        gm->date = cf.date; gm->time = cf.time; gm->attribs = cf.attribs; gm->iFolder = cf.folder; gm->setID = c.set_id; gm->iCabinet = c.index;
-        INT_PTR r;
-        { tt::AppCall ac; r = notify(fdintCOPY_FILE, gm); }
-        TT_TRACE("FDICopy: %s (%u bytes) -> handle %p\n", cf.name.c_str(), cf.size, (void *)r);
-        if (r == -1) { abort = true; return; }
-        cc->handles[i] = r;
-    };
-    bool ok = c.extract([&](size_t i, const uint8_t *d, size_t len, bool last) {
-        if (!started[i]) { announce(i); if (abort) return false; }
+    cc->started.assign(c.files.size(), false);
+    struct ExtractCtx {
+        FdiCopyCleanup *cc;
+        CabGuestBuf *g_s1, *g_notif, *g_chunk;
+        notify_t notify;
+        rw_t wr;
+        void *user;
+        bool abort = false, target_error = false;
+        void announce(size_t i) {
+            tt_cab &c = cc->c;
+            cc->started[i] = true;
+            const tt_cab_file &cf = c.files[i];
+            cc->disp_name = (cf.attribs & 0x80) ? cf.name : std::string(tt::UA(cf.name.c_str(), tt_file_cp()).c_str());
+            auto *gm = (FDINOTIFICATION_ *)g_notif->reserve(sizeof(FDINOTIFICATION_), true);
+            char *g_disp = g_s1->copy_a(cc->disp_name);
+            cc->disp_name.clear();
+            if (!gm || !g_disp) { abort = true; return; }
+            gm->cb = (LONG)cf.size; gm->psz1 = g_disp; gm->pv = user;
+            gm->date = cf.date; gm->time = cf.time; gm->attribs = cf.attribs; gm->iFolder = cf.folder; gm->setID = c.set_id; gm->iCabinet = c.index;
+            INT_PTR r;
+            { tt::AppCall ac; r = notify(fdintCOPY_FILE, gm); }
+            TT_TRACE("FDICopy: %s (%u bytes) -> handle %p\n", cf.name.c_str(), cf.size, (void *)r);
+            if (r == -1) { abort = true; return; }
+            cc->handles[i] = r;
+        }
+    } ctx{ cc, &g_s1, &g_notif, &g_chunk, notify, wr, user };
+    static_assert(std::is_trivially_destructible_v<ExtractCtx>);
+    auto extract_cb = [&ctx](size_t i, const uint8_t *d, size_t len, bool last) -> bool {
+        FdiCopyCleanup *cc = ctx.cc;
+        tt_cab &c = cc->c;
+        if (!cc->started[i]) { ctx.announce(i); if (ctx.abort) return false; }
         INT_PTR fh = cc->handles[i];
         if (fh && len) {
-            if (!tt_code_callable((const void *)wr)) { target_error = true; return false; }
-            void *gd = g_chunk.reserve(len);
-            if (!gd) { target_error = true; return false; }
+            if (!tt_code_callable((const void *)ctx.wr)) { ctx.target_error = true; return false; }
+            void *gd = ctx.g_chunk->reserve(len);
+            if (!gd) { ctx.target_error = true; return false; }
             memcpy(gd, d, len);
             UINT w;
-            { tt::AppCall ac; w = wr(fh, gd, (UINT)len); }
-            if (w != (UINT)len) { target_error = true; return false; }
+            { tt::AppCall ac; w = ctx.wr(fh, gd, (UINT)len); }
+            if (w != (UINT)len) { ctx.target_error = true; return false; }
         }
         if (last && fh) {
             const tt_cab_file &cf = c.files[i];
-            std::string disp_name = (cf.attribs & 0x80) ? cf.name : std::string(tt::UA(cf.name.c_str(), tt_file_cp()).c_str());
-            auto *gm = (FDINOTIFICATION_ *)g_notif.reserve(sizeof(FDINOTIFICATION_), true);
-            char *g_disp = g_s1.copy_a(disp_name);
-            if (!gm || !g_disp) { abort = true; return false; }
-            gm->cb = 0; gm->psz1 = g_disp; gm->pv = user; gm->hf = fh;
+            cc->disp_name = (cf.attribs & 0x80) ? cf.name : std::string(tt::UA(cf.name.c_str(), tt_file_cp()).c_str());
+            auto *gm = (FDINOTIFICATION_ *)ctx.g_notif->reserve(sizeof(FDINOTIFICATION_), true);
+            char *g_disp = ctx.g_s1->copy_a(cc->disp_name);
+            cc->disp_name.clear();
+            if (!gm || !g_disp) { ctx.abort = true; return false; }
+            gm->cb = 0; gm->psz1 = g_disp; gm->pv = ctx.user; gm->hf = fh;
             gm->date = cf.date; gm->time = cf.time; gm->attribs = cf.attribs & ~0x80; gm->iFolder = cf.folder; gm->setID = c.set_id; gm->iCabinet = c.index;
             if (cf.attribs & 0x80) gm->cb = 1;   /* _A_NAME_IS_UTF: cb is TRUE when the name is UTF-8 */
             cc->handles[i] = 0;   /* callback owns closing m.hf */
             INT_PTR cr;
-            { tt::AppCall ac; cr = notify(fdintCLOSE_FILE_INFO, gm); }
-            if (!cr) { abort = true; return false; }
+            { tt::AppCall ac; cr = ctx.notify(fdintCLOSE_FILE_INFO, gm); }
+            if (!cr) { ctx.abort = true; return false; }
         }
         return true;
-    });
+    };
+    static_assert(sizeof(extract_cb) <= sizeof(void *), "std::function must stay in SOO");
+    bool ok = c.extract(extract_cb);
     /* Win11 offers a file (fdintCOPY_FILE) before reading its data: a folder that fails to decode between files
      * still announces the next one, then the copy fails */
-    if (!ok && !abort && !target_error && std::all_of(cc->handles.begin(), cc->handles.end(), [](INT_PTR x) { return !x; }))
+    if (!ok && !ctx.abort && !ctx.target_error && std::all_of(cc->handles.begin(), cc->handles.end(), [](INT_PTR x) { return !x; }))
         for (size_t i = 0; i < c.files.size(); i++)
-            if (!started[i]) { announce(i); break; }
+            if (!cc->started[i]) { ctx.announce(i); break; }
+    int err_op = FDIERROR_NONE;
+    if (!ok) {
+        err_op = ctx.abort ? FDIERROR_USER_ABORT : ctx.target_error ? FDIERROR_TARGET_FILE : c.error.find("compress") != std::string::npos ? FDIERROR_BAD_COMPR_TYPE : FDIERROR_CORRUPT_CABINET;
+        if (!c.error.empty()) tt_log("cabinet: %s: %s\n", cc->path.c_str(), c.error.c_str());
+    }
     copy_undo.end();
     fdi_unwind_copy(cc);
     if (!ok) {
-        set_erf(f, abort ? FDIERROR_USER_ABORT : target_error ? FDIERROR_TARGET_FILE : c.error.find("compress") != std::string::npos ? FDIERROR_BAD_COMPR_TYPE : FDIERROR_CORRUPT_CABINET);
-        if (!c.error.empty()) tt_log("cabinet: %s: %s\n", path.c_str(), c.error.c_str());
+        set_erf(f, err_op);
         return FALSE;
     }
     return TRUE;

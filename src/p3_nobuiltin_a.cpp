@@ -3228,8 +3228,6 @@ struct FeRawCallState {
     int fd = -1;
     BYTE *buf = nullptr;
     size_t buf_sz = 0;
-    BYTE *hdr = nullptr;
-    size_t hdr_sz = 0;
 };
 
 static void fe_raw_free_buf(void *p)
@@ -3251,10 +3249,6 @@ static void fe_raw_cleanup_host(void *p)
     size_t sz = st->buf_sz;
     BYTE *b = __atomic_exchange_n(&st->buf, (BYTE *)nullptr, __ATOMIC_ACQ_REL);
     if (b) tt_poke_zero(b, sz);
-    if (st->hdr) {
-        explicit_bzero(st->hdr, st->hdr_sz);
-        if (!tt_unwind_ending) { free(st->hdr); st->hdr = nullptr; }
-    }
     if (st->fd >= 0) { close(st->fd); st->fd = -1; }
     if (!tt_unwind_ending) delete st;
 }
@@ -3335,16 +3329,10 @@ static DWORD fe_write_raw_common(fe_import_cb_t pfnImport, void *pvCbCtx, void *
 {
     if (!pfnImport || !tt_code_callable(reinterpret_cast<const void *>(pfnImport)) || !pvCtx)
         return kErrInvalidParameter;
-    if (cbHdr > (4u << 20) || (cbHdr > 0 && (!pvHdr || !tt_mem_readable(pvHdr, cbHdr))))
+    if (cbHdr > 0 && (!pvHdr || !tt_mem_readable(pvHdr, cbHdr)))
         return kErrInvalidParameter;
     auto *st = new (std::nothrow) FeRawCallState();
     if (!st) return kErrNotEnoughMemory;
-    if (cbHdr > 0) {
-        st->hdr = static_cast<BYTE *>(malloc(cbHdr));
-        if (!st->hdr) { fe_raw_cleanup(st); return kErrNotEnoughMemory; }
-        st->hdr_sz = cbHdr;
-        memcpy(st->hdr, pvHdr, cbHdr);
-    }
     bool wrong_mode = false;
     bool is_dir = false;
     {
@@ -3360,12 +3348,22 @@ static DWORD fe_write_raw_common(fe_import_cb_t pfnImport, void *pvCbCtx, void *
     }
     if (wrong_mode) { fe_raw_cleanup(st); return kErrInvalidParameter; }
     if (st->fd < 0) { fe_raw_cleanup(st); return kErrInvalidHandle; }
-    if (st->hdr) {
-        bool ok = is_dir ? true : fe_write_all_fd(st->fd, st->hdr, st->hdr_sz);
-        explicit_bzero(st->hdr, st->hdr_sz);
-        free(st->hdr);
-        st->hdr = nullptr;
-        st->hdr_sz = 0;
+    if (cbHdr > 0 && !is_dir) {
+        BYTE chunk[4096];
+        ULONG off = 0;
+        bool ok = true;
+        while (off < cbHdr) {
+            ULONG n = cbHdr - off;
+            if (n > sizeof(chunk)) n = sizeof(chunk);
+            if (!tt_peek_copy(chunk, static_cast<const BYTE *>(pvHdr) + off, n)) {
+                explicit_bzero(chunk, sizeof(chunk));
+                fe_raw_cleanup(st);
+                return kErrInvalidParameter;
+            }
+            if (!fe_write_all_fd(st->fd, chunk, n)) { ok = false; break; }
+            off += n;
+        }
+        explicit_bzero(chunk, sizeof(chunk));
         if (!ok) { fe_raw_cleanup(st); return kErrWriteFault; }
     }
     st->buf = static_cast<BYTE *>(tt_heap_alloc(65536 + sizeof(ULONG), true));

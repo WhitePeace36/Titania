@@ -1154,6 +1154,7 @@ static WINAPI BOOL tt_ShellExecuteExA(SEIA *a)
         return FALSE;
     }
     if (!tt_mem_writable(a, sizeof(SEIA))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    a->hProcess = nullptr;
     HRESULT hook_hr = try_shellexecute_hooks(a, false);
     if (hook_hr == S_OK) {
         if ((intptr_t)a->hInstApp <= 32) a->hInstApp = (HINSTANCE)42;

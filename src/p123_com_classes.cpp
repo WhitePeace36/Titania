@@ -510,7 +510,6 @@ static WCHAR *alloc_co_wstr(const std::u16string &s)
     return p;
 }
 
-static bool ascii_ieq(const std::string &a, const char *b) { return b && tt_ascii_ieq(a, b); }
 static std::string ascii_lower(const std::string &s) { return tt_ascii_lower_str(s); }
 
 /* Iteratively unwrap VT_BYREF|VT_VARIANT (depth cap 16) and validate any remaining VT_BYREF pointee */
@@ -705,11 +704,24 @@ struct DispNameEntry {
     DISPID dispid;
 };
 
+static bool ascii_ieq_u16(const std::u16string &a, const char *b)
+{
+    size_t n = strlen(b);
+    if (a.size() != n) return false;
+    for (size_t i = 0; i < n; i++) {
+        char16_t c1 = a[i];
+        unsigned char c2 = (unsigned char)b[i];
+        if (c1 >= 'A' && c1 <= 'Z') c1 = (char16_t)(c1 + 32);
+        if (c2 >= 'A' && c2 <= 'Z') c2 = (unsigned char)(c2 + 32);
+        if (c1 != (char16_t)c2) return false;
+    }
+    return true;
+}
+
 static HRESULT dispatch_get_ids(const DispNameEntry *table, size_t count, WCHAR **names, UINT n, DISPID *ids)
 {
     if (!ids || !names) return E_POINTER;
     if (n == 0) return S_OK;
-    if (n > 256) return E_INVALIDARG;
     size_t ptr_bytes = 0, id_bytes = 0;
     if (!tt::checked_mul((size_t)n, sizeof(WCHAR *), &ptr_bytes) ||
         !tt::checked_mul((size_t)n, sizeof(DISPID), &id_bytes)) return E_INVALIDARG;
@@ -718,11 +730,10 @@ static HRESULT dispatch_get_ids(const DispNameEntry *table, size_t count, WCHAR 
     for (UINT i = 0; i < n; i++) {
         ids[i] = -1; /* DISPID_UNKNOWN */
         std::u16string u16;
-        if (!names[i] || !safe_read_wstr(names[i], &u16, 1024)) { hr = DISP_E_UNKNOWNNAME; continue; }
-        std::string u8 = tt_u16_to_utf8(u16);
+        if (!names[i] || !safe_read_wstr(names[i], &u16)) { hr = DISP_E_UNKNOWNNAME; continue; }
         bool found = false;
         for (size_t j = 0; j < count; j++) {
-            if (ascii_ieq(u8, table[j].name)) { ids[i] = table[j].dispid; found = true; break; }
+            if (ascii_ieq_u16(u16, table[j].name)) { ids[i] = table[j].dispid; found = true; break; }
         }
         if (!found) hr = DISP_E_UNKNOWNNAME;
     }
@@ -787,7 +798,7 @@ public:
         *ppTComp = nullptr;
         if (!szName) return E_INVALIDARG;
         std::u16string s;
-        if (!safe_read_wstr(szName, &s, 1024)) return E_INVALIDARG;
+        if (!safe_read_wstr(szName, &s)) return E_INVALIDARG;
         return S_OK;
     }
 };
@@ -1001,10 +1012,9 @@ HRESULT WINAPI SimpleTypeCompObj::Bind(WCHAR *szName, ULONG lHashVal, WORD wFlag
     pBindPtr->lpfuncdesc = nullptr;
     if (!szName) return E_INVALIDARG;
     std::u16string u16;
-    if (!safe_read_wstr(szName, &u16, 1024)) return E_INVALIDARG;
-    std::string u8 = tt_u16_to_utf8(u16);
+    if (!safe_read_wstr(szName, &u16)) return E_INVALIDARG;
     for (size_t i = 0; i < ti_->count(); i++) {
-        if (ascii_ieq(u8, ti_->members()[i].name)) {
+        if (ascii_ieq_u16(u16, ti_->members()[i].name)) {
             FUNCDESC *fd = nullptr;
             HRESULT hr = ti_->GetFuncDesc((UINT)i, &fd);
             if (hr < 0) return hr;

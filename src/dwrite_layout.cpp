@@ -1506,6 +1506,8 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         Analysis &a = wk->a; AnalysisSink sink; sink.a = &a;
         /* the analyzer's bidi takes BOTTOM_TO_TOP as RTL; a layout's bottom-to-top lines are LTR text turned (rtl_para) */
         a.text = &text; a.para_dir = rtl_para() ? 1 : 0; a.locale = &fd.locale;
+        if (!tt::try_vec_grow(a.script, n) || !tt::try_vec_grow(a.level, n) || !tt::try_vec_grow(a.breaks, n))
+            return E_OUTOFMEMORY;
         a.script.assign(n, { 0, 0 }); a.level.assign(n, rtl_para() ? 1 : 0); a.breaks.assign(n, {});
         IDWriteTextAnalyzer *an = NULL;
         if (FAILED(dwrite_create_text_analyzer((void **)&an)) || !an) return E_OUTOFMEMORY;
@@ -1515,9 +1517,11 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             an->AnalyzeBidi(&a, 0, n, &sink);
             an->AnalyzeLineBreakpoints(&a, 0, n, &sink);
         }
+        if (!tt::try_vec_grow(a.rtl, n) || !tt::try_vec_grow(a.side, n) || !tt::try_vec_grow(a.angle, n))
+            return E_OUTOFMEMORY;
         a.rtl.resize(n); a.side.assign(n, 0); a.angle.assign(n, 0);
         for (UINT32 i = 0; i < n; i++) a.rtl[i] = a.level[i] & 1;
-        if (n && L->reading == 3) a.angle.assign(n, 3);   /* bottom to top: everything turns a quarter left, as on a book's spine */
+        if (n && L->reading == 3) std::fill(a.angle.begin(), a.angle.end(), (uint8_t)3);   /* bottom to top: everything turns a quarter left, as on a book's spine */
         else if (n && vert()) {   /* upright and turned runs, their reordering levels (the analyzer is ours: TextAnalyzer) */
             a.vorient = fd.vorient;
             HRESULT hr = static_cast<DWriteTextAnalyzer2 *>(an)->AnalyzeVerticalGlyphOrientation(&a, 0, n, &sink);

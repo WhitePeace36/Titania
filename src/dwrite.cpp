@@ -3528,6 +3528,7 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
     }
     HRESULT WINAPI SetCurrentTransform(const DWRITE_MATRIX_ *t) override
     {
+        if (t && !tt_mem_readable(t, sizeof *t)) return E_INVALIDARG;
         xform = t ? *t : DWRITE_MATRIX_{ 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
         return S_OK;
     }

@@ -1994,20 +1994,19 @@ static void headless_dlg_unwind(void *p)
     st->cmd_ctx = nullptr;
     st->on_command = nullptr;
     st->on_unwind_detach = nullptr;
+    tt::UnwindUndo cont(st, headless_dlg_unwind);
     while (!st->pending_evs.empty()) {
         IFileDialogEvents_ *ev = st->pending_evs.back();
         st->pending_evs.pop_back();
-        if (ev) { tt::AppCall app; ev->Release(); }
+        tt::com_release_safe(ev);
     }
     if (IShellItem_ *it = st->pending_item) {
         st->pending_item = nullptr;
-        tt::AppCall app;
-        it->Release();
+        tt::com_release_safe(it);
     }
     if (IShellItemFilter *flt = st->pending_flt) {
         st->pending_flt = nullptr;
-        tt::AppCall app;
-        flt->Release();
+        tt::com_release_safe(flt);
     }
     HWND w = st->host;
     st->host = nullptr;
@@ -2021,6 +2020,7 @@ static void headless_dlg_unwind(void *p)
                 dw(w);
         }
     }
+    cont.end();
     st->release();
 }
 

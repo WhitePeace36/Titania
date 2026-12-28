@@ -5454,7 +5454,10 @@ static HRESULT tom_disp_lookup(const TomDispEntry *tbl, size_t ntbl, WCHAR **nam
 {
     if (!names || !ids) return E_INVALIDARG;
     if (cnt == 0) return E_INVALIDARG;
-    if (cnt > 256 || !tt_mem_readable(names, (size_t)cnt * sizeof(WCHAR *)) || !tt_mem_writable(ids, (size_t)cnt * sizeof(LONG)))
+    size_t name_bytes = 0, id_bytes = 0;
+    if (!tt::checked_mul((size_t)cnt, sizeof(WCHAR *), &name_bytes) ||
+        !tt::checked_mul((size_t)cnt, sizeof(LONG), &id_bytes) ||
+        !tt_mem_readable(names, name_bytes) || !tt_mem_writable(ids, id_bytes))
         return E_INVALIDARG;
     HRESULT hr = S_OK;
     for (UINT i = 0; i < cnt; ++i) {
@@ -5483,7 +5486,7 @@ static bool tom_arg_var(void *dp_void, UINT idx, TomVariant *out)
 {
     TomDispParams dp{};
     if (!dp_void || !tt_peek_copy(&dp, dp_void, sizeof(dp))) return false;
-    if (dp.cArgs > 256u || idx >= dp.cArgs || !dp.rgvarg) return false;
+    if (idx >= dp.cArgs || !dp.rgvarg) return false;
     size_t total = 0;
     if (!tt::checked_mul((size_t)dp.cArgs, sizeof(TomVariant), &total)) return false;
     UINT slot = dp.cArgs - 1u - idx;
@@ -5680,7 +5683,11 @@ struct TomTypeInfo final : tt::Com<TomTypeInfo, tt_tom::ITypeInfo_> {
     HRESULT WINAPI GetIDsOfNames(WCHAR **names, UINT cnt, LONG *ids) override
     {
         if (!names || !ids) return E_INVALIDARG;
-        if (cnt > 256 || !tt_mem_writable(ids, (size_t)cnt * sizeof(LONG))) return E_INVALIDARG;
+        size_t name_bytes = 0, id_bytes = 0;
+        if (!tt::checked_mul((size_t)cnt, sizeof(WCHAR *), &name_bytes) ||
+            !tt::checked_mul((size_t)cnt, sizeof(LONG), &id_bytes) ||
+            (cnt && (!tt_mem_readable(names, name_bytes) || !tt_mem_writable(ids, id_bytes))))
+            return E_INVALIDARG;
         for (UINT i = 0; i < cnt; i++) ids[i] = -1;
         return E_DISP_UNKNOWNNAME;
     }

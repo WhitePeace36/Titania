@@ -2859,18 +2859,14 @@ static WINAPI HRESULT tt_LdapCreatePageControl(void *hLdap, ULONG page_size, BER
     (void)hLdap;
     if (!ctrl || !tt_mem_writable(ctrl, sizeof(*ctrl))) return E_POINTER_;
     *ctrl = nullptr;
-    std::vector<char> cookie_bytes;
+    BERVAL_ cbv{};
     if (cookie) {
         if (!tt_mem_readable(cookie, sizeof(BERVAL_))) return E_INVALIDARG_;
-        BERVAL_ cbv{};
         memcpy(&cbv, cookie, sizeof(cbv));
-        if (cbv.bv_len > 1024u * 1024u) return E_INVALIDARG_;
-        if (cbv.bv_len) {
-            if (!cbv.bv_val || !tt_mem_readable(cbv.bv_val, cbv.bv_len)) return E_INVALIDARG_;
-            cookie_bytes.assign(cbv.bv_val, cbv.bv_val + cbv.bv_len);
-        }
+        if (cbv.bv_len > UINT32_MAX - 8u) return E_INVALIDARG_;
+        if (cbv.bv_len && (!cbv.bv_val || !tt_mem_readable(cbv.bv_val, cbv.bv_len))) return E_INVALIDARG_;
     }
-    DWORD clen = (DWORD)cookie_bytes.size();
+    DWORD clen = (DWORD)cbv.bv_len;
     auto *c = (LDAPCONTROLW_ *)tt_AllocADsMem(sizeof(LDAPCONTROLW_));
     if (!c) return E_OUTOFMEMORY_;
     c->ldctl_oid = alloc_ads_u16(u"1.2.840.113556.1.4.319");
@@ -2882,7 +2878,12 @@ static WINAPI HRESULT tt_LdapCreatePageControl(void *hLdap, ULONG page_size, BER
     if (!c->ldctl_value.bv_val) { tt_FreeADsStr(c->ldctl_oid); tt_FreeADsMem(c); return E_OUTOFMEMORY_; }
     memcpy(c->ldctl_value.bv_val, &page_size, 4);
     memcpy(c->ldctl_value.bv_val + 4, &clen, 4);
-    if (clen) memcpy(c->ldctl_value.bv_val + 8, cookie_bytes.data(), clen);
+    if (clen && !tt_peek_copy(c->ldctl_value.bv_val + 8, cbv.bv_val, clen)) {
+        tt_FreeADsMem(c->ldctl_value.bv_val);
+        tt_FreeADsStr(c->ldctl_oid);
+        tt_FreeADsMem(c);
+        return E_INVALIDARG_;
+    }
     *ctrl = c;
     return S_OK_;
 }
@@ -2902,8 +2903,7 @@ static WINAPI HRESULT tt_LdapParsePageControl(void *hLdap, LDAPCONTROLW_ **ctrls
         std::u16string oid;
         if (c.ldctl_oid && read_wstr(c.ldctl_oid, oid, 128) && oid == u"1.2.840.113556.1.4.319") {
             if (c.ldctl_value.bv_len >= 8) {
-                if (!c.ldctl_value.bv_val || c.ldctl_value.bv_len > 1024u * 1024u + 8u ||
-                    !tt_mem_readable(c.ldctl_value.bv_val, c.ldctl_value.bv_len))
+                if (!c.ldctl_value.bv_val || !tt_mem_readable(c.ldctl_value.bv_val, c.ldctl_value.bv_len))
                     return E_INVALIDARG_;
                 ULONG tc = 0, clen = 0;
                 memcpy(&tc, c.ldctl_value.bv_val, 4);

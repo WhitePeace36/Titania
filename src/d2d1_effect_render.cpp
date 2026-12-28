@@ -1037,8 +1037,8 @@ struct Renderer {
     {
         if (!src.b || !src.b->tex || !src.b->w || !src.b->h) return false;
         UINT32 w = src.b->w, h0 = src.b->h;
-        size_t nfloats = 0;
-        if (!tt::checked_mul((size_t)w * (size_t)h0, (size_t)4, &nfloats) || !tt::try_vec_grow(rgba, nfloats)) return false;
+        size_t px = 0, nfloats = 0;
+        if (!tt::checked_mul((size_t)w, (size_t)h0, &px) || !tt::checked_mul(px, (size_t)4, &nfloats) || !tt::try_vec_grow(rgba, nfloats)) return false;
         rgba.assign(nfloats, 0.f);
         d3d::TEX2D_DESC td = { w, h0, 1, 1, src.b->pf.format, 1, 0, d3d::USAGE_STAGING, 0, d3d::CPU_READ, 0 };
         void *stg = nullptr;

@@ -19770,3 +19770,21 @@ src/dplay.cpp                         ^test_h25_media_1440\b
 src/dshow_base.cpp                    ^test_h25_media_1440\b
 src/quartz.cpp                        ^test_h25_media_1440\b
 tests/test_h25_media_1440.c           ^test_h25_media_1440\b
+# test_h25_com_p2_1440: Bug Hunt 25 COM/Shell/2D/Cabinet/Caps P1-5, P1-7, P2-1..P2-4
+src/p3_com_sat.cpp                    ^test_h25_com_p2_1440\b
+src/comdlg.cpp                        ^test_h25_com_p2_1440\b
+src/dwrite_text.cpp                   ^test_h25_com_p2_1440\b
+src/dwrite_layout.cpp                 ^test_h25_com_p2_1440\b
+src/d2d1_effect_render.cpp            ^test_h25_com_p2_1440\b
+src/shell_ext.cpp                     ^test_h25_com_p2_1440\b
+src/dwrite.cpp                        ^test_h25_com_p2_1440\b
+src/cab.cpp                           ^test_h25_com_p2_1440\b
+src/cabinet.cpp                       ^test_h25_com_p2_1440\b
+src/p2_launcher_ui_classes.cpp        ^test_h25_com_p2_1440\b
+src/p123_com_classes.cpp              ^test_h25_com_p2_1440\b
+src/richedit.cpp                      ^test_h25_com_p2_1440\b
+src/p3_adsldpc.cpp                    ^test_h25_com_p2_1440\b
+src/p3_nobuiltin_a.cpp                ^test_h25_com_p2_1440\b
+src/taskschd_engine.cpp               ^test_h25_com_p2_1440\b
+src/p4_com_classes.cpp                ^test_h25_com_p2_1440\b
+tests/test_h25_com_p2_1440.c          ^test_h25_com_p2_1440\b

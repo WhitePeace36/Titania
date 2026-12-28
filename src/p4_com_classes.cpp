@@ -54,6 +54,7 @@
 
 extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 extern bool tt_process_only_exiter(void);
+extern bool tt_process_is_shutting_down(void);
 #include "user.h"
 #include "fingerprint.h"
 #include "com.h"
@@ -19359,9 +19360,9 @@ class SpMMAudioObj final : public tt::Com<SpMMAudioObj, ISpMMSysAudio_> {
     {
         auto *self = static_cast<SpMMAudioObj *>(arg);
         pthread_mutex_lock(&self->mu_);
-        while (!self->closing_ && !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) {
+        while (!self->closing_ && !tt_process_is_shutting_down() && !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) {
             if (self->play_end_ms_ == 0) {
-                pthread_cond_wait(&self->cv_, &self->mu_);
+                tt_cond_wait_look(&self->cv_, &self->mu_);
                 continue;
             }
             uint64_t now = mono_ms();
@@ -19375,10 +19376,8 @@ class SpMMAudioObj final : public tt::Com<SpMMAudioObj, ISpMMSysAudio_> {
             uint64_t rem = self->play_end_ms_ - now;
             struct timespec ts{};
             clock_gettime(CLOCK_MONOTONIC, &ts);
-            ts.tv_sec += (time_t)(rem / 1000ULL);
-            ts.tv_nsec += (long)((rem % 1000ULL) * 1000000ULL);
-            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-            pthread_cond_clockwait(&self->cv_, &self->mu_, CLOCK_MONOTONIC, &ts);
+            int64_t deadline = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + (int64_t)rem * 1000000LL;
+            tt_cond_wait_look(&self->cv_, &self->mu_, deadline);
         }
         pthread_mutex_unlock(&self->mu_);
         return nullptr;

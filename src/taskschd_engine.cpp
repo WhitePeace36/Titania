@@ -1138,14 +1138,25 @@ struct NdrReader {
     bool wstring(std::string *out) {
         out->clear();
         uint32_t mx = u32(), off = u32(), act = u32();
-        if (!ok || act > mx || off > mx - act || act > 0x100000u) { ok = false; return false; }
-        size_t byte_len = (size_t)act * 2;
-        if (byte_len > len - pos) { ok = false; return false; }
-        std::vector<WCHAR> w(act + 1, 0);
+        if (!ok || act > mx || off > mx - act) { ok = false; return false; }
+        size_t byte_len = 0, wlen = 0;
+        if (!tt::checked_mul((size_t)act, sizeof(WCHAR), &byte_len) || byte_len > len - pos ||
+            !tt::checked_add((size_t)act, (size_t)1, &wlen)) { ok = false; return false; }
+        std::vector<WCHAR> w;
+        if (!tt::try_vec_grow(w, wlen)) { ok = false; return false; }
+        w.assign(wlen, 0);
         if (byte_len) memcpy(w.data(), buf + pos, byte_len);
         pos += byte_len;
         char *s = tt_w2u(w.data(), -1);
-        if (s) { *out = s; free(s); }
+        if (s) {
+            size_t slen = strlen(s);
+            if (!tt::try_str_reserve(*out, slen)) { free(s); ok = false; return false; }
+            out->assign(s, slen);
+            free(s);
+        } else if (w[0]) {
+            ok = false;
+            return false;
+        }
         return true;
     }
     bool unique_wstring(bool *present, std::string *out) {
