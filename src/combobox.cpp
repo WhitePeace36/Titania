@@ -266,7 +266,7 @@ void paint_field_now(Combo *c, int i)
     ReleaseDC_(c->hwnd, dc);
 }
 /* text of the list's item i, in the combo box's kind of characters */
-tt::ItemText item_text(Combo *c, int i)
+__attribute__((always_inline)) inline tt::ItemText item_text(Combo *c, int i)
 {
     return { [c](UINT m, WPARAM w, LPARAM l) { return send(c->list, m, w, l); }, LB_GETTEXT, (WPARAM)i, c->unicode };
 }

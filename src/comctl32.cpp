@@ -16,6 +16,7 @@
 #include "nls.h"
 #include "controls_ref.h"
 #include "util/acp_cut.h"
+#include "util/box_vec.h"
 #include "util/stdcall_takes.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
@@ -252,63 +253,78 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
         auto rd_ptr = [](const void *p) { void *v; memcpy(&v, p, sizeof v); return v; };
         auto wr_ptr = [](void *p, void *v) { memcpy(p, &v, sizeof v); };
         auto rd_cap = [](const uint8_t *p) -> int { if (!p) return 0; int v = (int)tt_rd32_le(p); return v > 0 ? std::min(v, 65536) : 0; };
-        WCHAR *orig_w = (WCHAR *)rd_ptr(ptxt_raw);
-        std::vector<char> abuf;
-        bool replaced = false;
+        struct Pnf1Undo {
+            std::vector<char> abuf;
+            std::string abuf2;
+            uint8_t *ptxt_raw = nullptr, *ptxt2_raw = nullptr;
+            WCHAR *orig_w = nullptr, *orig_w2 = nullptr;
+            bool replaced = false, replaced2 = false;
+            static void unwind(void *p) {
+                auto *u = static_cast<Pnf1Undo *>(p);
+                if (u->replaced2 && u->ptxt2_raw) (void)tt_poke_copy(u->ptxt2_raw, &u->orig_w2, sizeof u->orig_w2);
+                if (u->replaced && u->ptxt_raw) (void)tt_poke_copy(u->ptxt_raw, &u->orig_w, sizeof u->orig_w);
+                delete u;
+            }
+        };
+        Pnf1Undo *u = new (std::nothrow) Pnf1Undo();
+        if (!u) return 0;
+        tt::UnwindUndo undo(u, Pnf1Undo::unwind);
+        u->ptxt_raw = ptxt_raw;
+        u->orig_w = (WCHAR *)rd_ptr(ptxt_raw);
         const int cap = rd_cap(pmax_raw);   /* the size of the control's buffer, whatever the parent writes over it */
 
         if (!has_mask) {
             if (d.flags & PNF_NULL_NO_MASK) wr_ptr(ptxt_raw, nullptr);
-        } else if (orig_w || (d.flags & PNF_EMPTY_IF_NULL)) {
+        } else if (u->orig_w || (d.flags & PNF_EMPTY_IF_NULL)) {
             if (d.flags & PNF_ZERO_SEND) {
-                abuf.assign((size_t)std::max(cap, 1), 0);
-                wr_ptr(ptxt_raw, abuf.data());
-                replaced = true;
+                u->abuf.assign((size_t)std::max(cap, 1), 0);
+                wr_ptr(ptxt_raw, u->abuf.data());
+                u->replaced = true;
             } else if (d.flags & PNF_CONV_SEND) {
-                std::string a = orig_w ? pager_w2a(orig_w) : std::string();
-                abuf.assign(std::max<size_t>(a.size() + 1, (size_t)std::max(cap, 1)), 0);
-                if (!a.empty()) memcpy(abuf.data(), a.data(), a.size());
-                wr_ptr(ptxt_raw, abuf.data());
-                replaced = true;
+                std::string a = u->orig_w ? pager_w2a(u->orig_w) : std::string();
+                u->abuf.assign(std::max<size_t>(a.size() + 1, (size_t)std::max(cap, 1)), 0);
+                if (!a.empty()) memcpy(u->abuf.data(), a.data(), a.size());
+                wr_ptr(ptxt_raw, u->abuf.data());
+                u->replaced = true;
             } else if (d.flags & PNF_CONV_RECV) {
-                abuf.assign((size_t)std::max(cap, 1) + 1, 0);   /* the last byte stays 0: a parent may fill all of cap */
-                if (orig_w) {
+                u->abuf.assign((size_t)std::max(cap, 1) + 1, 0);   /* the last byte stays 0: a parent may fill all of cap */
+                if (u->orig_w) {
                     size_t wn = 0;
-                    if (tt_safe_wcsnlen(orig_w, (size_t)std::max(cap, 256), &wn)) {
-                        size_t nb = std::min((wn + 1) * sizeof(WCHAR), abuf.size() - 1);
-                        memcpy(abuf.data(), orig_w, nb);
+                    if (tt_safe_wcsnlen(u->orig_w, (size_t)std::max(cap, 256), &wn)) {
+                        size_t nb = std::min((wn + 1) * sizeof(WCHAR), u->abuf.size() - 1);
+                        memcpy(u->abuf.data(), u->orig_w, nb);
                     }
                 }
-                wr_ptr(ptxt_raw, abuf.data());
-                replaced = true;
+                wr_ptr(ptxt_raw, u->abuf.data());
+                u->replaced = true;
             }
         }
 
-        uint8_t *ptxt2_raw = txt2_off >= 0 ? (base + txt2_off) : nullptr;
-        WCHAR *orig_w2 = ptxt2_raw ? (WCHAR *)rd_ptr(ptxt2_raw) : nullptr;
-        std::string abuf2;
-        bool replaced2 = false;
-        if (ptxt2_raw && orig_w2 && (mask2_off < 0 || (tt_rd32_le(base + mask2_off) & d.req_mask))) {
-            abuf2 = pager_w2a(orig_w2);
-            wr_ptr(ptxt2_raw, (void *)abuf2.c_str());
-            replaced2 = true;
+        u->ptxt2_raw = txt2_off >= 0 ? (base + txt2_off) : nullptr;
+        u->orig_w2 = u->ptxt2_raw ? (WCHAR *)rd_ptr(u->ptxt2_raw) : nullptr;
+        if (u->ptxt2_raw && u->orig_w2 && (mask2_off < 0 || (tt_rd32_le(base + mask2_off) & d.req_mask))) {
+            u->abuf2 = pager_w2a(u->orig_w2);
+            wr_ptr(u->ptxt2_raw, (void *)u->abuf2.c_str());
+            u->replaced2 = true;
         }
 
         hdr->code = d.code_a;
         LRESULT res = pSm(parent, 0x004E, wp, (LPARAM)hdr);
 
-        if (replaced2) wr_ptr(ptxt2_raw, orig_w2);
-        if (replaced) {
-            const char *ret_a = (const char *)rd_ptr(ptxt_raw);
-            if ((d.flags & PNF_CONV_RECV) && orig_w) {
+        undo.end();
+        if (u->replaced2) (void)tt_poke_copy(u->ptxt2_raw, &u->orig_w2, sizeof u->orig_w2);
+        if (u->replaced) {
+            const char *ret_a = nullptr;
+            if (tt_peek_copy(&ret_a, ptxt_raw, sizeof ret_a) && (d.flags & PNF_CONV_RECV) && u->orig_w) {
                 int room = std::min(cap, rd_cap(pmax_raw));
                 if (ret_a && room > 0) {
                     auto wv = pager_a2w(ret_a);
-                    pager_copy_w_trunc(orig_w, room, wv);
+                    pager_copy_w_trunc(u->orig_w, room, wv);
                 }
             }
-            wr_ptr(ptxt_raw, orig_w);
+            (void)tt_poke_copy(ptxt_raw, &u->orig_w, sizeof u->orig_w);
         }
+        delete u;
         return res;
     }
 
@@ -316,17 +332,18 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
     if (code == (UINT)-809 || code == (UINT)-806) {
         size_t off = (code == (UINT)-809) ? (is64 ? 28u : 16u) : (is64 ? 32u : 20u);
         size_t wsz = (code == (UINT)-809) ? (is64 ? 552u : 536u) : (is64 ? 560u : 544u);
-        size_t asz = (code == (UINT)-809) ? (is64 ? 288u : 276u) : (is64 ? 296u : 284u);
         if (!tt_mem_readable(hdr, wsz)) return 0;
-        std::vector<uint8_t> tmp(asz, 0);
-        memcpy(tmp.data(), hdr, off);
-        ((PNMHDR_ *)tmp.data())->code = (code == (UINT)-809) ? (UINT)-808 : (UINT)-805;
-        std::string a = pager_w2a((const WCHAR *)((const uint8_t *)hdr + off), 260u);
-        size_t n = std::min<size_t>(a.size(), 259u);
-        if (n) memcpy(tmp.data() + off, a.data(), n);
+        alignas(8) uint8_t tmp[304] = {};
+        memcpy(tmp, hdr, off);
+        ((PNMHDR_ *)tmp)->code = (code == (UINT)-809) ? (UINT)-808 : (UINT)-805;
+        {
+            std::string a = pager_w2a((const WCHAR *)((const uint8_t *)hdr + off), 260u);
+            size_t n = std::min<size_t>(a.size(), 259u);
+            if (n) memcpy(tmp + off, a.data(), n);
+        }
         if (code == (UINT)-806)
-            memcpy(tmp.data() + off + 260u, (const uint8_t *)hdr + off + 260u * sizeof(WCHAR), sizeof(int));
-        return pSm(parent, 0x004E, wp, (LPARAM)tmp.data());
+            memcpy(tmp + off + 260u, (const uint8_t *)hdr + off + 260u * sizeof(WCHAR), sizeof(int));
+        return pSm(parent, 0x004E, wp, (LPARAM)tmp);
     }
 
     /* 3. DTN_FORMATW (-743 -> -756) */
@@ -337,22 +354,40 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
         uint8_t *base = (uint8_t *)hdr;
         auto rd_ptr = [](const void *p) { void *v; memcpy(&v, p, sizeof v); return v; };
         auto wr_ptr = [](void *p, const void *v) { memcpy(p, &v, sizeof v); };
-        const WCHAR *orig_fmt = (const WCHAR *)rd_ptr(base + fmt_off);
-        std::string fmt_a;
-        if (orig_fmt) { fmt_a = pager_w2a(orig_fmt); wr_ptr(base + fmt_off, fmt_a.c_str()); }
+        struct DtnUndo {
+            std::string fmt_a;
+            uint8_t *pfmt = nullptr;
+            const WCHAR *orig_fmt = nullptr;
+            static void unwind(void *p) {
+                auto *u = static_cast<DtnUndo *>(p);
+                if (u->orig_fmt && u->pfmt) (void)tt_poke_copy(u->pfmt, &u->orig_fmt, sizeof u->orig_fmt);
+                delete u;
+            }
+        };
+        DtnUndo *u = new (std::nothrow) DtnUndo();
+        if (!u) return 0;
+        tt::UnwindUndo undo(u, DtnUndo::unwind);
+        u->pfmt = base + fmt_off;
+        u->orig_fmt = (const WCHAR *)rd_ptr(u->pfmt);
+        if (u->orig_fmt) { u->fmt_a = pager_w2a(u->orig_fmt); wr_ptr(u->pfmt, u->fmt_a.c_str()); }
         char *sz_a = (char *)(base + sz_off);
         wr_ptr(base + disp_off, sz_a);
         hdr->code = (UINT)-756;
         LRESULT res = pSm(parent, 0x004E, wp, (LPARAM)hdr);
-        if (orig_fmt) wr_ptr(base + fmt_off, orig_fmt);
-        const char *ret_p = (const char *)rd_ptr(base + disp_off);
-        if (ret_p == sz_a) {
-            auto wv = pager_a2w(sz_a);
-            pager_copy_w_trunc((WCHAR *)sz_a, 64, wv);
-            wr_ptr(base + disp_off, sz_a);
-        } else if (ret_p && alive()) {
-            ps->ret_buf = pager_a2w(ret_p);
-            wr_ptr(base + disp_off, ps->ret_buf.data());
+        undo.end();
+        if (u->orig_fmt) (void)tt_poke_copy(u->pfmt, &u->orig_fmt, sizeof u->orig_fmt);
+        delete u;
+        const char *ret_p = nullptr;
+        if (tt_peek_copy(&ret_p, base + disp_off, sizeof ret_p)) {
+            if (ret_p == sz_a) {
+                auto wv = pager_a2w(sz_a);
+                pager_copy_w_trunc((WCHAR *)sz_a, 64, wv);
+                (void)tt_poke_copy(base + disp_off, &sz_a, sizeof sz_a);
+            } else if (ret_p && alive()) {
+                ps->ret_buf = pager_a2w(ret_p);
+                WCHAR *rp = ps->ret_buf.data();
+                (void)tt_poke_copy(base + disp_off, &rp, sizeof rp);
+            }
         }
         return res;
     }
@@ -365,38 +400,52 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
         if (!tt_mem_writable(hdr, nm_sz)) return 0;
         uint8_t *pitem = nullptr;
         memcpy(&pitem, (uint8_t *)hdr + pitem_off, sizeof pitem);
-        WCHAR *orig_txt = nullptr, *orig_ftxt = nullptr;
-        uint8_t *pfilt = nullptr;
-        std::string atxt, aftxt;
+        struct HdnUndo {
+            std::string atxt, aftxt;
+            uint8_t *ptxt = nullptr, *pfilt = nullptr;
+            WCHAR *orig_txt = nullptr, *orig_ftxt = nullptr;
+            static void unwind(void *p) {
+                auto *u = static_cast<HdnUndo *>(p);
+                if (u->orig_txt && u->ptxt) (void)tt_poke_copy(u->ptxt, &u->orig_txt, sizeof u->orig_txt);
+                if (u->orig_ftxt && u->pfilt) (void)tt_poke_copy(u->pfilt, &u->orig_ftxt, sizeof u->orig_ftxt);
+                delete u;
+            }
+        };
+        HdnUndo *u = new (std::nothrow) HdnUndo();
+        if (!u) return 0;
+        tt::UnwindUndo undo(u, HdnUndo::unwind);
         if (pitem && tt_mem_writable(pitem, hdi_min)) {
             UINT mask = tt_rd32_le(pitem);
             WCHAR *txt_p = nullptr;
             memcpy(&txt_p, pitem + txt_off, sizeof txt_p);
             if ((mask & 2u /* HDI_TEXT */) && txt_p) {
-                orig_txt = txt_p;
-                atxt = pager_w2a(orig_txt);
-                char *ad = atxt.data();
-                memcpy(pitem + txt_off, &ad, sizeof ad);
+                u->ptxt = pitem + txt_off;
+                u->orig_txt = txt_p;
+                u->atxt = pager_w2a(u->orig_txt);
+                char *ad = u->atxt.data();
+                memcpy(u->ptxt, &ad, sizeof ad);
             }
             if ((mask & 0x100u /* HDI_FILTER */) && tt_mem_writable(pitem, hdi_flt_sz) &&
                 ((tt_rd32_le(pitem + type_off) & 0x8003u) == 0)) {
-                memcpy(&pfilt, pitem + flt_off, sizeof pfilt);
-                if (pfilt && tt_mem_writable(pfilt, is64 ? 16u : 8u)) {
+                memcpy(&u->pfilt, pitem + flt_off, sizeof u->pfilt);
+                if (u->pfilt && tt_mem_writable(u->pfilt, is64 ? 16u : 8u)) {
                     WCHAR *ft_p = nullptr;
-                    memcpy(&ft_p, pfilt, sizeof ft_p);
+                    memcpy(&ft_p, u->pfilt, sizeof ft_p);
                     if (ft_p) {
-                        orig_ftxt = ft_p;
-                        aftxt = pager_w2a(orig_ftxt);
-                        char *afd = aftxt.data();
-                        memcpy(pfilt, &afd, sizeof afd);
+                        u->orig_ftxt = ft_p;
+                        u->aftxt = pager_w2a(u->orig_ftxt);
+                        char *afd = u->aftxt.data();
+                        memcpy(u->pfilt, &afd, sizeof afd);
                     }
                 }
             }
         }
         hdr->code = code + 20u;
         LRESULT res = pSm(parent, 0x004E, wp, (LPARAM)hdr);
-        if (orig_txt) memcpy(pitem + txt_off, &orig_txt, sizeof orig_txt);
-        if (orig_ftxt) memcpy(pfilt, &orig_ftxt, sizeof orig_ftxt);
+        undo.end();
+        if (u->orig_txt) (void)tt_poke_copy(u->ptxt, &u->orig_txt, sizeof u->orig_txt);
+        if (u->orig_ftxt) (void)tt_poke_copy(u->pfilt, &u->orig_ftxt, sizeof u->orig_ftxt);
+        delete u;
         return res;
     }
 
@@ -407,27 +456,32 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
         size_t hi_w = is64 ? 192u : 176u, hi_a = is64 ? 112u : 96u;
         if (!tt_mem_writable(hdr, wsz)) return 0;
         uint8_t *wb = (uint8_t *)hdr;
-        std::vector<uint8_t> ab(asz, 0);
-        memcpy(ab.data(), wb, lp_off);
-        ((PNMHDR_ *)ab.data())->code = (UINT)-520;
-        *(char **)(ab.data() + lp_off) = (char *)(ab.data() + sz_off);
-        std::string sa = pager_w2a((const WCHAR *)(wb + sz_off));
-        size_t n = std::min<size_t>(sa.size(), 79);
-        if (n) memcpy(ab.data() + sz_off, sa.data(), n);
-        memcpy(ab.data() + hi_a, wb + hi_w, asz - hi_a);
-        LRESULT res = pSm(parent, 0x004E, wp, (LPARAM)ab.data());
-        memcpy(wb + hi_w, ab.data() + hi_a, asz - hi_a);
-        const char *ret_lp = *(const char **)(ab.data() + lp_off);
-        const char *asz_ptr = (const char *)(ab.data() + sz_off);
+        alignas(8) uint8_t ab[144] = {};
+        memcpy(ab, wb, lp_off);
+        ((PNMHDR_ *)ab)->code = (UINT)-520;
+        *(char **)(ab + lp_off) = (char *)(ab + sz_off);
+        {
+            std::string sa = pager_w2a((const WCHAR *)(wb + sz_off));
+            size_t n = std::min<size_t>(sa.size(), 79);
+            if (n) memcpy(ab + sz_off, sa.data(), n);
+        }
+        memcpy(ab + hi_a, wb + hi_w, asz - hi_a);
+        LRESULT res = pSm(parent, 0x004E, wp, (LPARAM)ab);
+        (void)tt_poke_copy(wb + hi_w, ab + hi_a, asz - hi_a);
+        const char *ret_lp = *(const char **)(ab + lp_off);
+        const char *asz_ptr = (const char *)(ab + sz_off);
         WCHAR *wsz_ptr = (WCHAR *)(wb + sz_off);
         if (ret_lp && ((uintptr_t)ret_lp >> 16) == 0) {
-            wsz_ptr[0] = 0;
-            *(const WCHAR **)(wb + lp_off) = (const WCHAR *)ret_lp;
+            WCHAR z = 0;
+            (void)tt_poke_copy(wsz_ptr, &z, sizeof z);
+            const WCHAR *wp_out = (const WCHAR *)ret_lp;
+            (void)tt_poke_copy(wb + lp_off, &wp_out, sizeof wp_out);
         } else if (alive()) {
             const char *src = (ret_lp && ret_lp != asz_ptr) ? ret_lp : asz_ptr;
             ps->ret_buf = pager_a2w(src ? src : "");
             pager_copy_w_trunc(wsz_ptr, 80, ps->ret_buf);
-            *(WCHAR **)(wb + lp_off) = (ps->ret_buf.size() > 80) ? ps->ret_buf.data() : wsz_ptr;
+            WCHAR *wp_out = (ps->ret_buf.size() > 80) ? ps->ret_buf.data() : wsz_ptr;
+            (void)tt_poke_copy(wb + lp_off, &wp_out, sizeof wp_out);
         }
         return res;
     }
@@ -2210,8 +2264,15 @@ static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if (s->dead) return 0;
             if (code == 1 /* CBN_SELCHANGE */ || code == 9 /* CBN_SELENDOK */ || code == 8 /* CBN_CLOSEUP */) {
                 if (s->edit && sel >= 0 && sel < (int)s->items.size() && pSm) {
-                    std::u16string txt = s->items[(size_t)sel].has_text ? s->items[(size_t)sel].text : std::u16string();
-                    pSm(s->edit, 0x000C /* WM_SETTEXT */, 0, (LPARAM)(const WCHAR *)txt.c_str());
+                    tt::BoxVec<WCHAR> txt;
+                    if (txt.v) {
+                        if (s->items[(size_t)sel].has_text) {
+                            const auto &src = s->items[(size_t)sel].text;
+                            if (tt::try_vec_grow(*txt.v, src.size() + 1)) txt.v->assign(src.begin(), src.end());
+                        }
+                        if (tt::try_vec_grow(*txt.v, txt.v->size() + 1)) txt.v->push_back(0);
+                        pSm(s->edit, 0x000C /* WM_SETTEXT */, 0, (LPARAM)(txt.v->empty() ? (const WCHAR *)u"" : txt.v->data()));
+                    }
                     if (s->dead) return 0;
                 }
                 if (code == 8 /* CBN_CLOSEUP */) {
@@ -2236,15 +2297,19 @@ static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         int idx = (int)ci.iItem;
         if (idx == -1) idx = n;
         if (idx < 0 || idx > n) return -1;
-        comboex_item it;
-        if (ci.mask & CBEIF_TEXT_) it.text = cbe_text_in(ci.pszText, ansi, &it.text_cb, &it.has_text);
-        if (ci.mask & CBEIF_IMAGE_) it.image = ci.iImage;
-        if (ci.mask & CBEIF_SELECTEDIMAGE_) it.sel_image = ci.iSelectedImage;
-        if (ci.mask & CBEIF_OVERLAY_) it.overlay = ci.iOverlay;
-        if (ci.mask & CBEIF_INDENT_) it.indent = ci.iIndent;
-        if (ci.mask & CBEIF_LPARAM_) it.lparam = ci.lParam;
-        s->items.insert(s->items.begin() + idx, it);
-        if (s->combo && pSm) pSm(s->combo, 0x014A /* CB_INSERTSTRING */, (WPARAM)idx, (LPARAM)it.lparam);
+        LPARAM item_lp = 0;
+        {
+            comboex_item it;
+            if (ci.mask & CBEIF_TEXT_) it.text = cbe_text_in(ci.pszText, ansi, &it.text_cb, &it.has_text);
+            if (ci.mask & CBEIF_IMAGE_) it.image = ci.iImage;
+            if (ci.mask & CBEIF_SELECTEDIMAGE_) it.sel_image = ci.iSelectedImage;
+            if (ci.mask & CBEIF_OVERLAY_) it.overlay = ci.iOverlay;
+            if (ci.mask & CBEIF_INDENT_) it.indent = ci.iIndent;
+            if (ci.mask & CBEIF_LPARAM_) it.lparam = ci.lParam;
+            item_lp = it.lparam;
+            s->items.insert(s->items.begin() + idx, std::move(it));
+        }
+        if (s->combo && pSm) pSm(s->combo, 0x014A /* CB_INSERTSTRING */, (WPARAM)idx, item_lp);
         return s->dead ? -1 : idx;
     }
     case 0x0144 /* CBEM_DELETEITEM / CB_DELETESTRING */: {
@@ -2337,12 +2402,21 @@ static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (ci.mask & CBEIF_TEXT_) {
             it->text = cbe_text_in(ci.pszText, ansi, &it->text_cb, &it->has_text);
             if (ci.iItem == -1 && s->edit && pSm) {
-                std::u16string edit_txt = it->text;
                 if (ansi && pSmA) {
-                    tt::A8 a((const WCHAR *)edit_txt.c_str());
-                    pSmA(s->edit, 0x000C /* WM_SETTEXT */, 0, (LPARAM)a.c_str());
+                    char *abuf = tt_w2a((const WCHAR *)it->text.c_str(), -1, tt_acp);
+                    tt::UnwindUndo a_undo(abuf, free);
+                    pSmA(s->edit, 0x000C /* WM_SETTEXT */, 0, (LPARAM)(abuf ? abuf : ""));
+                    a_undo.end();
+                    free(abuf);
                 } else {
-                    pSm(s->edit, 0x000C /* WM_SETTEXT */, 0, (LPARAM)(const WCHAR *)edit_txt.c_str());
+                    tt::BoxVec<WCHAR> edit_txt;
+                    if (edit_txt.v) {
+                        if (tt::try_vec_grow(*edit_txt.v, it->text.size() + 1)) {
+                            edit_txt.v->assign(it->text.begin(), it->text.end());
+                            edit_txt.v->push_back(0);
+                        }
+                        pSm(s->edit, 0x000C /* WM_SETTEXT */, 0, (LPARAM)(edit_txt.v->empty() ? (const WCHAR *)u"" : edit_txt.v->data()));
+                    }
                 }
                 if (s->dead) return TRUE;
                 if (s->edit) {

@@ -23,6 +23,7 @@
 #include "tsf_ime_bridge.h"
 #include "util/code_ptr.h"
 #include "util/acp_cut.h"
+#include "util/box_vec.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/k32_alloc.h"
@@ -1425,16 +1426,30 @@ UINT tt_imm_associate_context_ex(HWND h, void *himc, DWORD flags, bool notify)
         target_ref = imc_ref(p);
         target_c = p;
     }
-    std::vector<HWND> targets = { h };
-    if (flags & IACE_CHILDREN) {   /* every descendant too */
-        typedef HWND (WINAPI *gw_t)(HWND, UINT); gw_t gw = api<gw_t>("user32", "GetWindow");
-        for (size_t k = 0; k < targets.size() && k < 4096; k++)
-            for (HWND ch = gw(targets[k], 5 /* GW_CHILD */); ch; ch = gw(ch, 2 /* GW_HWNDNEXT */)) targets.push_back(ch);
-    }
-    HWND f = focus_window();
+    HWND f = nullptr;
     imc *focus_old = nullptr, *focus_new = nullptr;
     bool focus_changed = false;
     {
+        std::vector<HWND> targets;
+        if (!tt::try_vec_grow(targets, 1)) return 2;
+        targets.push_back(h);
+        if (flags & IACE_CHILDREN) {   /* every descendant too */
+            typedef HWND (WINAPI *gw_t)(HWND, UINT); gw_t gw = api<gw_t>("user32", "GetWindow");
+            std::unordered_set<HWND> seen;
+            if (tt::try_alloc_probe(64)) seen.insert(h);
+            for (size_t k = 0; k < targets.size(); k++) {
+                for (HWND ch = gw(targets[k], 5 /* GW_CHILD */); ch; ch = gw(ch, 2 /* GW_HWNDNEXT */)) {
+                    if (seen.count(ch)) break;
+                    if (seen.size() + 1 >= seen.bucket_count() &&
+                        !tt::try_alloc_probe(std::max<size_t>(64, seen.bucket_count() * 2 * sizeof(void *))))
+                        break;
+                    seen.insert(ch);
+                    if (!tt::try_vec_grow(targets, targets.size() + 1)) break;
+                    targets.push_back(ch);
+                }
+            }
+        }
+        f = focus_window();
         tt::ScopedLock l(imm_lock);
         if (target_c && !is_live_imc_locked(target_c)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 2; }
         for (HWND t : targets) {
@@ -2566,7 +2581,6 @@ void sync_ime_ui_window(DWORD tid, void *hkl)
 {
     DWORD kl = (DWORD)(uintptr_t)hkl;
     HWND def = nullptr, old_ui = nullptr;
-    std::u16string ui_cls;
     HINSTANCE mod = nullptr;
     void *cur_himc = nullptr;
     bool has_loaded = false;
@@ -2594,15 +2608,18 @@ void sync_ime_ui_window(DWORD tid, void *hkl)
     if (has_loaded && def && tt_window_get(def)) {
         ime_mod_guard g;
         if (g.acquire(hkl)) {
-            {
+            tt::BoxVec<WCHAR> ui_cls;
+            if (ui_cls.v) {
                 tt::ScopedLock l(imm_lock);
                 auto iit = installed_imes.find(kl);
-                if (iit != installed_imes.end() && iit->second.mod && !iit->second.ui_class.empty()) {
-                    ui_cls = iit->second.ui_class;
+                if (iit != installed_imes.end() && iit->second.mod && !iit->second.ui_class.empty() &&
+                    tt::try_vec_grow(*ui_cls.v, iit->second.ui_class.size() + 1)) {
+                    ui_cls.v->assign(iit->second.ui_class.begin(), iit->second.ui_class.end());
+                    ui_cls.v->push_back(0);
                     mod = iit->second.mod;
                 }
             }
-            if (!ui_cls.empty() && mod && tt_window_get(def)) {
+            if (ui_cls.v && ui_cls.v->size() > 1 && mod && tt_window_get(def)) {
                 tt::UnwindUndo create_undo(nullptr, clear_creating_ime_tid_unwind, /*at_end=*/true);
                 {
                     tt::ScopedLock l(imm_lock);
@@ -2610,7 +2627,7 @@ void sync_ime_ui_window(DWORD tid, void *hkl)
                     create_undo.held((void *)(uintptr_t)tid);
                 }
                 HWND ui = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *)>("user32", "CreateWindowExW")(
-                    0, (const WCHAR *)ui_cls.c_str(), (const WCHAR *)u"",
+                    0, ui_cls.v->data(), (const WCHAR *)u"",
                     0x88000000u /* WS_POPUP | WS_DISABLED */, 0, 0, 0, 0, def, nullptr, mod, nullptr);
                 {
                     tt::ScopedLock l(imm_lock);

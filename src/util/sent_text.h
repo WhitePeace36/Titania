@@ -2,6 +2,7 @@
  * subclassed, so neither answer is a size to rely on; only what was allocated here is. */
 #pragma once
 #include "titania.h"
+#include "unwind_undo.h"
 #include <limits.h>
 #include <stdint.h>
 #include <string>
@@ -15,33 +16,32 @@ struct SpareBlock { void *p = nullptr; ~SpareBlock() { tt_heap_free(p); } };
 inline thread_local SpareBlock t_item_block;   /* the last small block of this thread: no heap call per message */
 struct ItemText {
     static constexpr size_t SMALL = 2048;
-    void *data = nullptr;   /* room + 1 characters of either kind, zeroed; null: len < 0, or no memory */
     const LRESULT len;      /* the length message's answer */
     const size_t room;      /* the same, or more: the text ends there at the latest */
+    void *data = nullptr;   /* room + 1 characters of either kind, zeroed; null: len < 0, or no memory */
     LRESULT r = -1;         /* the text message's answer */
+    UnwindUndo u;
 
     /* the block alone, for a caller that sends the text message itself */
-    explicit ItemText(LRESULT n, bool more = false) : len(n), room(n < 0 ? 0 : more ? more_room((size_t)n) : (size_t)n)
-    {
-        if (n < 0 || room >= SIZE_MAX / 2 - 1) return;
-        size_t need = (room + 1) * 2;
-        if (need > SMALL) { data = tt_heap_alloc(need, true); return; }
-        data = t_item_block.p;
-        t_item_block.p = nullptr;   /* a procedure that asks for a text itself gets another block */
-        if (data || (data = tt_heap_alloc(SMALL, false))) memset(data, 0, need);   /* the rest is never read */
-    }
+    __attribute__((always_inline)) explicit ItemText(LRESULT n, bool more = false)
+        : len(n), room(n < 0 ? 0 : more ? more_room((size_t)n) : (size_t)n),
+          data(alloc_block(n, room)), u(data, free_block, false) {}
     /* send(message, wParam, lParam); text_msg: 0x0189 LB_GETTEXT or 0x0148 CB_GETLBTEXT. A length above max_len is taken
      * as -1. The text message is not sent when data is null. more: more_room() characters instead of the length */
     template <class Send>
+    __attribute__((always_inline))
     ItemText(Send &&send, UINT text_msg, WPARAM item, bool wide, LRESULT max_len = INTPTR_MAX, bool more = false)
-        : ItemText(checked_len((LRESULT)send(text_msg == 0x0148 ? 0x0149u : 0x018Au, item, (LPARAM)0), max_len), more)
+        : len(checked_len((LRESULT)send(text_msg == 0x0148 ? 0x0149u : 0x018Au, item, (LPARAM)0), max_len)),
+          room(len < 0 ? 0 : more ? more_room((size_t)len) : (size_t)len),
+          data(alloc_block(len, room)), u(data, free_block, false)
     {
         if (!data) return;
         r = (LRESULT)send(text_msg, item, (LPARAM)data);
         end(wide);
     }
-    ~ItemText()
+    __attribute__((always_inline)) ~ItemText()
     {
+        u.end();
         if (data && (room + 1) * 2 <= SMALL && !t_item_block.p) t_item_block.p = data;
         else tt_heap_free(data);
     }
@@ -55,6 +55,17 @@ struct ItemText {
 
 private:
     static LRESULT checked_len(LRESULT n, LRESULT max_len) { return n > max_len ? -1 : n; }
+    static void *alloc_block(LRESULT n, size_t r_chars)
+    {
+        if (n < 0 || r_chars >= SIZE_MAX / 2 - 1) return nullptr;
+        size_t need = (r_chars + 1) * 2;
+        if (need > SMALL) return tt_heap_alloc(need, true);
+        void *p = t_item_block.p;
+        t_item_block.p = nullptr;   /* a procedure that asks for a text itself gets another block */
+        if (p || (p = tt_heap_alloc(SMALL, false))) memset(p, 0, need);   /* the rest is never read */
+        return p;
+    }
+    static void free_block(void *p) { tt_heap_free(p); }
 };
 
 /* a window's text (GetWindowTextLengthW, GetWindowTextW); empty when the length is no size one can allocate */
@@ -67,7 +78,9 @@ static inline std::u16string window_text(HWND h)
     if (n <= 0) return {};
     WCHAR *b = (WCHAR *)calloc((size_t)n + 2, sizeof(WCHAR));   /* calloc: the size cannot wrap; one more: it always ends */
     if (!b) return {};
+    UnwindUndo u(b, free, false);
     get_text(h, b, n < INT_MAX ? n + 1 : n);
+    u.end();
     std::u16string s((const char16_t *)b);
     free(b);
     return s;

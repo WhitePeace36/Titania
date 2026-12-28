@@ -19870,3 +19870,18 @@ src/services.cpp                      ^test_ea_msiserver_1440\b
 src/msi_product.cpp                   ^test_ea_msiserver_1440\b
 gen/skeleton.txt                      ^test_ea_msiserver_1440\b
 tests/test_ea_msiserver_1440.c        ^test_ea_msiserver_1440\b
+# test_h26_wsi_ui_1440: Bug Hunt 26 GFX/WSI/UI P1 & P2
+gen/gen_opengl.py                     ^test_h26_wsi_ui_1440\b
+src/opengl.cpp                        ^test_h26_wsi_ui_1440\b
+src/vulkan.cpp                        ^test_h26_wsi_ui_1440\b
+src/d3dkmt.cpp                        ^test_h26_wsi_ui_1440\b
+src/util/sent_text.h                  ^test_h26_wsi_ui_1440\b
+src/combobox.cpp                      ^test_h26_wsi_ui_1440\b
+src/win32u_ext.cpp                    ^test_h26_wsi_ui_1440\b
+src/user32_geom.cpp                   ^test_h26_wsi_ui_1440\b
+src/user32_window.cpp                 ^test_h26_wsi_ui_1440\b
+src/user32_ui_ext.cpp                 ^test_h26_wsi_ui_1440\b
+src/imm.cpp                           ^test_h26_wsi_ui_1440\b
+src/menu.cpp                          ^test_h26_wsi_ui_1440\b
+src/comctl32.cpp                      ^test_h26_wsi_ui_1440\b
+tests/test_h26_wsi_ui_1440.c          ^test_h26_wsi_ui_1440\b

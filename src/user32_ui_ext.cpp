@@ -8,6 +8,7 @@
  * and undocumented shell/desktop/hook/compat helpers.
  */
 #include "user32_internal.h"
+#include "util/box_vec.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/sid.h"
@@ -283,14 +284,18 @@ static WINAPI UINT tt_ArrangeIconicWindows(HWND hWnd)
     auto pSpi = u_fn<spi_t>(&s6, "user32", "SystemParametersInfoW");
     if (!hWnd || (!tt_window_get(hWnd) && (!pGdw || hWnd != pGdw()))) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (!pGcr || !pEcw || !pSwp || !pGsm) return 0;
-    struct collect_t { HWND parent; std::vector<HWND> list; } col{ hWnd, {} };
+    tt::BoxVec<HWND> list;
+    if (!list.v) return 0;
+    struct collect_t { HWND parent; std::vector<HWND> *list; } col{ hWnd, list.v };
     pEcw(hWnd, [](HWND child, LPARAM lp) WINAPI -> BOOL {
         auto *c = (collect_t *)lp;
         tt_window *w = tt_window_get(child);
-        if (w && arrange_parent_is(w, c->parent) && w->visible && w->minimized) c->list.push_back(child);
+        if (w && arrange_parent_is(w, c->parent) && w->visible && w->minimized &&
+            tt::try_vec_grow(*c->list, c->list->size() + 1))
+            c->list->push_back(child);
         return TRUE;
     }, (LPARAM)&col);
-    if (col.list.empty()) return 0;
+    if (list.v->empty()) return 0;
     struct { UINT cb; int w, hgap, vgap, arrange; } mm = { sizeof mm, 0, 0, 0, 0 };
     if (!pSpi || !pSpi(0x2B /* SPI_GETMINIMIZEDMETRICS */, sizeof mm, &mm, 0)) mm = { sizeof mm, 0, 0, 0, 0 };
     RECT cr = {};
@@ -300,41 +305,49 @@ static WINAPI UINT tt_ArrangeIconicWindows(HWND hWnd)
     int dx = right ? -(cx + mm.hgap) : cx + mm.hgap, dy = top ? cy + mm.vgap : -(cy + mm.vgap);
     int x0 = right ? cr.right - mm.hgap - cx : cr.left + mm.hgap, y0 = top ? cr.top + mm.vgap : cr.bottom - mm.vgap - cy;
     int x = x0, y = y0;
-    for (HWND h : col.list) {
+    for (HWND h : *list.v) {
         if (!vert && (x < cr.left || x + cx > cr.right)) { x = x0; y += dy; }
         if (vert && (y < cr.top || y + cy > cr.bottom)) { y = y0; x += dx; }
         pSwp(h, nullptr, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);
         if (vert) y += dy; else x += dx;
     }
-    return (UINT)col.list.size();
+    return (UINT)list.v->size();
 }
 
 namespace {
 /* the children Cascade/TileWindows move: the parent's own, visible, with a whole caption, enabled with
  * MDITILE_SKIPDISABLED, not minimized; top of the Z order first (user32:win:14300, 14494) */
-std::vector<HWND> collect_arrange_kids(HWND parent, UINT wHow, UINT cKids, const HWND *lpKids)
+void collect_arrange_kids(HWND parent, UINT wHow, UINT cKids, const HWND *lpKids, std::vector<HWND> &res)
 {
-    std::vector<HWND> res;
     auto take = [&](HWND h) {
         tt_window *w = tt_window_get(h);
         if (!w || !arrange_parent_is(w, parent) || !w->visible || w->minimized || (w->style & WS_CAPTION) != WS_CAPTION) return;
         if ((wHow & 2 /* MDITILE_SKIPDISABLED */) && !w->enabled) return;
-        res.push_back(h);
+        if (tt::try_vec_grow(res, res.size() + 1)) res.push_back(h);
     };
     if (lpKids && cKids > 0) {
-        if ((size_t)cKids > SIZE_MAX / sizeof(HWND) || !tt_mem_readable(lpKids, (size_t)cKids * sizeof(HWND))) return res;
-        std::vector<HWND> kids(lpKids, lpKids + cKids);   /* one snapshot of the caller's array */
+        size_t bytes = 0;
+        if ((size_t)cKids > SIZE_MAX / sizeof(HWND)) return;
+        bytes = (size_t)cKids * sizeof(HWND);
+        if (!tt_mem_readable(lpKids, bytes)) return;
+        std::vector<HWND> kids;
+        if (!tt::try_vec_grow(kids, cKids)) return;
+        kids.resize(cKids);
+        if (!tt_peek_copy(kids.data(), lpKids, bytes)) return;   /* one snapshot of the caller's array */
         for (HWND h : kids) take(h);
-        return res;
+        return;
     }
     typedef BOOL (WINAPI *ecw_t)(HWND, BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
     static void *slot_;
     auto pEcw = u_fn<ecw_t>(&slot_, "user32", "EnumChildWindows");
-    if (!pEcw) return res;
+    if (!pEcw) return;
     std::vector<HWND> all;
-    pEcw(parent, [](HWND h, LPARAM lp) WINAPI -> BOOL { ((std::vector<HWND> *)lp)->push_back(h); return TRUE; }, (LPARAM)&all);
+    pEcw(parent, [](HWND h, LPARAM lp) WINAPI -> BOOL {
+        auto *v = (std::vector<HWND> *)lp;
+        if (tt::try_vec_grow(*v, v->size() + 1)) v->push_back(h);
+        return TRUE;
+    }, (LPARAM)&all);
     for (HWND h : all) take(h);
-    return res;
 }
 bool arrange_target(HWND &parent, const RECT *lpRect, RECT *rc)
 {
@@ -366,18 +379,20 @@ static WINAPI WORD tt_CascadeWindows(HWND hwndParent, UINT wHow, const RECT *lpR
     auto pGsm = u_fn<gsm_t>(&s4, "user32", "GetSystemMetrics");
     RECT rc;
     if (!arrange_target(hwndParent, lpRect, &rc)) return 0;
-    std::vector<HWND> kids = collect_arrange_kids(hwndParent, wHow, cKids, lpKids);
-    if (kids.empty() || !pSwp || !pGsm) return 0;
+    tt::BoxVec<HWND> kids;
+    if (!kids.v) return 0;
+    collect_arrange_kids(hwndParent, wHow, cKids, lpKids, *kids.v);
+    if (kids.v->empty() || !pSwp || !pGsm) return 0;
     int step = pGsm(4 /* SM_CYCAPTION */) + pGsm(8 /* SM_CYDLGFRAME */);
     int ww = std::max<int>(100, (rc.right - rc.left) * 3 / 4), wh = std::max<int>(100, (rc.bottom - rc.top) * 3 / 4);
     int x = rc.left, y = rc.top;
-    for (auto it = kids.rbegin(); it != kids.rend(); ++it) {
+    for (auto it = kids.v->rbegin(); it != kids.v->rend(); ++it) {
         pSwp(*it, nullptr, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE | arrange_size_flags(*it));
         x += step; y += step;
         if (x + ww > rc.right) x = rc.left;
         if (y + wh > rc.bottom) y = rc.top;
     }
-    return (WORD)kids.size();
+    return (WORD)kids.v->size();
 }
 
 /* columns filled top to bottom, top of the Z order first: floor(sqrt(n)) columns (MDITILE_HORIZONTAL) or
@@ -389,9 +404,11 @@ static WINAPI WORD tt_TileWindows(HWND hwndParent, UINT wHow, const RECT *lpRect
     auto pSwp = u_fn<swp_t>(&s3, "user32", "SetWindowPos");
     RECT rc;
     if (!arrange_target(hwndParent, lpRect, &rc)) return 0;
-    std::vector<HWND> kids = collect_arrange_kids(hwndParent, wHow, cKids, lpKids);
-    if (kids.empty() || !pSwp) return 0;
-    int n = (int)kids.size(), k = std::max(1, (int)std::sqrt((double)n));
+    tt::BoxVec<HWND> kids;
+    if (!kids.v) return 0;
+    collect_arrange_kids(hwndParent, wHow, cKids, lpKids, *kids.v);
+    if (kids.v->empty() || !pSwp) return 0;
+    int n = (int)kids.v->size(), k = std::max(1, (int)std::sqrt((double)n));
     while ((k + 1) * (k + 1) <= n) k++;
     while (k * k > n) k--;
     int cols = (wHow & 1 /* MDITILE_HORIZONTAL */) ? k : n / k, base = n / cols, extra = n % cols;
@@ -399,7 +416,7 @@ static WINAPI WORD tt_TileWindows(HWND hwndParent, UINT wHow, const RECT *lpRect
     for (int c = 0; c < cols; c++) {
         int rows = base + (c >= cols - extra ? 1 : 0), ch = (rc.bottom - rc.top) / rows;
         for (int r = 0; r < rows; r++, i++)
-            pSwp(kids[i], nullptr, rc.left + c * cw, rc.top + r * ch, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE | arrange_size_flags(kids[i]));
+            pSwp((*kids.v)[i], nullptr, rc.left + c * cw, rc.top + r * ch, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE | arrange_size_flags((*kids.v)[i]));
     }
     return (WORD)n;
 }
@@ -461,12 +478,14 @@ LONG broadcast_sys_msg(DWORD flags, DWORD *lpInfo, UINT msg, WPARAM wp, LPARAM l
     if (!pEw || !pPm || !pSm) return 1;
     if (recips == 0) recips = 0x00000008u; /* BSM_APPLICATIONS */
     DWORD self_pid = (flags & 0x00000002u /* BSF_IGNORECURRENTTASK */) && pGcp ? pGcp() : 0;
-    std::vector<HWND> wins;
+    tt::BoxVec<HWND> wins;
+    if (!wins.v) return 0;
     pEw([](HWND h, LPARAM l) WINAPI -> BOOL {
-        ((std::vector<HWND> *)l)->push_back(h);
+        auto *v = (std::vector<HWND> *)l;
+        if (tt::try_vec_grow(*v, v->size() + 1)) v->push_back(h);
         return TRUE;
-    }, (LPARAM)&wins);
-    for (HWND h : wins) {
+    }, (LPARAM)wins.v);
+    for (HWND h : *wins.v) {
         if ((flags & 0x00000002u /* BSF_IGNORECURRENTTASK */) && pWtp) {
             DWORD pid = 0;
             pWtp(h, &pid);

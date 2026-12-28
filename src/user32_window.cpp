@@ -3760,28 +3760,30 @@ static LRESULT WINAPI shell_tray_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     if (m == 0x0111 /* WM_COMMAND */) {
         WORD id = (WORD)(wp & 0xFFFFu);
         if (id == 419 /* TRAY_MINIMIZE_ALL */) {
-            std::vector<HWND> to_min;
+            tt::BoxVec<HWND> to_min;
+            if (!to_min.v) return 0;
             pthread_mutex_lock(&win_lock);
             for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
                 if (!c->destroyed && c->visible && !c->minimized && !c->message_only && !tt_is_child(c))
-                    to_min.push_back(c->hwnd);
+                    to_min.v->push_back(c->hwnd);
             }
             pthread_mutex_unlock(&win_lock);
             {
                 tt::ScopedLock tl(g_tray_lock);
-                g_tray_minimized = to_min;
+                g_tray_minimized = *to_min.v;
             }
-            for (HWND th : to_min) tt_ShowWindow(th, SW_MINIMIZE);
+            for (HWND th : *to_min.v) tt_ShowWindow(th, SW_MINIMIZE);
             return 0;
         }
         if (id == 416 /* TRAY_MINIMIZE_ALL_UNDO */) {
-            std::vector<HWND> to_res;
+            tt::BoxVec<HWND> to_res;
+            if (!to_res.v) return 0;
             {
                 tt::ScopedLock tl(g_tray_lock);
-                to_res = std::move(g_tray_minimized);
+                *to_res.v = std::move(g_tray_minimized);
                 g_tray_minimized.clear();
             }
-            for (HWND th : to_res) {
+            for (HWND th : *to_res.v) {
                 if (tt_window *c = tt_window_get(th); c && !c->destroyed && c->minimized)
                     tt_ShowWindow(th, SW_RESTORE);
             }

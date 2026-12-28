@@ -17,11 +17,13 @@
 #include "nls.h"
 #include "xwindow.h"
 #include "util/acp_cut.h"
+#include "util/box_vec.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/kernel_callback.h"
 #include "util/nosuspend.h"
 #include "util/plain_lock.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 bool tt_window_popups_free(HWND owner);   /* user32.cpp: popups are xdg_popups, not drawn into the owner */
 extern HWND tt_user_menu_capture(HWND h, bool enter);   /* user32_events.cpp */
@@ -32,6 +34,7 @@ extern HWND tt_user_menu_capture(HWND h, bool enter);   /* user32_events.cpp */
 #include <memory>
 #include <new>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 using namespace tt_ui;
@@ -1838,18 +1841,46 @@ void repaint_under(HWND owner)
     tt_window *w = tt_window_get(owner);
     while (w && (w->style & 0x40000000) && w->parent) w = tt_window_get(w->parent);
     if (!w) return;
-    std::vector<HWND> todo = { w->hwnd };
-    for (size_t k = 0; !menu_aborted && k < todo.size() && k < 4096; k++) {
-        guarded_redraw_frame(todo[k]);
-        for (HWND c = GetWindow_(todo[k], 5 /* GW_CHILD */); c; c = GetWindow_(c, 2 /* GW_HWNDNEXT */)) todo.push_back(c);
+    tt::BoxVec<HWND> todo;
+    if (!todo.v || !tt::try_vec_grow(*todo.v, 1)) return;
+    todo.v->push_back(w->hwnd);
+    auto *seen = new (std::nothrow) std::unordered_set<HWND>();
+    tt::UnwindUndo seen_u(seen, [](void *p) { delete static_cast<std::unordered_set<HWND> *>(p); });
+    if (seen && tt::try_alloc_probe(64)) seen->insert(w->hwnd);
+    for (size_t k = 0; !menu_aborted && k < todo.v->size(); k++) {
+        HWND cur = (*todo.v)[k];
+        guarded_redraw_frame(cur);
+        for (HWND c = GetWindow_(cur, 5 /* GW_CHILD */); c; c = GetWindow_(c, 2 /* GW_HWNDNEXT */)) {
+            if (seen) {
+                if (seen->count(c)) break;
+                if (seen->size() + 1 >= seen->bucket_count() &&
+                    !tt::try_alloc_probe(std::max<size_t>(64, seen->bucket_count() * 2 * sizeof(void *))))
+                    break;
+                seen->insert(c);
+            }
+            if (!tt::try_vec_grow(*todo.v, todo.v->size() + 1)) break;
+            todo.v->push_back(c);
+        }
     }
+    seen_u.end();
+    delete seen;
 }
 void menu_select(tracker *t, menu *m, int idx, bool mouse)
 {
-    item i;
-    if (menu_aborted || !notify_ok(t) || !copy_item(m, idx, &i)) return;
-    UINT f = (i.type & 0xFF & ~(UINT)MF_POPUP_) | (i.state & 0xFF) | MFS_HILITE_ | (i.sub ? MF_POPUP_ : 0) | (mouse ? 0x8000 /* MF_MOUSESELECT */ : 0);
-    guarded_send(t->owner, 0x011F /* WM_MENUSELECT */, (WPARAM)(DWORD)UI_MAKELONG(i.sub ? (WORD)idx : (WORD)i.id, (WORD)f), (LPARAM)menu_handle(m));
+    if (menu_aborted || !notify_ok(t) || !m || idx < 0) return;
+    UINT type = 0, state = 0, id = 0;
+    bool has_sub = false;
+    {
+        tt::ScopedLock l(menu_lock);
+        if ((size_t)idx >= m->items.size()) return;
+        const item &src = m->items[(size_t)idx];
+        type = src.type;
+        state = src.state;
+        id = src.id;
+        has_sub = src.sub != nullptr;
+    }
+    UINT f = (type & 0xFF & ~(UINT)MF_POPUP_) | (state & 0xFF) | MFS_HILITE_ | (has_sub ? MF_POPUP_ : 0) | (mouse ? 0x8000 /* MF_MOUSESELECT */ : 0);
+    guarded_send(t->owner, 0x011F /* WM_MENUSELECT */, (WPARAM)(DWORD)UI_MAKELONG(has_sub ? (WORD)idx : (WORD)id, (WORD)f), (LPARAM)menu_handle(m));
 }
 void select_item(tracker *t, size_t lv, int idx, bool mouse)
 {

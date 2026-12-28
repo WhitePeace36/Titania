@@ -21,6 +21,14 @@ import sys
 
 SPECIAL = {"glDebugMessageCallback", "glDebugMessageCallbackARB", "glDebugMessageCallbackAMD"}
 SKIP_TYPES = ("GLVULKANPROCNV", "GLDEBUGPROC")   # Vulkan interop returns a host function pointer
+# Blocking wait/sync commands (or wrappers that block on software semaphores) must remain suspendable
+# so SuspendThread does not stall on waiting threads.
+BLOCKING = {
+    "glFinish", "glClientWaitSync", "glWaitSync",
+    "glWaitSemaphoreEXT", "glSignalSemaphoreEXT",
+    "glFinishFenceAPPLE", "glFinishObjectAPPLE", "glFinishFenceNV",
+    "glFinishAsyncSGIX", "glFinishTextureSUNX", "glClientWaitSemaphoreui64NVX",
+}
 
 proto = re.compile(r'^GLAPI\s+([^;]*?)\s*(?:GLAPIENTRY|APIENTRY)\s+(gl\w+)\s*\(([^;]*?)\)\s*;', re.S | re.M)
 
@@ -64,7 +72,14 @@ def main():
             names.append(m.group(2))
         ret_kw = "" if ret == "void" else "return "
         out.append(f"static decltype(&::{name}) p_{name};")
-        out.append(f"static WINAPI {ret} tt_{name}({params if plist else 'void'}) {{ {ret_kw}p_{name}({', '.join(names)}); }}")
+        args_decl = params if plist else "void"
+        args_call = ", ".join(names)
+        if name in BLOCKING:
+            out.append(f"static WINAPI {ret} tt_{name}({args_decl}) {{ {ret_kw}p_{name}({args_call}); }}")
+        elif ret == "void":
+            out.append(f"static WINAPI void tt_{name}({args_decl}) {{ tt_nosuspend_enter(); p_{name}({args_call}); tt_nosuspend_leave(); }}")
+        else:
+            out.append(f"static WINAPI {ret} tt_{name}({args_decl}) {{ tt_nosuspend_enter(); {ret} _r = p_{name}({args_call}); tt_nosuspend_leave(); return _r; }}")
         table.append((name, gl11))
     table.sort()
     out.append("static const struct gl_func { const char *name; void *thunk; void **host; } gl_funcs[] = {")

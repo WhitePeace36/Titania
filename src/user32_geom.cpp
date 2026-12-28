@@ -1971,16 +1971,17 @@ static WINAPI void tt_SwitchToThisWindow(HWND h, BOOL alt_tab)
 WINAPI BOOL tt_user32::tt_ShowOwnedPopups(HWND h, BOOL show)
 {
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    std::vector<HWND> owned;
+    tt::BoxVec<HWND> owned;
+    if (!owned.v) return FALSE;
     pthread_mutex_lock(&win_lock);
     FOR_WINDOWS(o) {
         if (o->destroyed || tt_is_child(o) || !o->owner || !(show ? o->hidden_by_owner : o->visible)) continue;
         tt_window *ow = tt_window_get(o->owner);
         for (int d = 0; ow && tt_is_child_style(ow->style) && ow->parent && d < 64; d++) ow = tt_window_get(ow->parent);
-        if (ow && ow->hwnd == h) owned.push_back(o->hwnd);
+        if (ow && ow->hwnd == h && tt::try_vec_grow(*owned.v, owned.v->size() + 1)) owned.v->push_back(o->hwnd);
     }
     pthread_mutex_unlock(&win_lock);
-    for (HWND o : owned)
+    for (HWND o : *owned.v)
         send_notify(o, WM_SHOWWINDOW, show ? 1 /* SW_SHOWNORMAL */ : 0 /* SW_HIDE */, show ? 3 /* SW_PARENTOPENING */ : 1 /* SW_PARENTCLOSING */);
     return TRUE;
 }
@@ -2865,37 +2866,51 @@ WINAPI BOOL tt_user32::tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f)
     }
     if (!h) {
         if ((f & RDW_ALLCHILDREN_) && (!have || pixman_region32_not_empty(&g))) {
-            std::vector<HWND> tops;
-            pthread_mutex_lock(&win_lock);
-            sorted_children(NULL, tops);
-            pthread_mutex_unlock(&win_lock);
-            for (HWND th : tops) {
-                tt_window *tw = tt_window_get(th);
-                if (!tw || tw->destroyed || !tw->visible || tt_window_is_unredirected_layered(tw)) continue;
-                pixman_region32_t sub;
-                pixman_region32_init(&sub);
-                bool apply = !have;
-                if (have) {
-                    RECT twr = tt_rect_load(&tw->rect);
-                    pixman_region32_t wr;
-                    pixman_region32_init_rect(&wr, twr.left, twr.top,
-                                              (unsigned)std::max(0L, (long)(twr.right - twr.left)),
-                                              (unsigned)std::max(0L, (long)(twr.bottom - twr.top)));
-                    pixman_region32_intersect(&sub, &g, &wr);
-                    pixman_region32_fini(&wr);
-                    if (pixman_region32_not_empty(&sub)) {
-                        LONG ox, oy; client_origin(tw, &ox, &oy);
-                        pixman_region32_translate(&sub, -ox, -oy);
-                        apply = true;
-                    }
-                }
-                if (apply) {
-                    if (f & (RDW_INVALIDATE_ | RDW_VALIDATE_ | RDW_INTERNALPAINT_ | RDW_NOINTERNALPAINT_))
-                        redraw_locked(tw, have ? &sub : nullptr, f | ((f & RDW_INVALIDATE_) ? (UINT)RDW_FRAME_ : 0u));
-                    if (f & (RDW_UPDATENOW_ | RDW_ERASENOW_)) update_now_batched(tw, f);
-                }
-                pixman_region32_fini(&sub);
+            pixman_region32_t *gp = nullptr;
+            if (have) {
+                gp = new (std::nothrow) pixman_region32_t(g);
+                if (!gp) { pixman_region32_fini(&g); return FALSE; }
+                pixman_region32_init(&g);
             }
+            tt::UnwindUndo g_undo(gp, [](void *p) {
+                if (!p) return;
+                auto *reg = static_cast<pixman_region32_t *>(p);
+                pixman_region32_fini(reg);
+                delete reg;
+            });
+            tt::BoxVec<HWND> tops;
+            if (tops.v) {
+                pthread_mutex_lock(&win_lock);
+                sorted_children(NULL, *tops.v);
+                pthread_mutex_unlock(&win_lock);
+                for (HWND th : *tops.v) {
+                    tt_window *tw = tt_window_get(th);
+                    if (!tw || tw->destroyed || !tw->visible || tt_window_is_unredirected_layered(tw)) continue;
+                    pixman_region32_t sub;
+                    pixman_region32_init(&sub);
+                    bool apply = !have;
+                    if (have) {
+                        RECT twr = tt_rect_load(&tw->rect);
+                        pixman_region32_t wr;
+                        pixman_region32_init_rect(&wr, twr.left, twr.top,
+                                                  (unsigned)std::max(0L, (long)(twr.right - twr.left)),
+                                                  (unsigned)std::max(0L, (long)(twr.bottom - twr.top)));
+                        pixman_region32_intersect(&sub, gp, &wr);
+                        pixman_region32_fini(&wr);
+                        if (pixman_region32_not_empty(&sub)) {
+                            LONG ox, oy; client_origin(tw, &ox, &oy);
+                            pixman_region32_translate(&sub, -ox, -oy);
+                            apply = true;
+                        }
+                    }
+                    if (apply && (f & (RDW_INVALIDATE_ | RDW_VALIDATE_ | RDW_INTERNALPAINT_ | RDW_NOINTERNALPAINT_)))
+                        redraw_locked(tw, have ? &sub : nullptr, f | ((f & RDW_INVALIDATE_) ? (UINT)RDW_FRAME_ : 0u));
+                    pixman_region32_fini(&sub);
+                    if (apply && (f & (RDW_UPDATENOW_ | RDW_ERASENOW_))) update_now_batched(tw, f);
+                }
+            }
+            g_undo.end();
+            if (gp) { pixman_region32_fini(gp); delete gp; }
         }
         pixman_region32_fini(&g);
         return TRUE;

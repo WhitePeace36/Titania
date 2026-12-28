@@ -16,6 +16,7 @@
 #include "util/k32_alloc.h"
 #include "util/sent_text.h"
 #include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include <fcntl.h>
 #include <pthread.h>
@@ -3314,10 +3315,12 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 
     alignas(16) uint8_t sbuf[2560];
     std::unique_ptr<uint8_t, decltype(&free)> hbuf(nullptr, &free);
+    tt::UnwindUndo hbuf_undo(nullptr, free, false);
     auto alloc_tmp = [&](size_t sz) -> uint8_t * {
         if (sz <= sizeof(sbuf)) { memset(sbuf, 0, sz); return sbuf; }
         uint8_t *p = (uint8_t *)calloc(1, sz);
         hbuf.reset(p);
+        hbuf_undo.held(p);
         return p;
     };
 
@@ -3329,7 +3332,7 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         if (!buf) return 0;
         if (copy_in) memcpy(buf, (const void *)lparam, sz);
         LRESULT r = send_fn(hwnd, msg, wparam, (LPARAM)buf);
-        if (copy_out) memcpy((void *)lparam, buf, sz);
+        if (copy_out) (void)tt_poke_copy((void *)lparam, buf, sz);
         return r;
     };
 
@@ -3367,7 +3370,7 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                 if (!w32_probe_r(cds.lpData, cds.cbData)) return 0;
                 uint8_t *p = cds.cbData <= sizeof(sbuf) ? sbuf : (uint8_t *)malloc(cds.cbData);
                 if (!p) return 0;
-                if (p != sbuf) hbuf.reset(p);
+                if (p != sbuf) { hbuf.reset(p); hbuf_undo.held(p); }
                 memcpy(p, cds.lpData, cds.cbData);
                 cds.lpData = p;
             } else {
@@ -3396,8 +3399,8 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         if (wparam && w32_probe_r((const void *)wparam, sizeof(DWORD))) memcpy(&wp_tmp, (const void *)wparam, sizeof(DWORD));
         if (lparam && w32_probe_r((const void *)lparam, sizeof(DWORD))) memcpy(&lp_tmp, (const void *)lparam, sizeof(DWORD));
         LRESULT r = send_fn(hwnd, msg, (WPARAM)&wp_tmp, lparam ? (LPARAM)&lp_tmp : 0);
-        if (wparam && w32_probe_w((void *)wparam, sizeof(DWORD))) memcpy((void *)wparam, &wp_tmp, sizeof(DWORD));
-        if (lparam && w32_probe_w((void *)lparam, sizeof(DWORD))) memcpy((void *)lparam, &lp_tmp, sizeof(DWORD));
+        if (wparam) (void)tt_poke_copy((void *)wparam, &wp_tmp, sizeof(DWORD));
+        if (lparam) (void)tt_poke_copy((void *)lparam, &lp_tmp, sizeof(DWORD));
         return r;
     }
     case 0x0213u: /* WM_NEXTMENU */
@@ -3412,7 +3415,7 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         if constexpr (sizeof(void *) == 4) cbi.cbSize = (DWORD)sizeof(cbi);
         LRESULT r = send_fn(hwnd, msg, wparam, (LPARAM)&cbi);
         if constexpr (sizeof(void *) == 4) cbi.cbSize = (DWORD)sizeof(cbi);
-        memcpy((void *)lparam, &cbi, sizeof(cbi));
+        (void)tt_poke_copy((void *)lparam, &cbi, sizeof(cbi));
         return r;
     }
     case 0x00CBu: /* EM_SETTABSTOPS */
@@ -3434,7 +3437,7 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         LRESULT r = send_fn(hwnd, msg, wparam, (LPARAM)buf);
         if (r > 0) {
             size_t cnt = (size_t)r < (size_t)wparam ? (size_t)r : (size_t)wparam;
-            memcpy((void *)lparam, buf, cnt * sizeof(UINT32));
+            (void)tt_poke_copy((void *)lparam, buf, cnt * sizeof(UINT32));
         }
         return r;
     }
@@ -3448,7 +3451,8 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         if (!buf) return 0;
         LRESULT r = send_fn(hwnd, msg, wparam, (LPARAM)buf);
         if (msg == 0x000Du && r <= 0) {
-            memset((void *)lparam, 0, csz);
+            WCHAR z = 0;
+            (void)tt_poke_copy((void *)lparam, &z, csz);
         } else {
             size_t n = 0;
             if (ansi) {
@@ -3458,7 +3462,7 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                 while (n < (size_t)wparam && wb[n] != 0) n++;
             }
             size_t copy_chars = n < (size_t)wparam ? n + 1u : (size_t)wparam;
-            memcpy((void *)lparam, buf, copy_chars * csz);
+            (void)tt_poke_copy((void *)lparam, buf, copy_chars * csz);
         }
         return r;
     }
@@ -3483,7 +3487,7 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             while (n < (size_t)cap && wb[n] != 0) n++;
         }
         size_t copy_chars = n < (size_t)cap ? n + 1u : (size_t)cap;
-        memcpy((void *)lparam, buf, copy_chars * csz);
+        (void)tt_poke_copy((void *)lparam, buf, copy_chars * csz);
         return r;
     }
     case 0x0148u: /* CB_GETLBTEXT */
@@ -3495,8 +3499,7 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         if (ownerdraw_bin) {
             ULONG_PTR item = 0;
             LRESULT r = send_fn(hwnd, msg, wparam, (LPARAM)&item);
-            if (r >= 0 && w32_probe_w((void *)lparam, sizeof(item)))
-                memcpy((void *)lparam, &item, sizeof(item));
+            if (r >= 0) (void)tt_poke_copy((void *)lparam, &item, sizeof(item));
             return r;
         }
         /* the item is asked for its text whatever it said about its length */
@@ -3507,8 +3510,7 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         if (r < 0) return r;
         size_t csz = ansi ? 1u : 2u;
         size_t copy_chars = (ansi ? strlen((const char *)t.data) : tt_wcslen((const WCHAR *)t.data)) + 1u;
-        if (w32_probe_w((void *)lparam, copy_chars * csz))
-            memcpy((void *)lparam, t.data, copy_chars * csz);
+        (void)tt_poke_copy((void *)lparam, t.data, copy_chars * csz);
         if (r > (LRESULT)copy_chars) r = (LRESULT)copy_chars;
         return r;
     }

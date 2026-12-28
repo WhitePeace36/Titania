@@ -6106,7 +6106,7 @@ static VkResult km_release_when_done(VkQueue q, VkDevice dev, VkFence f, PFN_vkQ
             }
         }
         r = wf(dev, 1, &f, VK_TRUE, UINT64_MAX);
-        df(dev, f, NULL);
+        { vk_nosuspend ns; df(dev, f, NULL); }
     } else if (PFN_vkQueueWaitIdle qwi = __atomic_load_n(&tt_real_vkQueueWaitIdle, __ATOMIC_ACQUIRE)) {
         r = qwi(q);
     }

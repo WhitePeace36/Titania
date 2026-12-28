@@ -1565,6 +1565,13 @@ struct kmt_vec {
             if (!(ptr[i] == val)) ptr[dst++] = std::move(ptr[i]);
         n = dst;
     }
+    void erase_range(size_t pos, size_t cnt) {
+        if (!cnt || pos >= n) return;
+        if (cnt > n - pos) cnt = n - pos;
+        for (size_t i = pos + cnt; i < n; i++) ptr[i - cnt] = std::move(ptr[i]);
+        for (size_t i = n - cnt; i < n; i++) ptr[i] = T();
+        n -= cnt;
+    }
 };
 
 struct kmt_resource_obj {
@@ -5722,6 +5729,8 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
         if (!h_global) return KMT_STATUS_NO_MEMORY;
     }
     NTSTATUS ca_err = KMT_STATUS_SUCCESS;
+    std::shared_ptr<kmt_resource_obj> committed_obj;
+    size_t prev_drv_count = 0;
     {
         tt::ScopedWrLock l(st->lock);
         kmt_device *dev = find_device_locked(st, d.hDevice);
@@ -5772,6 +5781,7 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
                 if (alloc_ok && create_res) {
                     if (!st->resources[h_res].allocations.copy_triv_from(new_allocs)) alloc_ok = false;
                 } else if (alloc_ok && existing_res) {
+                    prev_drv_count = existing_res->obj ? existing_res->obj->alloc_driver_data.size() : 0;
                     kmt_vec<UINT> add_allocs;
                     if (!add_allocs.copy_triv_from(new_allocs) ||
                         !existing_res->allocations.append_move(add_allocs)) {
@@ -5789,6 +5799,8 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
                         if (h_global) st->global_resources.erase(h_global);
                     }
                     ca_err = KMT_STATUS_NO_MEMORY;
+                } else {
+                    committed_obj = create_res ? res_obj : (existing_res ? existing_res->obj : nullptr);
                 }
             }
         }
@@ -5798,17 +5810,47 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
         return ca_err;
     }
 
+    auto rollback_commit = [&]() {
+        {
+            tt::ScopedWrLock l(st->lock);
+            for (UINT i = 0; i < d.NumAllocations; i++) {
+                auto ait = st->allocations.find(new_allocs[i]);
+                if (ait != st->allocations.end() && ait->second.device == d.hDevice && ait->second.resource == h_res)
+                    st->allocations.erase(ait);
+            }
+            if (create_res) {
+                auto rit = st->resources.find(h_res);
+                if (rit != st->resources.end() && rit->second.obj == committed_obj)
+                    st->resources.erase(rit);
+                if (h_global) {
+                    auto git = st->global_resources.find(h_global);
+                    if (git != st->global_resources.end() && git->second.lock() == committed_obj)
+                        st->global_resources.erase(git);
+                }
+            } else if (h_res) {
+                auto rit = st->resources.find(h_res);
+                if (rit != st->resources.end() && rit->second.obj == committed_obj) {
+                    for (UINT i = 0; i < d.NumAllocations; i++)
+                        rit->second.allocations.erase_value(new_allocs[i]);
+                    if (rit->second.obj && rit->second.obj->alloc_driver_data.size() >= prev_drv_count + d.NumAllocations)
+                        rit->second.obj->alloc_driver_data.erase_range(prev_drv_count, d.NumAllocations);
+                }
+            }
+        }
+        committed_obj.reset();
+    };
+
     for (UINT i = 0; i < d.NumAllocations; i++) {
         if (is_v2) {
             KMT_ALLOCATIONINFO2 ai2;
-            if (!tt_peek_copy(&ai2, d.pAllocationInfo2 + i, sizeof ai2)) return KMT_STATUS_ACCESS_VIOLATION;
+            if (!tt_peek_copy(&ai2, d.pAllocationInfo2 + i, sizeof ai2)) { rollback_commit(); return KMT_STATUS_ACCESS_VIOLATION; }
             ai2.hAllocation = new_allocs[i];
-            if (!tt_poke_copy(d.pAllocationInfo2 + i, &ai2, sizeof ai2)) return KMT_STATUS_ACCESS_VIOLATION;
+            if (!tt_poke_copy(d.pAllocationInfo2 + i, &ai2, sizeof ai2)) { rollback_commit(); return KMT_STATUS_ACCESS_VIOLATION; }
         } else {
             KMT_ALLOCATIONINFO ai;
-            if (!tt_peek_copy(&ai, d.pAllocationInfo + i, sizeof ai)) return KMT_STATUS_ACCESS_VIOLATION;
+            if (!tt_peek_copy(&ai, d.pAllocationInfo + i, sizeof ai)) { rollback_commit(); return KMT_STATUS_ACCESS_VIOLATION; }
             ai.hAllocation = new_allocs[i];
-            if (!tt_poke_copy(d.pAllocationInfo + i, &ai, sizeof ai)) return KMT_STATUS_ACCESS_VIOLATION;
+            if (!tt_poke_copy(d.pAllocationInfo + i, &ai, sizeof ai)) { rollback_commit(); return KMT_STATUS_ACCESS_VIOLATION; }
         }
     }
     if (create_res) {
@@ -5817,7 +5859,7 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
     } else {
         d.hGlobalShare = 0;
     }
-    if (!tt_poke_copy(p, &d, sizeof d)) return KMT_STATUS_ACCESS_VIOLATION;
+    if (!tt_poke_copy(p, &d, sizeof d)) { rollback_commit(); return KMT_STATUS_ACCESS_VIOLATION; }
     return KMT_STATUS_SUCCESS;
 }
 

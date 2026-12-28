@@ -37,6 +37,7 @@
 #include "util/guest_probe.h"
 #include "util/code_ptr.h"
 #include "util/lru_map.h"
+#include "util/nosuspend.h"
 #include "util/try_alloc.h"
 #include "user.h"
 #include "gdi.h"
@@ -80,7 +81,7 @@ static WINAPI void tt_glDebugMessageCallbackARB(GLDEBUGPROCARB cb, const void *u
 static WINAPI void tt_glDebugMessageCallbackAMD(GLDEBUGPROCAMD cb, void *user);
 #include "gl_thunks.inc"
 static void (*p_glBlendBarrier)(void);
-static WINAPI void tt_glBlendBarrier(void) { if (p_glBlendBarrier) p_glBlendBarrier(); }
+static WINAPI void tt_glBlendBarrier(void) { if (p_glBlendBarrier) { tt::NoSuspend ns; p_glBlendBarrier(); } }
 
 static GLenum wrap_glGetError(void);
 
@@ -101,16 +102,27 @@ enum : DWORD {
 
 /* ------------------------------------------------------------------ host EGL */
 
+template <typename F> struct gl_ns_fn;
+template <typename R, typename... Args> struct gl_ns_fn<R (*)(Args...)> {
+    R (*fn)(Args...) = nullptr;
+    gl_ns_fn &operator=(R (*p)(Args...)) { fn = p; return *this; }
+    explicit operator bool() const { return fn != nullptr; }
+    R operator()(Args... a) const {
+        tt::NoSuspend ns;
+        return fn(a...);
+    }
+};
+
 #define EGL_FUNCS(X) X(eglGetProcAddress) X(eglGetPlatformDisplay) X(eglInitialize) X(eglBindAPI) X(eglQueryAPI) X(eglChooseConfig) \
     X(eglGetConfigAttrib) X(eglCreateContext) X(eglDestroyContext) X(eglMakeCurrent) X(eglCreatePlatformWindowSurface) \
     X(eglCreatePbufferSurface) X(eglDestroySurface) X(eglSwapBuffers) X(eglSwapInterval) X(eglGetError) X(eglQueryString) \
     X(eglSurfaceAttrib) X(eglQuerySurface)
-#define X(n) static decltype(&::n) h_##n;
+#define X(n) static gl_ns_fn<decltype(&::n)> h_##n;
 EGL_FUNCS(X)
 #undef X
-static struct wl_egl_window *(*h_wl_egl_window_create)(void *surface, int w, int h);
-static void (*h_wl_egl_window_destroy)(struct wl_egl_window *);
-static void (*h_wl_egl_window_resize)(struct wl_egl_window *, int w, int h, int dx, int dy);
+static gl_ns_fn<struct wl_egl_window *(*)(void *surface, int w, int h)> h_wl_egl_window_create;
+static gl_ns_fn<void (*)(struct wl_egl_window *)> h_wl_egl_window_destroy;
+static gl_ns_fn<void (*)(struct wl_egl_window *, int w, int h, int dx, int dy)> h_wl_egl_window_resize;
 
 struct pixfmt {
     int color_bits, r_bits, g_bits, b_bits, alpha;
@@ -965,7 +977,7 @@ static void wrap_glWaitSemaphoreEXT(GLuint sem, GLuint nb, const GLuint *bufs, G
             uint64_t v = 1;
             tt_kmt_sync_wait(&sync, &v, 1, false, UINT64_MAX, true);
         }
-        wrap_glFlush();
+        { tt::NoSuspend ns; wrap_glFlush(); }
         return;
     }
     if (gl_sw_sem_is(sem)) {
@@ -973,9 +985,10 @@ static void wrap_glWaitSemaphoreEXT(GLuint sem, GLuint nb, const GLuint *bufs, G
             uint64_t v = 1;
             tt_kmt_sync_wait(&sync, &v, 1, false, UINT64_MAX, true);
         }
-        wrap_glFlush();
+        { tt::NoSuspend ns; wrap_glFlush(); }
         return;
     }
+    tt::NoSuspend ns;
     __atomic_load_n(&real_glWaitSemaphoreEXT, __ATOMIC_ACQUIRE)(sem, nb, bufs, nt, texs, layouts);
 }
 static void wrap_glSignalSemaphoreEXT(GLuint sem, GLuint nb, const GLuint *bufs, GLuint nt, const GLuint *texs, const GLenum *layouts)
@@ -986,6 +999,7 @@ static void wrap_glSignalSemaphoreEXT(GLuint sem, GLuint nb, const GLuint *bufs,
             wrap_glFinish();
             tt_kmt_sync_signal(sync, 1);
         } else {
+            tt::NoSuspend ns;
             wrap_glFlush();
         }
         return;
@@ -995,10 +1009,12 @@ static void wrap_glSignalSemaphoreEXT(GLuint sem, GLuint nb, const GLuint *bufs,
             wrap_glFinish();
             tt_kmt_sync_signal(sync, 1);
         } else {
+            tt::NoSuspend ns;
             wrap_glFlush();
         }
         return;
     }
+    tt::NoSuspend ns;
     __atomic_load_n(&real_glSignalSemaphoreEXT, __ATOMIC_ACQUIRE)(sem, nb, bufs, nt, texs, layouts);
 }
 static GLsync wrap_glFenceSync(GLenum cond, GLbitfield flags)
@@ -1015,7 +1031,7 @@ static GLboolean wrap_glIsSync(GLsync s)
 static inline void gl_set_driver_invalid_value()
 {
     /* Trigger GL_INVALID_VALUE in the host GL context's real error queue without modifying state. */
-    if (p_glViewport && (void *)p_glViewport != (void *)gl_noop) p_glViewport(0, 0, -1, 0);
+    if (p_glViewport && (void *)p_glViewport != (void *)gl_noop) { tt::NoSuspend ns; p_glViewport(0, 0, -1, 0); }
     else gl_set_pending_error(GL_INVALID_VALUE);
 }
 static void wrap_glDeleteSync(GLsync s)
@@ -1094,18 +1110,18 @@ static void gl_init()
       tt_unix_env_set_default("allow_glsl_extension_directive_midshader", "true", "TITANIA_AUTO_GLSL_MIDSHADER", "1"); }
     void *egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!egl) { TT_FIXME("OpenGL: libEGL.so.1 not found (%s)\n", dlerror()); return; }
-#define X(n) h_##n = (decltype(h_##n))dlsym(egl, #n);
+#define X(n) h_##n = (decltype(&::n))dlsym(egl, #n);
     EGL_FUNCS(X)
 #undef X
     if (!h_eglGetPlatformDisplay || !h_eglInitialize) { TT_FIXME("OpenGL: libEGL lacks EGL 1.5\n"); return; }
-    if (tt_frame_trace) h_eglSwapBuffers = (decltype(h_eglSwapBuffers))tt_frame_gl("eglSwapBuffers", (void *)h_eglSwapBuffers);
+    if (tt_frame_trace) h_eglSwapBuffers = (decltype(&::eglSwapBuffers))tt_frame_gl("eglSwapBuffers", (void *)h_eglSwapBuffers.fn);
     void *wl = tt_wl_available() ? tt_wl_display() : NULL;
     if (wl) {
         void *we = dlopen("libwayland-egl.so.1", RTLD_NOW | RTLD_LOCAL);
         if (we) {
-            h_wl_egl_window_create = (decltype(h_wl_egl_window_create))dlsym(we, "wl_egl_window_create");
-            h_wl_egl_window_destroy = (decltype(h_wl_egl_window_destroy))dlsym(we, "wl_egl_window_destroy");
-            h_wl_egl_window_resize = (decltype(h_wl_egl_window_resize))dlsym(we, "wl_egl_window_resize");
+            h_wl_egl_window_create = (decltype(h_wl_egl_window_create.fn))dlsym(we, "wl_egl_window_create");
+            h_wl_egl_window_destroy = (decltype(h_wl_egl_window_destroy.fn))dlsym(we, "wl_egl_window_destroy");
+            h_wl_egl_window_resize = (decltype(h_wl_egl_window_resize.fn))dlsym(we, "wl_egl_window_resize");
         }
         if (h_wl_egl_window_create) dpy = h_eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, wl, NULL);
         gl_wayland = dpy != EGL_NO_DISPLAY;
@@ -1313,7 +1329,7 @@ static void glsurf_unref_locked(glsurf *s)
     if (!s || --s->refs > 0) return;
     EGLDisplay sdpy = s->edpy != EGL_NO_DISPLAY ? s->edpy : dpy;
     if (s->swap_ctx != EGL_NO_CONTEXT) { h_eglDestroyContext(sdpy, s->swap_ctx); s->swap_ctx = EGL_NO_CONTEXT; }
-    if (s->gamma) { tt_gl_gamma_free(s->gamma); s->gamma = nullptr; }
+    if (s->gamma) { { tt::NoSuspend ns; tt_gl_gamma_free(s->gamma); } s->gamma = nullptr; }
     if (s->surf != EGL_NO_SURFACE) { h_eglDestroySurface(sdpy, s->surf); s->surf = EGL_NO_SURFACE; }
     if (s->ew) { h_wl_egl_window_destroy(s->ew); s->ew = nullptr; }
     if (s->wl_child) {
@@ -1339,6 +1355,7 @@ static void glsurf_unref_locked(glsurf *s)
 static bool gl_ctx_has_host_ext(const char *tok)
 {
     if (!cur_ctx || !tok) return false;
+    tt::NoSuspend ns;
     bool has = false;
     auto get_str = __atomic_load_n(&real_glGetString, __ATOMIC_ACQUIRE);
     auto get_stri = __atomic_load_n(&real_glGetStringi, __ATOMIC_ACQUIRE);
@@ -1564,7 +1581,7 @@ static GLint gl_fbo_binding(bool is_read)
 {
     auto get_iv = __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE);
     GLint fb = 0;
-    if (get_iv) get_iv(is_read ? GL_READ_FRAMEBUFFER_BINDING : GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+    if (get_iv) { tt::NoSuspend ns; get_iv(is_read ? GL_READ_FRAMEBUFFER_BINDING : GL_DRAW_FRAMEBUFFER_BINDING, &fb); }
     return fb;
 }
 static bool gl_ctx_is_core() { return cur_ctx && (cur_ctx->is_core || cur_ctx->api == EGL_OPENGL_ES_API); }
@@ -1812,6 +1829,7 @@ static GLsync gl_sync_lookup(GLsync guest_s, bool erase)
 /* Core-safe RGBA8 upload via temporary texture + FBO + glBlitFramebuffer (no compat APIs or raster pos). */
 static void gl_upload_rgba_buffer_core(int w, int h, const uint8_t *rgba)
 {
+    tt::NoSuspend ns;
     if (!cur_ctx || cur_ctx->api == EGL_OPENGL_ES_API) return;
     auto get_iv = __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE);
     auto get_bv = __atomic_load_n(&real_glGetBooleanv, __ATOMIC_ACQUIRE);
@@ -1901,6 +1919,7 @@ static void gl_upload_rgba_buffer_core(int w, int h, const uint8_t *rgba)
 /* Upload a GL RGBA8 buffer (bottom-up, w x h) into the current default framebuffer. */
 static void gl_upload_rgba_buffer(int w, int h, const uint8_t *rgba)
 {
+    tt::NoSuspend ns;
     if (!cur_ctx || w <= 0 || h <= 0 || !rgba) return;
     if (cur_ctx->is_core || cur_ctx->api == EGL_OPENGL_ES_API) {
         gl_upload_rgba_buffer_core(w, h, rgba);
@@ -2091,6 +2110,7 @@ static void gl_bmp_on_flush()
 static bool gl_ctx_is_peer() { return cur_ctx && cur_ctx->is_peer; }
 static bool gl_read_back_rgba(int w, int h, gl_rgba_buf *out)
 {
+    tt::NoSuspend ns;
     if (!cur_ctx) return false;
     auto rp = __atomic_load_n(&real_glReadPixels, __ATOMIC_ACQUIRE);
     auto get_iv = __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE);
@@ -2287,7 +2307,8 @@ static void gl_detect_swrast_once()
     if (__atomic_load_n(&gl_swrast_state, __ATOMIC_ACQUIRE) >= 0) return;
     auto get_str = __atomic_load_n(&p_glGetString, __ATOMIC_ACQUIRE);
     if (!get_str) return;
-    const char *rend = (const char *)get_str(0x1F01 /* GL_RENDERER */);
+    const char *rend;
+    { tt::NoSuspend ns; rend = (const char *)get_str(0x1F01 /* GL_RENDERER */); }
     if (!rend) return;
     int sw = (strstr(rend, "llvmpipe") || strstr(rend, "softpipe") || strstr(rend, "swrast")) ? 1 : 0;
     __atomic_store_n(&gl_swrast_state, sw, __ATOMIC_RELEASE);
@@ -2344,6 +2365,7 @@ static void gl_bmp_before_readpixels()
 
 static void snapshot_gl_state(gl_state_snap *st, uint32_t mask, bool no_compat, bool is_es)
 {
+    tt::NoSuspend ns;
     auto get_iv = __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE);
     auto get_fv = __atomic_load_n(&real_glGetFloatv, __ATOMIC_ACQUIRE);
     auto get_bv = __atomic_load_n(&real_glGetBooleanv, __ATOMIC_ACQUIRE);
@@ -2406,6 +2428,7 @@ static void snapshot_gl_state(gl_state_snap *st, uint32_t mask, bool no_compat, 
 }
 static void apply_gl_state(const gl_state_snap &st, bool no_compat, bool is_es)
 {
+    tt::NoSuspend ns;
     auto set_en = [](GLenum cap, bool on) { if (on) p_glEnable(cap); else p_glDisable(cap); };
     if (st.mask & GL_ENABLE_BIT) {
         set_en(GL_DEPTH_TEST, st.en_depth_test);
@@ -3079,7 +3102,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
         return ok;
     }
     if (gamma_on && cur_ctx && !cur_ctx->is_peer && cur_ctx->edpy == dpy && cur_draw == s) {
-        if (auto fl = __atomic_load_n(&real_glFlush, __ATOMIC_ACQUIRE)) fl();
+        if (auto fl = __atomic_load_n(&real_glFlush, __ATOMIC_ACQUIRE)) { tt::NoSuspend ns; fl(); }
     }
     pthread_mutex_lock(&s->swap_bind_lock);
     pthread_mutex_lock(&gl_lock);
@@ -3122,8 +3145,10 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
             }
             if (__builtin_expect(__atomic_load_n(&tt_gamma_on, __ATOMIC_ACQUIRE), 0)) {
                 EGLint sw = 0, sh = 0;
-                if (h_eglQuerySurface && h_eglQuerySurface(dpy, surf, EGL_WIDTH, &sw) && h_eglQuerySurface(dpy, surf, EGL_HEIGHT, &sh))
+                if (h_eglQuerySurface && h_eglQuerySurface(dpy, surf, EGL_WIDTH, &sw) && h_eglQuerySurface(dpy, surf, EGL_HEIGHT, &sh)) {
+                    tt::NoSuspend ns;
                     tt_gl_gamma_draw(&s->gamma, gl_gamma_proc, sw, sh);
+                }
             }
             __atomic_store_n(&s->cross_swap_pending, 0, __ATOMIC_RELEASE);
             attempted_swap = true;
@@ -3211,7 +3236,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
     int interval = s->interval;
     if (!wayland || !ww) {
         pthread_mutex_unlock(&gl_lock);
-        if (p_glFlush && cur_ctx) p_glFlush();
+        if (p_glFlush && cur_ctx) { tt::NoSuspend ns; p_glFlush(); }
         gl_exchange_front_back(s);
         pthread_mutex_lock(&gl_lock);
         bool rebind = !s->dead && track_size(s) && cur_draw == s && cur_ctx && !cur_ctx->is_peer;
@@ -3252,7 +3277,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
         s->preconfig_swapped = false;
         track_size(s);
         pthread_mutex_unlock(&gl_lock);
-        if (p_glFlush && cur_ctx) p_glFlush();
+        if (p_glFlush && cur_ctx) { tt::NoSuspend ns; p_glFlush(); }
         gl_exchange_front_back(s);
         pthread_mutex_lock(&gl_lock);
         glsurf_unref_locked(s);
@@ -3284,7 +3309,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
         }
         track_size(s);
         pthread_mutex_unlock(&gl_lock);
-        if (p_glFlush && cur_ctx) p_glFlush();
+        if (p_glFlush && cur_ctx) { tt::NoSuspend ns; p_glFlush(); }
         gl_exchange_front_back(s);
         pthread_mutex_lock(&gl_lock);
         glsurf_unref_locked(s);
@@ -3335,7 +3360,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
             s->preconfig_swapped = false;
             track_size(s);
             pthread_mutex_unlock(&gl_lock);
-            if (p_glFlush && cur_ctx) p_glFlush();
+            if (p_glFlush && cur_ctx) { tt::NoSuspend ns; p_glFlush(); }
             gl_exchange_front_back(s);
             pthread_mutex_lock(&gl_lock);
             glsurf_unref_locked(s);
@@ -4021,9 +4046,12 @@ static WINAPI BOOL tt_wglDeleteContext(void *h)
             pthread_mutex_lock(&gl_lock);
         }
         if (cur_ctx == c) {
-            if (clr_core && p_glDebugMessageCallback) p_glDebugMessageCallback(nullptr, nullptr);
-            if (clr_arb && p_glDebugMessageCallbackARB) p_glDebugMessageCallbackARB(nullptr, nullptr);
-            if (clr_amd && p_glDebugMessageCallbackAMD) p_glDebugMessageCallbackAMD(nullptr, nullptr);
+            {
+                tt::NoSuspend ns;
+                if (clr_core && p_glDebugMessageCallback) p_glDebugMessageCallback(nullptr, nullptr);
+                if (clr_arb && p_glDebugMessageCallbackARB) p_glDebugMessageCallbackARB(nullptr, nullptr);
+                if (clr_amd && p_glDebugMessageCallbackAMD) p_glDebugMessageCallbackAMD(nullptr, nullptr);
+            }
             release_current_locked(&late_swap, &late_surf, &late_hw);
         }
     }
@@ -4407,7 +4435,7 @@ static WINAPI void tt_glDebugMessageCallback(GLDEBUGPROC cb, const void *user)
     gl_dbg_slot &s = dbg_slots[id];
     s.dbg = (app_debugproc)cb; s.dbg_user = user; s.core_set = cb != nullptr;
     pthread_mutex_unlock(&dbg_lock);
-    p_glDebugMessageCallback(cb ? host_debug : nullptr, cb ? (void *)id : nullptr);
+    { tt::NoSuspend ns; p_glDebugMessageCallback(cb ? host_debug : nullptr, cb ? (void *)id : nullptr); }
 }
 static WINAPI void tt_glDebugMessageCallbackARB(GLDEBUGPROCARB cb, const void *user)
 {
@@ -4418,7 +4446,7 @@ static WINAPI void tt_glDebugMessageCallbackARB(GLDEBUGPROCARB cb, const void *u
     gl_dbg_slot &s = dbg_slots[id];
     s.dbg = (app_debugproc)cb; s.dbg_user = user; s.arb_set = cb != nullptr;
     pthread_mutex_unlock(&dbg_lock);
-    p_glDebugMessageCallbackARB(cb ? host_debug : nullptr, cb ? (void *)id : nullptr);
+    { tt::NoSuspend ns; p_glDebugMessageCallbackARB(cb ? host_debug : nullptr, cb ? (void *)id : nullptr); }
 }
 static WINAPI void tt_glDebugMessageCallbackAMD(GLDEBUGPROCAMD cb, void *user)
 {
@@ -4429,7 +4457,7 @@ static WINAPI void tt_glDebugMessageCallbackAMD(GLDEBUGPROCAMD cb, void *user)
     gl_dbg_slot &s = dbg_slots[id];
     s.dbg_amd = (app_debugproc_amd)cb; s.dbg_amd_user = user; s.amd_set = cb != nullptr;
     pthread_mutex_unlock(&dbg_lock);
-    p_glDebugMessageCallbackAMD(cb ? host_debug_amd : nullptr, cb ? (void *)id : nullptr);
+    { tt::NoSuspend ns; p_glDebugMessageCallbackAMD(cb ? host_debug_amd : nullptr, cb ? (void *)id : nullptr); }
 }
 
 /* ------------------------------------------------------------------ fonts */
@@ -4514,14 +4542,15 @@ static BOOL use_font_bitmaps_gdi(HDC dc, DWORD first, DWORD count, DWORD base)
         if (gw > cell_w) gw = cell_w;
         memset(bits, 0, dib_bytes);
         if (gw > 0) pTextOutW(mdc, 0, 0, &ch, 1);
-        p_glNewList(base + i, GL_COMPILE);
         if (gw <= 0) {
+            tt::NoSuspend ns;
+            p_glNewList(base + i, GL_COMPILE);
             p_glBitmap(0, 0, 0, 0, (GLfloat)sz.cx, 0, nullptr);
+            p_glEndList();
         } else {
             size_t pitch = (((size_t)gw + 31u) / 32u) * 4u;
             size_t need = 0;
             if (!tt::checked_mul(pitch, (size_t)cell_h, &need)) {
-                p_glEndList();
                 pSelectObject(mdc, old_bmp);
                 if (old_font) pSelectObject(mdc, old_font);
                 pDeleteObject(dib);
@@ -4531,7 +4560,6 @@ static BOOL use_font_bitmaps_gdi(HDC dc, DWORD first, DWORD count, DWORD base)
             if (need > mono_cap) {
                 mono.reset(new (std::nothrow) uint8_t[need]);
                 if (!mono) {
-                    p_glEndList();
                     pSelectObject(mdc, old_bmp);
                     if (old_font) pSelectObject(mdc, old_font);
                     pDeleteObject(dib);
@@ -4547,9 +4575,11 @@ static BOOL use_font_bitmaps_gdi(HDC dc, DWORD first, DWORD count, DWORD base)
                 for (int x = 0; x < gw; x++)
                     if (row[x] & 0x00FFFFFFu) dst[x / 8] |= (uint8_t)(0x80u >> (x % 8));
             }
+            tt::NoSuspend ns;
+            p_glNewList(base + i, GL_COMPILE);
             p_glBitmap((GLsizei)gw, (GLsizei)cell_h, 0.0f, (GLfloat)tm.tmDescent, (GLfloat)sz.cx, 0.0f, mono.get());
+            p_glEndList();
         }
-        p_glEndList();
     }
     pSelectObject(mdc, old_bmp);
     if (old_font) pSelectObject(mdc, old_font);
@@ -4571,27 +4601,31 @@ static BOOL use_font_bitmaps(HDC dc, DWORD first, DWORD count, DWORD base)
     auto get_iv = __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE);
     auto bind_buf = __atomic_load_n(&real_glBindBuffer, __ATOMIC_ACQUIRE);
     GLint align = 4, rl = 0, sp = 0, sr = 0, lsb = 0, swap = 0, pbo = 0;
-    if (get_iv) {
-        get_iv(GL_UNPACK_ALIGNMENT, &align);
-        get_iv(GL_UNPACK_ROW_LENGTH, &rl);
-        get_iv(GL_UNPACK_SKIP_PIXELS, &sp);
-        get_iv(GL_UNPACK_SKIP_ROWS, &sr);
-        get_iv(GL_UNPACK_LSB_FIRST, &lsb);
-        get_iv(GL_UNPACK_SWAP_BYTES, &swap);
-        get_iv(GL_PIXEL_UNPACK_BUFFER_BINDING, &pbo);
+    {
+        tt::NoSuspend ns;
+        if (get_iv) {
+            get_iv(GL_UNPACK_ALIGNMENT, &align);
+            get_iv(GL_UNPACK_ROW_LENGTH, &rl);
+            get_iv(GL_UNPACK_SKIP_PIXELS, &sp);
+            get_iv(GL_UNPACK_SKIP_ROWS, &sr);
+            get_iv(GL_UNPACK_LSB_FIRST, &lsb);
+            get_iv(GL_UNPACK_SWAP_BYTES, &swap);
+            get_iv(GL_PIXEL_UNPACK_BUFFER_BINDING, &pbo);
+        }
+        if (pbo && bind_buf) bind_buf(GL_PIXEL_UNPACK_BUFFER, 0);
+        p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        p_glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        p_glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+        p_glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+        p_glPixelStorei(GL_UNPACK_LSB_FIRST, 0);
+        p_glPixelStorei(GL_UNPACK_SWAP_BYTES, 0);
     }
-    if (pbo && bind_buf) bind_buf(GL_PIXEL_UNPACK_BUFFER, 0);
-    p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    p_glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    p_glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-    p_glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
-    p_glPixelStorei(GL_UNPACK_LSB_FIRST, 0);
-    p_glPixelStorei(GL_UNPACK_SWAP_BYTES, 0);
     uint8_t *buf = nullptr, *flip = nullptr;
     size_t buf_cap = 0, flip_cap = 0;
     auto restore_unpack = [&]() {
         free(buf);
         free(flip);
+        tt::NoSuspend ns;
         p_glPixelStorei(GL_UNPACK_ALIGNMENT, align);
         p_glPixelStorei(GL_UNPACK_ROW_LENGTH, rl);
         p_glPixelStorei(GL_UNPACK_SKIP_PIXELS, sp);
@@ -4623,6 +4657,7 @@ static BOOL use_font_bitmaps(HDC dc, DWORD first, DWORD count, DWORD base)
             }
         }
         if (!n2) {
+            tt::NoSuspend ns;
             p_glNewList(base + i, GL_COMPILE);
             p_glBitmap(0, 0, 0, 0, gm.gmCellIncX, gm.gmCellIncY, nullptr);
             p_glEndList();
@@ -4634,6 +4669,7 @@ static BOOL use_font_bitmaps(HDC dc, DWORD first, DWORD count, DWORD base)
                 return FALSE;
             }
             if (!need) {
+                tt::NoSuspend ns;
                 p_glNewList(base + i, GL_COMPILE);
                 p_glBitmap(0, 0, 0, 0, gm.gmCellIncX, gm.gmCellIncY, nullptr);
                 p_glEndList();
@@ -4645,6 +4681,7 @@ static BOOL use_font_bitmaps(HDC dc, DWORD first, DWORD count, DWORD base)
                 flip = p; flip_cap = need;
             }
             for (UINT y = 0; y < gm.gmBlackBoxY; y++) memcpy(flip + (size_t)y * pitch, buf + (size_t)(gm.gmBlackBoxY - 1 - y) * pitch, pitch);
+            tt::NoSuspend ns;
             p_glNewList(base + i, GL_COMPILE);
             p_glBitmap((GLsizei)gm.gmBlackBoxX, (GLsizei)gm.gmBlackBoxY, (GLfloat)-gm.gmptGlyphOrigin.x,
                        (GLfloat)((int)gm.gmBlackBoxY - gm.gmptGlyphOrigin.y), gm.gmCellIncX, gm.gmCellIncY, flip);
@@ -5097,66 +5134,69 @@ static BOOL use_font_outlines(HDC dc, DWORD first, DWORD count, DWORD base, floa
             }
         }
 
-        p_glNewList(base + i, GL_COMPILE);
-        if (!rings.empty()) {
-            if (format == 0 /* WGL_FONT_LINES */) {
-                for (const auto &r : rings) {
-                    p_glBegin(GL_LINE_LOOP);
-                    for (const auto &pt : r) p_glVertex3f(pt.x, pt.y, 0.0f);
-                    p_glEnd();
-                    if (extrusion > 0.0f) {
+        {
+            tt::NoSuspend ns;
+            p_glNewList(base + i, GL_COMPILE);
+            if (!rings.empty()) {
+                if (format == 0 /* WGL_FONT_LINES */) {
+                    for (const auto &r : rings) {
                         p_glBegin(GL_LINE_LOOP);
-                        for (const auto &pt : r) p_glVertex3f(pt.x, pt.y, -extrusion);
+                        for (const auto &pt : r) p_glVertex3f(pt.x, pt.y, 0.0f);
                         p_glEnd();
-                        p_glBegin(GL_LINES);
-                        for (const auto &pt : r) {
-                            p_glVertex3f(pt.x, pt.y, 0.0f);
-                            p_glVertex3f(pt.x, pt.y, -extrusion);
+                        if (extrusion > 0.0f) {
+                            p_glBegin(GL_LINE_LOOP);
+                            for (const auto &pt : r) p_glVertex3f(pt.x, pt.y, -extrusion);
+                            p_glEnd();
+                            p_glBegin(GL_LINES);
+                            for (const auto &pt : r) {
+                                p_glVertex3f(pt.x, pt.y, 0.0f);
+                                p_glVertex3f(pt.x, pt.y, -extrusion);
+                            }
+                            p_glEnd();
                         }
-                        p_glEnd();
                     }
-                }
-            } else {
-                if (!tris.empty()) {
-                    p_glNormal3f(0.0f, 0.0f, 1.0f);
-                    p_glBegin(GL_TRIANGLES);
-                    for (const auto &pt : tris) p_glVertex3f(pt.x, pt.y, 0.0f);
-                    p_glEnd();
-                    if (extrusion > 0.0f) {
-                        p_glNormal3f(0.0f, 0.0f, -1.0f);
+                } else {
+                    if (!tris.empty()) {
+                        p_glNormal3f(0.0f, 0.0f, 1.0f);
                         p_glBegin(GL_TRIANGLES);
-                        for (size_t t = 0; t + 2 < tris.size(); t += 3) {
-                            p_glVertex3f(tris[t].x, tris[t].y, -extrusion);
-                            p_glVertex3f(tris[t + 2].x, tris[t + 2].y, -extrusion);
-                            p_glVertex3f(tris[t + 1].x, tris[t + 1].y, -extrusion);
+                        for (const auto &pt : tris) p_glVertex3f(pt.x, pt.y, 0.0f);
+                        p_glEnd();
+                        if (extrusion > 0.0f) {
+                            p_glNormal3f(0.0f, 0.0f, -1.0f);
+                            p_glBegin(GL_TRIANGLES);
+                            for (size_t t = 0; t + 2 < tris.size(); t += 3) {
+                                p_glVertex3f(tris[t].x, tris[t].y, -extrusion);
+                                p_glVertex3f(tris[t + 2].x, tris[t + 2].y, -extrusion);
+                                p_glVertex3f(tris[t + 1].x, tris[t + 1].y, -extrusion);
+                            }
+                            p_glEnd();
+                        }
+                    }
+                    if (extrusion > 0.0f) {
+                        p_glBegin(GL_TRIANGLES);
+                        for (const auto &orng : oriented_rings) {
+                            size_t rn = orng.size();
+                            for (size_t k = 0; k < rn; k++) {
+                                /* orng is CCW for outer contours and CW for holes -> right-hand normal points outward */
+                                OutlinePt p0 = orng[k], p1 = orng[(k + 1) % rn];
+                                float dx = p1.x - p0.x, dy = p1.y - p0.y;
+                                float len = sqrtf(dx * dx + dy * dy);
+                                if (len > 1e-7f) p_glNormal3f(dy / len, -dx / len, 0.0f);
+                                p_glVertex3f(p0.x, p0.y, 0.0f);
+                                p_glVertex3f(p0.x, p0.y, -extrusion);
+                                p_glVertex3f(p1.x, p1.y, -extrusion);
+                                p_glVertex3f(p0.x, p0.y, 0.0f);
+                                p_glVertex3f(p1.x, p1.y, -extrusion);
+                                p_glVertex3f(p1.x, p1.y, 0.0f);
+                            }
                         }
                         p_glEnd();
                     }
-                }
-                if (extrusion > 0.0f) {
-                    p_glBegin(GL_TRIANGLES);
-                    for (const auto &orng : oriented_rings) {
-                        size_t rn = orng.size();
-                        for (size_t k = 0; k < rn; k++) {
-                            /* orng is CCW for outer contours and CW for holes -> right-hand normal points outward */
-                            OutlinePt p0 = orng[k], p1 = orng[(k + 1) % rn];
-                            float dx = p1.x - p0.x, dy = p1.y - p0.y;
-                            float len = sqrtf(dx * dx + dy * dy);
-                            if (len > 1e-7f) p_glNormal3f(dy / len, -dx / len, 0.0f);
-                            p_glVertex3f(p0.x, p0.y, 0.0f);
-                            p_glVertex3f(p0.x, p0.y, -extrusion);
-                            p_glVertex3f(p1.x, p1.y, -extrusion);
-                            p_glVertex3f(p0.x, p0.y, 0.0f);
-                            p_glVertex3f(p1.x, p1.y, -extrusion);
-                            p_glVertex3f(p1.x, p1.y, 0.0f);
-                        }
-                    }
-                    p_glEnd();
                 }
             }
+            p_glTranslatef(gmf.gmfCellIncX, gmf.gmfCellIncY, 0.0f);
+            p_glEndList();
         }
-        p_glTranslatef(gmf.gmfCellIncX, gmf.gmfCellIncY, 0.0f);
-        p_glEndList();
 
         if (lpgmf && !tt_poke_copy(lpgmf + i, &gmf, sizeof(gmf))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -5383,13 +5423,17 @@ static WINAPI BOOL tt_wglWineExportDmaBufWINE(unsigned texture, unsigned target,
     EGLDisplay edpy = cur_ctx ? cur_ctx->edpy : EGL_NO_DISPLAY;
     if (!cur_ctx || edpy == EGL_NO_DISPLAY || !dmabuf_export_ready(edpy, &q, &e, &c, &d)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     const intptr_t attrs[] = { 0x30BC /* EGL_GL_TEXTURE_LEVEL */, 0, EGL_NONE };
-    void *img = c(edpy, cur_ctx->ctx, 0x30B1 /* EGL_GL_TEXTURE_2D */, (EGLClientBuffer)(uintptr_t)texture, attrs);
-    if (!img) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     int fourcc = 0, planes = 0, fds[4] = { -1, -1, -1, -1 };
     uint64_t mod[4] = {};
     EGLint strides[4] = {}, offsets[4] = {};
-    BOOL ok = q(edpy, img, &fourcc, &planes, mod) && planes == 1 && e(edpy, img, fds, strides, offsets);
-    d(edpy, img);
+    BOOL ok = FALSE;
+    {
+        tt::NoSuspend ns;
+        void *img = c(edpy, cur_ctx->ctx, 0x30B1 /* EGL_GL_TEXTURE_2D */, (EGLClientBuffer)(uintptr_t)texture, attrs);
+        if (!img) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
+        ok = q(edpy, img, &fourcc, &planes, mod) && planes == 1 && e(edpy, img, fds, strides, offsets);
+        d(edpy, img);
+    }
     if (!ok || fds[0] < 0) {
         for (int f : fds) if (f >= 0) close(f);
         tt_set_last_error(ERROR_NOT_SUPPORTED);   /* multi-plane or unexportable images */
