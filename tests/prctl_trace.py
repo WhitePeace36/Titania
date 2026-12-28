@@ -22,7 +22,7 @@ if pid == 0:
 os.waitpid(pid, 0)   # the exec stop
 libc.ptrace(PTRACE_SETOPTIONS, pid, None, OPTS)
 buf = ctypes.create_string_buffer(88)
-prctls, names, sig, log, logged, maps1, cmd1, execs = [], [], 0, os.environ.get("TITANIA_LOG"), None, None, None, 0
+prctls, names, sig, log, logged, maps1, maps2, cmd1, execs = [], [], 0, os.environ.get("TITANIA_LOG"), None, None, None, None, 0
 while True:
     libc.ptrace(PTRACE_SYSCALL, pid, None, sig)
     _, st = os.waitpid(pid, 0)
@@ -47,11 +47,20 @@ while True:
                         raw_cmd = open("/proc/%d/cmdline" % pid, "rb").read()
                         cmd1 = raw_cmd.split(b"\0", 1)[0].decode(errors="replace")
                     if logged is None and log: logged = int("suspend: " in open(log, errors="replace").read())
+                elif prctls[-1] == 1499557217 and maps2 is None:   # PR_SET_PTRACER (PRCTL #2)
+                    mtxt = open("/proc/%d/maps" % pid, errors="replace").read()
+                    lines = mtxt.splitlines()
+                    un = "/x86_64-unix/ntdll.so" if arch == X86_64 else "/i386-unix/ntdll.so"
+                    has_ntso = 1 if any(un in l for l in lines) else (2 if any("/ntdll.so" in l for l in lines) else 0)
+                    has_ntso_x = int(any("/ntdll.so" in l and len(l.split()) > 1 and l.split()[1].startswith("r-x") for l in lines))
+                    has_pe = int(any(l.rstrip().lower().endswith(("/ntdll.dll", "/kernel32.dll", "/kernelbase.dll")) for l in lines))
+                    maps2 = "ntso=%d ntso_x=%d pe=%d" % (has_ntso, has_ntso_x, has_pe)
     elif s != signal.SIGTRAP: sig = s   # a signal for the program: delivered (SIGTRAP alone: an event stop)
 print("PRCTLS " + " ".join(str(p) for p in prctls))
 print("NAMES " + " ".join(names))
 print("EXECS %d" % execs)
 if maps1 is not None: print("MAPS@NAME1 " + maps1)
+if maps2 is not None: print("MAPS@PTRACER " + maps2)
 if cmd1 is not None: print("CMDLINE@NAME1 " + cmd1)
 if log: print("LOG@NAME1 %s" % logged)
 print("rc=%d" % (os.WEXITSTATUS(st) if os.WIFEXITED(st) else 128 + os.WTERMSIG(st)))

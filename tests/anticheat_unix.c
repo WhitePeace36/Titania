@@ -5,10 +5,15 @@
  *   ROLE 3  the BattlEye bridge's Linux half: like the real one it loads the client library from the directory
  *           PROTON_BATTLEYE_RUNTIME names in the Linux environment and uses ntdll.so's __wine_dbg_output.
  *   ROLE 4  LD_PRELOAD dlopen interceptor standing in for EOS EAC's hooked dlopen: checks that an EOS game's
- *           original thread makes no dlopen before x86_64-unix/{kernel32,kernelbase}.so (none with %gs == 0),
- *           and calls those two with %gs = TEB, PEB->Ldr holding kernel32.dll and kernelbase.dll, /proc/self/maps
- *           backing kernel32.dll's export dir and GetProcAddress code, and a >=14-byte position-independent
- *           prologue at GetProcAddress (and on i386, no early dlopen on the original thread). */
+ *           original thread loads x86_64-unix/ntdll.so first (before PEB/TEB/PE DLLs, matching Wine/Proton
+ *           loader/main.c), makes no other unexpected dlopen on orig=1, and calls x86_64-unix/{kernel32,kernelbase}.so
+ *           with %gs = TEB, PEB->Ldr holding kernel32.dll and kernelbase.dll, /proc/self/maps backing
+ *           kernel32.dll's export dir and GetProcAddress code, and a >=14-byte position-independent prologue at
+ *           GetProcAddress (and on i386, no early dlopen on the original thread).
+ *   ROLE 5  LD_PRELOAD EAC v1.9.0 two-hook interposer (dlopen + libc!mmap): arms ONLY when x86_64-unix/ntdll.so
+ *           with PT_LOAD PF_X, __wine_main export, and zero DT_NEEDED loads before any PE DLL mmap(), then
+ *           intercepts per-section mmap(base+0x1000, ..., PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED, fd, 0x1000)
+ *           for kernel32.dll/kernelbase.dll and installs a raw-mprotect(RWX) detour on GetProcAddress(ForCaller). */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -16,7 +21,7 @@
 
 #if ROLE == 1
 int fake_eac_client(void) { return 77; }
-#elif ROLE == 4
+#elif ROLE == 4 || ROLE == 5
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,8 +29,11 @@ int fake_eac_client(void) { return 77; }
 #include <unistd.h>
 #if defined(__x86_64__)
 #include <asm/prctl.h>
+#include <elf.h>
+#include <link.h>
 #include <sys/mman.h>
 
+static void *(*v_real_mmap)(void *, size_t, int, int, int, off_t);
 static void *(__attribute__((ms_abi)) *orig_gpa_tail)(void *, const char *);
 static void *__attribute__((ms_abi)) hook_gpa(void *h, const char *name)
 {
@@ -53,7 +61,9 @@ static int install_detour(uint8_t *fn, void *dst_fn, void **tail_out)
 {
     if (!check_pro14(fn)) return 0;
     /* Real EAC-style trampoline: copy the 24-byte plain prologue verbatim, then jump to fn + 24. */
-    uint8_t *tramp = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t *tramp = v_real_mmap
+        ? v_real_mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+        : mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (tramp == MAP_FAILED) return 0;
     memcpy(tramp, fn, 24);
     uint8_t back[14] = { 0xFF, 0x25, 0, 0, 0, 0 };
@@ -74,6 +84,9 @@ static int install_detour(uint8_t *fn, void *dst_fn, void **tail_out)
     mprotect((void *)ps, pe - ps, PROT_READ | PROT_EXEC);
     return 1;
 }
+#endif
+#if ROLE == 4
+#if defined(__x86_64__)
 
 static int w16_ieq(const uint16_t *w, unsigned bytes, const char *s)
 {
@@ -236,6 +249,173 @@ void *dlopen(const char *path, int flags)
     }
     return real_dlopen ? real_dlopen(path, flags) : NULL;
 }
+#else /* ROLE == 5 */
+#if defined(__x86_64__)
+static void *(*v_real_dlopen)(const char *, int);
+static int v19_armed, v19_pre_pe;
+static __thread int v19_in_hook;
+
+__attribute__((constructor)) static void v19_init(void)
+{
+    v_real_dlopen = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
+    v_real_mmap = (void *(*)(void *, size_t, int, int, int, off_t))dlsym(RTLD_NEXT, "mmap");
+}
+static void v19_log_line(const char *logp, const char *line)
+{
+    if (!logp || !line) return;
+    int fd = open(logp, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        if (write(fd, line, strlen(line)) < 0) {}
+        close(fd);
+    }
+}
+struct v19_phdr_res { int found, has_pfx, dt_needed, has_textrel; };
+static int v19_check_ntdll_phdr(struct dl_phdr_info *info, size_t size, void *data)
+{
+    (void)size;
+    if (!info->dlpi_name) return 0;
+    size_t nl = strlen(info->dlpi_name);
+    if (nl < 21 || strcmp(info->dlpi_name + nl - 21, "/x86_64-unix/ntdll.so") != 0) return 0;
+    struct v19_phdr_res *r = (struct v19_phdr_res *)data;
+    r->found = 1;
+    for (Elf64_Half i = 0; i < info->dlpi_phnum; i++) {
+        const Elf64_Phdr *ph = &info->dlpi_phdr[i];
+        if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X)) r->has_pfx = 1;
+        if (ph->p_type == PT_DYNAMIC) {
+            const Elf64_Dyn *dyn = (const Elf64_Dyn *)(info->dlpi_addr + ph->p_vaddr);
+            for (; dyn->d_tag != DT_NULL; dyn++) {
+                if (dyn->d_tag == DT_NEEDED) r->dt_needed++;
+                if (dyn->d_tag == DT_TEXTREL || (dyn->d_tag == DT_FLAGS && (dyn->d_un.d_val & DF_TEXTREL)))
+                    r->has_textrel = 1;
+            }
+        }
+    }
+    return 1;
+}
+void *dlopen(const char *path, int flags)
+{
+    if (!v_real_dlopen) v_real_dlopen = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
+    void *h = v_real_dlopen ? v_real_dlopen(path, flags) : NULL;
+    const char *logp = getenv("TT_V19_LOG");
+    if (logp && path && h) {
+        size_t pl = strlen(path);
+        if (pl >= 21 && !strcmp(path + pl - 21, "/x86_64-unix/ntdll.so")) {
+            int wine_main = dlsym(h, "__wine_main") != NULL;
+            struct v19_phdr_res pr = { 0, 0, 0, 0 };
+            dl_iterate_phdr(v19_check_ntdll_phdr, &pr);
+            int pre_pe = __atomic_load_n(&v19_pre_pe, __ATOMIC_ACQUIRE);
+            char line[256];
+            if (pr.found && pr.has_pfx && wine_main && pr.dt_needed == 0 && pr.has_textrel == 0 && pre_pe == 0) {
+                __atomic_store_n(&v19_armed, 1, __ATOMIC_RELEASE);
+                snprintf(line, sizeof line, "V19_ARMED ntdll.so pfx=1 wine_main=1 needed=0 pre_pe=0\n");
+            } else {
+                snprintf(line, sizeof line, "V19_REJECT ntdll.so found=%d pfx=%d wine_main=%d needed=%d textrel=%d pre_pe=%d\n",
+                         pr.found, pr.has_pfx, wine_main, pr.dt_needed, pr.has_textrel, pre_pe);
+            }
+            v19_log_line(logp, line);
+        }
+    }
+    return h;
+}
+static uint32_t v19_find_export_rva_fd(int fd, const char *want)
+{
+    uint32_t pe_off = 0, exp_rva = 0, ed[10] = { 0 };
+    if (pread(fd, &pe_off, 4, 0x3c) != 4 || pe_off >= 0x1000) return 0;
+    if (pread(fd, &exp_rva, 4, (off_t)(pe_off + 0x88)) != 4 || !exp_rva) return 0;
+    if (pread(fd, ed, sizeof ed, (off_t)exp_rva) != (ssize_t)sizeof ed) return 0;
+    uint32_t nnames = ed[6], funcs_rva = ed[7], names_rva = ed[8], ords_rva = ed[9];
+    uint32_t lo = 0, hi = nnames;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        uint32_t nrva = 0;
+        if (pread(fd, &nrva, 4, (off_t)(names_rva + mid * 4)) != 4) return 0;
+        char nbuf[96];
+        ssize_t nr = pread(fd, nbuf, sizeof nbuf - 1, (off_t)nrva);
+        if (nr <= 0) return 0;
+        nbuf[nr] = 0;
+        int cmp = strcmp(nbuf, want);
+        if (cmp == 0) {
+            uint16_t ord = 0;
+            uint32_t frva = 0;
+            if (pread(fd, &ord, 2, (off_t)(ords_rva + mid * 2)) != 2) return 0;
+            if (pread(fd, &frva, 4, (off_t)(funcs_rva + (uint32_t)ord * 4)) != 4) return 0;
+            return frva;
+        }
+        if (cmp < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return 0;
+}
+static const char *v19_match_pe_dll(const char *path, size_t len)
+{
+    static const char *const dlls[3] = { "/ntdll.dll", "/kernel32.dll", "/kernelbase.dll" };
+    for (int i = 0; i < 3; i++) {
+        size_t dl = strlen(dlls[i]);
+        if (len >= dl && strncasecmp(path + len - dl, dlls[i], dl) == 0) return dlls[i] + 1;
+    }
+    return NULL;
+}
+void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
+{
+    void *ret = v_real_mmap
+        ? v_real_mmap(addr, len, prot, flags, fd, off)
+        : (void *)syscall(SYS_mmap, addr, len, prot, flags, fd, off);
+    if (ret == MAP_FAILED || fd < 0 || v19_in_hook) return ret;
+    const char *logp = getenv("TT_V19_LOG");
+    if (!logp) return ret;
+    v19_in_hook = 1;
+    char fdpath[64], linkbuf[512];
+    snprintf(fdpath, sizeof fdpath, "/proc/self/fd/%d", fd);
+    ssize_t rl = readlink(fdpath, linkbuf, sizeof linkbuf - 1);
+    if (rl > 0) {
+        linkbuf[rl] = 0;
+        const char *dll = v19_match_pe_dll(linkbuf, (size_t)rl);
+        if (dll) {
+            int fixed = (flags & (MAP_PRIVATE | MAP_FIXED)) == (MAP_PRIVATE | MAP_FIXED);
+            char line[256];
+            if (!__atomic_load_n(&v19_armed, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&v19_pre_pe, 1, __ATOMIC_RELEASE);
+                snprintf(line, sizeof line, "V19_PE_BEFORE_NTSO %s off=0x%lx len=0x%lx prot=%d fixed=%d\n",
+                         dll, (unsigned long)off, (unsigned long)len, prot, fixed);
+                v19_log_line(logp, line);
+            } else {
+                snprintf(line, sizeof line, "V19_MMAP %s off=0x%lx len=0x%lx prot=%d fixed=%d\n",
+                         dll, (unsigned long)off, (unsigned long)len, prot, fixed);
+                v19_log_line(logp, line);
+                const char *target = getenv("TT_V19_TARGET");
+                if (target && off == 0x1000 && fixed &&
+                    (prot & (PROT_READ | PROT_WRITE)) == (PROT_READ | PROT_WRITE) && (prot & PROT_EXEC) == 0) {
+                    const char *want_sym = NULL;
+                    void *dst_fn = NULL;
+                    void **tail_out = NULL;
+                    if (!strcmp(target, "kernel32") && !strcmp(dll, "kernel32.dll")) {
+                        want_sym = "GetProcAddress";
+                        dst_fn = (void *)&hook_gpa;
+                        tail_out = (void **)&orig_gpa_tail;
+                    } else if (!strcmp(target, "kernelbase") && !strcmp(dll, "kernelbase.dll")) {
+                        want_sym = "GetProcAddressForCaller";
+                        dst_fn = (void *)&hook_gpafc;
+                        tail_out = (void **)&orig_gpafc_tail;
+                    }
+                    if (want_sym) {
+                        uint32_t fn_rva = v19_find_export_rva_fd(fd, want_sym);
+                        if (fn_rva >= 0x1000 && (size_t)(fn_rva - 0x1000) + 24 <= len) {
+                            uint8_t *fn = (uint8_t *)ret + (fn_rva - 0x1000);
+                            if (install_detour(fn, dst_fn, tail_out)) {
+                                snprintf(line, sizeof line, "V19_HOOKED %s rva=0x%x\n", target, fn_rva);
+                                v19_log_line(logp, line);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v19_in_hook = 0;
+    return ret;
+}
+#endif
+#endif
 #else
 #ifndef CLIENT_SO
 #define CLIENT_SO "easyanticheat_x64.so"

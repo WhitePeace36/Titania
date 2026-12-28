@@ -5572,6 +5572,53 @@ static __attribute__((noinline, cold)) void log_file_back_skip(const char *n, co
     if (tt_debug || tt_anticheat_eos_game())
         tt_log("file-back %s.dll from %s skipped: %s\n", n, path[0] ? path : "(no prefix)", why);
 }
+/* Map [0, map_len) from fd per section with PROT_READ|PROT_WRITE (matching Wine virtual.c map_pe_header +
+ * map_file_into_view), restore live header/IAT/saved .text pages, then tighten to RO / RX via mprotect(). */
+static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_t map_len, int fd,
+                                   const uint8_t hdr[0x1000], uint32_t iat_lo, const uint64_t *iat_vals,
+                                   const std::vector<saved_text_page> &saved_text, int *err_out)
+{
+    if ((LAZY_TEXT_AT & 0xFFFu) != 0 || (L.text_end & 0xFFFu) != 0 ||
+        (L.dir_rva & 0xFFFu) != 0 || (map_len & 0xFFFu) != 0 ||
+        L.text_end <= LAZY_TEXT_AT || L.dir_rva != L.text_end || map_len <= L.dir_rva) {
+        if (err_out) *err_out = EINVAL;
+        return false;
+    }
+    uint8_t *const p_hdr = base;
+    uint8_t *const p_txt = base + LAZY_TEXT_AT;
+    uint8_t *const p_ro  = base + L.dir_rva;
+    const size_t txt_len = (size_t)(L.text_end - LAZY_TEXT_AT);
+    const size_t ro_len  = map_len - L.dir_rva;
+
+    if (mmap(p_hdr, 0x1000u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0) != p_hdr) {
+        if (err_out) *err_out = errno;
+        return false;
+    }
+    if (mmap(p_txt, txt_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, (off_t)LAZY_TEXT_AT) != p_txt) {
+        if (err_out) *err_out = errno;
+        memcpy(p_hdr, hdr, 0x1000u);
+        mprotect(p_hdr, 0x1000u, PROT_READ);
+        return false;
+    }
+    if (mmap(p_ro, ro_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, (off_t)L.dir_rva) != p_ro) {
+        if (err_out) *err_out = errno;
+        memcpy(p_hdr, hdr, 0x1000u);
+        mprotect(p_hdr, 0x1000u, PROT_READ);
+        if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
+        mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC);
+        return false;
+    }
+    if (iat_lo && iat_vals) memcpy(base + iat_lo, iat_vals, (KB_NT_SLOTS + 1u) * sizeof(uint64_t));
+    memcpy(p_hdr, hdr, 0x1000u);
+    if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
+    mprotect(p_hdr, 0x1000u, PROT_READ);
+    mprotect(p_ro, ro_len, PROT_READ);
+    if (mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC) != 0) {
+        if (err_out) *err_out = errno;
+        return false;
+    }
+    return true;
+}
 static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size, bool published)
 {
     if (__atomic_exchange_n(&d.file_back_tried, true, __ATOMIC_ACQ_REL)) return;
@@ -5629,27 +5676,15 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
                         void *fn = base_eat_fn(te[k].fn_off);
                         memcpy(d.table + sizeof(void *) * te[k].idx, &fn, sizeof fn);
                     }
-                    void *r = mmap(d.base, map_len, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0);
-                    int e = r != d.base ? errno : 0;
+                    const uint32_t iat_lo = L.kb_imp_rva ? (L.kb_imp_rva + KB_IMP_IAT_OFF) : 0u;
+                    uint64_t iat[KB_NT_SLOTS + 1] = {};
+                    if (iat_lo)
+                        for (uint32_t i = 0; i < KB_NT_SLOTS; i++) iat[i] = (uint64_t)(uintptr_t)kb_iat_addr(i);
+                    int e = 0;
+                    ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? iat : nullptr, saved_text, &e);
                     close(fd);
                     fd = -1;
-                    if (r != d.base) {
-                        tt_log("file-back %s from %s failed: %s\n", mod_name, path, strerror(e));
-                        ok = false;
-                    } else {
-                        const uint32_t iat_lo = L.kb_imp_rva ? (L.kb_imp_rva + KB_IMP_IAT_OFF) : 0u;
-                        if (iat_lo) {
-                            uint64_t iat[KB_NT_SLOTS + 1] = {};
-                            for (uint32_t i = 0; i < KB_NT_SLOTS; i++) iat[i] = (uint64_t)(uintptr_t)kb_iat_addr(i);
-                            uint8_t *iat_pg = d.base + (iat_lo & ~0xFFFu);
-                            if (mprotect(iat_pg, 0x1000, PROT_READ | PROT_WRITE) == 0)
-                                memcpy(d.base + iat_lo, iat, sizeof iat);
-                        }
-                        if (mprotect(d.base, 0x1000, PROT_READ | PROT_WRITE) == 0) memcpy(d.base, hdr, sizeof hdr);
-                        mprotect(d.base, 0x1000, PROT_READ);
-                        if (map_len > L.dir_rva) mprotect(d.base + L.dir_rva, map_len - L.dir_rva, PROT_READ);
-                        if (!saved_text.empty()) restore_saved_text_pages(d.base, saved_text);
-                    }
+                    if (!ok) tt_log("file-back %s from %s failed: %s\n", mod_name, path, strerror(e));
                 }
                 if (!ok) lazy_dir_build(d, false);
                 chain_late(d);
@@ -5719,24 +5754,10 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
         }
     }
     memcpy(hdr, d.base, sizeof hdr);
-    void *r = mmap(d.base, map_len, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0);
-    int e = r != d.base ? errno : 0;
+    int e = 0;
+    bool ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? saved_iat : nullptr, saved_text, &e);
     close(fd);
-    if (r != d.base) {
-        /* MAP_FIXED may already have unmapped the old range: the next call into it crashes, say why */
-        tt_log("file-back %s from %s failed: %s\n", mod_name, path, strerror(e));
-        return;
-    }
-    /* Restore kernelbase's snapped .rdata IAT (COW on one page), page 0 (live ImageBase), and drop execute from non-.text. */
-    if (iat_lo) {
-        uint8_t *iat_pg = d.base + (iat_lo & ~0xFFFu);
-        if (mprotect(iat_pg, 0x1000, PROT_READ | PROT_WRITE) == 0)
-            memcpy(d.base + iat_lo, saved_iat, sizeof saved_iat);
-    }
-    if (mprotect(d.base, 0x1000, PROT_READ | PROT_WRITE) == 0) memcpy(d.base, hdr, sizeof hdr);
-    mprotect(d.base, 0x1000, PROT_READ);
-    if (map_len > L.dir_rva) mprotect(d.base + L.dir_rva, map_len - L.dir_rva, PROT_READ);
-    if (!saved_text.empty()) restore_saved_text_pages(d.base, saved_text);
+    if (!ok) tt_log("file-back %s from %s failed: %s\n", mod_name, path, strerror(e));
 }
 /* Materialise loaded core/GUI builtin DLLs' (ntdll, kernelbase, kernel32, win32u, user32, gdi32) export directories
  * and back their headers, .text, .rdata, .pdata, and .rsrc with their system32 files (byte-for-byte identical except

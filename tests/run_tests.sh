@@ -7803,7 +7803,7 @@ run "test_stubs_p2_w3_1440 (P2 Stubs Wave 3: ALPC CL/zone/Tp, rpcrt4 Ndrp/Mes3/D
 run "test_stubs_p2_w4_1440 (P2 Stubs Wave 4: wsdapi factories/faults, tbs/virtdisk/cldapi/wofutil, drvstore/mfperfhelper/gamemode/mdm, mfplay neg rate, launcher UI/ActiveIMM/IRunnableTask, explorer GetItemObject/MenusSB, shcore LockRegion, feclient, rasapi32 >8192 pbk & inotify)" "TEST_STUBS_P2_W4_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_stubs_p2_w4_1440.exe
 run "test_stubs_p2_w5_1440 (P2 Stubs Wave 5: davclnt/msv1_0, winmm SND_LOOP cleanup, audio MMDevices hotplug sync, qmgr ranged resume & notify retry, tdh WEVT_TEMPLATE, winscard pcscd/control, wlanapi hostednet/opcodes, cryptui NoDS/LocalEnroll, mpr SaveConn/notify/prop, powrprof DevicePower/StandbyDiag)" "TEST_STUBS_P2_W5_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_TEST_HOOKS=1 TITANIA_TEST_BITS_SECOND_MS=20 TITANIA_STRICT=1 prlimit --core=1 ../titania test_stubs_p2_w5_1440.exe
 run "test_ntdll_body_jmp_1440 (tt_ntdll_hooked_slow validates E8/FF 25 target at NT_BODY_JMP +24)" "TEST_NTDLL_BODY_JMP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_ntdll_body_jmp_1440.exe
-run "test_bodycam_eos_1440 (Bodycam 2406770 EOS/EAC v1.9.0 Gap 1/2/3 pre-PRCTL3 ntdll.so+gs+UniqueThread+cmdline shift + amd_gpu/display helper tt_runtime_binary_path/LD_PRELOAD strip)" "TEST_BODYCAM_EOS_1440 OK" python3 -I -c '
+run "test_bodycam_eos_1440 (Bodycam 2406770 EOS/EAC v1.9.0 D1/M1 ntdll.so PF_X+__wine_main+pre-PRCTL2 load + per-section mmap + cmdline/TEB + helper strip)" "TEST_BODYCAM_EOS_1440 OK" python3 -I -c '
 import ctypes, os, shutil, signal, struct, subprocess, sys, tempfile
 x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
 pre = os.path.abspath("../wine64-preloader" if x64 else "../wine-preloader")
@@ -7811,6 +7811,7 @@ ldr = os.path.abspath("../wine64" if x64 else "../wine")
 tit = os.path.realpath("../titania")
 exe = os.path.abspath("test_bodycam_eos_1440.exe")
 ntso = os.path.abspath("../ntdll.so")
+ntso_u = os.path.abspath("../%s-unix/ntdll.so" % ("x86_64" if x64 else "i386"))
 base_env = os.environ.copy()
 base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_VCREDIST": "0", "TITANIA_SHORTCUTS": "0", "TITANIA_PROTON": "0"})
 libc = ctypes.CDLL(None, use_errno=True)
@@ -7818,7 +7819,62 @@ libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_
 libc.ptrace.restype = ctypes.c_long
 def fail(msg):
     print("FAIL: " + msg); sys.exit(1)
-# Test 1: EOS game under static wine*-preloader traced on original thread (Gaps 1, 2, 3 at exact PRCTL #3 entry)
+# Test 0 (D1 ELF Contract): verify <arch>-unix/ntdll.so (and hardlinked ntdll.so) has PT_LOAD PF_X,
+# exports __wine_main (ELF .dynsym + native dlsym), zero DT_NEEDED, zero DT_TEXTREL.
+def check_ntdll_elf(path, expect_class, check_dlsym=False):
+    b = open(path, "rb").read()
+    if b[:4] != b"\x7fELF" or b[4] != expect_class:
+        fail("%s bad ELF magic/class=%r" % (path, b[:5]))
+    is64 = (expect_class == 2)
+    phoff, shoff = struct.unpack_from("<QQ" if is64 else "<II", b, 32 if is64 else 28)
+    phent, phnum, shent, shnum = struct.unpack_from("<HHHH", b, 54 if is64 else 42)
+    has_pfx = False
+    for i in range(phnum):
+        off = phoff + i * phent
+        if is64:
+            pt, pf = struct.unpack_from("<II", b, off)
+        else:
+            pt, pf = struct.unpack_from("<I", b, off)[0], struct.unpack_from("<I", b, off + 24)[0]
+        if pt == 1 and (pf & 1): has_pfx = True
+    if not has_pfx: fail("%s missing PT_LOAD PF_X" % path)
+    dynsym_sh = dyn_sh = None
+    shs = []
+    for i in range(shnum):
+        off = shoff + i * shent
+        if is64:
+            _, st, _, _, soff, ssz, slink, _, _, sentsz = struct.unpack_from("<IIQQQQIIQQ", b, off)
+        else:
+            _, st, _, _, soff, ssz, slink, _, _, sentsz = struct.unpack_from("<IIIIIIIIII", b, off)
+        shs.append((st, soff, ssz, slink, sentsz))
+        if st == 11: dynsym_sh = (soff, ssz, slink, sentsz)
+        if st == 6: dyn_sh = (soff, ssz, sentsz)
+    if not dynsym_sh or not dyn_sh: fail("%s missing DYNSYM/DYNAMIC" % path)
+    str_off, str_sz = shs[dynsym_sh[2]][1], shs[dynsym_sh[2]][2]
+    strtab = b[str_off:str_off + str_sz]
+    found_wm = False
+    for o in range(dynsym_sh[0], dynsym_sh[0] + dynsym_sh[1], dynsym_sh[3]):
+        if is64:
+            st_name, st_info, _, st_shndx, _, _ = struct.unpack_from("<IBBHQQ", b, o)
+        else:
+            st_name, _, _, st_info, _, st_shndx = struct.unpack_from("<IIIBBH", b, o)
+        nm = strtab[st_name:strtab.find(b"\0", st_name)]
+        if nm == b"__wine_main" and st_shndx != 0 and (st_info >> 4) in (1, 2):
+            found_wm = True
+    if not found_wm: fail("%s missing exported __wine_main" % path)
+    for o in range(dyn_sh[0], dyn_sh[0] + dyn_sh[1], dyn_sh[2]):
+        tag, val = struct.unpack_from("<qQ" if is64 else "<iI", b, o)
+        if tag == 0: break
+        if tag == 1: fail("%s has unexpected DT_NEEDED" % path)
+        if tag == 22 or (tag == 30 and (val & 4)): fail("%s has TEXTREL" % path)
+    if check_dlsym:
+        lib = ctypes.CDLL(path)
+        if not getattr(lib, "__wine_main", None): fail("%s dlsym(__wine_main) NULL" % path)
+if os.stat(ntso).st_ino != os.stat(ntso_u).st_ino:
+    fail("ntdll.so and %s are not hard-linked" % ntso_u)
+check_ntdll_elf(ntso_u, 2 if x64 else 1, check_dlsym=x64)
+if x64 and os.path.exists("../../build32/i386-unix/ntdll.so"):
+    check_ntdll_elf(os.path.abspath("../../build32/i386-unix/ntdll.so"), 1, check_dlsym=False)
+# Test 1: EOS game under static wine*-preloader traced on original thread (D1 pre-PRCTL2 ntdll.so + Gaps 1/2/3 at PRCTL #3)
 out_r, out_w = os.pipe()
 pid = os.fork()
 if pid == 0:
@@ -7832,7 +7888,7 @@ os.waitpid(pid, 0)
 libc.ptrace(0x4200, pid, None, 0x1 | 0x10)
 buf = ctypes.create_string_buffer(88)
 prctls, sig = [], 0
-p1_ok = p3_ok = False
+p1_ok = p2_ok = p3_ok = False
 while True:
     libc.ptrace(24, pid, None, sig)
     _, st = os.waitpid(pid, 0)
@@ -7849,6 +7905,15 @@ while True:
                     if not cmd1.endswith("/" + ("wine64" if x64 else "wine")): fail("PRCTL #1 cmdline=%r" % cmd1)
                     if "/libc.so" in m1 or "/ntdll.so" in m1: fail("PRCTL #1 maps had libc or ntdll.so")
                     p1_ok = True
+                elif len(prctls) == 2 and prctls[1] == 1499557217:
+                    m2 = open("/proc/%d/maps" % pid, errors="replace").read()
+                    if x64:
+                        lines2 = m2.splitlines()
+                        if not any("/x86_64-unix/ntdll.so" in l and len(l.split()) > 1 and l.split()[1].startswith("r-x") for l in lines2):
+                            fail("PRCTL #2 maps missing r-xp /x86_64-unix/ntdll.so")
+                        if any(l.rstrip().lower().endswith(("/ntdll.dll", "/kernel32.dll", "/kernelbase.dll")) for l in lines2):
+                            fail("PRCTL #2 maps already had base PE DLLs")
+                    p2_ok = True
                 elif len(prctls) == 3 and prctls[2] == 15:
                     parts = [x.decode(errors="replace") for x in open("/proc/%d/cmdline" % pid, "rb").read().split(b"\0") if x]
                     if len(parts) < 4 or not parts[0].endswith("test_bodycam_eos_1440.exe") or parts[1:4] != ["--eos-child", "arg_one", "arg_two"]:
@@ -7875,8 +7940,8 @@ while True:
 child_out = os.read(out_r, 65536).decode(errors="replace"); os.close(out_r)
 if not os.WIFEXITED(st) or os.WEXITSTATUS(st) != 0 or "EOS_CHILD OK" not in child_out:
     fail("EOS child failed st=%#x out=%r" % (st, child_out))
-if prctls != [15, 1499557217, 15] or not p1_ok or not p3_ok:
-    fail("EOS prctls=%r p1=%s p3=%s" % (prctls, p1_ok, p3_ok))
+if prctls != [15, 1499557217, 15] or not p1_ok or not p2_ok or not p3_ok:
+    fail("EOS prctls=%r p1=%s p2=%s p3=%s" % (prctls, p1_ok, p2_ok, p3_ok))
 # Test 2: Plain non-EOS process under static wine*-preloader also shifts cmdline/comm
 e2 = base_env.copy(); e2.pop("EAC_LAUNCHERDIR", None); e2["TITANIA_BUNDLED"] = "0"
 r2 = subprocess.run([pre, ldr, exe, "--plain-child", "arg_x"], env=e2, capture_output=True, text=True)
@@ -7968,21 +8033,25 @@ if x64:
             fail("Bare ntdll.so fallback failed rc=%d out=%r err=%r" % (r5.returncode, r5.stdout, r5.stderr))
     finally:
         shutil.rmtree(fb, ignore_errors=True)
-    # Test 6: End-to-end GetProcAddress(0xe08, <binary struct>) hook contract via dlopen_hook.so (kernel32 + kernelbase chaining)
+    # Test 6: End-to-end GetProcAddress(0xe08, <binary struct>) hook contract via dlopen_hook.so (ROLE=4, kernel32 + kernelbase + 32->64 handoff)
     dlhook = os.path.abspath("anticheat_fix/dlopen_hook.so")
-    for mode in ("kernel32", "kernelbase"):
+    dl_runs = [(pre, ldr, "kernel32"), (pre, ldr, "kernelbase")]
+    if os.path.exists(pre32) and os.path.exists(ldr32):
+        dl_runs.append((pre32, ldr32, "kernel32"))
+    for r_pre, r_ldr, mode in dl_runs:
         lg = tempfile.NamedTemporaryFile(prefix="tt-gpa-hook-", delete=False)
         lg.close()
         try:
             e6 = base_env.copy()
             e6["TITANIA_ANTICHEAT"] = "1"; e6["EAC_LAUNCHERDIR"] = "/nowhere"; e6["TITANIA_BUNDLED"] = "0"
             e6["LD_PRELOAD"] = dlhook; e6["TT_DLHOOK_LOG"] = lg.name; e6["TT_DLHOOK_INSTALL_GPA"] = mode
-            r6 = subprocess.run([pre, ldr, exe, "--eos-gpa"], env=e6, capture_output=True, text=True)
+            r6 = subprocess.run([r_pre, r_ldr, exe, "--eos-gpa"], env=e6, capture_output=True, text=True)
             ltxt = open(lg.name).read()
+            lines6 = ltxt.splitlines()
             if r6.returncode != 0 or "EOS_GPA OK" not in r6.stdout:
-                fail("EOS GPA hook (%s) failed rc=%d out=%r err=%r log=%r" % (mode, r6.returncode, r6.stdout, r6.stderr, ltxt))
-            if "DLHOOK x86_64-unix/ntdll.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=0" not in ltxt or "GPA_HOOKED " + mode not in ltxt:
-                fail("EOS GPA hook (%s) bad dlhook log: %r" % (mode, ltxt))
+                fail("EOS GPA hook (%s, %s) failed rc=%d out=%r err=%r log=%r" % (mode, r_pre, r6.returncode, r6.stdout, r6.stderr, ltxt))
+            if not lines6 or lines6[0] != "DLHOOK x86_64-unix/ntdll.so orig=1 teb=0 ldr=0 maps=0 pro=0 ntso=0" or sum("ntdll.so" in l for l in lines6) != 1 or "DLHOOK kernel32.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=1" not in ltxt or "GPA_HOOKED " + mode not in ltxt:
+                fail("EOS GPA hook (%s, %s) bad dlhook log: %r" % (mode, r_pre, ltxt))
         finally:
             os.unlink(lg.name)
     # Test 7: TITANIA_EAC=0 skips ntdll.so preload
@@ -7990,6 +8059,46 @@ if x64:
     r7 = subprocess.run([pre, ldr, exe, "--plain-child", "eac_off"], env=e7, capture_output=True, text=True)
     if r7.returncode != 0 or "PLAIN_CHILD OK" not in r7.stdout:
         fail("TITANIA_EAC=0 child failed rc=%d out=%r err=%r" % (r7.returncode, r7.stdout, r7.stderr))
+    # Test 8 (D1 + M1): EAC v1.9.0 two-hook contract via ROLE=5 (eac_v19_hook.so: dlopen ntdll.so PF_X+__wine_main + per-section RW mmap)
+    v19hook = os.path.abspath("anticheat_fix/eac_v19_hook.so")
+    v19_runs = [(pre, ldr, "kernel32"), (pre, ldr, "kernelbase")]
+    if os.path.exists(pre32) and os.path.exists(ldr32):
+        v19_runs.append((pre32, ldr32, "kernel32"))
+    for r_pre, r_ldr, mode in v19_runs:
+        lg = tempfile.NamedTemporaryFile(prefix="tt-v19-hook-", delete=False)
+        lg.close()
+        try:
+            e8 = base_env.copy()
+            e8["TITANIA_ANTICHEAT"] = "1"; e8["EAC_LAUNCHERDIR"] = "/nowhere"; e8["TITANIA_BUNDLED"] = "0"
+            e8["LD_PRELOAD"] = v19hook; e8["TT_V19_LOG"] = lg.name; e8["TT_V19_TARGET"] = mode
+            r8 = subprocess.run([r_pre, r_ldr, exe, "--eos-gpa"], env=e8, capture_output=True, text=True)
+            ltxt = open(lg.name).read()
+            if r8.returncode != 0 or "EOS_GPA OK" not in r8.stdout:
+                fail("EAC v1.9.0 hook (%s, %s) failed rc=%d out=%r err=%r log=%r" % (mode, r_pre, r8.returncode, r8.stdout, r8.stderr, ltxt))
+            dll = mode + ".dll"
+            if "V19_ARMED ntdll.so pfx=1 wine_main=1 needed=0 pre_pe=0" not in ltxt or "V19_PE_BEFORE_NTSO" in ltxt or "V19_HOOKED " + mode not in ltxt:
+                fail("EAC v1.9.0 hook (%s, %s) bad log: %r" % (mode, r_pre, ltxt))
+            mm = [l for l in ltxt.splitlines() if l.startswith("V19_MMAP " + dll + " ") and " prot=3 fixed=1" in l]
+            has_hdr = any(" off=0x0 " in l for l in mm)
+            has_txt = any(" off=0x1000 " in l for l in mm)
+            has_ro = any(int(l.split(" off=")[1].split()[0], 16) > 0x1000 for l in mm)
+            if not (has_hdr and has_txt and has_ro):
+                fail("EAC v1.9.0 per-section RW mmaps missing for %s: %r" % (dll, mm))
+        finally:
+            os.unlink(lg.name)
+    # Test 8b: Negative invariants with ROLE=5 (plain non-EOS and TITANIA_EAC=0 never arm ntdll.so)
+    for tag, extra in (("plain", {}), ("eac_off", {"TITANIA_EAC": "0", "EAC_LAUNCHERDIR": "/nowhere"})):
+        lg = tempfile.NamedTemporaryFile(prefix="tt-v19-neg-", delete=False)
+        lg.close()
+        try:
+            en = base_env.copy(); en.pop("EAC_LAUNCHERDIR", None); en["TITANIA_BUNDLED"] = "0"; en.update(extra)
+            en["LD_PRELOAD"] = v19hook; en["TT_V19_LOG"] = lg.name; en["TT_V19_TARGET"] = "kernel32"
+            rn = subprocess.run([pre, ldr, exe, "--plain-child", tag], env=en, capture_output=True, text=True)
+            ltxt = open(lg.name).read()
+            if rn.returncode != 0 or "PLAIN_CHILD OK" not in rn.stdout or "V19_ARMED" in ltxt or "V19_HOOKED" in ltxt:
+                fail("EAC v1.9.0 negative (%s) failed rc=%d out=%r log=%r" % (tag, rn.returncode, rn.stdout, ltxt))
+        finally:
+            os.unlink(lg.name)
 print("TEST_BODYCAM_EOS_1440 OK")
 '
 run "test_s145_reds_tail_1440 (Push-185 lock-free get_dc_dpi_step + S145-OPEN-9/11/12 + S143-OPEN-12 + SIB-VK-32-PNEXT-CYCLE)" "TEST_S145_REDS_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s145_reds_tail_1440.exe

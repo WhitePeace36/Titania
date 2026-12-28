@@ -185,7 +185,8 @@ bool load_shim()
     return shim_state > 0;
 }
 } // namespace
-/* Silent ntdll.so preload for EOS games (anticheat.cpp, right before PRCTL #3 while %gs is borrowed: no tt_log; retryable on miss). */
+/* Silent ntdll.so preload for EOS games (anticheat.cpp: called in tt_anticheat_name_prepare() after PRCTL #1
+ * and before PRCTL #2 / PE DLL mmaps, with an idempotent fallback before PRCTL #3 while %gs is borrowed; no tt_log). */
 void tt_unixlib_preload_shim()
 {
     tt::ScopedLock l(libs_lock);

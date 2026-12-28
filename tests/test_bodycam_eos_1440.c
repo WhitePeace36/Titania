@@ -132,8 +132,22 @@ static void check_ntdll_so_mapped(int want)
     const char *unix_path = "/x86_64-unix/ntdll.so";
     int has_unix = (maps && strstr(maps, unix_path) != NULL) ? 1 : 0;
     int has_any = (maps && strstr(maps, "/ntdll.so") != NULL) ? 1 : 0;
-    int ok = want == 1 ? has_unix : (want == 2 ? (has_any && !has_unix) : !has_any);
-    if (!ok) printf("  maps ntdll.so want=%d has_unix=%d has_any=%d\n", want, has_unix, has_any);
+    int has_exec = 0;
+    if (maps && want > 0) {
+        const char *needle = want == 1 ? unix_path : "/ntdll.so";
+        for (const char *p = maps; p && *p; ) {
+            const char *nl = strchr(p, '\n');
+            size_t len = nl ? (size_t)(nl - p) : strlen(p);
+            const char *sp = (const char *)memchr(p, ' ', len);
+            if (sp && (size_t)(sp - p) + 4 < len && memcmp(sp + 1, "r-x", 3) == 0) {
+                const char *hit = strstr(p, needle);
+                if (hit && (size_t)(hit - p) < len) { has_exec = 1; break; }
+            }
+            p = nl ? nl + 1 : NULL;
+        }
+    }
+    int ok = want == 1 ? (has_unix && has_exec) : (want == 2 ? (has_any && !has_unix && has_exec) : !has_any);
+    if (!ok) printf("  maps ntdll.so want=%d has_unix=%d has_any=%d has_exec=%d\n", want, has_unix, has_any, has_exec);
     CHECK(ok);
 #else
     if (want == 0) {

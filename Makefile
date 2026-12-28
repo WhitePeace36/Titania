@@ -249,10 +249,11 @@ $(BUILD_32)/wine64-preloader: $(BUILD_64)/wine64-preloader
 $(BUILD_32)/wine64: $(BUILD_64)/titania
 	ln -f $< $@
 
-# Wine/Proton unix libraries need "ntdll.so": an empty library with that soname (src/unixlib.cpp);
-# also linked under $(UNIXARCH)-unix/ntdll.so to match Wine/Proton's /proc/self/maps layout (EOS EAC)
+# Wine/Proton unix libraries need "ntdll.so": a minimal library with that soname, a PT_LOAD PF_X .text segment,
+# and __wine_main export (zero DT_NEEDED, zero TEXTREL; src/unixlib.cpp); also linked under $(UNIXARCH)-unix/ntdll.so
+# to match Wine/Proton's /proc/self/maps and _dl_debug_state layout (EOS EAC v1.9.0)
 $(BUILD)/ntdll.so: | $(BUILD)
-	$(CC) $(ARCHFLAGS) -shared -nostdlib -Wl,-soname,ntdll.so -o $@.tmp -x c /dev/null
+	printf 'void __wine_main(void) {}\n' | $(CC) $(ARCHFLAGS) -fPIC -shared -nostdlib -Wl,-soname,ntdll.so,-z,noexecstack -o $@.tmp -x c -
 	mv -f $@.tmp $@
 $(BUILD)/$(UNIXARCH)-unix/ntdll.so: $(BUILD)/ntdll.so
 	mkdir -p $(dir $@) && ln -f $< $@
@@ -1071,6 +1072,7 @@ $(BUILD)/tests/anticheat.exe: tests/anticheat.c tests/anticheat_dll.c tests/anti
 	$(UNIXCC) -O2 -shared -fPIC -DROLE=2 -DCLIENT_SO='"easyanticheat_$(if $(filter i386,$(ARCH)),x86,x64).so"' -o $(ACFIX)/bridge.so tests/anticheat_unix.c -L$(BUILD) -l:ntdll.so -ldl
 	$(UNIXCC) -O2 -shared -fPIC -DROLE=3 -DCLIENT_SO='"BEClient$(if $(filter i386,$(ARCH)),,_x64).so"' -o $(ACFIX)/be_bridge.so tests/anticheat_unix.c -L$(BUILD) -l:ntdll.so -ldl
 	$(UNIXCC) -O2 -shared -fPIC -DROLE=4 -o $(ACFIX)/dlopen_hook.so tests/anticheat_unix.c -ldl
+	$(UNIXCC) -O2 -shared -fPIC -DROLE=5 -o $(ACFIX)/eac_v19_hook.so tests/anticheat_unix.c -ldl
 	for r in launcher eos other belauncher; do $(WINDRES) -o $(ACFIX)/$${r}_rc.o tests/anticheat_$$r.rc && $(MINGW) -O2 -static -o $(ACFIX)/anticheat_$$r.exe $< $(ACFIX)/$${r}_rc.o || exit 1; done
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/test_bodycam_eos_1440.exe: | $(BUILD)/tests/anticheat.exe

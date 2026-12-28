@@ -500,6 +500,7 @@ void tt_anticheat_name_prepare(void)
     if (!eos_on) return;
     /* Static wine*-preloader already emitted PRCTL #1 (PR_SET_NAME "wine64"/"wine") before ld-linux mapped
      * libc.so.6; skip the duplicate here so the traced thread keeps the exact 3-prctl sequence. */
+    bool named = false;
     char self[PATH_MAX];
     ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
     if (sl > 10) {
@@ -513,12 +514,18 @@ void tt_anticheat_name_prepare(void)
                 close(fd);
                 if (cn > 0) {
                     comm[cn] = 0;
-                    if (!strcmp(comm, TT_64 ? "wine64\n" : "wine\n")) return;
+                    named = !strcmp(comm, TT_64 ? "wine64\n" : "wine\n");
                 }
             }
         }
     }
-    prctl(PR_SET_NAME, TT_64 ? "wine64" : "wine", 0, 0, 0);
+    if (!named) prctl(PR_SET_NAME, TT_64 ? "wine64" : "wine", 0, 0, 0);
+#ifdef __x86_64__
+    /* Match Wine/Proton loader/main.c: dlopen x86_64-unix/ntdll.so right after PRCTL #1 and BEFORE
+     * PRCTL #2 and any PE DLL mmap() so EAC v1.9.0's _dl_debug_state hook sees ntdll.so first. */
+    extern void tt_unixlib_preload_shim();
+    tt_unixlib_preload_shim();
+#endif
 }
 void tt_anticheat_image_ready(bool mapped)   /* the main thread, the image loaded (or not) */
 {
@@ -553,13 +560,13 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         extern void tt_process_rewrite_cmdline(void);
         tt_process_rewrite_cmdline();
 #ifdef __x86_64__
-        /* Under Wine/Proton, ntdll.so is already mapped in /proc/self/maps and %gs already points to the
-         * thread's TEB (with matching ClientId.UniqueThread) when PRCTL #3 fires; afterwards Wine's loader
-         * attempts to dlopen x86_64-unix/{kernel32,kernelbase}.so on this thread, where the module's hooked
-         * dlopen reads TEB->PEB->Ldr and /proc/self/maps and patches kernel32!GetProcAddress. Borrow the
-         * parked main PE thread's TEB in %gs (temporarily aligning its TID fields to this thread's real TID)
-         * and preload ntdll.so BEFORE PRCTL #3, then run the two failed dlopens and restore everything before
-         * waking the main thread (never log or call TEB-touching runtime helpers while %gs is borrowed). */
+        /* Under Wine/Proton, ntdll.so was already dlopen()ed at main() entry (tt_anticheat_name_prepare) and %gs
+         * already points to the thread's TEB (with matching ClientId.UniqueThread) when PRCTL #3 fires; afterwards
+         * Wine's loader attempts to dlopen x86_64-unix/{kernel32,kernelbase}.so on this thread, where a hooked
+         * dlopen reads TEB->PEB->Ldr and /proc/self/maps and patches kernel32!GetProcAddress. Borrow the parked
+         * main PE thread's TEB in %gs (temporarily aligning its TID fields to this thread's real TID), keep the
+         * idempotent tt_unixlib_preload_shim() fallback BEFORE PRCTL #3, then run the two failed dlopens and
+         * restore everything before waking the main thread (never log or call TEB-touching helpers while %gs is borrowed). */
         bool gs_borrowed = false;
         std::string udir;
         sigset_t mask;

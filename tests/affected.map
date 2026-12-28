@@ -17970,6 +17970,7 @@ src/redist.cpp                       ^vcredist syspath\b
 src/loader.cpp                       ^(redist dotnet48 |vcredist (loads|syspath) )
 src/anticheat.cpp                    ^test_bodycam_eos_1440\b
 src/unixlib.cpp                      ^test_bodycam_eos_1440\b
+src/loader.cpp                       ^test_bodycam_eos_1440\b
 src/process.cpp                      ^test_bodycam_eos_1440\b
 src/amd_gpu.cpp                      ^test_bodycam_eos_1440\b
 src/display.cpp                      ^test_bodycam_eos_1440\b
