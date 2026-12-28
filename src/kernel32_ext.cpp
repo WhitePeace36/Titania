@@ -1668,7 +1668,7 @@ static DWORD pss_validate_proc(HANDLE hp, DWORD *out_pid, bool *out_self, DWORD 
 static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flags, HANDLE *out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
-    *out = NULL;
+    { HANDLE z = NULL; if (!tt_poke_copy(out, &z, sizeof z)) return ERROR_NOACCESS; }
     if (flags & PSS_CAPTURE_RESERVED_MASK_) return ERROR_INVALID_PARAMETER;
     DWORD pid = 0, proc_rights = 0; bool is_self = false; tt::Ref proc_ref;
     if (DWORD err = pss_validate_proc(hp, &pid, &is_self, &proc_rights, &proc_ref)) return err;
@@ -2040,9 +2040,14 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
     o->u.custom.kind = PSS_SNAP_KIND;
     o->u.custom.data = s;
     o->u.custom.destroy = pss_snapshot_destroy;
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+    tt::Ref hold(o);
     HANDLE h = tt_handle_alloc(o);
     if (!h) { tt_object_release(o); return ERROR_NOT_ENOUGH_MEMORY; }
-    *out = h;
+    if (!tt_poke_copy(out, &h, sizeof h)) {
+        tt_handle_close_if(h, hold.get());
+        return ERROR_NOACCESS;
+    }
     return ERROR_SUCCESS;
 }
 
@@ -2136,7 +2141,7 @@ static WINAPI DWORD tt_PssWalkSnapshot(HANDLE hsnap, DWORD info_class, pss_marke
 static WINAPI DWORD tt_PssDuplicateSnapshot(HANDLE src_proc, HANDLE hsnap, HANDLE dst_proc, HANDLE *dst_snap, DWORD flags)
 {
     if (!dst_snap || !tt_mem_writable(dst_snap, sizeof *dst_snap)) return ERROR_INVALID_PARAMETER;
-    *dst_snap = NULL;
+    { HANDLE z = NULL; if (!tt_poke_copy(dst_snap, &z, sizeof z)) return ERROR_NOACCESS; }
     DWORD spid = 0, dpid = 0; bool sself = false, dself = false;
     if (DWORD err = pss_validate_dup_proc(src_proc, &spid, &sself)) return err;
     if (DWORD err = pss_validate_dup_proc(dst_proc, &dpid, &dself)) return err;
@@ -2146,7 +2151,10 @@ static WINAPI DWORD tt_PssDuplicateSnapshot(HANDLE src_proc, HANDLE hsnap, HANDL
         __atomic_add_fetch(&r->refs, 1, __ATOMIC_ACQ_REL);
         HANDLE dup = tt_handle_alloc(r.get());
         if (!dup) { tt_object_release(r.get()); return ERROR_NOT_ENOUGH_MEMORY; }
-        *dst_snap = dup;
+        if (!tt_poke_copy(dst_snap, &dup, sizeof dup)) {
+            tt_handle_close_if(dup, r.get());
+            return ERROR_NOACCESS;
+        }
         if (flags & 1u) { tt_handle_close_if(hsnap, r.get()); pss_imp_evict_if_last(r.get(), sid); }
         return ERROR_SUCCESS;
     }
@@ -2195,7 +2203,13 @@ static WINAPI DWORD tt_PssDuplicateSnapshot(HANDLE src_proc, HANDLE hsnap, HANDL
             if (rvc) { DWORD cerr = 0; tt_hbroker_close((pid_t)dpid, rvc, &cerr); }
             return err ? err : ERROR_ACCESS_DENIED;
         }
-        *dst_snap = (HANDLE)(uintptr_t)rh;
+        HANDLE out_h = (HANDLE)(uintptr_t)rh;
+        if (!tt_poke_copy(dst_snap, &out_h, sizeof out_h)) {
+            DWORD cerr = 0;
+            tt_hbroker_close((pid_t)dpid, rh, &cerr);
+            if (rvc) tt_hbroker_close((pid_t)dpid, rvc, &cerr);
+            return ERROR_NOACCESS;
+        }
         if (flags & 1u) { tt_handle_close_if(hsnap, r.get()); pss_imp_evict_if_last(r.get(), sid); }
         return ERROR_SUCCESS;
     }
@@ -2235,9 +2249,14 @@ static WINAPI DWORD tt_PssDuplicateSnapshot(HANDLE src_proc, HANDLE hsnap, HANDL
         co->u.custom.kind = PSS_SNAP_KIND;
         co->u.custom.data = s;
         co->u.custom.destroy = pss_snapshot_destroy;
+        __atomic_add_fetch(&co->refs, 1, __ATOMIC_ACQ_REL);
+        tt::Ref hold(co);
         HANDLE dup = tt_handle_alloc(co);
         if (!dup) { tt_object_release(co); return ERROR_NOT_ENOUGH_MEMORY; }
-        *dst_snap = dup;
+        if (!tt_poke_copy(dst_snap, &dup, sizeof dup)) {
+            tt_handle_close_if(dup, hold.get());
+            return ERROR_NOACCESS;
+        }
         if (flags & 1u) {
             DWORD cerr = 0;
             tt_hbroker_close((pid_t)spid, (uint32_t)(uintptr_t)hsnap, &cerr);
@@ -2291,7 +2310,13 @@ static WINAPI DWORD tt_PssDuplicateSnapshot(HANDLE src_proc, HANDLE hsnap, HANDL
         if (rvc) { DWORD cerr = 0; tt_hbroker_close((pid_t)dpid, rvc, &cerr); }
         return err ? err : ERROR_ACCESS_DENIED;
     }
-    *dst_snap = (HANDLE)(uintptr_t)rh;
+    HANDLE out_h = (HANDLE)(uintptr_t)rh;
+    if (!tt_poke_copy(dst_snap, &out_h, sizeof out_h)) {
+        DWORD cerr = 0;
+        tt_hbroker_close((pid_t)dpid, rh, &cerr);
+        if (rvc) tt_hbroker_close((pid_t)dpid, rvc, &cerr);
+        return ERROR_NOACCESS;
+    }
     if (flags & 1u) {
         DWORD cerr = 0;
         tt_hbroker_close((pid_t)spid, (uint32_t)(uintptr_t)hsnap, &cerr);
@@ -6629,7 +6654,8 @@ static WINAPI HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, v
         const attr_list *al = (const attr_list *)attrs;
         if (!tt_mem_readable(al, offsetof(attr_list, a))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
         DWORD cnt = al->count;
-        if (cnt > 64 || (cnt && !tt_mem_readable(al->a, cnt * sizeof(proc_thread_attr_)))) {
+        size_t abytes = 0;
+        if (cnt && (!tt::checked_mul((size_t)cnt, sizeof(proc_thread_attr_), &abytes) || !tt_mem_readable(al->a, abytes))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return NULL;
         }
@@ -6659,20 +6685,41 @@ static WINAPI HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, v
     static void *nt_cte_slot_;
     void *fn = __atomic_load_n(&nt_cte_slot_, __ATOMIC_ACQUIRE);
     if (__builtin_expect(!fn, 0)) fn = resolve_nt_create_thread_ex(&nt_cte_slot_);
+    sec_attr_ sa_copy = {};
+    bool has_sa = false;
+    if (sa) {
+        if (!tt_peek_copy(&sa_copy, sa, sizeof sa_copy)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return NULL;
+        }
+        has_sa = (sa_copy.inherit || sa_copy.sd);
+    }
+    if (tid) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(tid, sizeof(*tid), &pst)) {
+            tt_set_last_nt_error(pst);
+            return NULL;
+        }
+    }
     struct scratch_ { HANDLE h; oa_ oa; cid_ cid; ps_list_ al; };
     scratch_ stack_sc = {};
     scratch_ *sc = &stack_sc;
-    bool heap_sc = false;
+    struct ScGuard {
+        scratch_ *p = nullptr;
+        ~ScGuard() { if (p) tt_heap_free(p); }
+    } sc_guard;
     uintptr_t umax = tt_probe_user_max();
     if ((uintptr_t)sc > umax || umax - (uintptr_t)sc < sizeof(*sc) - 1u) {
         sc = (scratch_ *)tt_heap_alloc(sizeof(*sc), true);
         if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-        heap_sc = true;
+        sc_guard.p = sc;
     }
     const oa_ *oap = NULL;
-    if (sa) {
-        sec_attr_ *s = (sec_attr_ *)sa;
-        if (s->inherit || s->sd) { sc->oa.len = sizeof sc->oa; sc->oa.attrs = s->inherit ? 2 /* OBJ_INHERIT */ : 0; sc->oa.sd = s->sd; oap = &sc->oa; }
+    if (has_sa) {
+        sc->oa.len = sizeof sc->oa;
+        sc->oa.attrs = sa_copy.inherit ? 2 /* OBJ_INHERIT */ : 0;
+        sc->oa.sd = sa_copy.sd;
+        oap = &sc->oa;
     }
     ps_list_ *alp = NULL;
     if (tid) {
@@ -6690,10 +6737,19 @@ static WINAPI HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, v
     NTSTATUS st = ((nt_cte_t)fn)(&sc->h, 0x1FFFFFu /* THREAD_ALL_ACCESS */, oap, p, start, param, nt_flags, 0, commit, reserve, alp);
     HANDLE h = sc->h;
     HANDLE thr_id = sc->cid.thr;
-    if (heap_sc) tt_heap_free(sc);
+    if (sc_guard.p) { tt_heap_free(sc_guard.p); sc_guard.p = nullptr; }
     if (__builtin_expect(st < 0, 0)) {
         tt_set_last_nt_error(st);
         return NULL;
+    }
+    if (tid) {
+        tt::Ref h_hold = tt::handle(h, 0);
+        DWORD tid_val = (DWORD)(ULONG_PTR)thr_id;
+        if (!tt_poke_copy(tid, &tid_val, sizeof tid_val)) {
+            if (h_hold) tt_handle_close_if(h, h_hold.get());
+            tt_set_last_error(ERROR_NOACCESS);
+            return NULL;
+        }
     }
     if (has_gaff && gaff.Mask) {
         typedef BOOL (WINAPI *stga_t)(HANDLE, const GROUP_AFFINITY_ *, GROUP_AFFINITY_ *);
@@ -6705,7 +6761,6 @@ static WINAPI HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, v
             if (res) res(h);
         }
     }
-    if (tid) *tid = (DWORD)(ULONG_PTR)thr_id;
     return h;
 }
 static WINAPI HANDLE tt_CreateRemoteThread(HANDLE p, void *sa, SIZE_T stack, void *start, void *param, DWORD flags, DWORD *tid)

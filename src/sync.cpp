@@ -978,6 +978,7 @@ extern uint32_t tt_hbroker_put_flags(pid_t pid, HANDLE h, DWORD access, uint8_t 
 extern uint32_t tt_hbroker_put_checked(pid_t pid, HANDLE h, DWORD access, uint8_t hflags, DWORD check_desired, DWORD max_imp_cap, DWORD *err);
 extern tt_object *tt_hbroker_get(pid_t pid, uint32_t handle, bool close_source, DWORD *access, DWORD *err, uint8_t *hflags);
 extern bool tt_hbroker_close(pid_t pid, uint32_t handle, DWORD *err);
+extern bool tt_hbroker_close_force(pid_t pid, uint32_t handle, DWORD *err);
 /* file rights: generic rights mapped (FILE_GENERIC_READ/WRITE/EXECUTE, FILE_ALL_ACCESS) */
 DWORD tt_file_access(DWORD a)
 {
@@ -1325,7 +1326,10 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
      * not returned. In our own process it would be unreachable, so it is not made at all. B1: every
      * write through dst below is guarded (the pseudo-handle branch wrote through NULL) */
     HANDLE zero_h = NULL;
-    if (dst) memcpy(dst, &zero_h, sizeof zero_h);
+    if (dst && !tt_poke_copy(dst, &zero_h, sizeof zero_h)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return false;
+    }
     /* S1: source process PROCESS_DUP_HANDLE & rundown protection checked BEFORE any DUPLICATE_CLOSE_SOURCE
      * (Win11 ObDuplicateObject references SourceProcess first; without PROCESS_DUP_HANDLE or on a terminated
      * source process, nothing is closed). */
@@ -1402,9 +1406,15 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
                 }
             }
             if (tpid == me) {
+                __atomic_add_fetch(&so->refs, 1, __ATOMIC_ACQ_REL);
+                tt::Ref self_hold(so);
                 HANDLE self = handle_alloc_flags_access(so, inherit ? 1u : 0u, want);
                 if (!self) { tt_object_release(so); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
-                memcpy(dst, &self, sizeof self);
+                if (!tt_poke_copy(dst, &self, sizeof self)) {
+                    tt_handle_close_if_force(self, self_hold.get());
+                    tt_set_last_error(ERROR_NOACCESS);
+                    return false;
+                }
                 return true;
             }
             if (tp_ref && tt_spawn_obj_ended(tp_ref.get())) {
@@ -1427,7 +1437,17 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
                 tt_set_last_error(err);
                 return false;
             }
-            if (dst) { HANDLE out_h = (HANDLE)(uintptr_t)v; memcpy(dst, &out_h, sizeof out_h); }
+            if (dst) {
+                HANDLE out_h = (HANDLE)(uintptr_t)v;
+                if (!tt_poke_copy(dst, &out_h, sizeof out_h)) {
+                    bool saved_dead = tt_hb_peer_dead;
+                    DWORD cerr = 0;
+                    tt_hbroker_close_force(tpid, v, &cerr);
+                    tt_hb_peer_dead = saved_dead;
+                    tt_set_last_error(ERROR_NOACCESS);
+                    return false;
+                }
+            }
             return true;
         }
         o = handle_get_access_flags(src, &granted, &src_flags, &pinned);
@@ -1530,6 +1550,8 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
     uint8_t flags = (opts & 4) ? src_flags : (inherit ? 1 : 0);
     if (!tpid) drop_o();
     else if (tpid == me) {
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        tt::Ref out_hold(o);
         HANDLE nh = nullptr;
         /* DUPLICATE_CLOSE_SOURCE in our own process: the copy takes the source's canonical value (Windows),
          * even when lpTargetHandle == NULL (Win11 26100 S144-WO-09, S145-RP-04). */
@@ -1539,7 +1561,10 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         } else {
             if (!nh) nh = handle_alloc_flags_access(o, flags, want, pinned);
             if (!nh) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
-            memcpy(dst, &nh, sizeof nh);
+            if (!tt_poke_copy(dst, &nh, sizeof nh)) {
+                tt_handle_close_if_force(nh, out_hold.get());
+                return fail(ERROR_NOACCESS);
+            }
         }
     } else {   /* into another process: through a temporary handle of ours */
         if (tp_ref && tt_spawn_obj_ended(tp_ref.get())) {
@@ -1566,7 +1591,16 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
             if (tt_hb_peer_dead) tt_spawn_sync_exited(tp, true);
             return fail(err);
         }
-        if (dst) { HANDLE out_h = (HANDLE)(uintptr_t)v; memcpy(dst, &out_h, sizeof out_h); }
+        if (dst) {
+            HANDLE out_h = (HANDLE)(uintptr_t)v;
+            if (!tt_poke_copy(dst, &out_h, sizeof out_h)) {
+                bool saved_dead = tt_hb_peer_dead;
+                DWORD cerr = 0;
+                tt_hbroker_close_force(tpid, v, &cerr);
+                tt_hb_peer_dead = saved_dead;
+                return fail(ERROR_NOACCESS);
+            }
+        }
     }
     if (close_src) {
         /* Win11 26100 (S123-NFP-39, own-tests wave_1374a:707-720): DuplicateHandle/NtDuplicateObject with
@@ -1609,6 +1643,12 @@ static WINAPI __attribute__((noinline, cold)) BOOL ms_dup_fail_nt(NTSTATUS st)
 {
     tt_set_last_nt_error(st);
     return FALSE;
+}
+static WINAPI __attribute__((noinline, cold)) BOOL ms_dup_writeback_fail(HANDLE nh, tt_object *o)
+{
+    tt_handle_close_if_force(nh, o);
+    tt_object_release(o);
+    return ms_dup_fail_nt((NTSTATUS)0xC0000005u);
 }
 static WINAPI __attribute__((noinline)) BOOL duplicate_handle_slow(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts)
 {
@@ -1745,13 +1785,17 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_DuplicateHandle(HANDLE
                     if (__builtin_expect(i != 0, 1)) {
                         HandleStripe &st = g_hstripes[ds];
                         if ((uint32_t)i + 1 > st.high_water) st.high_water = (uint32_t)i + 1;
+                        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
                         __atomic_store_n(&handle_flags[i], flags, __ATOMIC_RELAXED);
                         __atomic_store_n(&handle_access[i], want, __ATOMIC_RELAXED);
                         stripe_count_add(st, 1);
                         __atomic_store_n(&handles[i], o, __ATOMIC_RELEASE);
                         hstripe_unlock(ds);
                         HANDLE nh = (HANDLE)(uintptr_t)(i * 4);
-                        memcpy(dst, &nh, sizeof nh);
+                        if (__builtin_expect(!tt_poke_copy(dst, &nh, sizeof nh), 0))
+                            return ms_dup_writeback_fail(nh, o);
+                        if (__builtin_expect(__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0, 0))
+                            ms_object_destroy(o);
                         return TRUE;
                     }
                     hstripe_unlock(ds);

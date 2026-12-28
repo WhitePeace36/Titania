@@ -772,10 +772,44 @@ const NTSTATUS NOTIFY_CLEANUP = 0x10B, NOTIFY_ENUM_DIR = 0x10C;
 struct SyncWatchState {
     uint32_t refs = 2;   /* 1 for tt_reg_notify caller, 1 for Watch */
     NTSTATUS st = NOTIFY_ENUM_DIR;
+    HANDLE own = nullptr;
+    tt_object *own_obj = nullptr;
+    tt_object *sync_ev = nullptr;
+    SyncWatchState *next_retire = nullptr;
 };
+static SyncWatchState *retired_sync_watches = nullptr;
 static inline void sync_watch_release(SyncWatchState *s)
 {
     if (s && __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0) delete s;
+}
+/* Runs under at_end=true (tt_nosuspend >= 1 / tt_unwind_ending): ONLY lock-free atomic push. */
+static void sync_notify_undo(void *p)
+{
+    auto *s = (SyncWatchState *)p;
+    if (!s) return;
+    SyncWatchState *head = __atomic_load_n(&retired_sync_watches, __ATOMIC_RELAXED);
+    do {
+        s->next_retire = head;
+    } while (!__atomic_compare_exchange_n(&retired_sync_watches, &head, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+static void sync_watch_finish(SyncWatchState *s)
+{
+    if (!s) return;
+    if (s->own) { tt_handle_close_if(s->own, s->own_obj); s->own = nullptr; }
+    if (s->own_obj) { tt_object_release(s->own_obj); s->own_obj = nullptr; }
+    if (s->sync_ev) { tt_object_release(s->sync_ev); s->sync_ev = nullptr; }
+    sync_watch_release(s);
+}
+static void drain_retired_sync_watches()
+{
+    if (!__atomic_load_n(&retired_sync_watches, __ATOMIC_ACQUIRE)) return;
+    SyncWatchState *list = __atomic_exchange_n(&retired_sync_watches, nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        SyncWatchState *next = list->next_retire;
+        list->next_retire = nullptr;
+        sync_watch_finish(list);
+        list = next;
+    }
 }
 /* what a call waits for besides its event (NtNotifyChangeKey): its IO_STATUS_BLOCK, its APC */
 struct NotifyDone { void *apc = nullptr, *ctx = nullptr, *io = nullptr; SyncWatchState *sync_st = nullptr; };
@@ -8153,14 +8187,19 @@ LONG load_mui_string(HANDLE h, const char16_t *value, WCHAR *buf, DWORD bytes, D
     if (len <= 0) r = str ? 1168 /* ERROR_NOT_FOUND: an empty string */ : 1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */;
     else {
         int max = (int)(bytes / 2);
-        if (needed) *needed = (DWORD)(len + 1) * 2;
-        if (!buf) r = ERROR_MORE_DATA;
+        DWORD need_bytes = (DWORD)(len + 1) * 2;
+        if (needed && !tt_poke_copy(needed, &need_bytes, sizeof need_bytes)) r = ERROR_NOACCESS;
+        else if (!buf || max == 0) r = ERROR_MORE_DATA;
         else if (!mem_out(buf, std::min<size_t>((size_t)len + 1, (size_t)max) * 2)) r = ERROR_NOACCESS;
         else {
             int copy = len;
             r = ERROR_SUCCESS;
             if (len >= max) { if (flags & 1) copy = max - 1; else r = ERROR_MORE_DATA; }
-            if (!r && copy >= 0) { memcpy(buf, str, (size_t)copy * 2); buf[copy] = 0; }
+            if (!r) {
+                WCHAR nul = 0;
+                if ((copy && !tt_poke_copy(buf, str, (size_t)copy * 2)) || !tt_poke_copy(buf + copy, &nul, sizeof nul))
+                    r = ERROR_NOACCESS;
+            }
         }
     }
     ((fl_t)tt_builtin_lookup("kernel32", "FreeLibrary"))(m);
@@ -9630,19 +9669,21 @@ static bool on_thread_stack(tt_thread *t, const void *p, size_t n)   /* (before 
  * (recorded: q1440.notify.event, .apc; bug: the IO_STATUS_BLOCK stayed at 103h). An IO_STATUS_BLOCK on its stack is not written any more */
 void tt_reg_thread_exit(tt_thread *t)
 {
-    if (!__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock wl(watches_lock);
-    for (size_t i = 0; i < watches.size();)
-        if (watches[i].thread == t) {
-            watches[i].thread = nullptr;
-            watches[i].done.apc = nullptr;
-            if (on_thread_stack(t, watches[i].done.io, 2 * sizeof(ULONG_PTR))) watches[i].done.io = nullptr;
-            Watch fired = watches[i];
-            watches.erase(watches.begin() + (long)i);
-            key_unref_wl_held(fired.key); key_unref_wl_held(fired.key2);
-            fire_watch(fired, NOTIFY_CLEANUP);
-        } else i++;
-    __atomic_store_n(&watches_n, (uint32_t)watches.size(), __ATOMIC_RELEASE);
+    if (__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) {
+        tt::ScopedLock wl(watches_lock);
+        for (size_t i = 0; i < watches.size();)
+            if (watches[i].thread == t) {
+                watches[i].thread = nullptr;
+                watches[i].done.apc = nullptr;
+                if (on_thread_stack(t, watches[i].done.io, 2 * sizeof(ULONG_PTR))) watches[i].done.io = nullptr;
+                Watch fired = watches[i];
+                watches.erase(watches.begin() + (long)i);
+                key_unref_wl_held(fired.key); key_unref_wl_held(fired.key2);
+                fire_watch(fired, NOTIFY_CLEANUP);
+            } else i++;
+        __atomic_store_n(&watches_n, (uint32_t)watches.size(), __ATOMIC_RELEASE);
+    }
+    drain_retired_sync_watches();
 }
 /* RegNotifyChangeKeyValue: asynchronous calls signal the event once; synchronous ones block until a
  * change, made by this process or another one */
@@ -9666,7 +9707,6 @@ NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE 
     HANDLE own = nullptr;
     tt::Ref ev = event ? tt::handle(event, TT_OBJ_EVENT) : tt::Ref(), sync_ev;
     if (event && !ev) return win32 | ERROR_INVALID_HANDLE;
-    tt::Ref own_hold;
     SyncWatchState *sst = nullptr;
     if (!async) {   /* waits for an event of its own; the program's is set behind it */
         sync_ev = std::move(ev);
@@ -9677,28 +9717,43 @@ NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE 
         ev = tt::handle(own, TT_OBJ_EVENT);
         if (!ev) return win32 | ERROR_NOT_ENOUGH_MEMORY;
         __atomic_add_fetch(&ev.get()->refs, 1, __ATOMIC_ACQ_REL);
-        own_hold = tt::Ref(ev.get());
+        tt::Ref own_hold(ev.get());
         sst = new (std::nothrow) SyncWatchState();
         if (!sst) {
             tt_handle_close_if(own, own_hold.get());
             return win32 | ERROR_NOT_ENOUGH_MEMORY;
         }
+        sst->own = own;
+        sst->own_obj = own_hold.release();
+        sst->sync_ev = sync_ev.release();
     }
     /* thread agnostic (with an event only: ntdll.cpp): Windows never touches the IO_STATUS_BLOCK (q1440.notify.agnostic.event*; bug: a
      * later change was written to the stack of a thread that had ended) */
     if (filter & 0x10000000u) io = nullptr;
     NotifyDone done = async ? NotifyDone{ apc, ctx, io, nullptr } : NotifyDone{ nullptr, nullptr, nullptr, sst };
     LONG e = add_watch(k, sub, subtree, filter, ev, done);
-    if (e && sst) sync_watch_release(sst);   /* watch was not registered: drop Watch's ref */
-    if (own) {
-        typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
-        if (!e) ((wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))(own, 0xFFFFFFFF);
-        tt_handle_close_if(own, own_hold.get());
-        if (!e && sync_ev) tt_event_set(sync_ev.get());
+    if (e) {
+        if (sst) {
+            sync_watch_release(sst);   /* watch was not registered: drop Watch's ref */
+            sync_watch_finish(sst);
+        }
+        return win32 | (NTSTATUS)e;
     }
-    NTSTATUS sync_res = sst ? __atomic_load_n(&sst->st, __ATOMIC_ACQUIRE) : NOTIFY_ENUM_DIR;
-    if (sst) sync_watch_release(sst);
-    return e ? win32 | (NTSTATUS)e : async ? 0x103 /* STATUS_PENDING */ : sync_res;
+    if (!sst) return 0x103 /* STATUS_PENDING */;
+    NTSTATUS sync_res = NOTIFY_ENUM_DIR;
+    {
+        tt::UnwindUndo wait_undo(sst, sync_notify_undo, /*at_end=*/true);
+        typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
+        ((wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))(sst->own, 0xFFFFFFFF);
+        sync_res = __atomic_load_n(&sst->st, __ATOMIC_ACQUIRE);
+        if (sst->sync_ev) tt_event_set(sst->sync_ev);
+        tt_nosuspend_enter();
+        wait_undo.end();
+        sync_notify_undo(sst);
+        tt_nosuspend_leave();
+    }
+    drain_retired_sync_watches();
+    return sync_res;
 }
 
 /* key security (security_objects.cpp tt_key_sd/tt_key_store): a key reports what was set on it, what it
@@ -9751,8 +9806,8 @@ static WINAPI LONG tt_RegLoadKeyA(HANDLE k, LPCSTR sub, LPCSTR file)
 { StrA ssub(sub), sfile(file); TT_REG_CALL_ARGS(ssub.ok && sfile.ok); return load_key(k, ssub.s, sfile.s); }
 static WINAPI LONG tt_RegUnLoadKeyW(HANDLE k, LPCWSTR sub) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return unload_key(k, ssub.s); }
 static WINAPI LONG tt_RegUnLoadKeyA(HANDLE k, LPCSTR sub) { StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return unload_key(k, ssub.s); }
-static WINAPI LONG tt_RegLoadAppKeyW(LPCWSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok && out_ok(out)); if (!out) return ERROR_INVALID_PARAMETER; HANDLE h = nullptr; LONG r = load_app_key(sfile.s, &h, sam, opt, res); *out = h; return r; }
-static WINAPI LONG tt_RegLoadAppKeyA(LPCSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok && out_ok(out)); if (!out) return ERROR_INVALID_PARAMETER; HANDLE h = nullptr; LONG r = load_app_key(sfile.s, &h, sam, opt, res); *out = h; return r; }
+static WINAPI LONG tt_RegLoadAppKeyW(LPCWSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok && out_ok(out)); if (!out) return ERROR_INVALID_PARAMETER; HANDLE h = nullptr; LONG r = load_app_key(sfile.s, &h, sam, opt, res); if (!tt_poke_copy(out, &h, sizeof h)) { if (!r) { if (tt::Ref ho = tt::handle(h, TT_OBJ_KEY)) tt_handle_close_if(h, ho.get()); } return ERROR_NOACCESS; } return r; }
+static WINAPI LONG tt_RegLoadAppKeyA(LPCSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok && out_ok(out)); if (!out) return ERROR_INVALID_PARAMETER; HANDLE h = nullptr; LONG r = load_app_key(sfile.s, &h, sam, opt, res); if (!tt_poke_copy(out, &h, sizeof h)) { if (!r) { if (tt::Ref ho = tt::handle(h, TT_OBJ_KEY)) tt_handle_close_if(h, ho.get()); } return ERROR_NOACCESS; } return r; }
 static WINAPI LONG tt_RegReplaceKeyW(HANDLE k, LPCWSTR sub, LPCWSTR nf, LPCWSTR of) { Str ssub(sub); Str snf(nf); Str sof(of); TT_REG_CALL_ARGS(ssub.ok && snf.ok && sof.ok); return replace_key(k, ssub.s, snf.s, sof.s); }
 static WINAPI LONG tt_RegReplaceKeyA(HANDLE k, LPCSTR sub, LPCSTR nf, LPCSTR of)
 { StrA ssub(sub), snf(nf), sof(of); TT_REG_CALL_ARGS(ssub.ok && snf.ok && sof.ok); return replace_key(k, ssub.s, snf.s, sof.s); }
@@ -9775,7 +9830,7 @@ static LONG query_multiple(HANDLE h, V *list, DWORD n, BYTE *buf, DWORD *total, 
     if (!tt_peek_u32(total, &max) || !put_u32(total, 0)) return ERROR_NOACCESS;
     struct Item { const Value *val; std::vector<uint8_t> conv; bool converted; };
     std::vector<Item> items;
-    items.reserve(n < 64 ? n : 64);
+    if (n && !tt::try_vec_grow(items, n < 64 ? n : 64)) return ERROR_NOT_ENOUGH_MEMORY;
     uint64_t sum = 0;
     for (DWORD i = 0; i < n; i++) {
         V ent;
@@ -9808,6 +9863,7 @@ static LONG query_multiple(HANDLE h, V *list, DWORD n, BYTE *buf, DWORD *total, 
         if (sum > UINT32_MAX || sz > UINT32_MAX - sum) return 534 /* ERROR_ARITHMETIC_OVERFLOW */;
         sum += sz;
         if (!put_u32(&list[i].type, found->type) || !put_u32(&list[i].len, (uint32_t)sz)) return ERROR_NOACCESS;
+        if (!tt::try_vec_grow(items, items.size() + 1)) return ERROR_NOT_ENOUGH_MEMORY;
         items.push_back(std::move(it));
     }
     if (!put_u32(total, (uint32_t)sum)) return ERROR_NOACCESS;

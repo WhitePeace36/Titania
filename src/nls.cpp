@@ -21,6 +21,7 @@
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/tls_pointer.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <initializer_list>
 #include <unordered_map>
@@ -1389,7 +1390,7 @@ struct prepared {
     const WCHAR *s; int n;
     WCHAR sbuf[256]; std::vector<WCHAR> heap;
 };
-void prepare(DWORD flags, bool native_ws, const WCHAR *s, int n, prepared &p)
+bool prepare(DWORD flags, bool native_ws, const WCHAR *s, int n, prepared &p)
 {
     bool fold = needs_fold(flags), strip = word_sort(flags) && !native_ws, any = fold;
     if (!any) {
@@ -1397,10 +1398,17 @@ void prepare(DWORD flags, bool native_ws, const WCHAR *s, int n, prepared &p)
             if ((strip && is_special(s[i])) || is_kana_or_hw_cjk(s[i]) || is_unsortable(s[i])) { any = true; break; }
         }
     }
-    if (!any) { p.s = s; p.n = n; return; }
+    if (!any) { p.s = s; p.n = n; return true; }
     if (n < 0) n = (int)tt_wcslen(s);
-    size_t cap = (size_t)n * (fold && (flags & NORM_IGNOREWIDTH) ? 3 : 1);   /* a ligature becomes up to 3 letters */
-    WCHAR *out = cap <= 256 ? p.sbuf : (p.heap.resize(cap), p.heap.data());
+    size_t cap = 0;
+    const size_t mult = (fold && (flags & NORM_IGNOREWIDTH)) ? 3u : 1u;
+    if (!tt::checked_mul((size_t)n, mult, &cap)) return false;
+    WCHAR *out = p.sbuf;
+    if (cap > 256) {
+        if (!tt::try_vec_grow(p.heap, cap)) return false;
+        p.heap.resize(cap);
+        out = p.heap.data();
+    }
     int o = 0;
     for (int i = 0; i < n; i++) {
         WCHAR orig = s[i];
@@ -1416,6 +1424,7 @@ void prepare(DWORD flags, bool native_ws, const WCHAR *s, int n, prepared &p)
         out[o++] = c;
     }
     p.s = out; p.n = o;
+    return true;
 }
 /* Page-aware readable prefix probe for UTF-16 strings.
  * Returns readable WCHAR count (>= 0), or -1 if s is NULL or unreadable before first char (or before NUL when len < 0).
@@ -1530,8 +1539,10 @@ int tt_nls_compare(const tt_nls_locale *l, DWORD flags, const WCHAR *a, int la, 
             if (native && !needs_fold(flags) && plain(a, m) && plain(b, m)) r = ucol_strcoll(c, U(a), m, U(b), m);
             else {
                 prepared pa, pb;
-                prepare(flags, native, a, m, pa);
-                prepare(flags, native, b, m, pb);
+                if (!prepare(flags, native, a, m, pa) || !prepare(flags, native, b, m, pb)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return 0;
+                }
                 r = ucol_strcoll(c, U(pa.s), pa.n, U(pb.s), pb.n);
             }
             if (r != UCOL_EQUAL) return r == UCOL_LESS ? 1 : 3;
@@ -1556,8 +1567,10 @@ int tt_nls_compare(const tt_nls_locale *l, DWORD flags, const WCHAR *a, int la, 
     if (native && !needs_fold(flags) && both_plain) r = ucol_strcoll(c, U(a), la, U(b), lb);
     else {
         prepared pa, pb;
-        prepare(flags, native, a, la, pa);
-        prepare(flags, native, b, lb, pb);
+        if (!prepare(flags, native, a, la, pa) || !prepare(flags, native, b, lb, pb)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
         r = ucol_strcoll(c, U(pa.s), pa.n, U(pb.s), pb.n);
     }
     if (r == UCOL_EQUAL && (flags & SORT_DIGITSASNUMBERS)) {
@@ -1599,7 +1612,7 @@ int tt_nls_sortkey(const tt_nls_locale *l, DWORD flags, const WCHAR *s, int len,
     std::vector<WCHAR> lc_buf;
     DWORD eff_flags = flags;
     if ((flags & (NORM_IGNORECASE | LINGUISTIC_IGNORECASE)) && !(flags & (NORM_IGNORENONSPACE | LINGUISTIC_IGNOREDIACRITIC))) {
-        lc_buf.reserve((size_t)len);
+        if (!tt::try_vec_grow(lc_buf, (size_t)len)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         const bool tr = l && turkic(l) && (flags & NORM_LINGUISTIC_CASING);
         for (int i = 0; i < len; ) {
             UChar32 cp;
@@ -1626,7 +1639,7 @@ int tt_nls_sortkey(const tt_nls_locale *l, DWORD flags, const WCHAR *s, int len,
     UCollator *c = collator(l, eff_flags, &native);
     if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     prepared p;
-    prepare(eff_flags, native, s, len, p);
+    if (!prepare(eff_flags, native, s, len, p)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     specials sm, ka, w, sp;
     collect_specials(eff_flags, s, len, sm, ka, w, sp);
     uint8_t kbuf[512];

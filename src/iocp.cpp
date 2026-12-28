@@ -3386,7 +3386,7 @@ static bool ov_wait_handle(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL a
 {
     bool compat = (uintptr_t)h & 1;
     HANDLE target = ov_event(ov);
-    if (!ov->hEvent) {
+    if (!target) {
         target = (HANDLE)((uintptr_t)h & ~(uintptr_t)1);
         tt::Ref o = tt::handle(target, 0);
         if (o && o->type != TT_OBJ_EVENT) return false;

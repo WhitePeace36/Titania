@@ -2604,14 +2604,14 @@ static WINAPI ULONG tt_RtlDosSearchPath_U(const WCHAR *paths, const WCHAR *searc
     NTSTATUS st = ST_SUCCESS;
     if (!search) return 0;
     size_t slen = 0;
-    if (!tt_safe_wcsnlen(search, 32768, &slen) || slen >= 32768) return 0;
+    if (!tt_safe_wcsnlen(search, SIZE_MAX, &slen)) return 0;
     if (paths) {
         size_t plen = 0;
-        if (!tt_safe_wcsnlen(paths, 65536, &plen) || plen >= 65536) return 0;
+        if (!tt_safe_wcsnlen(paths, SIZE_MAX, &plen)) return 0;
     }
     if (ext) {
         size_t elen = 0;
-        if (!tt_safe_wcsnlen(ext, 1024, &elen) || elen >= 1024) return 0;
+        if (!tt_safe_wcsnlen(ext, SIZE_MAX, &elen)) return 0;
     }
     LOOKUP_API(spw, "kernel32", SearchPathW, DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **));
     if (!spw) return 0;

@@ -748,8 +748,12 @@ void refuse_thread_op(int c, const hb_msg &m)
     }
     case HB_CLOSE: {
         if (m.handle >= 0xFFFFFFFAu) { r.status = ERROR_INVALID_HANDLE; break; }
-        NTSTATUS cst = tt_handle_close_if_nt((HANDLE)(uintptr_t)m.handle, nullptr);
-        r.status = cst == 0 ? 0 : cst == (NTSTATUS)0xC0000235 ? (int32_t)0xC0000235u : ERROR_INVALID_HANDLE;
+        if (m.flags & 1u) {
+            r.status = tt_handle_close_if_force((HANDLE)(uintptr_t)m.handle, nullptr) ? 0 : ERROR_INVALID_HANDLE;
+        } else {
+            NTSTATUS cst = tt_handle_close_if_nt((HANDLE)(uintptr_t)m.handle, nullptr);
+            r.status = cst == 0 ? 0 : cst == (NTSTATUS)0xC0000235 ? (int32_t)0xC0000235u : ERROR_INVALID_HANDLE;
+        }
         break;
     }
     case HB_WININFO:   /* one of our windows, for another process (xwindow.cpp) */
@@ -1830,10 +1834,10 @@ tt_object *tt_hbroker_get(pid_t pid, uint32_t handle, bool close_source, DWORD *
     }
     return o;
 }
-bool tt_hbroker_close(pid_t pid, uint32_t handle, DWORD *err)
+static bool hbroker_close_impl(pid_t pid, uint32_t handle, uint8_t flags, DWORD *err)
 {
     tt_hb_peer_dead = false;
-    hb_msg m = {}; m.op = HB_CLOSE; m.handle = handle;
+    hb_msg m = {}; m.op = HB_CLOSE; m.handle = handle; m.flags = flags;
     hb_msg r; int fd; bool terr = false;
     *err = (DWORD)call(pid, m, -1, &r, &fd, NULL, &terr);
     bool dead = peer_dead_on_err(pid, terr);
@@ -1842,11 +1846,13 @@ bool tt_hbroker_close(pid_t pid, uint32_t handle, DWORD *err)
     int saved_errno = errno;
     if (fd >= 0) close(fd);
     if (__builtin_expect(*err != 0 && tt_debug >= 2, 0)) {
-        TT_TRACE("hbroker_close(pid=%d h=%#x) failed err=%u dead=%d\n", (int)pid, (unsigned)handle, (unsigned)*err, (int)dead);
+        TT_TRACE("hbroker_close(pid=%d h=%#x flags=%u) failed err=%u dead=%d\n", (int)pid, (unsigned)handle, (unsigned)flags, (unsigned)*err, (int)dead);
         errno = saved_errno;
     }
     return !*err;
 }
+bool tt_hbroker_close(pid_t pid, uint32_t handle, DWORD *err) { return hbroker_close_impl(pid, handle, 0, err); }
+bool tt_hbroker_close_force(pid_t pid, uint32_t handle, DWORD *err) { return hbroker_close_impl(pid, handle, 1, err); }
 bool tt_hbroker_userobj_put(pid_t pid, uint32_t access, uint32_t hflags, const void *wire, size_t wire_len,
                             int sd_fd, uint32_t *out_handle, DWORD *err)
 {

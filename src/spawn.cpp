@@ -26,6 +26,7 @@
 #include "util/runtime_exe.h"
 #include "util/ascii.h"
 #include "util/try_alloc.h"
+#include "util/guest_copy.h"
 #include "nls.h"
 #include "nt_io.h"
 #include "console_session.h"
@@ -6853,7 +6854,7 @@ static NTSTATUS create_job_nt(HANDLE *out, DWORD access, const JOA *oa)
     if (TT_64) {
         if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
         HANDLE zero = NULL;
-        memcpy(out, &zero, sizeof zero);   /* Win11 26100 x64 zeroes *out before OA validation */
+        if (!tt_poke_copy(out, &zero, sizeof zero)) return J_ACCESS_VIOLATION;   /* Win11 26100 x64 zeroes *out before OA validation */
         if (NTSTATUS st = tt_probe_oa_copy(oa, &poa, true, true)) return st;
     } else {
         /* Win11 26100 WoW64 translates OBJECT_ATTRIBUTES32 before probing/zeroing *out (tt_wow64_out). */
@@ -6870,7 +6871,13 @@ static NTSTATUS create_job_nt(HANDLE *out, DWORD access, const JOA *oa)
     HANDLE h = NULL;
     NTSTATUS st = job_create(&h, name, sa.sd ? &sa : NULL, inherit,
                              poa.present && (poa.local_oa.Attributes & J_OBJ_OPENIF), access);
-    if (st == J_SUCCESS || st == J_OBJECT_NAME_EXISTS) memcpy(out, &h, sizeof h);
+    if (st == J_SUCCESS || st == J_OBJECT_NAME_EXISTS) {
+        tt::Ref jh = tt::handle(h, TT_OBJ_CUSTOM);
+        if (!tt_poke_copy(out, &h, sizeof h)) {
+            if (jh) tt_handle_close_if(h, jh.get());
+            return J_ACCESS_VIOLATION;
+        }
+    }
     return st;
 }
 static NTSTATUS open_job_nt(HANDLE *out, DWORD access, const JOA *oa)
@@ -6885,7 +6892,13 @@ static NTSTATUS open_job_nt(HANDLE *out, DWORD access, const JOA *oa)
     tt::U8 name((const WCHAR *)n.c_str());
     HANDLE h = NULL;
     NTSTATUS st = job_open(&h, name, (poa.local_oa.Attributes & J_OBJ_INHERIT) != 0, access);
-    if (st == J_SUCCESS) memcpy(out, &h, sizeof h);
+    if (st == J_SUCCESS) {
+        tt::Ref jh = tt::handle(h, TT_OBJ_CUSTOM);
+        if (!tt_poke_copy(out, &h, sizeof h)) {
+            if (jh) tt_handle_close_if(h, jh.get());
+            return J_ACCESS_VIOLATION;
+        }
+    }
     return st;
 }
 static WINAPI NTSTATUS tt_NtCreateJobObject(HANDLE *out, DWORD access, const JOA *oa)

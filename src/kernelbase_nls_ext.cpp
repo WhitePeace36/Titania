@@ -3204,6 +3204,7 @@ static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTi
                 struct { ULONG_PTR Internal; ULONG_PTR InternalHigh; DWORD Off; DWORD OffHigh; HANDLE hEv; } ov{};
                 ov.Off = (DWORD)(s.offset & 0xFFFFFFFFu);
                 ov.OffHigh = (DWORD)(s.offset >> 32);
+                ov.hEv = (HANDLE)(uintptr_t)1;   /* suppress IOCP packets carrying stack &ov */
                 DWORD xfer = 0;
                 BOOL ok = fpin
                     ? ((s.op == IoRingSqe::OP_READ) ? tt_file_read_obj(fpin.obj, fpin.access, buf, s.nbytes, &xfer, &ov)
@@ -3241,6 +3242,7 @@ static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTi
                     struct { ULONG_PTR Internal; ULONG_PTR InternalHigh; DWORD Off; DWORD OffHigh; HANDLE hEv; } ov{};
                     ov.Off = (DWORD)(cur_off & 0xFFFFFFFFu);
                     ov.OffHigh = (DWORD)(cur_off >> 32);
+                    ov.hEv = (HANDLE)(uintptr_t)1;   /* suppress IOCP packets carrying stack &ov */
                     DWORD xfer = 0;
                     BOOL ok = fpin
                         ? ((s.op == IoRingSqe::OP_READ_SCATTER) ? tt_file_read_obj(fpin.obj, fpin.access, segp, chunk, &xfer, &ov)

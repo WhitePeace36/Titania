@@ -682,6 +682,7 @@ static WINAPI NTSTATUS tt_PcwAddQueryItem(HANDLE h_query, ULONG id,
     item.instance_mask = std::move(inst);
     item.flags = flags;
     item.user_data = (ULONG_PTR)user_data;
+    if (!tt::try_vec_grow(q->items, q->items.size() + 1)) return ST_INSUFFICIENT_RESOURCES_;
     q->items.push_back(std::move(item));
     return ST_SUCCESS_;
 }
@@ -740,7 +741,11 @@ static WINAPI NTSTATUS tt_PcwCollectData(HANDLE h_query, void *buffer, ULONG buf
     {
         tt::ScopedLock lk(g_pcw_mu);
         ULONG count = (ULONG)q->items.size();
-        size_t need = sizeof(ULONG) + (size_t)count * (2u * sizeof(ULONG));
+        size_t pairs_bytes = 0, need = 0;
+        if (!tt::checked_mul((size_t)count, 2u * sizeof(ULONG), &pairs_bytes) ||
+            !tt::checked_add(sizeof(ULONG), pairs_bytes, &need) ||
+            !tt::try_vec_grow(out, need))
+            return ST_INSUFFICIENT_RESOURCES_;
         out.resize(need);
         memcpy(out.data(), &count, sizeof(ULONG));
         size_t off = sizeof(ULONG);

@@ -533,13 +533,13 @@ static WINAPI NTSTATUS tt_NtAlpcCreateSecurityContext(HANDLE port_h, ULONG flags
     if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
     if (flags != 0) return ST_INVALID_PARAMETER;
     ALPC_SECURITY_ATTR_ attr{};
-    memcpy(&attr, sec_attr, sizeof attr);
+    if (!tt_peek_copy(&attr, sec_attr, sizeof attr)) return ST_ACCESS_VIOLATION;
     if (attr.Flags & ~0x30000u /* ALPC_CREATE_SEC_CONTEXT flags */) return ST_INVALID_PARAMETER;
 
     ALPC_SECURITY_QOS_ qos{};
     if (attr.SecurityQos) {
         if (!probe_rd(attr.SecurityQos, sizeof qos, &st)) return st;
-        memcpy(&qos, attr.SecurityQos, sizeof qos);
+        if (!tt_peek_copy(&qos, attr.SecurityQos, sizeof qos)) return ST_ACCESS_VIOLATION;
         if (qos.Length != sizeof qos || qos.ImpersonationLevel > 3) return ST_INVALID_PARAMETER;
     }
 
@@ -551,7 +551,11 @@ static WINAPI NTSTATUS tt_NtAlpcCreateSecurityContext(HANDLE port_h, ULONG flags
         ch->sec_contexts[ctx_h] = PortSecCtx{ ctx_h, attr.Flags, false, qos };
     }
     attr.ContextHandle = ctx_h;
-    memcpy(sec_attr, &attr, sizeof attr);
+    if (!tt_poke_copy(sec_attr, &attr, sizeof attr)) {
+        tt::ScopedLock l(ch->mu);
+        ch->sec_contexts.erase(ctx_h);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_OK;
 }
 

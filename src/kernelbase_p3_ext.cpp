@@ -200,10 +200,20 @@ static WINAPI BOOL tt_GetSystemFileCacheSize(SIZE_T *min_size, SIZE_T *max_size,
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock lk(g_cache_lock);
-    *min_size = g_cache_min;
-    *max_size = g_cache_max;
-    *flags = g_cache_flags;
+    SIZE_T min_v, max_v;
+    DWORD flags_v;
+    {
+        tt::ScopedLock lk(g_cache_lock);
+        min_v = g_cache_min;
+        max_v = g_cache_max;
+        flags_v = g_cache_flags;
+    }
+    if (!tt_poke_copy(min_size, &min_v, sizeof(min_v)) ||
+        !tt_poke_copy(max_size, &max_v, sizeof(max_v)) ||
+        !tt_poke_copy(flags, &flags_v, sizeof(flags_v))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 

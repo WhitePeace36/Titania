@@ -751,7 +751,7 @@ static WINAPI NTSTATUS_ tt_NtCreateNamedPipeFile(HANDLE *out, ULONG access, OBJE
     if (timeout && !tt_probe_read_i64(timeout, &tval, &pst)) return (NTSTATUS_)pst;
     /* Win11 26100 (ntdll:om:172,181): native x64 leaves *out untouched on failure; WoW64 thunk zeroes it. */
 #if !TT_64
-    { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }
+    { HANDLE zero = NULL; if (!tt_poke_copy(out, &zero, sizeof zero)) return ST_ACCESS_VIOLATION; }
 #endif
     if (!oac.has_name) return io->Status = oac.RootDirectory ? ST_OBJECT_NAME_INVALID : (NTSTATUS_)0xC000003B /* STATUS_OBJECT_PATH_SYNTAX_BAD */;
     OBJECT_ATTRIBUTES_ oa_raw;
@@ -776,7 +776,13 @@ static WINAPI NTSTATUS_ tt_NtCreateNamedPipeFile(HANDLE *out, ULONG access, OBJE
     HANDLE h = NULL;
     bool existed = false;
     NTSTATUS_ st = tt_pipe_nt_create(&h, access, share, name.c_str(), disp, opts, type, rmode, cmode, max_inst, in_quota, out_quota, timeout ? &tval : NULL, (oac.Attributes & 2) != 0, &existed, oac.SecurityDescriptor);
-    if (!st) memcpy(out, &h, sizeof h);
+    if (!st) {
+        tt::Ref ph = tt::handle(h, TT_OBJ_FILE);
+        if (!tt_poke_copy(out, &h, sizeof h)) {
+            if (ph) tt_handle_close_if(h, ph.get());
+            return ST_ACCESS_VIOLATION;
+        }
+    }
     io->Status = st;
     io->Information = st ? 0 : (existed ? 1 /* FILE_OPENED */ : 2 /* FILE_CREATED */);
     return st;
@@ -850,7 +856,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     if (ealen && !tt_probe_read_range(ea, ealen, &pst)) return (NTSTATUS_)pst;
     /* Win11 26100 (ntdll:om:197,206): native x64 leaves *out untouched on failure; WoW64 thunk zeroes it. */
 #if !TT_64
-    { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }
+    { HANDLE zero = NULL; if (!tt_poke_copy(out, &zero, sizeof zero)) return ST_ACCESS_VIOLATION; }
 #endif
     if (disp > 5) return io->Status = ST_INVALID_PARAMETER;
     if (share & ~7u) return io->Status = ST_INVALID_PARAMETER;
@@ -900,7 +906,10 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
             if (!(access & 0x02000000u /* MAXIMUM_ALLOWED */))
                 tt_handle_set_access(h, tt_file_access(access | ((opts & 0x1000u) ? 0x00010000u : 0)) | (access & 0x01000000u) | 0x00800000u);
         }
-        memcpy(out, &h, sizeof h);
+        if (!tt_poke_copy(out, &h, sizeof h)) {
+            if (fobj) { fobj->u.file.delete_on_close = false; tt_handle_close_if(h, fobj.get()); }
+            return io->Status = ST_ACCESS_VIOLATION;
+        }
         io->Information = 1;
         return io->Status = ST_SUCCESS;
     }
@@ -921,7 +930,11 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
                 return io->Status = ST_INVALID_HANDLE;
             HANDLE h = tt_console_open_condrv(ckind, (oac.Attributes & 2 /* OBJ_INHERIT */) != 0, tt_file_access(access));
             if (!h) return io->Status = (NTSTATUS_)0xC000009A;
-            memcpy(out, &h, sizeof h);
+            tt::Ref co = tt::handle(h, 0);
+            if (!tt_poke_copy(out, &h, sizeof h)) {
+                if (co) tt_handle_close_if(h, co.get());
+                return io->Status = ST_ACCESS_VIOLATION;
+            }
             io->Information = 1;
             return io->Status = ST_SUCCESS;
         }
@@ -960,7 +973,8 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
                     return io->Status = e == 231 ? (NTSTATUS_)0xC00000AC /* PIPE_NOT_AVAILABLE */ : e == 2 ? ST_OBJECT_NAME_NOT_FOUND : win32_to_status(e);
                 }
             }
-            if (tt::Ref po = tt::handle(h, TT_OBJ_FILE)) {
+            tt::Ref po = tt::handle(h, TT_OBJ_FILE);
+            if (po) {
                 DWORD eff = (!pdir && (access & 0x02000000u /* MAXIMUM_ALLOWED */))
                     ? (po->u.file.access | (access & 0x01000000u))
                     : (tt_file_access(access) | (access & 0x01000000u));
@@ -974,7 +988,10 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
                     }
                 }
             }
-            memcpy(out, &h, sizeof h);
+            if (!tt_poke_copy(out, &h, sizeof h)) {
+                if (po) tt_handle_close_if(h, po.get());
+                return io->Status = ST_ACCESS_VIOLATION;
+            }
             io->Information = 1;   /* FILE_OPENED */
             return io->Status = ST_SUCCESS;
         }
@@ -988,11 +1005,15 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         if (!oac.RootDirectory && istarts(oac.name, "\\Device\\Afd") && (oac.name.size() == 11 || oac.name[11] == u'\\')) {
             HANDLE h = tt_afd_open((oac.Attributes & 2 /* OBJ_INHERIT */) != 0);
             if (!h) return io->Status = (NTSTATUS_)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
-            if (tt::Ref ao = tt::handle(h, TT_OBJ_FILE)) {
+            tt::Ref ao = tt::handle(h, TT_OBJ_FILE);
+            if (ao) {
                 ao->u.file.overlapped = (opts & 0x30u) == 0;
                 if (opts & 0x10u /* FILE_SYNCHRONOUS_IO_ALERT */) tt_file_set_mode_extra(ao.get(), 0x10u);
             }
-            memcpy(out, &h, sizeof h);
+            if (!tt_poke_copy(out, &h, sizeof h)) {
+                if (ao) tt_handle_close_if(h, ao.get());
+                return io->Status = ST_ACCESS_VIOLATION;
+            }
             io->Information = 0;
             return io->Status = ST_SUCCESS;
         }
@@ -1009,9 +1030,14 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         o->u.file.access = tt_file_access(access) | (access & 0x01000000u);
         o->u.file.overlapped = !(opts & 0x30 /* FILE_SYNCHRONOUS_IO_ALERT | NONALERT */);
         cmapi_add(o);
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        tt::Ref hold(o);
         HANDLE h = tt_handle_alloc_flags_access(o, (oac.Attributes & 2 /* OBJ_INHERIT */) ? 1u : 0u, o->u.file.access | 0x00800000u);
         if (!h) { tt_object_release(o); return io->Status = (NTSTATUS_)0xC000009A; }
-        memcpy(out, &h, sizeof h);
+        if (!tt_poke_copy(out, &h, sizeof h)) {
+            tt_handle_close_if(h, hold.get());
+            return io->Status = ST_ACCESS_VIOLATION;
+        }
         io->Information = 1;   /* FILE_OPENED */
         return io->Status = ST_SUCCESS;
     }
@@ -1045,9 +1071,14 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
                 nd.guid = wide(gs);
                 ndis_add(o, std::move(nd));
                 extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+                __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+                tt::Ref hold(o);
                 HANDLE h = tt_handle_alloc_flags_access(o, (oac.Attributes & 2 /* OBJ_INHERIT */) ? 1u : 0u, o->u.file.access | 0x00800000u);
                 if (!h) { tt_object_release(o); return io->Status = (NTSTATUS_)0xC000009A; }
-                memcpy(out, &h, sizeof h);
+                if (!tt_poke_copy(out, &h, sizeof h)) {
+                    tt_handle_close_if(h, hold.get());
+                    return io->Status = ST_ACCESS_VIOLATION;
+                }
                 io->Information = 1;   /* FILE_OPENED */
                 return io->Status = ST_SUCCESS;
             }
@@ -1138,9 +1169,10 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     }
     /* CreateFileW adds SYNCHRONIZE | FILE_READ_ATTRIBUTES; NtCreateFile/NtOpenFile grant only what the caller asked for. */
     {
-        tt::Ref fobj = tt::handle(h, TT_OBJ_FILE);
+        tt::Ref hobj = tt::handle(h, 0);
+        tt_object *fobj = (hobj && hobj->type == TT_OBJ_FILE) ? hobj.get() : nullptr;
         if (fobj && (opts & 0x10u /* FILE_SYNCHRONOUS_IO_ALERT */))
-            tt_file_set_mode_extra(fobj.get(), 0x10u);
+            tt_file_set_mode_extra(fobj, 0x10u);
         if (fobj && fobj->u.file.pipe && (opts & 0x10 /* FILE_SYNCHRONOUS_IO_ALERT */)) {
             extern void tt_pipe_set_alertable(tt_pipe *p, bool on);
             tt_pipe_set_alertable(fobj->u.file.pipe, true);
@@ -1149,8 +1181,12 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
             DWORD nt_acc = tt_file_access(access | ((opts & 0x1000 /* FILE_DELETE_ON_CLOSE */) ? 0x00010000u : 0)) | (access & 0x01000000u);
             tt_handle_set_access(h, nt_acc | 0x00800000u /* TT_ACCESS_TRACKED */);
         }
+        if (!tt_poke_copy(out, &h, sizeof h)) {
+            if (fobj && exists) fobj->u.file.delete_on_close = false;
+            if (hobj) tt_handle_close_if(h, hobj.get());
+            return io->Status = ST_ACCESS_VIOLATION;
+        }
     }
-    memcpy(out, &h, sizeof h);
     io->Status = ST_SUCCESS;
     io->Information = dev ? 0 : !exists || made_target ? 2 /* FILE_CREATED */ : disp == 0 ? 0 /* SUPERSEDED */ : (disp == 4 || disp == 5) ? 3 /* OVERWRITTEN */ : 1 /* FILE_OPENED */;
     return ST_SUCCESS;
@@ -2248,8 +2284,9 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         extern bool tt_handle_name(tt_object *o, std::string *out);   /* share.cpp: a link the handle came through moves, not its target */
         std::string src;
         if (!tt_handle_name(o.get(), &src)) return io->Status = o->u.file.link ? (NTSTATUS_)0xC0000034 /* OBJECT_NAME_NOT_FOUND */ : ST_INVALID_PARAMETER;
-        std::u16string n(nl / 2, u'\0');
-        memcpy(n.data(), b + hdr, nl);
+        std::u16string n;
+        if (!tt::try_str_reset_resize(n, nl / 2)) return io->Status = ST_NO_MEMORY;
+        if (!tt_peek_copy(n.data(), b + hdr, nl)) return io->Status = ST_ACCESS_VIOLATION;
         if (n.find(u'\0') != std::u16string::npos) return io->Status = ST_OBJECT_NAME_INVALID;   /* sweep194 rename.* (bug: "there<NUL>ev" replaced the file "there") */
         HANDLE root = NULL; memcpy(&root, b + P, sizeof root);
         const bool link = cls == 11 || cls == 72;   /* FileLinkInformation(Ex): another name, the handle stays where it is */
@@ -2743,7 +2780,7 @@ static NTSTATUS_ nt_query_dir_file_impl(HANDLE h, HANDLE ev, void *apc, void *ct
                 if (cls == 38 || cls == 60) tt_wr64_le(e + 72, (uint64_t)st.st_ino);
                 memcpy(e + fixed, wn, nbytes);
             };
-            out_buf.reserve(len < 65536u ? len : 65536u);
+            if (!tt::try_vec_grow(out_buf, len < 65536u ? len : 65536u)) { res_st = ST_NO_MEMORY; return; }
             WCHAR w_sbo[260];
             size_t pos = c.pos;
             while (pos < c.names.size()) {
@@ -2769,6 +2806,11 @@ static NTSTATUS_ nt_query_dir_file_impl(HANDLE h, HANDLE ev, void *apc, void *ct
                         if (!tmp) { res_st = ST_NO_MEMORY; return; }
                         if (tmp == stack_buf) memset(tmp, 0, size);
                         fill_dir_entry(tmp, pos, name, wn, nbytes);
+                        if (!tt::try_vec_grow(out_buf, len)) {
+                            if (tmp != stack_buf) free(tmp);
+                            res_st = ST_NO_MEMORY;
+                            return;
+                        }
                         out_buf.assign(tmp, tmp + len);
                         if (tmp != stack_buf) free(tmp);
                         res_info = len;
@@ -2778,7 +2820,12 @@ static NTSTATUS_ nt_query_dir_file_impl(HANDLE h, HANDLE ev, void *apc, void *ct
                     }
                     break;
                 }
-                out_buf.resize(used + size, 0);
+                if (!tt::try_vec_grow(out_buf, (size_t)used + size)) {
+                    out_buf.clear();
+                    res_st = ST_NO_MEMORY;
+                    return;
+                }
+                out_buf.resize((size_t)used + size, 0);
                 uint8_t *e = out_buf.data() + used;
                 fill_dir_entry(e, pos, name, wn, nbytes);
                 if (prev != (ULONG)-1) tt_wr32_le(out_buf.data() + prev, used - prev);
@@ -8757,8 +8804,15 @@ static WINAPI NTSTATUS_ tt_NtLoadKeyEx(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTE
         HANDLE ah = NULL;
         LONG r = rlak((const WCHAR *)path.c_str(), &ah, eff_access, app_opts, 0);
         if (r) return reg_status(r);
-        if (out) memcpy(out, &ah, sizeof ah);
-        else if (tt::Ref ah_obj = tt::handle(ah, TT_OBJ_KEY)) tt_handle_close_if(ah, ah_obj.get());
+        tt::Ref ah_obj = tt::handle(ah, TT_OBJ_KEY);
+        if (out) {
+            if (!tt_poke_copy(out, &ah, sizeof ah)) {
+                if (ah_obj) tt_handle_close_if(ah, ah_obj.get());
+                return ST_ACCESS_VIOLATION;
+            }
+        } else if (ah_obj) {
+            tt_handle_close_if(ah, ah_obj.get());
+        }
         return ST_SUCCESS;
     }
     return tt_NtLoadKey2(key, file, flags);

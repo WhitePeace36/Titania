@@ -21,6 +21,7 @@
 #include "util/plain_lock.h"
 #include "util/poll_eintr.h"
 #include "util/sig_entry.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <errno.h>
@@ -1356,7 +1357,17 @@ static BOOL write_events(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done,
         return tt_console_report(done, 0, FALSE);
     }
     std::vector<INPUT_RECORD_> in;
-    if (n) in.assign(b, b + n);
+    if (n) {
+        if (!tt::try_vec_grow(in, n)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return tt_console_report(done, 0, FALSE);
+        }
+        in.resize(n);
+        if (!tt_peek_copy(in.data(), b, (size_t)n * sizeof *b)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return tt_console_report(done, 0, FALSE);
+        }
+    }
     bool vt = tt_console_input_mode() & ENABLE_VIRTUAL_TERMINAL_INPUT;
     {
         QueueLock l;
@@ -1899,7 +1910,18 @@ static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, 
     }
     if (!n) return TRUE;
     std::vector<WCHAR> out;
-    const std::vector<WCHAR> init(buf, buf + crc.nInitialChars);
+    std::vector<WCHAR> init;
+    if (crc.nInitialChars) {
+        if (!tt::try_vec_grow(init, crc.nInitialChars)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        init.resize(crc.nInitialChars);
+        if (!tt_peek_copy(init.data(), buf, (size_t)crc.nInitialChars * sizeof(WCHAR))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+    }
     DWORD err = 0, state = 0;
     {
         tt::UnwindUndo r_undo(nullptr, read_undo, true);
@@ -1908,7 +1930,7 @@ static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, 
         if (!r) { err = ERROR_NOT_ENOUGH_MEMORY; }
         else {
             r->obj = o.get();
-            if ((r->mode & ENABLE_LINE_INPUT) && line_rem.empty() && line_cur.empty()) { line_cur = init; line_init = init.size(); }
+            if ((r->mode & ENABLE_LINE_INPUT) && line_rem.empty() && line_cur.empty()) { line_init = init.size(); line_cur = std::move(init); }
             r->run(r_undo, &err);
             state = r->wake.state;
             out = std::move(r->out);
