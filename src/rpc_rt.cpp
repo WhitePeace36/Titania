@@ -20,6 +20,7 @@
  */
 #include "ndr.h"
 #include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 #include "util/rwlock.h"
 #include "util/random.h"
 #include "util/fnv1a.h"
@@ -895,7 +896,10 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in, const vo
     /* a socket file of a live server: the endpoint is taken; of a dead one: replaced (non-blocking so srv_lock never stalls) */
     int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (probe >= 0) {
-        bool live = !connect(probe, (sockaddr *)&sa, sizeof sa) || errno == EINPROGRESS || errno == EAGAIN;
+        int cr;
+        do { cr = connect(probe, (sockaddr *)&sa, sizeof sa); } while (cr < 0 && errno == EINTR);
+        int why = cr < 0 ? errno : 0;
+        bool live = cr == 0 || why == EINPROGRESS || why == EAGAIN || why == EALREADY || why == EISCONN;
         close(probe);
         if (live) return RPC_S_DUPLICATE_ENDPOINT;
     }
@@ -974,8 +978,10 @@ bool ep_lookup_once(const GUID &itf, uint16_t vmaj, Protseq ps, std::string *ep)
         if (!endpoint_addr(dir, endpoint_file(ps, b), &sa)) continue;
         int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         if (s < 0) continue;
-        bool live = !connect(s, (sockaddr *)&sa, sizeof sa) || errno == EAGAIN;
-        int why = errno;
+        int cr;
+        do { cr = connect(s, (sockaddr *)&sa, sizeof sa); } while (cr < 0 && errno == EINTR);
+        int why = cr < 0 ? errno : 0;
+        bool live = cr == 0 || why == EINPROGRESS || why == EAGAIN || why == EALREADY || why == EISCONN;
         close(s);
         if (!live) { if (why == ECONNREFUSED || why == ENOENT) unlink(path.c_str()); continue; }
         *ep = b;
@@ -1110,6 +1116,7 @@ DWORD tt_rpc_send_receive(void *handle, RPC_MESSAGE_ *msg, DWORD *fault)
     BindingRef b = binding_acquire(handle);   /* RpcBindingFree on another thread must not free it under the call */
     if (!b) return RPC_S_INVALID_BINDING;
     if (b->server) return RPC_S_WRONG_KIND_OF_BINDING;
+    tt::UnwindUndo b_u(b.p, [](void *p) { binding_release((Binding *)p); });
     if (msg->BufferLength > MAX_MSG - (uint32_t)sizeof(ReqHdr)) return RPC_S_OUT_OF_MEMORY;
     const RPC_INTERFACE_ *itf = (const RPC_INTERFACE_ *)msg->RpcInterfaceInformation;
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -1163,6 +1170,7 @@ DWORD tt_rpc_async_send(void *handle, RPC_MESSAGE_ *msg, tt_rpc_async_conn *out)
     BindingRef b = binding_acquire(handle);
     if (!b) return RPC_S_INVALID_BINDING;
     if (b->server) return RPC_S_WRONG_KIND_OF_BINDING;
+    tt::UnwindUndo b_u(b.p, [](void *p) { binding_release((Binding *)p); });
     if (msg->BufferLength > MAX_MSG - (uint32_t)sizeof(ReqHdr)) return RPC_S_OUT_OF_MEMORY;
     const RPC_INTERFACE_ *itf = (const RPC_INTERFACE_ *)msg->RpcInterfaceInformation;
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -1185,6 +1193,7 @@ DWORD tt_rpc_async_send(void *handle, RPC_MESSAGE_ *msg, tt_rpc_async_conn *out)
             return RPC_S_SERVER_UNAVAILABLE;
         }
         out->binding = b.p;
+        b_u.end();
         b.p = nullptr;   /* transfer acquired BindingRef to caller */
         out->fd = ic.fd;
         out->tok_serial = ic.tok_serial;
@@ -1727,6 +1736,7 @@ static WINAPI LONG tt_RpcEpResolveBinding(void *h, const RPC_INTERFACE_ *itf)
 {
     BindingRef b = binding_acquire(h);
     if (!b || b->server) return RPC_S_INVALID_BINDING;
+    tt::UnwindUndo b_u(b.p, [](void *p) { binding_release((Binding *)p); });
     return (LONG)resolve_binding(b.p, itf);
 }
 

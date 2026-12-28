@@ -244,20 +244,46 @@ static bool populate_dynamic_groups(HANDLE hctx, PFN_AUTHZ_COMPUTE_DYNAMIC_GROUP
     { tt::AppCall app; ok = cb(hctx, dyn_arg, &sa, &cnt, &rsa, &rcnt); }
     if (!ok) return false;
     std::vector<AuthzSidEntry> added_groups, added_restricted;
-    if (sa && cnt > 0 && cnt <= 256 && tt_mem_readable(sa, cnt * sizeof(SID_AND_ATTRIBUTES_A_))) {
+    if (cnt > 0) {
+        size_t bytes = 0;
+        if (!sa || !tt::checked_mul((size_t)cnt, sizeof(SID_AND_ATTRIBUTES_A_), &bytes) ||
+            !tt_mem_readable(sa, bytes)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        if (!tt::try_vec_grow(added_groups, cnt)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return false;
+        }
         for (DWORD i = 0; i < cnt; i++) {
             SID_AND_ATTRIBUTES_A_ entry{};
-            memcpy(&entry, &sa[i], sizeof(entry));
+            if (!tt_peek_copy(&entry, &sa[i], sizeof(entry))) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                return false;
+            }
             std::vector<BYTE> b;
             if (copy_sid_bytes(entry.Sid, b)) {
                 added_groups.push_back({ std::move(b), entry.Attributes ? entry.Attributes : SE_GROUP_ENABLED_ });
             }
         }
     }
-    if (rsa && rcnt > 0 && rcnt <= 256 && tt_mem_readable(rsa, rcnt * sizeof(SID_AND_ATTRIBUTES_A_))) {
+    if (rcnt > 0) {
+        size_t rbytes = 0;
+        if (!rsa || !tt::checked_mul((size_t)rcnt, sizeof(SID_AND_ATTRIBUTES_A_), &rbytes) ||
+            !tt_mem_readable(rsa, rbytes)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        if (!tt::try_vec_grow(added_restricted, rcnt)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return false;
+        }
         for (DWORD i = 0; i < rcnt; i++) {
             SID_AND_ATTRIBUTES_A_ entry{};
-            memcpy(&entry, &rsa[i], sizeof(entry));
+            if (!tt_peek_copy(&entry, &rsa[i], sizeof(entry))) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                return false;
+            }
             std::vector<BYTE> b;
             if (copy_sid_bytes(entry.Sid, b)) {
                 added_restricted.push_back({ std::move(b), entry.Attributes ? entry.Attributes : SE_GROUP_ENABLED_ });
@@ -269,6 +295,14 @@ static bool populate_dynamic_groups(HANDLE hctx, PFN_AUTHZ_COMPUTE_DYNAMIC_GROUP
         tt::ScopedLock lk(st.mu);
         auto it = st.ctxs.find(hctx);
         if (it == st.ctxs.end()) return false;
+        size_t gneed = 0, rneed = 0;
+        if (!tt::checked_add(it->second.groups.size(), added_groups.size(), &gneed) ||
+            !tt::checked_add(it->second.restricted_sids.size(), added_restricted.size(), &rneed) ||
+            !tt::try_vec_grow(it->second.groups, gneed) ||
+            !tt::try_vec_grow(it->second.restricted_sids, rneed)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return false;
+        }
         for (auto &g : added_groups) it->second.groups.push_back(std::move(g));
         for (auto &r : added_restricted) it->second.restricted_sids.push_back(std::move(r));
         it->second.dyn_groups_ptr = sa;
@@ -281,6 +315,18 @@ static bool ctx_matches_sid(const AuthzClientCtx &ctx, void *ace_sid, bool for_d
 {
     if (sid_bytes_equal(ctx.user_sid, ace_sid)) return true;
     for (const auto &g : ctx.groups) {
+        bool active = (g.attrs & SE_GROUP_ENABLED_) != 0;
+        bool deny_only = (g.attrs & SE_GROUP_USE_FOR_DENY_ONLY_) != 0;
+        if (!active && !(for_deny && deny_only)) continue;
+        if (!for_deny && deny_only) continue;
+        if (sid_bytes_equal(g.sid, ace_sid)) return true;
+    }
+    return false;
+}
+
+static bool restricted_matches_sid(const AuthzClientCtx &ctx, void *ace_sid, bool for_deny)
+{
+    for (const auto &g : ctx.restricted_sids) {
         bool active = (g.attrs & SE_GROUP_ENABLED_) != 0;
         bool deny_only = (g.attrs & SE_GROUP_USE_FOR_DENY_ONLY_) != 0;
         if (!active && !(for_deny && deny_only)) continue;
@@ -698,6 +744,8 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
         err = ERROR_SUCCESS;
     } else {
         DWORD allowed_acc = 0, denied_acc = 0;
+        DWORD r_allowed_acc = 0, r_denied_acc = 0;
+        bool has_restricted = !ctx_copy.restricted_sids.empty();
         ACL_SIZE_INFO_A_ ainfo{};
         if (pGetAclI && pGetAce && pGetAclI(dacl, &ainfo, sizeof(ainfo), 2 /* AclSizeInformation */)) {
             for (DWORD i = 0; i < ainfo.AceCount; i++) {
@@ -719,7 +767,9 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
                 bool is_allow = (ace.Header.AceType == ACCESS_ALLOWED_ACE_TYPE_ ||
                                  ace.Header.AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE_);
                 if (!is_deny && !is_allow) continue;
-                if (!ctx_matches_sid(ctx_copy, ace_sid, is_deny)) continue;
+                bool match_norm = ctx_matches_sid(ctx_copy, ace_sid, is_deny);
+                bool match_restr = has_restricted && restricted_matches_sid(ctx_copy, ace_sid, is_deny);
+                if (!match_norm && !match_restr) continue;
 
                 if (ace.Header.AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE_ ||
                     ace.Header.AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE_) {
@@ -747,13 +797,25 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
                 }
 
                 DWORD m = map_generic_default(ace.Mask);
-                if (is_deny) denied_acc |= (m & ~allowed_acc);
-                else allowed_acc |= (m & ~denied_acc);
+                if (match_norm) {
+                    if (is_deny) denied_acc |= (m & ~allowed_acc);
+                    else allowed_acc |= (m & ~denied_acc);
+                }
+                if (match_restr) {
+                    if (is_deny) r_denied_acc |= (m & ~r_allowed_acc);
+                    else r_allowed_acc |= (m & ~r_denied_acc);
+                }
             }
         }
         /* Owner always gets READ_CONTROL and WRITE_DAC unless explicitly denied */
         if (sd.part[0] && ctx_matches_sid(ctx_copy, (void *)sd.part[0], false))
             allowed_acc |= ((READ_CONTROL_MASK_ | WRITE_DAC_MASK_) & ~denied_acc);
+        if (has_restricted) {
+            if (sd.part[0] && restricted_matches_sid(ctx_copy, (void *)sd.part[0], false))
+                r_allowed_acc |= ((READ_CONTROL_MASK_ | WRITE_DAC_MASK_) & ~r_denied_acc);
+            allowed_acc &= r_allowed_acc;
+            denied_acc |= r_denied_acc;
+        }
         if (max_allowed) {
             granted = allowed_acc & ~denied_acc;
             err = (granted != 0 || req_bits == 0) ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;

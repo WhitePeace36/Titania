@@ -12067,18 +12067,37 @@ static WINAPI HRESULT tt_CopyBindInfo(const BINDINFO_ *pcbiSrc, BINDINFO_ *pbiDe
     if (!src_sz || dst_sz < sizeof(ULONG) || src_sz > 0x1000 || dst_sz > 0x1000) return E_INVALIDARG_;
     if (!tt_mem_readable(pcbiSrc, src_sz) || !tt_mem_writable(pbiDest, dst_sz)) return E_POINTER;
 
-    /* Snapshot source bytes first to safely handle self-aliasing or overlapping buffers,
-     * and stage the deep copy in dst_snap with CallRefs ownership so SEH unwind or a
-     * post-AppCall read-only flip on pbiDest cleanly rolls back every owned field. */
-    std::vector<BYTE> src_snap(src_sz);
-    memcpy(src_snap.data(), pcbiSrc, src_sz);
-    const BYTE *sb = src_snap.data();
+    /* Stage the deep copy in a single UnwindUndo-guarded heap buffer (at_end=false)
+     * so self-aliasing, post-AppCall read-only flips on pbiDest, and SEH unwinds
+     * across COM AppCalls never leak buffers or owned fields, while keeping CallRefs
+     * within its 4-slot inline buffer. */
+    BYTE *db = (BYTE *)calloc(1, dst_sz);
+    if (!db) return E_OUTOFMEMORY_;
+    tt::UnwindUndo db_u(db, free, false);
+    struct DbFree {
+        tt::UnwindUndo &u;
+        BYTE *p;
+        ~DbFree() { u.end(); free(p); }
+    } db_guard{ db_u, db };
+    tt::CallRefs refs;
 
     ULONG copy_sz = src_sz < dst_sz ? src_sz : dst_sz;
-    std::vector<BYTE> dst_snap(dst_sz, 0);
-    BYTE *db = dst_snap.data();
-    memcpy(db, sb, copy_sz);
+    if (!tt_peek_copy(db, pcbiSrc, copy_sz)) return E_POINTER;
     memcpy(db + offsetof(BINDINFO_, cbSize), &dst_sz, sizeof dst_sz);
+
+    /* Extract source pointer/struct fields before clearing owned slots in db */
+    WCHAR *src_extra = nullptr;
+    STGMEDIUM_ src_m = {};
+    WCHAR *src_verb = nullptr;
+    tt::IUnknown *src_unk = nullptr;
+    bool has_extra = copy_sz >= offsetof(BINDINFO_, szExtraInfo) + sizeof(WCHAR *);
+    bool has_med   = copy_sz >= offsetof(BINDINFO_, stgmedData) + sizeof(STGMEDIUM_);
+    bool has_verb  = copy_sz >= offsetof(BINDINFO_, szCustomVerb) + sizeof(WCHAR *);
+    bool has_unk   = copy_sz >= offsetof(BINDINFO_, pUnk) + sizeof(tt::IUnknown *);
+    if (has_extra) memcpy(&src_extra, db + offsetof(BINDINFO_, szExtraInfo), sizeof src_extra);
+    if (has_med)   memcpy(&src_m, db + offsetof(BINDINFO_, stgmedData), sizeof src_m);
+    if (has_verb)  memcpy(&src_verb, db + offsetof(BINDINFO_, szCustomVerb), sizeof src_verb);
+    if (has_unk)   memcpy(&src_unk, db + offsetof(BINDINFO_, pUnk), sizeof src_unk);
 
     /* Clear owned pointer slots before deep-copying */
     if (dst_sz >= offsetof(BINDINFO_, szExtraInfo) + sizeof(WCHAR *))
@@ -12092,27 +12111,21 @@ static WINAPI HRESULT tt_CopyBindInfo(const BINDINFO_ *pcbiSrc, BINDINFO_ *pbiDe
     if (dst_sz >= offsetof(BINDINFO_, securityAttributes) + sizeof(SECURITY_ATTRIBUTES_))   /* never copied (Windows) */
         memset(db + offsetof(BINDINFO_, securityAttributes), 0, sizeof(SECURITY_ATTRIBUTES_));
 
-    tt::CallRefs refs;
     WCHAR *dup_extra = nullptr;
     WCHAR *dup_verb = nullptr;
     STGMEDIUM_ *med_box = nullptr;
     tt::IUnknown *owned_unk = nullptr;
 
-    if (copy_sz >= offsetof(BINDINFO_, szExtraInfo) + sizeof(WCHAR *)) {
-        WCHAR *src_extra = nullptr;
-        memcpy(&src_extra, sb + offsetof(BINDINFO_, szExtraInfo), sizeof src_extra);
-        if (src_extra) {
-            std::u16string s;
-            if (!read_guest_wstr(src_extra, s)) return E_INVALIDARG_;
-            dup_extra = tt_co_wcsdup_alloc((const WCHAR *)s.c_str());
-            if (!dup_extra) return E_OUTOFMEMORY_;
-            refs.hold(dup_extra, [](void *p) { tt_CoTaskMemFree(p); });
-            memcpy(db + offsetof(BINDINFO_, szExtraInfo), &dup_extra, sizeof dup_extra);
-        }
+    if (has_extra && src_extra) {
+        std::u16string s;
+        if (!read_guest_wstr(src_extra, s)) return E_INVALIDARG_;
+        dup_extra = tt_co_wcsdup_alloc((const WCHAR *)s.c_str());
+        if (!dup_extra) return E_OUTOFMEMORY_;
+        refs.hold(dup_extra, [](void *p) { tt_CoTaskMemFree(p); });
+        memcpy(db + offsetof(BINDINFO_, szExtraInfo), &dup_extra, sizeof dup_extra);
     }
-    if (copy_sz >= offsetof(BINDINFO_, stgmedData) + sizeof(STGMEDIUM_)) {
-        STGMEDIUM_ src_m, dst_m = {};
-        memcpy(&src_m, sb + offsetof(BINDINFO_, stgmedData), sizeof src_m);
+    if (has_med) {
+        STGMEDIUM_ dst_m = {};
         HRESULT hr = tt_CopyStgMedium(&src_m, &dst_m);
         if (FAILED(hr)) return hr;
         if (dst_m.tymed != TYMED_NULL_) {
@@ -12130,28 +12143,20 @@ static WINAPI HRESULT tt_CopyBindInfo(const BINDINFO_ *pcbiSrc, BINDINFO_ *pbiDe
         }
         memcpy(db + offsetof(BINDINFO_, stgmedData), &dst_m, sizeof dst_m);
     }
-    if (copy_sz >= offsetof(BINDINFO_, szCustomVerb) + sizeof(WCHAR *)) {
-        WCHAR *src_verb = nullptr;
-        memcpy(&src_verb, sb + offsetof(BINDINFO_, szCustomVerb), sizeof src_verb);
-        if (src_verb) {
-            std::u16string s;
-            if (!read_guest_wstr(src_verb, s)) return E_INVALIDARG_;
-            dup_verb = tt_co_wcsdup_alloc((const WCHAR *)s.c_str());
-            if (!dup_verb) return E_OUTOFMEMORY_;
-            refs.hold(dup_verb, [](void *p) { tt_CoTaskMemFree(p); });
-            memcpy(db + offsetof(BINDINFO_, szCustomVerb), &dup_verb, sizeof dup_verb);
-        }
+    if (has_verb && src_verb) {
+        std::u16string s;
+        if (!read_guest_wstr(src_verb, s)) return E_INVALIDARG_;
+        dup_verb = tt_co_wcsdup_alloc((const WCHAR *)s.c_str());
+        if (!dup_verb) return E_OUTOFMEMORY_;
+        refs.hold(dup_verb, [](void *p) { tt_CoTaskMemFree(p); });
+        memcpy(db + offsetof(BINDINFO_, szCustomVerb), &dup_verb, sizeof dup_verb);
     }
-    if (copy_sz >= offsetof(BINDINFO_, pUnk) + sizeof(tt::IUnknown *)) {
-        tt::IUnknown *src_unk = nullptr;
-        memcpy(&src_unk, sb + offsetof(BINDINFO_, pUnk), sizeof src_unk);
-        if (src_unk) {
-            if (!tt_probe_com_slots(src_unk, { 1 }, false)) return E_INVALIDARG_;
-            { tt::AppCall app; src_unk->AddRef(); }
-            owned_unk = src_unk;
-            refs.hold(owned_unk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-            memcpy(db + offsetof(BINDINFO_, pUnk), &owned_unk, sizeof owned_unk);
-        }
+    if (has_unk && src_unk) {
+        if (!tt_probe_com_slots(src_unk, { 1 }, false)) return E_INVALIDARG_;
+        { tt::AppCall app; src_unk->AddRef(); }
+        owned_unk = src_unk;
+        refs.hold(owned_unk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+        memcpy(db + offsetof(BINDINFO_, pUnk), &owned_unk, sizeof owned_unk);
     }
     if (!tt_poke_copy(pbiDest, db, dst_sz)) return E_POINTER;
     if (owned_unk) refs.give(owned_unk);

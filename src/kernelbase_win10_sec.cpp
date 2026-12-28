@@ -384,9 +384,18 @@ static BOOL set_valid_call_targets_impl(HANDLE hProcess, void *VirtualAddress, S
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    /* Copy locally to avoid TOCTOU double-fetch */
-    std::vector<CFG_CALL_TARGET_INFO_> items(NumberOfOffsets);
-    memcpy(items.data(), OffsetInformation, total_bytes);
+    /* Copy locally with fallible allocation to avoid TOCTOU double-fetch and std::terminate on OOM */
+    auto *items = tt::can_alloc_hw(total_bytes)
+        ? static_cast<CFG_CALL_TARGET_INFO_ *>(malloc(total_bytes)) : nullptr;
+    if (!items) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    struct FreeGuard { void *p; ~FreeGuard() { free(p); } } guard{ items };
+    if (!tt_peek_copy(items, OffsetInformation, total_bytes)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     for (ULONG i = 0; i < NumberOfOffsets; i++) {
         if (items[i].Offset >= RegionSize || (items[i].Flags & ~0x1Fu) != 0) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -394,7 +403,10 @@ static BOOL set_valid_call_targets_impl(HANDLE hProcess, void *VirtualAddress, S
         }
         items[i].Flags |= 0x02u; /* CFG_CALL_TARGET_PROCESSED */
     }
-    memcpy(OffsetInformation, items.data(), total_bytes);
+    if (!tt_poke_copy(OffsetInformation, items, total_bytes)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -424,9 +436,37 @@ static WINAPI BOOL tt_SetProcessValidCallTargetsForMappedView(HANDLE Process, vo
     return set_valid_call_targets_impl(Process, VirtualAddress, RegionSize, NumberOfOffsets, OffsetInformation);
 }
 
+struct CetRangeHash {
+    size_t operator()(const std::pair<ULONG_PTR, SIZE_T> &k) const noexcept {
+        return std::hash<ULONG_PTR>{}(k.first) ^ (std::hash<SIZE_T>{}(k.second) * 0x9e3779b9u);
+    }
+};
 static pthread_mutex_t g_cet_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<ULONG_PTR> g_eh_continuation_targets;
-static std::vector<std::pair<ULONG_PTR, SIZE_T>> g_cet_enforced_ranges;
+static std::unordered_set<std::pair<ULONG_PTR, SIZE_T>, CetRangeHash> g_cet_enforced_ranges;
+
+template <class S>
+static bool try_probe_uset_insert(const S &set, size_t add_count) noexcept
+{
+    if (!add_count) return true;
+    size_t next_sz = 0, node_bytes = 0;
+    if (!tt::checked_add(set.size(), add_count, &next_sz) ||
+        !tt::checked_mul(add_count, (size_t)64u, &node_bytes))
+        return false;
+    size_t probe = node_bytes;
+    size_t bc = set.bucket_count();
+    if (bc == 0 || (double)next_sz > (double)bc * set.max_load_factor()) {
+        size_t nb = bc ? bc : 16u;
+        while (nb < next_sz) {
+            if (nb > SIZE_MAX / 2u) return false;
+            nb *= 2u;
+        }
+        size_t bbytes = 0;
+        if (!tt::checked_mul(nb, sizeof(void *), &bbytes) || !tt::checked_add(probe, bbytes, &probe))
+            return false;
+    }
+    return tt::try_alloc_probe(probe);
+}
 
 static WINAPI BOOL tt_SetProcessDynamicEHContinuationTargets(HANDLE Process, USHORT NumberOfTargets,
                                                              PROCESS_DYNAMIC_EH_CONTINUATION_TARGET_ *Targets)
@@ -446,27 +486,44 @@ static WINAPI BOOL tt_SetProcessDynamicEHContinuationTargets(HANDLE Process, USH
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    std::vector<PROCESS_DYNAMIC_EH_CONTINUATION_TARGET_> items(NumberOfTargets);
-    memcpy(items.data(), Targets, total_bytes);
+    auto *items = tt::can_alloc_hw(total_bytes)
+        ? static_cast<PROCESS_DYNAMIC_EH_CONTINUATION_TARGET_ *>(malloc(total_bytes)) : nullptr;
+    if (!items) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    struct FreeGuard { void *p; ~FreeGuard() { free(p); } } guard{ items };
+    if (!tt_peek_copy(items, Targets, total_bytes)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    size_t add_count = 0;
     for (USHORT i = 0; i < NumberOfTargets; i++) {
         if (items[i].TargetAddress == 0 || (items[i].Flags & ~0x3u) != 0) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
+        if (items[i].Flags & 0x1u) add_count++;
     }
     {
         tt::ScopedLock lk(g_cet_mu);
+        if (!try_probe_uset_insert(g_eh_continuation_targets, add_count)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         for (USHORT i = 0; i < NumberOfTargets; i++) {
             if (items[i].Flags & 0x1u /* DYNAMIC_EH_CONTINUATION_TARGET_ADD */) {
-                if (g_eh_continuation_targets.size() < 65536u)
-                    g_eh_continuation_targets.insert(items[i].TargetAddress);
+                g_eh_continuation_targets.insert(items[i].TargetAddress);
             } else {
                 g_eh_continuation_targets.erase(items[i].TargetAddress);
             }
             items[i].Flags |= 0x2u; /* DYNAMIC_EH_CONTINUATION_TARGET_PROCESSED */
         }
     }
-    memcpy(Targets, items.data(), total_bytes);
+    if (!tt_poke_copy(Targets, items, total_bytes)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -488,8 +545,18 @@ static WINAPI BOOL tt_SetProcessDynamicEnforcedCetCompatibleRanges(HANDLE Proces
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    std::vector<PROCESS_DYNAMIC_ENFORCED_ADDRESS_RANGE_> items(NumberOfRanges);
-    memcpy(items.data(), Ranges, total_bytes);
+    auto *items = tt::can_alloc_hw(total_bytes)
+        ? static_cast<PROCESS_DYNAMIC_ENFORCED_ADDRESS_RANGE_ *>(malloc(total_bytes)) : nullptr;
+    if (!items) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    struct FreeGuard { void *p; ~FreeGuard() { free(p); } } guard{ items };
+    if (!tt_peek_copy(items, Ranges, total_bytes)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    size_t add_count = 0;
     for (USHORT i = 0; i < NumberOfRanges; i++) {
         ULONG_PTR base = items[i].BaseAddress;
         SIZE_T sz = items[i].Size;
@@ -497,22 +564,28 @@ static WINAPI BOOL tt_SetProcessDynamicEnforcedCetCompatibleRanges(HANDLE Proces
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
+        if (items[i].Flags & 0x1u) add_count++;
     }
     {
         tt::ScopedLock lk(g_cet_mu);
+        if (!try_probe_uset_insert(g_cet_enforced_ranges, add_count)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         for (USHORT i = 0; i < NumberOfRanges; i++) {
             auto key = std::make_pair(items[i].BaseAddress, items[i].Size);
-            auto it = std::find(g_cet_enforced_ranges.begin(), g_cet_enforced_ranges.end(), key);
             if (items[i].Flags & 0x1u /* DYNAMIC_ENFORCED_ADDRESS_RANGE_ADD */) {
-                if (it == g_cet_enforced_ranges.end() && g_cet_enforced_ranges.size() < 16384u)
-                    g_cet_enforced_ranges.push_back(key);
-            } else if (it != g_cet_enforced_ranges.end()) {
-                g_cet_enforced_ranges.erase(it);
+                g_cet_enforced_ranges.insert(key);
+            } else {
+                g_cet_enforced_ranges.erase(key);
             }
             items[i].Flags |= 0x2u; /* DYNAMIC_ENFORCED_ADDRESS_RANGE_PROCESSED */
         }
     }
-    memcpy(Ranges, items.data(), total_bytes);
+    if (!tt_poke_copy(Ranges, items, total_bytes)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 

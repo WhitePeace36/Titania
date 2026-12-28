@@ -3380,7 +3380,7 @@ static WINAPI INT tt_SnmpUtilOctetsCpy(AsnOctetString_ *pDst, const AsnOctetStri
         *pDst = tmp;
         return 1;
     }
-    if (!src.stream || src.length > (1u << 22) || !tt_mem_readable(src.stream, src.length)) {
+    if (!src.stream || !tt_mem_readable(src.stream, src.length)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
@@ -4082,16 +4082,31 @@ static WINAPI DWORD tt_SnmpSvcEncodeMessage(DWORD snmpAuthType, void *pMgmtPdu, 
     ber_push_int(top_body, ASN_INTEGER_, (int64_t)snmpAuthType);
     top_body.push_back(ASN_OCTETSTRING_);
     UINT clen = msg->context.length;
-    if (clen > 0 && msg->context.stream && clen <= 4096 && tt_mem_readable(msg->context.stream, clen)) {
+    if (clen > 0) {
+        if (!msg->context.stream || !tt_mem_readable(msg->context.stream, clen))
+            return 10u /* SNMP_BERAPI_INVALID_LENGTH */;
+        size_t need = 0;
+        if (!tt::checked_add(top_body.size(), (size_t)clen + 8u, &need) || !tt::try_vec_grow(top_body, need))
+            return 1u /* SNMP_MEM_ALLOC_ERROR */;
         ber_push_len(top_body, clen);
         top_body.insert(top_body.end(), msg->context.stream, msg->context.stream + clen);
     } else {
         ber_push_len(top_body, 0);
     }
     BYTE ptag = msg->pduType ? msg->pduType : (BYTE)0xA0;
+    {
+        size_t need = 0;
+        if (!tt::checked_add(top_body.size(), pdu_body.size() + 8u, &need) || !tt::try_vec_grow(top_body, need))
+            return 1u /* SNMP_MEM_ALLOC_ERROR */;
+    }
     ber_wrap(top_body, ptag, pdu_body);
 
     std::vector<BYTE> pkt;
+    {
+        size_t need = 0;
+        if (!tt::checked_add(top_body.size(), (size_t)8u, &need) || need > UINT_MAX || !tt::try_vec_grow(pkt, need))
+            return 1u /* SNMP_MEM_ALLOC_ERROR */;
+    }
     ber_wrap(pkt, 0x30, top_body);
     BYTE *out = (BYTE *)tt_SnmpUtilMemAlloc((UINT)pkt.size());
     if (!out) return 1u /* SNMP_MEM_ALLOC_ERROR */;
@@ -4473,9 +4488,12 @@ static bool wsnmp_read_vb(const smiOID_ *name, const smiVALUE_ *val, WinSnmpVb &
     case 0x44: /* OPAQUE */
     case 0x45: /* NSAPADDR */
         if (v.value.string.len > 0) {
-            if (!v.value.string.ptr || v.value.string.len > (1u << 20) ||
-                !tt_mem_readable(v.value.string.ptr, v.value.string.len)) {
+            if (!v.value.string.ptr || !tt_mem_readable(v.value.string.ptr, v.value.string.len)) {
                 err_out = SNMPAPI_SIZE_INVALID_;
+                return false;
+            }
+            if (!tt::try_vec_grow(out.octets, v.value.string.len)) {
+                err_out = SNMPAPI_ALLOC_ERROR_;
                 return false;
             }
             out.octets.assign(v.value.string.ptr, v.value.string.ptr + v.value.string.len);
@@ -4719,19 +4737,25 @@ static WINAPI DWORD tt_SnmpOidToStr(const smiOID_ *src, DWORD size, char *str)
     memcpy(&snap, src, sizeof(snap));
     if (snap.len == 0 || !snap.ptr) return SNMPAPI_FAILURE_;
     size_t rbytes = 0;
-    if (!tt::checked_mul((size_t)snap.len, sizeof(uint32_t), &rbytes) || rbytes > (1u << 20) ||
+    if (!tt::checked_mul((size_t)snap.len, sizeof(uint32_t), &rbytes) ||
         !tt_mem_readable(snap.ptr, rbytes))
         return SNMPAPI_FAILURE_;
     std::string out;
     char num[24];
     for (uint32_t i = 0; i < snap.len; i++) {
-        if (i) out.push_back('.');
-        snprintf(num, sizeof(num), "%u", snap.ptr[i]);
-        out += num;
-        if (out.size() + 1 > size) {
+        int nlen = snprintf(num, sizeof(num), "%u", snap.ptr[i]);
+        size_t add = (i ? 1u : 0u) + (size_t)nlen;
+        size_t next_sz = 0;
+        if (!tt::checked_add(out.size(), add, &next_sz) || next_sz >= size) {
             auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); st.last_error = SNMPAPI_SIZE_INVALID_;
             return SNMPAPI_FAILURE_;
         }
+        if (!tt::try_str_reserve(out, next_sz)) {
+            auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); st.last_error = SNMPAPI_ALLOC_ERROR_;
+            return SNMPAPI_FAILURE_;
+        }
+        if (i) out.push_back('.');
+        out.append(num, (size_t)nlen);
     }
     memcpy(str, out.c_str(), out.size() + 1);
     return (DWORD)(out.size() + 1);
@@ -4745,7 +4769,7 @@ static WINAPI DWORD tt_SnmpOidCopy(const smiOID_ *src, smiOID_ *dst)
     memcpy(&snap, src, sizeof(snap));
     if (snap.len == 0 || !snap.ptr) { dst->len = 0; dst->ptr = nullptr; return SNMPAPI_FAILURE_; }
     size_t bytes = 0;
-    if (!tt::checked_mul((size_t)snap.len, sizeof(uint32_t), &bytes) || bytes > (1u << 20) ||
+    if (!tt::checked_mul((size_t)snap.len, sizeof(uint32_t), &bytes) || bytes > UINT_MAX ||
         !tt_mem_readable(snap.ptr, bytes))
         return SNMPAPI_FAILURE_;
     uint32_t *buf = (uint32_t *)tt_SnmpUtilMemAlloc((UINT)bytes);
@@ -4977,8 +5001,12 @@ static WINAPI HANDLE tt_SnmpStrToContext(HANDLE sess, const smiOCTETS_ *str)
     memcpy(&snap, str, sizeof snap);
     std::vector<BYTE> data;
     if (snap.len > 0) {
-        if (!snap.ptr || snap.len > (1u << 16) || !tt_mem_readable(snap.ptr, snap.len)) {
+        if (!snap.ptr || !tt_mem_readable(snap.ptr, snap.len)) {
             auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_CONTEXT_INVALID_);
+            return nullptr;
+        }
+        if (!tt::try_vec_grow(data, snap.len)) {
+            auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
             return nullptr;
         }
         data.assign(snap.ptr, snap.ptr + snap.len);
@@ -5315,15 +5343,19 @@ static WINAPI DWORD tt_SnmpDecodeMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HA
         return SNMPAPI_FAILURE_;
     smiOCTETS_ snap{};
     memcpy(&snap, buf, sizeof(snap));
-    if (snap.len < 4 || !snap.ptr || snap.len > (1u << 20) || !tt_mem_readable(snap.ptr, snap.len) ||
+    if (snap.len < 4 || !snap.ptr || !tt_mem_readable(snap.ptr, snap.len) ||
         (pSrc && !tt_mem_writable(pSrc, sizeof(*pSrc))) ||
         (pDst && !tt_mem_writable(pDst, sizeof(*pDst))) ||
         (pCtx && !tt_mem_writable(pCtx, sizeof(*pCtx))) ||
         (pPdu && !tt_mem_writable(pPdu, sizeof(*pPdu))))
         return SNMPAPI_FAILURE_;
 
-    std::vector<BYTE> raw(snap.len);
-    memcpy(raw.data(), snap.ptr, snap.len);
+    std::vector<BYTE> raw;
+    if (!tt::try_vec_grow(raw, snap.len)) {
+        auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+        return SNMPAPI_FAILURE_;
+    }
+    raw.assign(snap.ptr, snap.ptr + snap.len);
     size_t pos = 0;
     BYTE tag = 0; const BYTE *body = nullptr; size_t blen = 0;
     if (!ber_read_tlv(raw.data(), raw.size(), pos, tag, body, blen) || tag != 0x30) {
@@ -6107,7 +6139,8 @@ static WINAPI HRESULT tt_WSDXMLAddChild(tt_wsd::WSDXML_ELEMENT_T *pParent, tt_ws
         tt_wsd::WSDXML_NODE_T *slow = cur;
         size_t steps = 0;
         while (true) {
-            if (++steps > 65536u || !tt_mem_readable(cur, sizeof(*cur))) return HR_E_INVALIDARG_;
+            ++steps;
+            if (!tt_mem_readable(cur, sizeof(*cur))) return HR_E_INVALIDARG_;
             if (cur == &pChild->Node) return HR_E_INVALIDARG_;
             if (!cur->Next) break;
             cur = cur->Next;
@@ -6131,7 +6164,8 @@ static WINAPI HRESULT tt_WSDXMLAddSibling(tt_wsd::WSDXML_ELEMENT_T *pFirst, tt_w
     tt_wsd::WSDXML_NODE_T *slow = cur;
     size_t steps = 0;
     while (cur->Next) {
-        if (++steps > 65536u || !tt_mem_readable(cur->Next, sizeof(*cur))) return HR_E_INVALIDARG_;
+        ++steps;
+        if (!tt_mem_readable(cur->Next, sizeof(*cur))) return HR_E_INVALIDARG_;
         if (cur->Next == &pSecond->Node) return HR_E_INVALIDARG_;
         cur = cur->Next;
         if ((steps & 1u) == 0u) slow = slow->Next;
@@ -6230,7 +6264,8 @@ static WINAPI HRESULT tt_WSDXMLGetValueFromAny(const WCHAR *pszNs, const WCHAR *
     tt_wsd::WSDXML_NODE_T *slow = cur;
     size_t steps = 0;
     while (cur) {
-        if (++steps > 65536u || !tt_mem_readable(cur, sizeof(*cur))) break;
+        ++steps;
+        if (!tt_mem_readable(cur, sizeof(*cur))) break;
         tt_wsd::WSDXML_NODE_T *next = cur->Next;
         if (cur->Type == 0) {
             auto *el = (tt_wsd::WSDXML_ELEMENT_T *)cur;
@@ -6824,15 +6859,16 @@ static WINAPI HRESULT tt_WSDUriEncode(const WCHAR *src, DWORD cch, WCHAR **dst, 
     if (!src) return HR_E_INVALIDARG_;
     size_t slen = cch;
     if (slen == 0) {
-        if (!tt_safe_wcsnlen(src, 8192, &slen) || slen == 0 || slen >= 8192) return HR_E_INVALIDARG_;
+        size_t max_w = SIZE_MAX / sizeof(WCHAR);
+        if (!tt_safe_wcsnlen(src, max_w, &slen) || slen == 0 || slen >= max_w) return HR_E_INVALIDARG_;
     } else {
         size_t bytes = 0;
-        if (slen > 8192 || !tt::checked_mul(slen, sizeof(WCHAR), &bytes) || !tt_mem_readable(src, bytes))
+        if (!tt::checked_mul(slen, sizeof(WCHAR), &bytes) || !tt_mem_readable(src, bytes))
             return HR_E_INVALIDARG_;
     }
     static const char hex[] = "0123456789ABCDEF";
     std::u16string enc;
-    enc.reserve(slen);
+    if (!tt::try_str_reserve(enc, slen)) return HR_E_OUTOFMEM_;
     for (size_t i = 0; i < slen; i++) {
         WCHAR ch = src[i];
         bool unreserved = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
@@ -6840,6 +6876,10 @@ static WINAPI HRESULT tt_WSDUriEncode(const WCHAR *src, DWORD cch, WCHAR **dst, 
                           ch == '?' || ch == '#' || ch == '[' || ch == ']' || ch == '@' || ch == '!' ||
                           ch == '$' || ch == '&' || ch == '\'' || ch == '(' || ch == ')' || ch == '*' ||
                           ch == '+' || ch == ',' || ch == ';' || ch == '=';
+        size_t need = 0;
+        if (!tt::checked_add(enc.size(), unreserved ? (size_t)1u : (size_t)3u, &need) ||
+            !tt::try_str_reserve(enc, need))
+            return HR_E_OUTOFMEM_;
         if (unreserved) {
             enc.push_back((char16_t)ch);
         } else {
@@ -6849,7 +6889,11 @@ static WINAPI HRESULT tt_WSDUriEncode(const WCHAR *src, DWORD cch, WCHAR **dst, 
             enc.push_back((char16_t)hex[b & 0x0F]);
         }
     }
-    auto *out = (WCHAR *)tt_WSDAllocateLinkedMemory(nullptr, (enc.size() + 1) * sizeof(WCHAR));
+    size_t out_chars = 0, out_bytes = 0;
+    if (enc.size() > UINT32_MAX || !tt::checked_add(enc.size(), (size_t)1u, &out_chars) ||
+        !tt::checked_mul(out_chars, sizeof(WCHAR), &out_bytes))
+        return HR_E_OUTOFMEM_;
+    auto *out = (WCHAR *)tt_WSDAllocateLinkedMemory(nullptr, out_bytes);
     if (!out) return HR_E_OUTOFMEM_;
     if (!enc.empty()) memcpy(out, enc.data(), enc.size() * sizeof(WCHAR));
     out[enc.size()] = 0;
@@ -6865,14 +6909,15 @@ static WINAPI HRESULT tt_WSDUriDecode(const WCHAR *src, DWORD cch, WCHAR **dst, 
     if (!src) return HR_E_INVALIDARG_;
     size_t slen = cch;
     if (slen == 0) {
-        if (!tt_safe_wcsnlen(src, 8192, &slen) || slen == 0 || slen >= 8192) return HR_E_INVALIDARG_;
+        size_t max_w = SIZE_MAX / sizeof(WCHAR);
+        if (!tt_safe_wcsnlen(src, max_w, &slen) || slen == 0 || slen >= max_w) return HR_E_INVALIDARG_;
     } else {
         size_t bytes = 0;
-        if (slen > 8192 || !tt::checked_mul(slen, sizeof(WCHAR), &bytes) || !tt_mem_readable(src, bytes))
+        if (!tt::checked_mul(slen, sizeof(WCHAR), &bytes) || !tt_mem_readable(src, bytes))
             return HR_E_INVALIDARG_;
     }
     std::u16string dec;
-    dec.reserve(slen);
+    if (!tt::try_str_reserve(dec, slen)) return HR_E_OUTOFMEM_;
     for (size_t i = 0; i < slen; i++) {
         if (src[i] == u'%' && i + 2 < slen && src[i + 1] < 128 && src[i + 2] < 128) {
             BYTE b = 0;
@@ -6884,7 +6929,11 @@ static WINAPI HRESULT tt_WSDUriDecode(const WCHAR *src, DWORD cch, WCHAR **dst, 
         }
         dec.push_back((char16_t)src[i]);
     }
-    auto *out = (WCHAR *)tt_WSDAllocateLinkedMemory(nullptr, (dec.size() + 1) * sizeof(WCHAR));
+    size_t out_chars = 0, out_bytes = 0;
+    if (dec.size() > UINT32_MAX || !tt::checked_add(dec.size(), (size_t)1u, &out_chars) ||
+        !tt::checked_mul(out_chars, sizeof(WCHAR), &out_bytes))
+        return HR_E_OUTOFMEM_;
+    auto *out = (WCHAR *)tt_WSDAllocateLinkedMemory(nullptr, out_bytes);
     if (!out) return HR_E_OUTOFMEM_;
     if (!dec.empty()) memcpy(out, dec.data(), dec.size() * sizeof(WCHAR));
     out[dec.size()] = 0;
@@ -8201,10 +8250,13 @@ static WINAPI LONG tt_ClusterRegEnumKey(HANDLE hKey, DWORD idx, WCHAR *name, DWO
 static WINAPI LONG tt_ClusterRegSetValue(HANDLE hKey, const WCHAR *valName, DWORD type, const BYTE *data, DWORD cbData)
 {
     std::u16string vn;
-    if (!read_wstr_u16(valName, vn, 512) || cbData > (1u << 20)) return (LONG)ERROR_INVALID_PARAMETER;
+    if (!read_wstr_u16(valName, vn, 512)) return (LONG)ERROR_INVALID_PARAMETER;
     if (cbData > 0 && (!data || !tt_mem_readable(data, cbData))) return (LONG)ERROR_INVALID_PARAMETER;
     std::vector<BYTE> v;
-    if (cbData > 0) v.assign(data, data + cbData);
+    if (cbData > 0) {
+        if (!tt::try_vec_grow(v, cbData)) return (LONG)ERROR_NOT_ENOUGH_MEMORY;
+        v.assign(data, data + cbData);
+    }
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto it = st.regkeys.find(hKey);
     if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
@@ -9481,7 +9533,7 @@ static WINAPI DWORD tt_MprConfigTransportCreate(HANDLE hSrv, DWORD tid, const WC
     if (!phTrans || !tt_mem_writable(phTrans, sizeof(*phTrans))) return ERROR_INVALID_PARAMETER;
     *phTrans = nullptr;
     std::u16string nm, dl;
-    if (!read_wstr_u16(name, nm, 256) || !read_wstr_u16(dllPath, dl, 512) || gSz > (1u << 20) || cSz > (1u << 20))
+    if (!read_wstr_u16(name, nm, 256) || !read_wstr_u16(dllPath, dl, 512))
         return ERROR_INVALID_PARAMETER;
     if ((gSz > 0 && (!gInfo || !tt_mem_readable(gInfo, gSz))) || (cSz > 0 && (!cInfo || !tt_mem_readable(cInfo, cSz))))
         return ERROR_INVALID_PARAMETER;
@@ -9489,8 +9541,14 @@ static WINAPI DWORD tt_MprConfigTransportCreate(HANDLE hSrv, DWORD tid, const WC
     rec.transport_id = tid;
     rec.name = std::move(nm);
     rec.dll_path = std::move(dl);
-    if (gSz) rec.global_info.assign(gInfo, gInfo + gSz);
-    if (cSz) rec.client_if_info.assign(cInfo, cInfo + cSz);
+    if (gSz) {
+        if (!tt::try_vec_grow(rec.global_info, gSz)) return ERROR_NOT_ENOUGH_MEMORY;
+        rec.global_info.assign(gInfo, gInfo + gSz);
+    }
+    if (cSz) {
+        if (!tt::try_vec_grow(rec.client_if_info, cSz)) return ERROR_NOT_ENOUGH_MEMORY;
+        rec.client_if_info.assign(cInfo, cInfo + cSz);
+    }
     HANDLE th = nullptr;
     {
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
@@ -9538,13 +9596,19 @@ static WINAPI DWORD tt_MprConfigTransportSetInfo(HANDLE hSrv, HANDLE hTrans, con
                                                  const BYTE *cInfo, DWORD cSz, const WCHAR *dllPath)
 {
     std::u16string dl;
-    if ((dllPath && !read_wstr_u16(dllPath, dl, 512)) || gSz > (1u << 20) || cSz > (1u << 20))
+    if (dllPath && !read_wstr_u16(dllPath, dl, 512))
         return ERROR_INVALID_PARAMETER;
     if ((gSz > 0 && (!gInfo || !tt_mem_readable(gInfo, gSz))) || (cSz > 0 && (!cInfo || !tt_mem_readable(cInfo, cSz))))
         return ERROR_INVALID_PARAMETER;
     std::vector<BYTE> gcopy, ccopy;
-    if (gInfo && gSz > 0) gcopy.assign(gInfo, gInfo + gSz);
-    if (cInfo && cSz > 0) ccopy.assign(cInfo, cInfo + cSz);
+    if (gInfo && gSz > 0) {
+        if (!tt::try_vec_grow(gcopy, gSz)) return ERROR_NOT_ENOUGH_MEMORY;
+        gcopy.assign(gInfo, gInfo + gSz);
+    }
+    if (cInfo && cSz > 0) {
+        if (!tt::try_vec_grow(ccopy, cSz)) return ERROR_NOT_ENOUGH_MEMORY;
+        ccopy.assign(cInfo, cInfo + cSz);
+    }
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
@@ -9807,12 +9871,15 @@ static WINAPI DWORD tt_MprConfigInterfaceTransportAdd(HANDLE hSrv, HANDLE hIf, D
     if (!phIfTrans || !tt_mem_writable(phIfTrans, sizeof(*phIfTrans))) return ERROR_INVALID_PARAMETER;
     *phIfTrans = nullptr;
     std::u16string nm;
-    if (!read_wstr_u16(name, nm, 256) || infoSz > (1u << 20) || (infoSz > 0 && (!info || !tt_mem_readable(info, infoSz))))
+    if (!read_wstr_u16(name, nm, 256) || (infoSz > 0 && (!info || !tt_mem_readable(info, infoSz))))
         return ERROR_INVALID_PARAMETER;
     MprIfTransportRec rec;
     rec.transport_id = tid;
     rec.name = std::move(nm);
-    if (infoSz) rec.info.assign(info, info + infoSz);
+    if (infoSz) {
+        if (!tt::try_vec_grow(rec.info, infoSz)) return ERROR_NOT_ENOUGH_MEMORY;
+        rec.info.assign(info, info + infoSz);
+    }
     HANDLE th = nullptr;
     {
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
@@ -9909,9 +9976,12 @@ static WINAPI DWORD tt_MprAdminInterfaceTransportGetInfo(HANDLE hSrv, HANDLE hIf
 }
 static WINAPI DWORD tt_MprConfigInterfaceTransportSetInfo(HANDLE hSrv, HANDLE hIf, HANDLE hIfTrans, const BYTE *info, DWORD sz)
 {
-    if (sz > (1u << 20) || (sz > 0 && (!info || !tt_mem_readable(info, sz)))) return ERROR_INVALID_PARAMETER;
+    if (sz > 0 && (!info || !tt_mem_readable(info, sz))) return ERROR_INVALID_PARAMETER;
     std::vector<BYTE> data;
-    if (sz) data.assign(info, info + sz);
+    if (sz) {
+        if (!tt::try_vec_grow(data, sz)) return ERROR_NOT_ENOUGH_MEMORY;
+        data.assign(info, info + sz);
+    }
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
@@ -10391,9 +10461,12 @@ static uint64_t mpr_mib_key(DWORD dwPid, DWORD dwRoutingPid) { return ((uint64_t
 
 static WINAPI DWORD tt_MprAdminMIBEntryCreate(HANDLE hMib, DWORD dwPid, DWORD dwRPid, const void *inData, DWORD inSz)
 {
-    if (inSz > (1u << 20) || (inSz > 0 && (!inData || !tt_mem_readable(inData, inSz)))) return ERROR_INVALID_PARAMETER;
+    if (inSz > 0 && (!inData || !tt_mem_readable(inData, inSz))) return ERROR_INVALID_PARAMETER;
     std::vector<BYTE> v;
-    if (inSz) v.assign((const BYTE *)inData, (const BYTE *)inData + inSz);
+    if (inSz) {
+        if (!tt::try_vec_grow(v, inSz)) return ERROR_NOT_ENOUGH_MEMORY;
+        v.assign((const BYTE *)inData, (const BYTE *)inData + inSz);
+    }
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto sit = st.servers.find(hMib);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
@@ -10412,9 +10485,12 @@ static WINAPI DWORD tt_MprAdminMIBEntryDelete(HANDLE hMib, DWORD dwPid, DWORD dw
 }
 static WINAPI DWORD tt_MprAdminMIBEntrySet(HANDLE hMib, DWORD dwPid, DWORD dwRPid, const void *inData, DWORD inSz)
 {
-    if (inSz > (1u << 20) || (inSz > 0 && (!inData || !tt_mem_readable(inData, inSz)))) return ERROR_INVALID_PARAMETER;
+    if (inSz > 0 && (!inData || !tt_mem_readable(inData, inSz))) return ERROR_INVALID_PARAMETER;
     std::vector<BYTE> v;
-    if (inSz) v.assign((const BYTE *)inData, (const BYTE *)inData + inSz);
+    if (inSz) {
+        if (!tt::try_vec_grow(v, inSz)) return ERROR_NOT_ENOUGH_MEMORY;
+        v.assign((const BYTE *)inData, (const BYTE *)inData + inSz);
+    }
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto sit = st.servers.find(hMib);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
@@ -10955,17 +11031,18 @@ static bool tc_is_loopback_name(const std::u16string &s)
            a == "\\device\\tcpip_{00000000-0000-0000-0000-000000000000}";
 }
 
-static bool tc_read_gen_flow(const void *pFlow, std::vector<BYTE> &out)
+static DWORD tc_read_gen_flow(const void *pFlow, std::vector<BYTE> &out)
 {
     /* FLOWSPEC is 32 bytes; TC_GEN_FLOW has SendingFlowspec (32) + ReceivingFlowspec (32) + TcObjectsLength (4) */
-    if (!pFlow || !tt_mem_readable(pFlow, 68)) return false;
+    if (!pFlow || !tt_mem_readable(pFlow, 68)) return ERROR_INVALID_PARAMETER;
     ULONG obj_len = 0;
     memcpy(&obj_len, (const BYTE *)pFlow + 64, 4);
-    if (obj_len > (1u << 16)) return false;
-    size_t total = 68u + (size_t)obj_len;
-    if (!tt_mem_readable(pFlow, total)) return false;
+    size_t total = 0;
+    if (!tt::checked_add((size_t)68u, (size_t)obj_len, &total) || !tt_mem_readable(pFlow, total))
+        return ERROR_INVALID_PARAMETER;
+    if (!tt::try_vec_grow(out, total)) return ERROR_NOT_ENOUGH_MEMORY;
     out.assign((const BYTE *)pFlow, (const BYTE *)pFlow + total);
-    return true;
+    return ERROR_SUCCESS;
 }
 
 static WINAPI ULONG tt_TcRegisterClient(ULONG TciVersion, HANDLE ClRegCtx, void *HandlerList, HANDLE *pClientHandle)
@@ -11109,7 +11186,8 @@ static WINAPI ULONG tt_TcAddFlow(HANDLE ifc, HANDLE ctx, ULONG flags, void *pFlo
     if (!pFlowH || !tt_mem_writable(pFlowH, sizeof(*pFlowH))) return ERROR_INVALID_PARAMETER;
     *pFlowH = nullptr;
     std::vector<BYTE> fbytes;
-    if (!tc_read_gen_flow(pFlow, fbytes)) return ERROR_INVALID_PARAMETER;
+    DWORD rrc = tc_read_gen_flow(pFlow, fbytes);
+    if (rrc != ERROR_SUCCESS) return rrc;
     HANDLE fh = nullptr;
     {
         auto &st = tc_state();
@@ -11137,7 +11215,8 @@ static WINAPI ULONG tt_TcAddFlow(HANDLE ifc, HANDLE ctx, ULONG flags, void *pFlo
 static WINAPI ULONG tt_TcModifyFlow(HANDLE flow, void *pGen)
 {
     std::vector<BYTE> fbytes;
-    if (!tc_read_gen_flow(pGen, fbytes)) return ERROR_INVALID_PARAMETER;
+    DWORD rrc = tc_read_gen_flow(pGen, fbytes);
+    if (rrc != ERROR_SUCCESS) return rrc;
     auto &st = tc_state();
     tt::ScopedLock lk(st.mu);
     auto it = st.flows.find(flow);
@@ -11173,8 +11252,6 @@ static WINAPI ULONG tt_TcAddFilter(HANDLE flow, const TcGenFilter_ *flt, HANDLE 
         return ERROR_INVALID_PARAMETER;
     TcGenFilter_ snap{};
     memcpy(&snap, flt, sizeof snap);
-    if (snap.PatternSize > (1u << 16))
-        return ERROR_INVALID_PARAMETER;
     TcFilterRec rec;
     rec.flow = flow;
     rec.addr_type = snap.AddressType;
@@ -11182,6 +11259,9 @@ static WINAPI ULONG tt_TcAddFilter(HANDLE flow, const TcGenFilter_ *flt, HANDLE 
         if (!snap.Pattern || !snap.Mask ||
             !tt_mem_readable(snap.Pattern, snap.PatternSize) || !tt_mem_readable(snap.Mask, snap.PatternSize))
             return ERROR_INVALID_PARAMETER;
+        if (!tt::try_vec_grow(rec.pattern, snap.PatternSize) ||
+            !tt::try_vec_grow(rec.mask, snap.PatternSize))
+            return ERROR_NOT_ENOUGH_MEMORY;
         rec.pattern.assign((const BYTE *)snap.Pattern, (const BYTE *)snap.Pattern + snap.PatternSize);
         rec.mask.assign((const BYTE *)snap.Mask, (const BYTE *)snap.Mask + snap.PatternSize);
     }
@@ -11389,13 +11469,16 @@ static WINAPI ULONG tt_TcQueryFlowA(const char *name, const void *guid, ULONG *p
 static WINAPI ULONG tt_TcSetFlowW(const WCHAR *name, const void *guid, ULONG sz, const void *buf)
 {
     std::u16string nm;
-    if (!name || !read_wstr_u16(name, nm, 512) || nm.empty() || !guid || !tt_mem_readable(guid, 16) || sz > (1u << 16))
+    if (!name || !read_wstr_u16(name, nm, 512) || nm.empty() || !guid || !tt_mem_readable(guid, 16))
         return ERROR_INVALID_PARAMETER;
     if (sz > 0 && (!buf || !tt_mem_readable(buf, sz))) return ERROR_INVALID_PARAMETER;
     TcGuidKey gk{};
     memcpy(gk.b, guid, 16);
     std::vector<BYTE> data;
-    if (sz > 0) data.assign((const BYTE *)buf, (const BYTE *)buf + sz);
+    if (sz > 0) {
+        if (!tt::try_vec_grow(data, sz)) return ERROR_NOT_ENOUGH_MEMORY;
+        data.assign((const BYTE *)buf, (const BYTE *)buf + sz);
+    }
     auto &st = tc_state();
     tt::ScopedLock lk(st.mu);
     for (auto &kv : st.flows) {
@@ -11443,12 +11526,15 @@ static WINAPI ULONG tt_TcQueryInterface(HANDLE ifc, const void *guid, BYTE notif
 
 static WINAPI ULONG tt_TcSetInterface(HANDLE ifc, const void *guid, ULONG sz, const void *buf)
 {
-    if (!guid || !tt_mem_readable(guid, 16) || sz > (1u << 16)) return ERROR_INVALID_PARAMETER;
+    if (!guid || !tt_mem_readable(guid, 16)) return ERROR_INVALID_PARAMETER;
     if (sz > 0 && (!buf || !tt_mem_readable(buf, sz))) return ERROR_INVALID_PARAMETER;
     TcGuidKey gk{};
     memcpy(gk.b, guid, 16);
     std::vector<BYTE> data;
-    if (sz > 0) data.assign((const BYTE *)buf, (const BYTE *)buf + sz);
+    if (sz > 0) {
+        if (!tt::try_vec_grow(data, sz)) return ERROR_NOT_ENOUGH_MEMORY;
+        data.assign((const BYTE *)buf, (const BYTE *)buf + sz);
+    }
     auto &st = tc_state();
     tt::ScopedLock lk(st.mu);
     auto it = st.ifcs.find(ifc);

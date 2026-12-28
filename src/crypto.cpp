@@ -15,6 +15,7 @@
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/rwlock.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include "util/wipe.h"

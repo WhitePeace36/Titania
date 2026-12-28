@@ -1755,7 +1755,10 @@ static WINAPI DWORD tt_CancelMibChangeNotify2(HANDLE h)
 static WINAPI DWORD tt_SendARP(DWORD dest, DWORD src, void *mac, ULONG *len)
 {
     (void)src;
-    if (!mac || !len) return ERROR_INVALID_PARAMETER;
+    if (!mac || !len || !tt_mem_writable(len, sizeof *len)) return ERROR_INVALID_PARAMETER;
+    ULONG in_len = 0;
+    if (!tt_peek_copy(&in_len, len, sizeof in_len)) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(mac, in_len >= 6 ? 6 : (in_len ? in_len : 1))) return ERROR_INVALID_PARAMETER;
     tt_set_last_error(0);
     if ((dest & 0xFFu) == 0 && dest != 0) return 1231 /* ERROR_NETWORK_UNREACHABLE */;
     FILE *f = tt_proc_table_open("/proc/net/arp", 0x21 /* address, device */);
@@ -1768,9 +1771,18 @@ static WINAPI DWORD tt_SendARP(DWORD dest, DWORD src, void *mac, ULONG *len)
         if (sscanf(line, "%63s 0x%x 0x%x %63s", addr, &type, &flags, hw) != 4 || strcmp(addr, want) || !(flags & 2)) continue;
         unsigned m[6];
         if (sscanf(hw, "%x:%x:%x:%x:%x:%x", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) != 6) continue;
-        if (*len < 6) { *len = 6; r = ERR_INSUFFICIENT_BUFFER; break; }
-        for (int k = 0; k < 6; k++) ((BYTE *)mac)[k] = (BYTE)m[k];
-        *len = 6; r = 0;
+        ULONG out_len = 6;
+        if (in_len < 6) {
+            r = tt_poke_copy(len, &out_len, sizeof out_len) ? ERR_INSUFFICIENT_BUFFER : ERROR_INVALID_PARAMETER;
+            break;
+        }
+        BYTE out_mac[6];
+        for (int k = 0; k < 6; k++) out_mac[k] = (BYTE)m[k];
+        if (!tt_poke_copy(mac, out_mac, 6) || !tt_poke_copy(len, &out_len, sizeof out_len)) {
+            r = ERROR_INVALID_PARAMETER;
+            break;
+        }
+        r = 0;
         break;
     }
     fclose(f);
@@ -1797,6 +1809,10 @@ void hex_addr(const char *h, bool v6, uint8_t *out)
         uint32_t v = (uint32_t)strtoul(b, nullptr, 16);
         memcpy(out + w * 4, &v, 4);
     }
+}
+static inline bool v6_scoped_addr(const uint8_t *a)
+{
+    return (a[0] == 0xFE && (a[1] & 0xC0) == 0x80) || (a[0] == 0xFF && (a[1] & 0x0F) <= 2);
 }
 const uint32_t TCP_ALL = ~(1u << 13);   /* TCPF_*: every state but TCP_BOUND_INACTIVE, a socket /proc/net/tcp does not list either */
 const uint32_t TCP_LISTENERS = 1u << 10;
@@ -1847,6 +1863,8 @@ tt_dump diag_dump(bool tcp, bool v6, uint32_t states, bool big, std::vector<diag
             r.c.v6 = v6;
             memcpy(r.c.laddr, m->id.idiag_src, v6 ? 16 : 4); memcpy(r.c.raddr, m->id.idiag_dst, v6 ? 16 : 4);
             r.c.lport = m->id.idiag_sport; r.c.rport = m->id.idiag_dport;
+            if (v6 && m->id.idiag_if && (v6_scoped_addr(r.c.laddr) || v6_scoped_addr(r.c.raddr)))
+                r.c.scope = htonl(m->id.idiag_if);
             r.c.state = tcp ? mib_state(m->idiag_state) : 0;
             r.c.inode = m->idiag_inode;
             memcpy(&r.cookie, m->id.idiag_cookie, 8);
@@ -1991,17 +2009,29 @@ std::vector<conn> tt_net::connections(bool tcp, bool v6, bool owners) { return c
 namespace {
 DWORD put_table(void *buf, DWORD *size, const std::vector<conn> &rows, size_t rowsz, size_t align, void (*row)(const conn &, BYTE *))
 {
-    if (!size) return ERROR_INVALID_PARAMETER;
+    if (!size || !tt_mem_writable(size, sizeof *size)) return ERROR_INVALID_PARAMETER;
+    DWORD avail = 0;
+    if (!tt_peek_copy(&avail, size, sizeof avail)) return ERROR_INVALID_PARAMETER;
     tt_set_last_error(0);
     /* Windows SIZEOF_*TABLE(N) = FIELD_OFFSET(table[0]) + N * rowsz + ALIGN_SIZE (8). */
-    size_t head = align > 4 ? align : 4, used = head + rowsz * rows.size(), need = used + 8;
-    if (!buf || *size < need) { *size = (DWORD)need; return 122 /* ERROR_INSUFFICIENT_BUFFER */; }
-    memset(buf, 0, used);
+    size_t head = align > 4 ? align : 4, body_bytes = 0, used = 0, need = 0;
+    if (!tt::checked_mul(rowsz, rows.size(), &body_bytes) ||
+        !tt::checked_add(head, body_bytes, &used) ||
+        !tt::checked_add(used, (size_t)8, &need) || need > UINT32_MAX)
+        return ERROR_NOT_ENOUGH_MEMORY;
+    DWORD dneed = (DWORD)need;
+    if (!buf || avail < need) {
+        return tt_poke_copy(size, &dneed, sizeof dneed) ? 122u /* ERROR_INSUFFICIENT_BUFFER */ : ERROR_INVALID_PARAMETER;
+    }
+    if (!tt_mem_writable(buf, used)) return ERROR_INVALID_PARAMETER;
+    BYTE *tmp = (BYTE *)calloc(1, used);
+    if (!tmp) return ERROR_NOT_ENOUGH_MEMORY;
     DWORD cnt = (DWORD)rows.size();
-    memcpy(buf, &cnt, 4);
-    for (size_t i = 0; i < rows.size(); i++) row(rows[i], (BYTE *)buf + head + rowsz * i);
-    *size = (DWORD)need;
-    return 0;
+    memcpy(tmp, &cnt, 4);
+    for (size_t i = 0; i < rows.size(); i++) row(rows[i], tmp + head + rowsz * i);
+    bool ok = tt_poke_copy(buf, tmp, used) && tt_poke_copy(size, &dneed, sizeof dneed);
+    free(tmp);
+    return ok ? 0u : ERROR_INVALID_PARAMETER;
 }
 void put32(BYTE *p, size_t off, uint32_t v) { memcpy(p + off, &v, 4); }
 /* MIB_TCPROW(_OWNER_PID/_OWNER_MODULE): state, local addr, local port, remote addr, remote port, pid */
@@ -2009,10 +2039,10 @@ void put32(BYTE *p, size_t off, uint32_t v) { memcpy(p + off, &v, 4); }
 void tcp4_basic(const conn &c, BYTE *p) { put32(p, 0, c.state); memcpy(p + 4, c.laddr, 4); put32(p, 8, c.lport); memcpy(p + 12, c.raddr, 4); put32(p, 16, c.rport); }
 void tcp4_row(const conn &c, BYTE *p) { tcp4_basic(c, p); put32(p, 20, tt_win_id(c.pid)); }
 /* MIB_TCP6ROW_OWNER_PID: local addr, scope, port, remote addr, scope, port, state, pid */
-void tcp6_row(const conn &c, BYTE *p) { memcpy(p, c.laddr, 16); put32(p, 20, c.lport); memcpy(p + 24, c.raddr, 16); put32(p, 44, c.rport); put32(p, 48, c.state); put32(p, 52, tt_win_id(c.pid)); }
+void tcp6_row(const conn &c, BYTE *p) { memcpy(p, c.laddr, 16); put32(p, 16, v6_scoped_addr(c.laddr) ? c.scope : 0); put32(p, 20, c.lport); memcpy(p + 24, c.raddr, 16); put32(p, 40, v6_scoped_addr(c.raddr) ? c.scope : 0); put32(p, 44, c.rport); put32(p, 48, c.state); put32(p, 52, tt_win_id(c.pid)); }
 void udp4_basic(const conn &c, BYTE *p) { memcpy(p, c.laddr, 4); put32(p, 4, c.lport); }
 void udp4_row(const conn &c, BYTE *p) { udp4_basic(c, p); put32(p, 8, tt_win_id(c.pid)); }
-void udp6_basic(const conn &c, BYTE *p) { memcpy(p, c.laddr, 16); put32(p, 16, c.scope); put32(p, 20, c.lport); }
+void udp6_basic(const conn &c, BYTE *p) { memcpy(p, c.laddr, 16); put32(p, 16, v6_scoped_addr(c.laddr) ? c.scope : 0); put32(p, 20, c.lport); }
 void udp6_row(const conn &c, BYTE *p) { udp6_basic(c, p); put32(p, 24, tt_win_id(c.pid)); }
 } // namespace
 
@@ -2700,8 +2730,8 @@ static WINAPI DWORD tt_GetIcmpStatisticsEx(ICMPSTATS_EX_ *st, ULONG family)   /*
 
 /* ---- more connection tables */
 
-static void tcp6_basic(const conn &c, BYTE *p) { put32(p, 0, c.state); memcpy(p + 4, c.laddr, 16); put32(p, 20, c.scope); put32(p, 24, c.lport); memcpy(p + 28, c.raddr, 16); put32(p, 44, 0); put32(p, 48, c.rport); }
-static void tcp6_row2(const conn &c, BYTE *p) { memcpy(p, c.laddr, 16); put32(p, 16, c.scope); put32(p, 20, c.lport); memcpy(p + 24, c.raddr, 16); put32(p, 40, 0); put32(p, 44, c.rport); put32(p, 48, c.state); put32(p, 52, tt_win_id(c.pid)); put32(p, 56, 0 /* TcpConnectionOffloadStateInHost */); }
+static void tcp6_basic(const conn &c, BYTE *p) { put32(p, 0, c.state); memcpy(p + 4, c.laddr, 16); put32(p, 20, v6_scoped_addr(c.laddr) ? c.scope : 0); put32(p, 24, c.lport); memcpy(p + 28, c.raddr, 16); put32(p, 44, v6_scoped_addr(c.raddr) ? c.scope : 0); put32(p, 48, c.rport); }
+static void tcp6_row2(const conn &c, BYTE *p) { memcpy(p, c.laddr, 16); put32(p, 16, v6_scoped_addr(c.laddr) ? c.scope : 0); put32(p, 20, c.lport); memcpy(p + 24, c.raddr, 16); put32(p, 40, v6_scoped_addr(c.raddr) ? c.scope : 0); put32(p, 44, c.rport); put32(p, 48, c.state); put32(p, 52, tt_win_id(c.pid)); put32(p, 56, 0 /* TcpConnectionOffloadStateInHost */); }
 static void tcp4_row2(const conn &c, BYTE *p) { tcp4_row(c, p); put32(p, 24, 0); }
 static WINAPI DWORD tt_GetTcp6Table(void *buf, DWORD *size, BOOL order)
 {

@@ -18,6 +18,7 @@
 #include "util/io_threads.h"
 #include "util/take_msg.h"
 #include "util/try_alloc.h"
+#include "util/wipe.h"
 #include "util/unwind_undo.h"
 #include "util/call_refs.h"
 #include "util/plain_lock.h"
@@ -408,7 +409,6 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             if (probe) refs.hold(probe, [](void *p) { static_cast<SiteBox *>(p)->drop(); });
             if (old) old->drop();
             if (probe) {
-                std::string doc_url;
                 IUnknown *su = probe->p;
                 IServiceProvider_ *sp = NULL;
                 HRESULT qi_sp;
@@ -468,8 +468,11 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                                     /* SecurityId format: "<scheme>:<host>" + 4-byte zone DWORD */
                                     std::string raw((const char *)sid, cb - 4);
                                     size_t col = raw.find(':');
-                                    if (col != std::string::npos && col > 0 && col + 1 < raw.size())
-                                        doc_url = raw.substr(0, col) + "://" + raw.substr(col + 1) + "/";
+                                    if (col != std::string::npos && col > 0 && col + 1 < raw.size()) {
+                                        std::string du = raw.substr(0, col) + "://" + raw.substr(col + 1) + "/";
+                                        tt::ScopedLock l(owner->mu);
+                                        if (owner->site == probe) owner->site_url = std::move(du);
+                                    }
                                 }
                             }
                             refs.undo(sm);
@@ -496,7 +499,13 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                         if (vt[40] && tt_code_callable(vt[40])) { tt::AppCall app; url_hr = ((get_url_t)vt[40])(doc2, &u); }
                         if (url_hr >= 0 && u) {
                             size_t ulen = 0;
-                            if (tt_peek_len(u, &ulen)) doc_url = utf8(u);
+                            if (tt_peek_len(u, &ulen)) {
+                                std::string du = utf8(u);
+                                if (!du.empty()) {
+                                    tt::ScopedLock l(owner->mu);
+                                    if (owner->site == probe) owner->site_url = std::move(du);
+                                }
+                            }
                             tt_SysFreeString(u);
                         }
                     }
@@ -520,10 +529,6 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 p = NULL;
                 { GUID g_cs = IID_IOleClientSite_; asm volatile("" : "+m"(g_cs)); tt::AppCall app; qi_p = su->QueryInterface(g_cs, &p); }
                 if (qi_p >= 0 && p) safe_rel(p);
-                if (!doc_url.empty()) {
-                    tt::ScopedLock l(owner->mu);
-                    if (owner->site == probe) owner->site_url = std::move(doc_url);
-                }
                 refs.undo(probe);
             }
             return S_OK;
@@ -600,6 +605,8 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     ~HttpRequest()
     {
         if (site) { site->drop(); site = NULL; }
+        tt_wipe(pass);
+        tt_wipe(proxy_pass);
         pthread_cond_destroy(&sink_cv);
         pthread_cond_destroy(&done_cv);
         pthread_mutex_destroy(&mu);
@@ -763,6 +770,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         }
         VARIANT c; tt_VariantInit(&c);
         std::string un, pw;
+        tt_wipe_on_exit<std::string> wipe_pw{ pw };
         if (usr.vt != VT_ERROR && usr.vt != VT_EMPTY && usr.vt != VT_NULL && tt_VariantChangeType(&c, &usr, 0, VT_BSTR) >= 0) { un = utf8(c.bstrVal); tt_VariantClear(&c); }
         if (pwd.vt != VT_ERROR && pwd.vt != VT_EMPTY && pwd.vt != VT_NULL && tt_VariantChangeType(&c, &pwd, 0, VT_BSTR) >= 0) { pw = utf8(c.bstrVal); tt_VariantClear(&c); }
         /* varAsync: a missing or unconvertible value is synchronous (as Wine, whose tests ran on Windows) */
@@ -772,7 +780,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             cancel_locked();   /* a request still running is abandoned */
             async_mode = as;
             for (char &ch : mm) ch = (char)toupper((unsigned char)ch);   /* "get" is sent as GET */
-            method = mm; url = uu; user = un; pass = pw;
+            method = mm; url = uu; user = un; tt_wipe(pass); pass.swap(pw);
             headers.clear(); resp.clear(); body = tt::TryBuf(); raw_headers.clear(); status = 0; status_text.clear();
         }
         set_state(LOADING);
@@ -1812,6 +1820,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         if (user_name && !tt_safe_cwcsnlen(user_name, 65536, &ulen)) return E_INVALIDARG;
         if (password && !tt_safe_cwcsnlen(password, 65536, &plen)) return E_INVALIDARG;
         std::string u = utf8(user_name), p = utf8(password);
+        tt_wipe_on_exit<std::string> wipe_p{ p };
         tt::ScopedLock l(mu);
         proxy_user.swap(u);
         proxy_pass.swap(p);

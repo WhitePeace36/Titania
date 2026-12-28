@@ -2159,8 +2159,12 @@ static void record_overlapped_result(ACTRL_OVERLAPPED_S_ *ov, DWORD result)
     if (!ov) return;
     {
         tt::ScopedLock lk(g_ov_lock);
-        if (g_ov_map.size() >= 1024) g_ov_map.clear();
-        g_ov_map[ov] = { result, 1u, false };
+        auto it = g_ov_map.find(ov);
+        if (it != g_ov_map.end()) {
+            it->second = { result, 1u, false };
+        } else if (tt::try_alloc_probe(64u)) {
+            g_ov_map[ov] = { result, 1u, false };
+        }
     }
     HANDLE ev = ov->hEvent;
     if (ev) {
@@ -2453,10 +2457,18 @@ static WINAPI DWORD tt_GetOverlappedAccessResults(ACTRL_OVERLAPPED_S_ *ov, BOOL 
     {
         tt::ScopedLock lk(g_ov_lock);
         auto it = g_ov_map.find(ov);
-        if (it != g_ov_map.end()) rec = it->second;
+        if (it != g_ov_map.end()) {
+            rec = it->second;
+            g_ov_map.erase(it);
+        }
     }
-    *p_result = rec.result;
-    if (pc_items) *pc_items = rec.items;
+    if (rec.cancelled) {
+        *p_result = 995u /* ERROR_OPERATION_ABORTED */;
+        if (pc_items) *pc_items = 0u;
+    } else {
+        *p_result = rec.result;
+        if (pc_items) *pc_items = rec.items;
+    }
     return ERR_SUCCESS_;
 }
 

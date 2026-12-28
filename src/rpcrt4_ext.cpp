@@ -1229,20 +1229,33 @@ static WINAPI LONG tt_TowerConstruct(const RPC_SYNTAX_IDENTIFIER_ *object, const
 static WINAPI LONG tt_TowerExplode(const TWR_ *tower, RPC_SYNTAX_IDENTIFIER_ *object, RPC_SYNTAX_IDENTIFIER_ *syntax,
                                    char **protseq, char **endpoint, char **address)
 {
-    if (protseq) *protseq = nullptr;
-    if (endpoint) *endpoint = nullptr;
-    if (address) *address = nullptr;
+    if ((object && !tt_mem_writable(object, sizeof(*object))) ||
+        (syntax && !tt_mem_writable(syntax, sizeof(*syntax))) ||
+        (protseq && !tt_mem_writable(protseq, sizeof(*protseq))) ||
+        (endpoint && !tt_mem_writable(endpoint, sizeof(*endpoint))) ||
+        (address && !tt_mem_writable(address, sizeof(*address))))
+        return RPC_S_INVALID_ARG;
+    char *nul = nullptr;
+    if ((protseq && !tt_poke_copy(protseq, &nul, sizeof nul)) ||
+        (endpoint && !tt_poke_copy(endpoint, &nul, sizeof nul)) ||
+        (address && !tt_poke_copy(address, &nul, sizeof nul)))
+        return RPC_S_INVALID_ARG;
     ULONG tlen = 0;
     if (!tower || !tt_mem_readable(tower, sizeof(ULONG)) ||
         !tt_peek_copy(&tlen, &tower->tower_length, sizeof tlen) ||
-        tlen < 2 || tlen > (1u << 20) ||
-        !tt_mem_readable(tower->tower_octet_string, tlen))
+        tlen < 2 || !tt_mem_readable(tower->tower_octet_string, tlen))
         return RPC_S_INVALID_ARG;
-    const uint8_t *p = tower->tower_octet_string, *end = p + tlen;
+    uint8_t *snap_buf = tt::can_alloc_hw(tlen) ? (uint8_t *)malloc(tlen) : nullptr;
+    if (!snap_buf) return RPC_S_OUT_OF_MEMORY_;
+    struct FreeGuard { void *p; ~FreeGuard() { free(p); } } snap_guard{ snap_buf };
+    if (!tt_peek_copy(snap_buf, tower->tower_octet_string, tlen))
+        return RPC_S_INVALID_ARG;
+    const uint8_t *p = snap_buf, *end = p + tlen;
     uint16_t floors = 0;
     if (!rd_le16(p, end, &floors) || floors < 4 || floors > 64) return RPC_S_INVALID_ARG;
     struct Floor { uint8_t proto; const uint8_t *lhs; uint16_t lhs_len; const uint8_t *rhs; uint16_t rhs_len; };
     std::vector<Floor> fl;
+    if (!tt::try_vec_grow(fl, floors)) return RPC_S_OUT_OF_MEMORY_;
     for (uint16_t i = 0; i < floors; i++) {
         uint16_t ll = 0, rl = 0;
         if (!rd_le16(p, end, &ll) || ll < 1 || (size_t)(end - p) < ll) return RPC_S_INVALID_ARG;
@@ -1251,16 +1264,15 @@ static WINAPI LONG tt_TowerExplode(const TWR_ *tower, RPC_SYNTAX_IDENTIFIER_ *ob
         const uint8_t *rp = p; p += rl;
         fl.push_back({ lp[0], lp, ll, rp, rl });
     }
-    auto decode_uuid = [](const Floor &f, RPC_SYNTAX_IDENTIFIER_ *out) -> bool {
+    auto decode_uuid = [](const Floor &f, RPC_SYNTAX_IDENTIFIER_ &out) -> bool {
         if (f.proto != 0x0D || f.lhs_len < 19 || f.rhs_len < 2) return false;
-        if (out) {
-            memcpy(&out->guid, f.lhs + 1, 16);
-            memcpy(&out->ver.major, f.lhs + 17, 2);
-            memcpy(&out->ver.minor, f.rhs, 2);
-        }
+        memcpy(&out.guid, f.lhs + 1, 16);
+        memcpy(&out.ver.major, f.lhs + 17, 2);
+        memcpy(&out.ver.minor, f.rhs, 2);
         return true;
     };
-    if (!decode_uuid(fl[0], object) || !decode_uuid(fl[1], syntax)) return RPC_S_INVALID_ARG;
+    RPC_SYNTAX_IDENTIFIER_ obj_val{}, syn_val{};
+    if (!decode_uuid(fl[0], obj_val) || !decode_uuid(fl[1], syn_val)) return RPC_S_INVALID_ARG;
     std::string ps, ep, ad;
     if (fl[2].proto == 0x0C && fl[3].proto == 0x10) {
         ps = "ncalrpc";
@@ -1292,9 +1304,19 @@ static WINAPI LONG tt_TowerExplode(const TWR_ *tower, RPC_SYNTAX_IDENTIFIER_ *ob
         if (oad) tt_heap_free(oad);
         return RPC_S_OUT_OF_MEMORY_;
     }
-    if (protseq) *protseq = ops;
-    if (endpoint) *endpoint = oep;
-    if (address) *address = oad;
+    bool wrote_ps = false, wrote_ep = false;
+    if ((object && !tt_poke_copy(object, &obj_val, sizeof obj_val)) ||
+        (syntax && !tt_poke_copy(syntax, &syn_val, sizeof syn_val)) ||
+        (protseq && !(wrote_ps = tt_poke_copy(protseq, &ops, sizeof ops))) ||
+        (endpoint && !(wrote_ep = tt_poke_copy(endpoint, &oep, sizeof oep))) ||
+        (address && !tt_poke_copy(address, &oad, sizeof oad))) {
+        if (wrote_ps) tt_poke_copy(protseq, &nul, sizeof nul);
+        if (wrote_ep) tt_poke_copy(endpoint, &nul, sizeof nul);
+        if (ops) tt_heap_free(ops);
+        if (oep) tt_heap_free(oep);
+        if (oad) tt_heap_free(oad);
+        return RPC_S_INVALID_ARG;
+    }
     return RPC_S_OK_LOCAL;
 }
 

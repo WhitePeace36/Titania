@@ -389,7 +389,12 @@ NTSTATUS_ set_key_property(cng_key *k, const WCHAR *prop, const BYTE *in, ULONG 
                 k->prk = k->key;   /* any length (Windows takes a 4-byte PRK) */
             } else {
                 if (cb && !in) return ST_INVALID_PARAMETER;
-                std::vector<unsigned char> salt(in, in + cb);
+                struct SaltSpan {
+                    const unsigned char *p; size_t n;
+                    bool empty() const { return n == 0; }
+                    const unsigned char *data() const { return p; }
+                    size_t size() const { return n; }
+                } salt{ in, cb };
                 if (!hkdf_extract(k->hkdf_hash, salt, k->key.data(), k->key.size(), k->prk)) return ST_INTERNAL_ERROR;
             }
             k->hkdf_final = true;
@@ -511,20 +516,25 @@ static NTSTATUS_ set_property(void *h, const WCHAR *prop, const BYTE *in, ULONG 
     const WCHAR *pname = pbuf.data();
     if (is_pseudo(h)) return pseudo_alg((uintptr_t)h) ? ST_ACCESS_DENIED : ST_INVALID_HANDLE;   /* shared and fixed */
     if (small_handle(h)) return ST_INVALID_HANDLE;
-    std::vector<BYTE> in_buf;
+    tt::TryBuf in_buf;
+    struct CleanseTryBuf {
+        tt::TryBuf &b;
+        ~CleanseTryBuf() { if (b.size()) OPENSSL_cleanse(const_cast<char *>(b.data()), b.size()); }
+    } cleanse_in{ in_buf };
     const BYTE *in_ptr = nullptr;
     ULONG in_cb = cb;
     if (in) {
         if (cb > 0) {
-            if (cb > (1u << 24) || !tt_mem_readable(in, cb)) return ST_INVALID_PARAMETER;
-            in_buf.assign(in, in + cb);
-            in_ptr = in_buf.data();
+            if (!tt_mem_readable(in, cb)) return ST_INVALID_PARAMETER;
+            if (!tt::can_alloc_hw(cb) || !in_buf.append(in, cb)) return ST_NO_MEMORY;
+            in_ptr = (const BYTE *)in_buf.data();
         } else if (is(pname, "ChainingMode") || is(pname, "HkdfHashAlgorithm") || is(pname, "ECCCurveName")) {
             size_t slen = 0;
             if (!tt_safe_cwcsnlen((const WCHAR *)in, 256, &slen)) return ST_INVALID_PARAMETER;
-            in_buf.resize((slen + 1) * sizeof(WCHAR), 0);
-            if (slen) memcpy(in_buf.data(), in, slen * sizeof(WCHAR));
-            in_ptr = in_buf.data();
+            WCHAR nul = 0;
+            if ((slen && !in_buf.append(in, slen * sizeof(WCHAR))) || !in_buf.append(&nul, sizeof nul))
+                return ST_NO_MEMORY;
+            in_ptr = (const BYTE *)in_buf.data();
             in_cb = (ULONG)in_buf.size();
         } else {
             in_ptr = (const BYTE *)"";
