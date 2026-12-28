@@ -1266,9 +1266,13 @@ static bool sa_live(SaTail *t, const void *frame);
 /* The mark of the call that owns this frame. A mark counts only while it lies above the frame on the same stack: one of another
  * thread or fiber, or of a frame that is gone (a jump nobody reports, a thread that ended), is taken over, and its call then stops. */
 struct SaMark {
+    struct Entry : tt_unwind_entry {
+        using tt_unwind_entry::tt_unwind_entry;
+        __attribute__((always_inline)) void pop() { if (at < tt_unwind_locks.n) tt_unwind_locks.n = at; }
+    };
     SAFEARRAY *psa; SaTail *t; const void *pv;
     const bool inner;   /* an outer call has the mark */
-    tt_unwind_entry on_unwind;
+    Entry on_unwind;
     __attribute__((always_inline)) SaMark(SAFEARRAY *a, void *p) : psa(a), t(sa_tail(a)), pv(p), inner(sa_live(t, __builtin_frame_address(0))), on_unwind(inner ? nullptr : a, sa_unwound)
     {
         if (!t || inner) return;
@@ -1286,10 +1290,15 @@ struct SaMark {
     }
     bool end()   /* true: the program has destroyed the array, the caller frees the descriptor */
     {
-        if (!t || !own() || !tt_mem_writable(t, sizeof(*t))) return false;
-        t->mark = nullptr;
-        t->done = 0;
-        return t->gone;
+        bool g = false;
+        if (t && own() && tt_mem_writable(t, sizeof(*t))) {
+            t->mark = nullptr;
+            t->done = 0;
+            g = t->gone;
+        }
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        on_unwind.pop();   /* disarm before caller frees descriptor (prevents UAF/double-free on TerminateThread) */
+        return g;
     }
     SaMark(const SaMark &) = delete;
     SaMark &operator=(const SaMark &) = delete;

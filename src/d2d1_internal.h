@@ -16,6 +16,7 @@
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 
 
@@ -722,16 +723,9 @@ struct Factory final : tt::Com<Factory, ID2D1Factory8> {
     std::vector<tt::IUnknown *> effect_props;   /* what GetEffectProperties returned */
     void *custom_effects = nullptr;  /* registered custom effects (src/d2d1_effect.cpp) */
     /* FLock levels the lock's owner holds, and the font faces of emptied glyph atlases (application objects): those are
-     * released once the outermost FLock has unlocked (FLockHold) */
+     * released once the outermost FLock has unlocked */
     uint32_t flock_depth = 0;
     std::vector<tt::IUnknown *> dropped_faces;
-    __attribute__((noinline, cold)) void unlock_release_faces()
-    {
-        std::vector<tt::IUnknown *> v;
-        v.swap(dropped_faces);
-        pthread_mutex_unlock(&lock);
-        for (tt::IUnknown *p : v) tt::com_release_safe(p);
-    }
     explicit Factory(bool multi) : mt(multi)
     {
         pthread_mutexattr_t a;
@@ -794,63 +788,65 @@ struct Factory final : tt::Com<Factory, ID2D1Factory8> {
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
-/* WINAPI noinline slow-path helpers: ms_abi preserves XMM6-15 so single-threaded WINAPI callers suffer 0 XMM spills */
-static Factory *WINAPI __attribute__((noinline, cold)) flock_enter_ms(Factory *f)
+/* WINAPI noinline slow-path helpers: ms_abi preserves XMM6-15 so single-threaded WINAPI callers suffer 0 XMM spills.
+ * Lock acquisition/release and tt_unwind_locks push/pop run atomically under tt::NoStop (no mutex leak on TerminateThread). */
+static Factory *WINAPI __attribute__((noinline, cold)) flock_enter_ms(Factory *f, uintptr_t fp, unsigned *at_out)
 {
     Factory *prev = t_flock_factory;
-    pthread_mutex_lock(&f->lock);
-    f->flock_depth++;
-    t_flock_factory = f;
+    auto publish = [&]() {
+        f->flock_depth++;
+        t_flock_factory = f;
+        unsigned n = tt_unwind_locks.n;
+        *at_out = n;
+        if (n < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
+            tt_unwind_locks.e[n] = { fp, f,
+                [](void *p) {
+                    if (p) {
+                        Factory *ff = (Factory *)p;
+                        if (!--ff->flock_depth && t_flock_factory == ff) t_flock_factory = nullptr;
+                        pthread_mutex_unlock(&ff->lock);
+                    }
+                }, ++tt_unwind_seq };
+            tt_unwind_locks.n = n + 1;
+        }
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    };
+    {
+        tt::NoStop ns;
+        if (!pthread_mutex_trylock(&f->lock)) { publish(); return prev; }
+    }
+    tt::may_end();
+    tt::NoStop ns;
+    tt_mutex_lock_blocked(&f->lock);
+    publish();
     return prev;
 }
-static void WINAPI __attribute__((noinline, cold)) flock_leave_ms(Factory *f, Factory *prev)
+static void WINAPI __attribute__((noinline, cold)) flock_leave_ms(Factory *f, Factory *prev, unsigned at)
 {
-    t_flock_factory = prev;
-    if (!--f->flock_depth && !f->dropped_faces.empty()) f->unlock_release_faces();
-    else pthread_mutex_unlock(&f->lock);
+    std::vector<tt::IUnknown *> v;
+    {
+        tt::NoStop ns;
+        t_flock_factory = prev;
+        if (!--f->flock_depth && !f->dropped_faces.empty()) v.swap(f->dropped_faces);
+        pthread_mutex_unlock(&f->lock);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+    }
+    for (tt::IUnknown *p : v) tt::com_release_safe(p);
 }
 /* the factory lock (multi-threaded factories) around everything that touches shared state */
-struct FLockHold {
+struct FLock {
     Factory *f;
     Factory *prev_f = nullptr;
-    __attribute__((always_inline)) explicit FLockHold(Factory *f_)
+    unsigned at = 0xFFFFFFFFu;
+    __attribute__((always_inline)) explicit FLock(Factory *f_)
         : f(__builtin_expect(f_ && f_->mt, 0) ? f_ : nullptr)
     {
-        if (__builtin_expect(f != nullptr, 0)) prev_f = flock_enter_ms(f);
-    }
-    __attribute__((always_inline)) ~FLockHold()
-    {
-        if (__builtin_expect(f != nullptr, 0)) flock_leave_ms(f, prev_f);
-    }
-};
-struct FLock {
-    FLockHold hold;
-    unsigned at;
-    __attribute__((always_inline)) explicit FLock(Factory *f_) : hold(f_), at(0xFFFFFFFFu)
-    {
-        if (__builtin_expect(hold.f != nullptr, 0)) {
-            unsigned n = tt_unwind_locks.n;
-            at = n;
-            if (n < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
-                tt_unwind_locks.e[n] = { (uintptr_t)__builtin_frame_address(0), hold.f,
-                    [](void *p) {
-                        if (p) {
-                            Factory *f = (Factory *)p;
-                            if (!--f->flock_depth && t_flock_factory == f) t_flock_factory = nullptr;
-                            pthread_mutex_unlock(&f->lock);
-                        }
-                    }, ++tt_unwind_seq };
-                tt_unwind_locks.n = n + 1;
-            }
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        }
+        if (__builtin_expect(f != nullptr, 0)) prev_f = flock_enter_ms(f, (uintptr_t)__builtin_frame_address(0), &at);
     }
     __attribute__((always_inline)) ~FLock()
     {
-        if (__builtin_expect(hold.f != nullptr, 0)) {
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
-        }
+        if (__builtin_expect(f != nullptr, 0)) flock_leave_ms(f, prev_f, at);
     }
     FLock(const FLock &) = delete;
     FLock &operator=(const FLock &) = delete;
@@ -865,29 +861,46 @@ struct FUnlock {
     explicit FUnlock(Factory *f_) : f(f_ && f_->mt && t_flock_factory == f_ ? f_ : nullptr)
     {
         if (!f) return;
-        static_assert(sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e <= 32);
-        unsigned lim = std::min(tt_unwind_locks.n, (unsigned)(sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e));
-        for (unsigned i = 0; i < lim; i++)
-            if (tt_unwind_locks.e[i].obj == f) { tt_unwind_locks.e[i].obj = nullptr; mask |= 1u << i; }
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        prev_f = t_flock_factory;
-        saved_depth = f->flock_depth;
-        f->flock_depth = 0;
-        t_flock_factory = nullptr;
-        for (uint32_t k = 1; k < saved_depth; k++) pthread_mutex_unlock(&f->lock);
-        if (saved_depth) {
-            if (!f->dropped_faces.empty()) f->unlock_release_faces();
-            else pthread_mutex_unlock(&f->lock);
+        std::vector<tt::IUnknown *> v;
+        {
+            tt::NoStop ns;
+            static_assert(sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e <= 32);
+            unsigned lim = std::min(tt_unwind_locks.n, (unsigned)(sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e));
+            for (unsigned i = 0; i < lim; i++)
+                if (tt_unwind_locks.e[i].obj == f) { tt_unwind_locks.e[i].obj = nullptr; mask |= 1u << i; }
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            prev_f = t_flock_factory;
+            saved_depth = f->flock_depth;
+            f->flock_depth = 0;
+            t_flock_factory = nullptr;
+            if (saved_depth && !f->dropped_faces.empty()) v.swap(f->dropped_faces);
+            for (uint32_t k = 0; k < saved_depth; k++) pthread_mutex_unlock(&f->lock);
         }
+        for (tt::IUnknown *p : v) tt::com_release_safe(p);
     }
     ~FUnlock()
     {
         if (!f) return;
-        for (uint32_t k = 0; k < saved_depth; k++) pthread_mutex_lock(&f->lock);
-        f->flock_depth = saved_depth;
-        t_flock_factory = prev_f;
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        for (uint32_t m = mask; m; m &= m - 1) tt_unwind_locks.e[__builtin_ctz(m)].obj = f;
+        auto finish = [&]() {
+            for (uint32_t k = 1; k < saved_depth; k++) pthread_mutex_lock(&f->lock);
+            f->flock_depth = saved_depth;
+            t_flock_factory = prev_f;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            for (uint32_t m = mask; m; m &= m - 1) tt_unwind_locks.e[__builtin_ctz(m)].obj = f;
+        };
+        if (saved_depth) {
+            {
+                tt::NoStop ns;
+                if (!pthread_mutex_trylock(&f->lock)) { finish(); return; }
+            }
+            tt::may_end();
+            tt::NoStop ns;
+            tt_mutex_lock_blocked(&f->lock);
+            finish();
+        } else {
+            tt::NoStop ns;
+            finish();
+        }
     }
     FUnlock(const FUnlock &) = delete;
     FUnlock &operator=(const FUnlock &) = delete;
@@ -945,9 +958,8 @@ template <class K> struct BytesHash {
     }
 };
 enum : size_t { MASK_CACHE_BYTES = 32u << 20, MASK_CACHE_MAX_AREA = 2048 * 2048, MASK_CACHE_ENTRIES = 4096 };
-void d2d_own_ctx_lock();
-void d2d_own_ctx_unlock();
-void d2d_own_ctx_unlock_cb(void *);
+void d2d_own_ctx_enter(uintptr_t fp, unsigned *at_out);
+void d2d_own_ctx_leave(unsigned at);
 
 struct Device final : tt::Com<Device, ID2D1Device7> {
     Factory *factory;
@@ -1141,24 +1153,11 @@ struct OwnCtxLock {
     __attribute__((always_inline)) explicit OwnCtxLock(const Device *d)
         : own(d && d->own), at(0xFFFFFFFFu)
     {
-        if (own) {
-            d2d_own_ctx_lock();
-            unsigned n = tt_unwind_locks.n;
-            at = n;
-            if (n < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
-                tt_unwind_locks.e[n] = { (uintptr_t)__builtin_frame_address(0), nullptr, d2d_own_ctx_unlock_cb, ++tt_unwind_seq };
-                tt_unwind_locks.n = n + 1;
-            }
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        }
+        if (own) d2d_own_ctx_enter((uintptr_t)__builtin_frame_address(0), &at);
     }
     __attribute__((always_inline)) ~OwnCtxLock()
     {
-        if (own) {
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
-            d2d_own_ctx_unlock();
-        }
+        if (own) d2d_own_ctx_leave(at);
     }
     OwnCtxLock(const OwnCtxLock &) = delete;
     OwnCtxLock &operator=(const OwnCtxLock &) = delete;

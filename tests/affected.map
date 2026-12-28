@@ -19125,3 +19125,12 @@ src/process_env.cpp                  ^test_h16_clash_1440\b
 src/oleaut32_typelib.cpp             ^test_h16_clash_1440\b
 src/file_path.cpp                    ^test_h16_clash_1440\b
 tests/test_h16_clash_1440.c          ^test_h16_clash_1440\b
+# test_susp_futex_p0_1440: P0 CallRefs double-free + unwind-entry pop/release siblings
+src/util/call_refs.h                  ^test_susp_futex_p0_1440\b
+src/dshow_base.cpp                    ^test_susp_futex_p0_1440\b
+src/mfsinks.cpp                       ^test_susp_futex_p0_1440\b
+src/oleaut32.cpp                      ^test_susp_futex_p0_1440\b
+src/d2d1_internal.h                   ^test_susp_futex_p0_1440\b
+src/d2d1.cpp                          ^test_susp_futex_p0_1440\b
+src/winspool.cpp                      ^test_susp_futex_p0_1440\b
+tests/test_susp_futex_p0_1440.c       ^test_susp_futex_p0_1440\b

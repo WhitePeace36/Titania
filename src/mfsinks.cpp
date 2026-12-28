@@ -3825,6 +3825,7 @@ public:
     /* the program's byte stream raised in the middle of a write: the I/O is over, or the next call waited for good */
     static void io_unwound(void *p)
     {
+        if (!p) return;
         ArchiveMediaSink *s = static_cast<ArchiveMediaSink *>(p);
         {
             tt::ScopedLock l(s->lock_);
@@ -3851,7 +3852,7 @@ public:
         }
         s->release_io_and_cleanup();
     }
-    void release_io_and_cleanup()
+    void release_io_and_cleanup(tt::CallEntry *u = nullptr)
     {
         ComRef<IMFByteStream_> deferred_bs, bs;
         std::vector<ArchiveStreamSink *> streams;
@@ -3865,6 +3866,7 @@ public:
         {
             tt::ScopedLock l(lock_);
             io_busy_ = false;
+            if (u) u->pop();   /* disarm unwind entry under lock_ before Release() can destroy this */
             bs.swap(io_bs_);
             streams.swap(io_streams_);
             types.swap(io_types_);
@@ -4040,6 +4042,7 @@ public:
 
     HRESULT write_sample(ArchiveStreamSink *s, ArchiveSampleData &data)
     {
+        tt::CallEntry u(io_unwound);
         {
             tt::ScopedLock l(lock_);
             while (io_busy_ && !tt_process_only_exiter()) {
@@ -4059,9 +4062,9 @@ public:
             io_streams_ = streams_;
             io_types_.reserve(streams_.size());
             for (auto *st : streams_) io_types_.push_back(st->current_);
+            u.held(this);
         }
 
-        tt_unwind_entry u(this, io_unwound);
         HRESULT hr = S_OK;
         const BYTE *p = io_data_.size() ? (const BYTE *)io_data_.data() : nullptr;
         DWORD len = (DWORD)io_data_.size();
@@ -4134,7 +4137,7 @@ public:
             tt::ScopedLock l(lock_);
             mux_active_ = true;
         }
-        release_io_and_cleanup();
+        release_io_and_cleanup(&u);
         return hr;
     }
 
@@ -4405,6 +4408,7 @@ public:
     HRESULT WINAPI BeginFinalize(IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
         if (!cb) return E_POINTER;
+        tt::CallEntry u(io_unwound);
         {
             tt::ScopedLock l(lock_);
             while (io_busy_ && !tt_process_only_exiter()) {
@@ -4423,9 +4427,9 @@ public:
                 for (auto *st : streams_) io_types_.push_back(st->current_);
             }
             AddRef();
+            u.held(this);
         }
 
-        tt_unwind_entry u(this, io_unwound);
         HRESULT fin_hr = S_OK;
         if (kind_ == ARCHIVE_WAVE) {
             fin_hr = wav_finalize_unlocked(io_bs_.get(), io_types_);
@@ -4438,7 +4442,7 @@ public:
 #endif
         }
         if (io_bs_) { tt::AppCall app; io_bs_.get()->Flush(); }
-        release_io_and_cleanup();
+        release_io_and_cleanup(&u);
 
         IMFAsyncResult_ *res = nullptr;
         HRESULT hr = tt_mf_create_async_result(nullptr, cb, state, &res);

@@ -161,13 +161,16 @@ static void test_user_sid_unification(void)
         pCloseState_t pCS = (pCloseState_t)(void *)GetProcAddress(kb, "CloseState");
         CHECK(pOS && pOSE && pOSS && pOSSS && pCS);
         if (pOS && pOSE && pOSS && pOSSS && pCS) {
+            /* Win11 26100 (Wave R1 41d0ca666): OpenState fails APPMODEL_ERROR_NO_PACKAGE (15700) in unpackaged Win32. */
+            SetLastError(0);
             HANDLE h0 = pOS();
+            CHECK(h0 == NULL && GetLastError() == 15700u);
             HANDLE h1 = pOSE(NULL, L"Wave1298Pkg_0000000000000");
             HANDLE h2 = pOSS(NULL, L"Wave1298Pkg_0000000000000");
             HANDLE h3 = pOSS(canon_sid, L"Wave1298Pkg_0000000000000");
             HANDLE h4 = pOSSS(NULL, L"Wave1298Pkg_0000000000000");
             HANDLE h5 = pOSSS(canon_str, L"Wave1298Pkg_0000000000000");
-            CHECK(h0 && h1 && h2 && h3 && h4 && h5);
+            CHECK(h1 && h2 && h3 && h4 && h5);
             if (h0) pCS(h0);
             if (h1) pCS(h1);
             if (h2) pCS(h2);

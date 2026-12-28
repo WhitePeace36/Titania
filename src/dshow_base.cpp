@@ -2076,8 +2076,8 @@ HRESULT Renderer::on_stop()
 {
     /* no further sample while the waits below are without the lock (bug: the next one got in; the audio renderer of a
      * paused graph then waited for room in its buffer, and Stop for that render, for good) */
-    stopping_++;
-    tt_unwind_entry u(this, [](void *r) { ((Renderer *)r)->stopping_--; });
+    tt::CallEntry stop_u([](void *r) { if (r) ((Renderer *)r)->stopping_--; });
+    { tt::NoStop ns; stopping_++; stop_u.held(this); }
     if (decommit_on_stop() && in_) {
         if (auto *alloc = static_cast<IMemAllocator_ *>(slot_addref(&in_->alloc_))) {
             tt::CallRefs refs;
@@ -2093,7 +2093,7 @@ HRESULT Renderer::on_stop()
     if (th) join_unlocking_recursive(&lock_, th);
     ready_ = false; last_end_ = 0; have_cur_time_ = false; cur_sample_start_ = 0;
     stopped();
-    stopping_--;   /* lock_ is held until state_ is State_Stopped */
+    { tt::NoStop ns; stopping_--; stop_u.pop(); }   /* lock_ is held until state_ is State_Stopped */
     return S_OK;
 }
 HRESULT Renderer::on_pause()

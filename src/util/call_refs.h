@@ -27,6 +27,7 @@ class CallRefs {
             if (n >= cap) {
                 size_t nc = cap ? cap * 2 : 8;
                 if (nc < cap || nc > SIZE_MAX / sizeof(Ref)) return;
+                NoStop s;
                 Ref *p = (Ref *)realloc(heap, nc * sizeof(Ref));
                 if (!p) return;
                 if (!heap) memcpy(p, inline_buf, n * sizeof(Ref));
@@ -42,14 +43,18 @@ class CallRefs {
             n--;
         }
     };
-    Refs *refs_;   /* on the heap: tt_unwind_entry keeps no stack address */
-    tt_unwind_entry on_unwind_;
+    Refs *refs_ = nullptr;   /* on the heap: tt_unwind_entry keeps no stack address */
+    CallEntry on_unwind_;
     static void undo_all(void *p)
     {
         Refs *r = (Refs *)p;
         if (!r) return;
         if (tt_unwind_ending) { delete r; return; }
-        while (r->n) { Ref x = r->buf()[--r->n]; x.undo(x.obj); }
+        while (r->n) {
+            Ref x = r->buf()[--r->n];
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            x.undo(x.obj);
+        }
         delete r;
     }
     bool take(void *obj, Ref *out)
@@ -61,14 +66,33 @@ class CallRefs {
         return false;
     }
 public:
-    __attribute__((always_inline)) CallRefs() : refs_(new (std::nothrow) Refs), on_unwind_(refs_, undo_all) {}
-    ~CallRefs() { undo_all(refs_); }
+    __attribute__((always_inline)) CallRefs() : on_unwind_(undo_all) {}
+    ~CallRefs()
+    {
+        if (!refs_) return;
+        while (refs_->n) {
+            Ref x = refs_->buf()[--refs_->n];
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            x.undo(x.obj);
+        }
+        /* Pop unwind entry and free Refs atomically w.r.t. SIG_SUSPEND so TerminateThread cannot double-free r. */
+        NoStop s;
+        Refs *r = refs_;
+        refs_ = nullptr;
+        on_unwind_.pop();
+        delete r;
+    }
     CallRefs(const CallRefs &) = delete;
     CallRefs &operator=(const CallRefs &) = delete;
 
     void hold(void *obj, void (*undo)(void *obj))
     {
-        if (!refs_) return;
+        if (!refs_) {
+            NoStop s;
+            refs_ = new (std::nothrow) Refs;
+            if (!refs_) return;
+            on_unwind_.held(refs_);
+        }
         refs_->push({ obj, undo });
         __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* it is there before the next load can fault */
     }
