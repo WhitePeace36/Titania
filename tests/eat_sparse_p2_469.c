@@ -888,8 +888,24 @@ static void test_gamingtcui(void)
     typedef HRESULT (WINAPI *pAch)(UINT32, void (WINAPI *)(HRESULT, void *), void *);
 
     BOOL has_priv = TRUE;
-    CHECK(((pSilUser)GetProcAddress(m, "CheckGamingPrivilegeSilentlyForUser"))(NULL, 254, NULL, NULL, &has_priv) == S_OK && !has_priv,
-          "CheckGamingPrivilegeSilentlyForUser");
+    /* Win11 26100 (p8r6 sat_com/gamingtcui_nonui): NULL scope/policy -> E_INVALIDARG leaving has_priv untouched. */
+    CHECK(((pSilUser)GetProcAddress(m, "CheckGamingPrivilegeSilentlyForUser"))(NULL, 254, NULL, NULL, &has_priv) == E_INVALIDARG && has_priv == TRUE,
+          "CheckGamingPrivilegeSilentlyForUser NULL scope/policy -> E_INVALIDARG");
+    {
+        HMODULE cb = LoadLibraryA("combase.dll");
+        typedef HRESULT (WINAPI *pWcs)(LPCWSTR, UINT32, void **);
+        typedef HRESULT (WINAPI *pWds)(void *);
+        pWcs wcs = cb ? (pWcs)GetProcAddress(cb, "WindowsCreateString") : NULL;
+        pWds wds = cb ? (pWds)GetProcAddress(cb, "WindowsDeleteString") : NULL;
+        void *hScope = NULL, *hPolicy = NULL;
+        if (wcs && wds && wcs(L"Multiplayer", 11, &hScope) == S_OK && wcs(L"Default", 7, &hPolicy) == S_OK) {
+            CHECK(((pSilUser)GetProcAddress(m, "CheckGamingPrivilegeSilentlyForUser"))(NULL, 254, hScope, hPolicy, &has_priv) == S_OK && !has_priv,
+                  "CheckGamingPrivilegeSilentlyForUser non-empty scope/policy");
+            wds(hScope);
+            wds(hPolicy);
+        }
+        if (cb) FreeLibrary(cb);
+    }
 
     g_gt_hits = 0; g_gt_hr = S_OK;
     CHECK(((pWithUI)GetProcAddress(m, "CheckGamingPrivilegeWithUI"))(254, NULL, NULL, NULL, gt_cb, NULL) == S_OK, "CheckGamingPrivilegeWithUI");

@@ -124,6 +124,32 @@ static std::u16string format_keys(const std::vector<path_key> &keys, bool single
     return out;
 }
 
+static bool is_wmi_ident_first(char16_t c)
+{
+    return (c >= u'A' && c <= u'Z') || (c >= u'a' && c <= u'z') || c == u'_' || c >= 0x80;
+}
+
+static bool is_wmi_ident_char(char16_t c)
+{
+    return is_wmi_ident_first(c) || (c >= u'0' && c <= u'9');
+}
+
+static bool is_valid_wmi_ident(const std::u16string &s)
+{
+    if (s.empty() || !is_wmi_ident_first(s[0])) return false;
+    for (size_t i = 1; i < s.size(); i++)
+        if (!is_wmi_ident_char(s[i])) return false;
+    return true;
+}
+
+static bool is_valid_wmi_server(const std::u16string &s)
+{
+    if (s.empty()) return false;
+    for (char16_t c : s)
+        if (c <= 0x20 || c == 0x7F) return false;
+    return true;
+}
+
 static bool parse_key_list(const std::u16string &text, std::vector<path_key> &out, bool &singleton)
 {
     out.clear();
@@ -175,7 +201,7 @@ static bool parse_key_list(const std::u16string &text, std::vector<path_key> &ou
         size_t ns = i;
         while (i < n && text[i] != u'=' && text[i] != u' ' && text[i] != u'\t' && text[i] != u',') i++;
         std::u16string kname = text.substr(ns, i - ns);
-        if (kname.empty() || i >= n || text[i] != u'=') return false;
+        if (!is_valid_wmi_ident(kname) || i >= n || text[i] != u'=') return false;
         i++;
         if (i >= n || text[i] == u' ' || text[i] == u'\t') return false;
         path_key k; k.name = std::move(kname);
@@ -346,6 +372,7 @@ public:
             while (i < n && s[i] != u'\\' && s[i] != u'/' && s[i] != u':') i++;
             if (i < n && s[i] == u':') return WBEM_E_INVALID_PARAMETER;
             server = s.substr(ss, i - ss);
+            if (!is_valid_wmi_server(server)) return WBEM_E_INVALID_PARAMETER;
             if (i < n) i++;
         } else if (n >= 1 && (s[0] == u'\\' || s[0] == u'/')) {
             /* reject mixed leading "/\" or "\/" */
@@ -373,29 +400,35 @@ public:
         if (colon != std::u16string::npos) {
             ns_part = rest.substr(0, colon);
             cls_part = rest.substr(colon + 1);
+            if (cls_part.empty()) return WBEM_E_INVALID_PARAMETER;
         } else if (has_server || leading_sep || has_slash || (single_ns && !has_key_sep)) {
             ns_part = rest;
         } else {
             cls_part = rest;
         }
 
-        /* split ns_part on '\' or '/' */
-        size_t p = 0;
-        while (p < ns_part.size()) {
-            while (p < ns_part.size() && (ns_part[p] == u'\\' || ns_part[p] == u'/')) p++;
-            size_t e = p;
-            while (e < ns_part.size() && ns_part[e] != u'\\' && ns_part[e] != u'/') e++;
-            if (e > p) namespaces.push_back(ns_part.substr(p, e - p));
-            p = e;
+        /* split ns_part on '\' or '/' and validate each WMI identifier segment */
+        if (!ns_part.empty()) {
+            size_t p = 0;
+            while (true) {
+                size_t e = p;
+                while (e < ns_part.size() && ns_part[e] != u'\\' && ns_part[e] != u'/') e++;
+                std::u16string seg = ns_part.substr(p, e - p);
+                if (!is_valid_wmi_ident(seg)) return WBEM_E_INVALID_PARAMETER;
+                namespaces.push_back(std::move(seg));
+                if (e >= ns_part.size()) break;
+                p = e + 1;
+            }
         }
 
         if (!cls_part.empty()) {
             size_t sep = cls_part.find_first_of(u".=");
             if (sep == std::u16string::npos) {
+                if (!is_valid_wmi_ident(cls_part)) return WBEM_E_INVALID_PARAMETER;
                 cls = cls_part;
             } else {
                 cls = cls_part.substr(0, sep);
-                if (cls.empty()) return WBEM_E_INVALID_PARAMETER;
+                if (!is_valid_wmi_ident(cls)) return WBEM_E_INVALID_PARAMETER;
                 if (!parse_key_list(cls_part.substr(sep), keys, singleton))
                     return WBEM_E_INVALID_PARAMETER;
             }
@@ -590,10 +623,12 @@ public:
         if (!text || !read_wstr_unbounded(text, s) || s.empty()) return WBEM_E_INVALID_PARAMETER;
         path_scope sc;
         size_t sep = s.find_first_of(u".=");
-        if (sep == std::u16string::npos) sc.cls = s;
-        else {
+        if (sep == std::u16string::npos) {
+            if (!is_valid_wmi_ident(s)) return WBEM_E_INVALID_PARAMETER;
+            sc.cls = s;
+        } else {
             sc.cls = s.substr(0, sep);
-            if (sc.cls.empty()) return WBEM_E_INVALID_PARAMETER;
+            if (!is_valid_wmi_ident(sc.cls)) return WBEM_E_INVALID_PARAMETER;
             if (!parse_key_list(s.substr(sep), sc.keys, sc.singleton)) return WBEM_E_INVALID_PARAMETER;
         }
         pthread_mutex_lock(&lock_);
@@ -673,6 +708,11 @@ public:
     HRESULT WINAPI GetKeyList(IWbemPathKeyList **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return WBEM_E_INVALID_PARAMETER;
+        *out = nullptr;
+        pthread_mutex_lock(&lock_);
+        bool has_cls = !cls_.empty();
+        pthread_mutex_unlock(&lock_);
+        if (!has_cls) return WBEM_E_INVALID_PARAMETER;
         *out = new (std::nothrow) PathKeyList(this, -1);
         return *out ? S_OK : WBEM_E_OUT_OF_MEMORY;
     }
@@ -855,6 +895,7 @@ HRESULT WINAPI PathKeyList::SetKey(LPCWSTR name, ULONG flags, ULONG cim_type, vo
         return WBEM_E_INVALID_PARAMETER;
     }
     lock();
+    if (scope_idx_ < 0 && owner_->cls_.empty()) { unlock(); return WBEM_E_INVALID_PARAMETER; }
     auto *ks = keys_locked();
     if (!ks) { unlock(); return WBEM_E_FAILED; }
     *singleton_locked() = false;
@@ -962,6 +1003,7 @@ HRESULT WINAPI PathKeyList::SetKey2(LPCWSTR name, ULONG flags, ULONG cim_type, V
         return WBEM_E_INVALID_PARAMETER;
     }
     lock();
+    if (scope_idx_ < 0 && owner_->cls_.empty()) { unlock(); return WBEM_E_INVALID_PARAMETER; }
     auto *ks = keys_locked();
     if (!ks) { unlock(); return WBEM_E_FAILED; }
     *singleton_locked() = false;
@@ -1179,8 +1221,8 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemStatusCodeText }); }
     HRESULT WINAPI GetErrorCodeText(HRESULT res, LCID lcid, LONG flags, BSTR *text) override
     {
-        (void)lcid; (void)flags;
         if (!text || !tt_mem_writable(text, sizeof(BSTR))) return WBEM_E_INVALID_PARAMETER;
+        if (lcid != 0 || (flags & ~1L) != 0) return WBEM_E_INVALID_PARAMETER;
         const char *msg = wbem_error_text(res);
         char buf[64];
         if (!msg) { snprintf(buf, sizeof buf, "Error code: 0x%08x", (unsigned)res); msg = buf; }
@@ -1189,8 +1231,8 @@ public:
     }
     HRESULT WINAPI GetFacilityCodeText(HRESULT res, LCID lcid, LONG flags, BSTR *text) override
     {
-        (void)lcid; (void)flags;
         if (!text || !tt_mem_writable(text, sizeof(BSTR))) return WBEM_E_INVALID_PARAMETER;
+        if (lcid != 0 || flags != 0) return WBEM_E_INVALID_PARAMETER;
         ULONG u = (ULONG)res;
         ULONG fac = (u >> 16) & 0x1fff;
         const char *msg = nullptr;

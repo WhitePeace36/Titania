@@ -50,6 +50,7 @@ static const GUID IID_IAsyncInfo_t        = { 0x00000036, 0x0000, 0x0000, { 0xC0
 static const GUID IID_IDQ_t               = { 0x603E88E4, 0xA338, 0x4FFE, { 0xA4,0x57,0xA5,0xCF,0xB9,0xCE,0xB8,0x99 } };
 static const GUID IID_IDQ2_t              = { 0xC822C647, 0x30EF, 0x506E, { 0xBD,0x1E,0xA6,0x47,0xAE,0x66,0x75,0xFF } };
 static const GUID IID_IGameBarStatics_t   = { 0x1DB9A292, 0xCC78, 0x4173, { 0xBE,0x45,0xB6,0x1E,0x67,0x28,0x3E,0xA7 } };
+static const GUID IID_IEventHandler_Insp_t= { 0xC50898F6, 0xC536, 0x5F47, { 0x85,0x83,0x8B,0x2C,0x24,0x38,0xA1,0x3B } };
 static const GUID IID_IHostNameFactory_t  = { 0x458C23ED, 0x712F, 0x4576, { 0xAD,0xF1,0xC2,0x0B,0x2C,0x64,0x35,0x58 } };
 static const GUID IID_IEndpointPairFac_t  = { 0xB609D971, 0x64E0, 0x442B, { 0xAA,0x6F,0xCC,0x8C,0x8F,0x18,0x1F,0x78 } };
 static const GUID IID_INetInfoStatics_t   = { 0x5074F851, 0x950D, 0x4165, { 0x9C,0x15,0x36,0x56,0x19,0x48,0x1E,0xEA } };
@@ -166,7 +167,7 @@ struct TestDelegate {
 static HRESULT WINAPI td_qi(TestDelegate *s, REFIID r, void **o)
 {
     if (!o) return E_POINTER;
-    if (IsEqualGUID(r, &IID_IUnknown_t)) { s->lpVtbl->AddRef(s); *o = s; return S_OK; }
+    if (IsEqualGUID(r, &IID_IUnknown_t) || IsEqualGUID(r, &IID_IEventHandler_Insp_t)) { s->lpVtbl->AddRef(s); *o = s; return S_OK; }
     *o = NULL; return E_NOINTERFACE;
 }
 static ULONG WINAPI td_addref(TestDelegate *s) { return (ULONG)InterlockedIncrement(&s->refs); }
@@ -722,7 +723,7 @@ static void test_winrt_net_and_gamebar(void)
         CHECK(SUCCEEDED(gbs->lpVtbl->get_IsInputRedirected(gbs, &redir)) && redir == 0, "GameBar IsInputRedirected==0");
         ThreeSlotObj bad3 = { g_3slot_vtbl };
         EventRegistrationToken_ t1 = { 0 }, t2 = { 0 };
-        CHECK(gbs->lpVtbl->add_VisibilityChanged(gbs, &bad3, &t1) == E_INVALIDARG && t1.value == 0, "GameBar rejects 3-slot handler");
+        CHECK(gbs->lpVtbl->add_VisibilityChanged(gbs, &bad3, &t1) == E_NOINTERFACE && t1.value == 0, "GameBar rejects 3-slot handler");
         TestDelegate h = { &g_td_vtbl, 1, 0, 0, NULL };
         CHECK(SUCCEEDED(gbs->lpVtbl->add_VisibilityChanged(gbs, &h, &t1)) && t1.value != 0 && h.refs == 2, "GameBar add_Vis");
         CHECK(SUCCEEDED(gbs->lpVtbl->add_IsInputRedirectedChanged(gbs, &h, &t2)) && t2.value != 0 && t2.value != t1.value && h.refs == 3, "GameBar add_Input");

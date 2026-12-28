@@ -15,6 +15,7 @@
 namespace tt_gamebar {
 
 TT_GUID(IID_IGameBarStatics, 0x1DB9A292, 0xCC78, 0x4173, 0xBE, 0x45, 0xB6, 0x1E, 0x67, 0x28, 0x3E, 0xA7);
+TT_GUID(IID_IEventHandler_IInspectable, 0xC50898F6, 0xC536, 0x5F47, 0x85, 0x83, 0x8B, 0x2C, 0x24, 0x38, 0xA1, 0x3B);
 static constexpr HRESULT CLASS_E_CLASSNOTAVAILABLE_ = (HRESULT)0x80040111;
 
 struct IGameBarStatics : tt::IInspectable {
@@ -83,13 +84,23 @@ class GameBarFactory final : public tt::IActivationFactory {
         EventRegistrationToken zero = { 0 };
         memcpy(token, &zero, sizeof zero);
         if (!handler) return E_INVALIDARG;
-        if (!tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
-        { tt::AppCall app; handler->AddRef(); }
+        if (!tt_probe_com_iface(handler, 3, true)) return E_INVALIDARG;
+        tt::IUnknown *eh = nullptr;
+        HRESULT qhr = E_NOINTERFACE;
+        {
+            tt::AppCall app;
+            qhr = handler->QueryInterface(IID_IEventHandler_IInspectable, (void **)&eh);
+        }
+        if (qhr < 0) return qhr;
+        if (!eh || !tt_probe_com_iface(eh, 4, true)) {
+            if (eh && tt_probe_com_iface(eh, 3, true)) { tt::AppCall app; eh->Release(); }
+            return E_NOINTERFACE;
+        }
         int64_t id = 0;
         {
             tt::ScopedLock l(lock_);
             id = next_token_++;
-            list.push_back({ id, handler });
+            list.push_back({ id, eh });
         }
         EventRegistrationToken out = { id };
         if (!tt_poke_copy(token, &out, sizeof out)) {

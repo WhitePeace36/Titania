@@ -41,7 +41,16 @@ bool valid_user(void *user)
 bool valid_hstring(HSTRING h)
 {
     if (!h) return true;   /* NULL is the empty HSTRING in WinRT */
-    return tt_mem_readable(h, TT_64 ? 24 : 20);
+    uint32_t len = 0;
+    return tt_hstring_buffer(h, &len) != nullptr;
+}
+
+bool valid_nonempty_hstring(HSTRING h)
+{
+    if (!h) return false;
+    uint32_t len = 0;
+    const WCHAR *buf = tt_hstring_buffer(h, &len);
+    return buf != nullptr && len > 0;
 }
 
 bool valid_hstring_array(const HSTRING *arr, size_t count)
@@ -177,8 +186,8 @@ static WINAPI HRESULT tt_ShowProfileCardUIForUser(void *user, HSTRING targetUser
 static WINAPI HRESULT tt_CheckGamingPrivilegeSilently(UINT32 privilegeId, HSTRING scope, HSTRING policy, BOOL *hasPrivilege)
 {
     (void)privilegeId;
+    if (!valid_nonempty_hstring(scope) || !valid_nonempty_hstring(policy)) return E_INVALIDARG;
     if (!hasPrivilege || !tt_mem_writable(hasPrivilege, sizeof(BOOL))) return E_POINTER;
-    if (!valid_hstring(scope) || !valid_hstring(policy)) return E_INVALIDARG;
     BOOL granted = FALSE;
     memcpy(hasPrivilege, &granted, sizeof(BOOL));
     return S_OK;

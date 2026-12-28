@@ -19006,3 +19006,9 @@ src/shlwapi_ext.cpp                   ^test_fuzz_r12_1440\b
 src/url_dll.cpp                       ^test_fuzz_r12_1440\b
 src/shdocvw.cpp                       ^test_fuzz_r12_1440\b
 tests/test_fuzz_r12_1440.c            ^test_fuzz_r12_1440\b
+# test_fuzz_r13_1440: Pass-2 Win11 26100 Wave R13 (wmiutils, wbemdisp, gamingtcui, winrt_gamebar)
+src/wmiutils.cpp                      ^test_fuzz_r13_1440\b
+src/wbemdisp.cpp                      ^test_fuzz_r13_1440\b
+src/gamingtcui.cpp                    ^test_fuzz_r13_1440\b
+src/winrt_gamebar.cpp                 ^test_fuzz_r13_1440\b
+tests/test_fuzz_r13_1440.c            ^test_fuzz_r13_1440\b

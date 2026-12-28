@@ -1742,11 +1742,144 @@ public:
 
 /* ------------------------------------------------------------------ ISWbemObjectPath */
 
+static bool probe_bstr_copy(BSTR b, std::u16string *out);
+
 class SWbemObjectPath final : public tt::Com<SWbemObjectPath, ISWbemObjectPath> {
+    struct KeyItem {
+        std::u16string name;
+        std::u16string sval;
+        LONGLONG ival = 0;
+        VARTYPE vt = VT_EMPTY;
+    };
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string path_, relpath_, server_, ns_, cls_, locale_, auth_;
+    std::vector<KeyItem> keys_;
     bool is_class_ = false, is_singleton_ = false;
+
+    static std::u16string read_wpath_text(IWbemPath *wp, LONG fl)
+    {
+        ULONG len = 0;
+        if (wp->GetText(fl, &len, nullptr) != S_OK || len <= 1) return u"";
+        std::u16string buf(len - 1, 0);
+        if (wp->GetText(fl, &len, (LPWSTR)buf.data()) != S_OK) return u"";
+        return buf;
+    }
+
+    void rebuild_path_locked()
+    {
+        if (!server_.empty() || !ns_.empty()) {
+            std::u16string srv = server_.empty() ? std::u16string(u".") : server_;
+            path_ = u"\\\\" + srv;
+            if (!ns_.empty()) path_ += u"\\" + ns_;
+            if (!relpath_.empty()) path_ += u":" + relpath_;
+        } else {
+            path_ = relpath_;
+        }
+    }
+
+    static void extract_keys_from_wbem_path(IWbemPath *wp, std::vector<KeyItem> &keys)
+    {
+        IWbemPathKeyList *kl = nullptr;
+        if (SUCCEEDED(wp->GetKeyList(&kl)) && kl) {
+            ULONG kc = 0;
+            if (SUCCEEDED(kl->GetCount(&kc))) {
+                for (ULONG i = 0; i < kc; i++) {
+                    ULONG nlen = 0, cim = 0;
+                    VARIANT kv; tt_VariantInit(&kv);
+                    if (SUCCEEDED(kl->GetKey2(i, 0, &nlen, nullptr, &kv, &cim))) {
+                        KeyItem item;
+                        if (nlen > 1) {
+                            item.name.resize(nlen - 1);
+                            VARIANT kv2; tt_VariantInit(&kv2);
+                            if (SUCCEEDED(kl->GetKey2(i, 0, &nlen, (LPWSTR)item.name.data(), &kv2, &cim))) {
+                                tt_VariantClear(&kv);
+                                kv = kv2;
+                            } else {
+                                tt_VariantClear(&kv2);
+                                item.name.clear();
+                            }
+                        }
+                        item.vt = kv.vt;
+                        if (kv.vt == VT_BSTR && kv.bstrVal) item.sval = (const char16_t *)kv.bstrVal;
+                        else if (kv.vt == VT_BOOL) item.ival = kv.boolVal;
+                        else if (kv.vt == VT_I4) item.ival = kv.lVal;
+                        keys.push_back(std::move(item));
+                    }
+                    tt_VariantClear(&kv);
+                }
+            }
+            kl->Release();
+        }
+    }
+
+    HRESULT parse_via_wbem_path(const std::u16string &text, ULONG mode, bool full_path)
+    {
+        IWbemPath *wp = nullptr;
+        HRESULT hr = tt_com_create(CLSID_WbemDefPath, IID_IWbemPath, (void **)&wp);
+        if (FAILED(hr) || !wp) return WBEM_E_FAILED;
+        hr = wp->SetText(mode, (LPCWSTR)text.c_str());
+        if (FAILED(hr)) {
+            wp->Release();
+            return WBEM_E_FAILED;
+        }
+        std::u16string srv;
+        ULONG slen = 0;
+        bool has_srv = false;
+        if (wp->GetServer(&slen, nullptr) == S_OK && slen > 0) {
+            has_srv = true;
+            if (slen > 1) {
+                srv.resize(slen - 1);
+                if (wp->GetServer(&slen, (LPWSTR)srv.data()) != S_OK) srv.clear();
+            }
+        }
+        ULONG nsc = 0;
+        wp->GetNamespaceCount(&nsc);
+        if (!full_path && (has_srv || nsc > 0)) {
+            wp->Release();
+            return WBEM_E_FAILED;
+        }
+        std::u16string ns = read_wpath_text(wp, WBEMPATH_GET_NAMESPACE_ONLY);
+        std::u16string rel = read_wpath_text(wp, WBEMPATH_GET_RELATIVE_ONLY);
+        std::u16string cls;
+        ULONG clen = 0;
+        if (wp->GetClassName(&clen, nullptr) == S_OK && clen > 1) {
+            cls.resize(clen - 1);
+            if (wp->GetClassName(&clen, (LPWSTR)cls.data()) != S_OK) cls.clear();
+        }
+        ULONGLONG info = 0;
+        wp->GetInfo(0, &info);
+        bool is_cls = (info & WBEMPATH_INFO_IS_CLASS_REF) != 0;
+        bool is_sgl = (info & WBEMPATH_INFO_IS_SINGLETON) != 0;
+
+        std::vector<KeyItem> keys;
+        extract_keys_from_wbem_path(wp, keys);
+        std::u16string canon = read_wpath_text(wp, (has_srv || !ns.empty()) ? WBEMPATH_GET_SERVER_TOO : WBEMPATH_GET_RELATIVE_ONLY);
+        wp->Release();
+
+        tt::ScopedLock l(lock_);
+        if (full_path) {
+            server_ = std::move(srv);
+            ns_ = std::move(ns);
+            cls_ = std::move(cls);
+            relpath_ = std::move(rel);
+            is_class_ = is_cls;
+            is_singleton_ = is_sgl;
+            keys_ = std::move(keys);
+            path_ = canon.empty() ? text : std::move(canon);
+        } else {
+            cls_ = std::move(cls);
+            relpath_ = std::move(rel);
+            is_class_ = is_cls;
+            is_singleton_ = is_sgl;
+            keys_ = std::move(keys);
+            rebuild_path_locked();
+        }
+        return S_OK;
+    }
+
 public:
     SWbemObjectPath() = default;
+    ~SWbemObjectPath() { pthread_mutex_destroy(&lock_); }
     explicit SWbemObjectPath(IWbemClassObject *obj)
     {
         auto rd = [&](const char16_t *p) -> std::u16string {
@@ -1767,6 +1900,14 @@ public:
             is_class_ = (g.lVal == WBEM_GENUS_CLASS);
         tt_VariantClear(&g);
         if (relpath_.size() >= 2 && relpath_.compare(relpath_.size() - 2, 2, u"=@") == 0) is_singleton_ = true;
+        if (!relpath_.empty() && !is_class_ && !is_singleton_) {
+            IWbemPath *wp = nullptr;
+            if (SUCCEEDED(tt_com_create(CLSID_WbemDefPath, IID_IWbemPath, (void **)&wp)) && wp) {
+                if (SUCCEEDED(wp->SetText(WBEMPATH_CREATE_ACCEPT_RELATIVE, (LPCWSTR)relpath_.c_str())))
+                    extract_keys_from_wbem_path(wp, keys_);
+                wp->Release();
+            }
+        }
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ISWbemObjectPath, &IID_IDispatch_ }); }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
@@ -1842,35 +1983,244 @@ public:
         if (SUCCEEDED(hr)) set_result_bstr(res, b);
         return hr;
     }
-    HRESULT WINAPI get_Path(BSTR *v) override { if (!v) return E_POINTER; *v = bstr(path_); return S_OK; }
-    HRESULT WINAPI put_Path(BSTR v) override { path_ = v ? (const char16_t *)v : u""; return S_OK; }
-    HRESULT WINAPI get_RelPath(BSTR *v) override { if (!v) return E_POINTER; *v = bstr(relpath_); return S_OK; }
-    HRESULT WINAPI put_RelPath(BSTR v) override { relpath_ = v ? (const char16_t *)v : u""; return S_OK; }
-    HRESULT WINAPI get_Server(BSTR *v) override { if (!v) return E_POINTER; *v = bstr(server_); return S_OK; }
-    HRESULT WINAPI put_Server(BSTR v) override { server_ = v ? (const char16_t *)v : u""; return S_OK; }
-    HRESULT WINAPI get_Namespace(BSTR *v) override { if (!v) return E_POINTER; *v = bstr(ns_); return S_OK; }
-    HRESULT WINAPI put_Namespace(BSTR v) override { ns_ = v ? (const char16_t *)v : u""; return S_OK; }
-    HRESULT WINAPI get_ParentNamespace(BSTR *v) override
+    HRESULT WINAPI get_Path(BSTR *v) override
     {
-        if (!v) return E_POINTER;
-        size_t s = ns_.find_last_of(u'\\');
-        *v = bstr(s == std::u16string::npos ? u"" : ns_.substr(0, s));
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+        std::u16string s;
+        { tt::ScopedLock l(lock_); s = path_; }
+        *v = bstr(s);
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI put_Path(BSTR v) override
+    {
+        std::u16string in;
+        if (!probe_bstr_copy(v, &in)) return E_INVALIDARG;
+        if (in.empty()) {
+            tt::ScopedLock l(lock_);
+            path_.clear(); relpath_.clear(); server_.clear(); ns_.clear(); cls_.clear();
+            keys_.clear(); is_class_ = false; is_singleton_ = false;
+            return S_OK;
+        }
+        return parse_via_wbem_path(in, WBEMPATH_CREATE_ACCEPT_ALL, true);
+    }
+    HRESULT WINAPI get_RelPath(BSTR *v) override
+    {
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+        std::u16string s;
+        { tt::ScopedLock l(lock_); s = relpath_; }
+        *v = bstr(s);
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI put_RelPath(BSTR v) override
+    {
+        std::u16string in;
+        if (!probe_bstr_copy(v, &in)) return E_INVALIDARG;
+        if (in.empty()) {
+            tt::ScopedLock l(lock_);
+            relpath_.clear(); cls_.clear(); keys_.clear(); is_class_ = false; is_singleton_ = false;
+            rebuild_path_locked();
+            return S_OK;
+        }
+        return parse_via_wbem_path(in, WBEMPATH_CREATE_ACCEPT_RELATIVE, false);
+    }
+    HRESULT WINAPI get_Server(BSTR *v) override
+    {
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+        std::u16string s;
+        { tt::ScopedLock l(lock_); s = server_; }
+        *v = bstr(s);
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI put_Server(BSTR v) override
+    {
+        std::u16string in;
+        if (!probe_bstr_copy(v, &in)) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        server_ = std::move(in);
+        rebuild_path_locked();
         return S_OK;
     }
-    HRESULT WINAPI get_DisplayName(BSTR *v) override { if (!v) return E_POINTER; *v = bstr(u"winmgmts:" + path_); return S_OK; }
-    HRESULT WINAPI put_DisplayName(BSTR v) override { path_ = v ? (const char16_t *)v : u""; return S_OK; }
-    HRESULT WINAPI get_Class(BSTR *v) override { if (!v) return E_POINTER; *v = bstr(cls_); return S_OK; }
-    HRESULT WINAPI put_Class(BSTR v) override { cls_ = v ? (const char16_t *)v : u""; return S_OK; }
-    HRESULT WINAPI get_IsClass(VARIANT_BOOL *v) override { if (!v) return E_POINTER; *v = is_class_ ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI SetAsClass() override { is_class_ = true; is_singleton_ = false; return S_OK; }
-    HRESULT WINAPI get_IsSingleton(VARIANT_BOOL *v) override { if (!v) return E_POINTER; *v = is_singleton_ ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI SetAsSingleton() override { is_singleton_ = true; is_class_ = false; return S_OK; }
-    HRESULT WINAPI get_Keys(ISWbemNamedValueSet **k) override { if (!k) return E_POINTER; *k = SWbemNamedValueSet::create(); return *k ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI get_Security_(ISWbemSecurity **s) override { if (!s) return E_POINTER; *s = new (std::nothrow) SWbemSecurity(); return *s ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI get_Locale(BSTR *v) override { if (!v) return E_POINTER; *v = bstr(locale_); return S_OK; }
-    HRESULT WINAPI put_Locale(BSTR v) override { locale_ = v ? (const char16_t *)v : u""; return S_OK; }
-    HRESULT WINAPI get_Authority(BSTR *v) override { if (!v) return E_POINTER; *v = bstr(auth_); return S_OK; }
-    HRESULT WINAPI put_Authority(BSTR v) override { auth_ = v ? (const char16_t *)v : u""; return S_OK; }
+    HRESULT WINAPI get_Namespace(BSTR *v) override
+    {
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+        std::u16string s;
+        { tt::ScopedLock l(lock_); s = ns_; }
+        *v = bstr(s);
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI put_Namespace(BSTR v) override
+    {
+        std::u16string in;
+        if (!probe_bstr_copy(v, &in)) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        ns_ = std::move(in);
+        rebuild_path_locked();
+        return S_OK;
+    }
+    HRESULT WINAPI get_ParentNamespace(BSTR *v) override
+    {
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+        std::u16string parent;
+        {
+            tt::ScopedLock l(lock_);
+            size_t s = ns_.find_last_of(u'\\');
+            if (s != std::u16string::npos) parent = ns_.substr(0, s);
+        }
+        *v = bstr(parent);
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI get_DisplayName(BSTR *v) override
+    {
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+        std::u16string s;
+        { tt::ScopedLock l(lock_); s = u"winmgmts:" + path_; }
+        *v = bstr(s);
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI put_DisplayName(BSTR v) override
+    {
+        std::u16string in;
+        if (!probe_bstr_copy(v, &in)) return E_INVALIDARG;
+        size_t pos = 0;
+        if (in.size() >= 9 && ieq_u16(in.substr(0, 9), u"winmgmts:")) {
+            pos = 9;
+            while (pos < in.size() && (in[pos] == u'{' || in[pos] == u'[')) {
+                char16_t endch = (in[pos] == u'{') ? u'}' : u']';
+                size_t close = in.find(endch, pos);
+                if (close == std::u16string::npos) return WBEM_E_FAILED;
+                pos = close + 1;
+            }
+            if (pos < in.size() && in[pos] == u'!') pos++;
+        }
+        std::u16string rest = in.substr(pos);
+        if (rest.empty()) {
+            tt::ScopedLock l(lock_);
+            path_.clear(); relpath_.clear(); server_.clear(); ns_.clear(); cls_.clear();
+            keys_.clear(); is_class_ = false; is_singleton_ = false;
+            return S_OK;
+        }
+        return parse_via_wbem_path(rest, WBEMPATH_CREATE_ACCEPT_ALL, true);
+    }
+    HRESULT WINAPI get_Class(BSTR *v) override
+    {
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+        std::u16string s;
+        { tt::ScopedLock l(lock_); s = cls_; }
+        *v = bstr(s);
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI put_Class(BSTR v) override
+    {
+        std::u16string in;
+        if (!probe_bstr_copy(v, &in)) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        cls_ = std::move(in);
+        if (cls_.empty()) { relpath_.clear(); keys_.clear(); is_class_ = false; is_singleton_ = false; }
+        else if (is_singleton_) relpath_ = cls_ + u"=@";
+        else if (keys_.empty()) { relpath_ = cls_; is_class_ = true; }
+        else {
+            size_t sep = relpath_.find_first_of(u".=");
+            relpath_ = (sep != std::u16string::npos) ? (cls_ + relpath_.substr(sep)) : cls_;
+        }
+        rebuild_path_locked();
+        return S_OK;
+    }
+    HRESULT WINAPI get_IsClass(VARIANT_BOOL *v) override
+    {
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+        bool ic = false;
+        { tt::ScopedLock l(lock_); ic = is_class_; }
+        *v = ic ? VARIANT_TRUE : VARIANT_FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI SetAsClass() override
+    {
+        tt::ScopedLock l(lock_);
+        is_class_ = true;
+        is_singleton_ = false;
+        keys_.clear();
+        relpath_ = cls_;
+        rebuild_path_locked();
+        return S_OK;
+    }
+    HRESULT WINAPI get_IsSingleton(VARIANT_BOOL *v) override
+    {
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+        bool is = false;
+        { tt::ScopedLock l(lock_); is = is_singleton_; }
+        *v = is ? VARIANT_TRUE : VARIANT_FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI SetAsSingleton() override
+    {
+        tt::ScopedLock l(lock_);
+        is_singleton_ = true;
+        is_class_ = false;
+        keys_.clear();
+        relpath_ = cls_.empty() ? std::u16string() : (cls_ + u"=@");
+        rebuild_path_locked();
+        return S_OK;
+    }
+    HRESULT WINAPI get_Keys(ISWbemNamedValueSet **k) override
+    {
+        if (!k || !tt_mem_writable(k, sizeof(*k))) return E_POINTER;
+        *k = nullptr;
+        std::vector<KeyItem> snap;
+        { tt::ScopedLock l(lock_); snap = keys_; }
+        SWbemNamedValueSet *nvs = SWbemNamedValueSet::create();
+        if (!nvs) return E_OUTOFMEMORY;
+        if (IWbemContext *ctx = nvs->context()) {
+            for (const auto &item : snap) {
+                VARIANT kv; tt_VariantInit(&kv);
+                kv.vt = item.vt;
+                if (item.vt == VT_BSTR) kv.bstrVal = bstr(item.sval);
+                else if (item.vt == VT_BOOL) kv.boolVal = (VARIANT_BOOL)item.ival;
+                else if (item.vt == VT_I4) kv.lVal = (LONG)item.ival;
+                ctx->SetValue((LPCWSTR)item.name.c_str(), 0, &kv);
+                tt_VariantClear(&kv);
+            }
+        }
+        *k = nvs;
+        return S_OK;
+    }
+    HRESULT WINAPI get_Security_(ISWbemSecurity **s) override
+    {
+        if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER;
+        *s = new (std::nothrow) SWbemSecurity();
+        return *s ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI get_Locale(BSTR *v) override
+    {
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+        std::u16string s;
+        { tt::ScopedLock l(lock_); s = locale_; }
+        *v = bstr(s);
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI put_Locale(BSTR v) override
+    {
+        std::u16string in;
+        if (!probe_bstr_copy(v, &in)) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        locale_ = std::move(in);
+        return S_OK;
+    }
+    HRESULT WINAPI get_Authority(BSTR *v) override
+    {
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+        std::u16string s;
+        { tt::ScopedLock l(lock_); s = auth_; }
+        *v = bstr(s);
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI put_Authority(BSTR v) override
+    {
+        std::u16string in;
+        if (!probe_bstr_copy(v, &in)) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        auth_ = std::move(in);
+        return S_OK;
+    }
 };
 
 /* ------------------------------------------------------------------ ISWbemObject (with dynamic WMI property IDispatch) */

@@ -479,10 +479,14 @@ static void test_h16g_18_winrt_gamebar(void *page)
         struct { GbVtbl *lpVtbl; } *gb = NULL;
         HRESULT hr = fnRoGet(cls, &IID_IGameBarStatics_, (void **)&gb);
         if (SUCCEEDED(hr) && gb) {
+            /* Win11 26100 (p8r6 sat_com/winrt_gamebar): add_VisibilityChanged QIs for IEventHandler<IInspectable*>. */
+            static const GUID IID_IEventHandler_IInspectable_ = { 0xC50898F6, 0xC536, 0x5F47, { 0x85, 0x83, 0x8B, 0x2C, 0x24, 0x38, 0xA1, 0x3B } };
             MockObj h;
             init_mock(&h);
             protect_rw(page);
-            h.protect_on_addref = 1;
+            h.qi_has_match = 1;
+            h.qi_match = IID_IEventHandler_IInspectable_;
+            h.protect_on_qi = 1;
             h.page_to_protect = page;
             hr = gb->lpVtbl->add_Vis(gb, &h, (EventRegTok *)page);
             protect_rw(page);
