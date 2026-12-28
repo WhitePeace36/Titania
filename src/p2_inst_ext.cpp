@@ -1545,10 +1545,27 @@ static WINAPI HANDLE tt_WIMCreateFile(const WCHAR *path, DWORD desired_access, D
     } else {
         ssize_t rn;
         do { rn = pread(fd, &arch->hdr, sizeof(arch->hdr), 0); } while (rn < 0 && errno == EINTR);
-        if (rn != (ssize_t)sizeof(arch->hdr) ||
-            memcmp(arch->hdr.ImageTag, "MSWIM\0\0\0", 8) != 0 ||
-            arch->hdr.cbSize < sizeof(WIM_HEADER_)) {
+        if (rn < 8 || memcmp(arch->hdr.ImageTag, "MSWIM\0\0\0", 8) != 0) {
             tt_set_last_error(11 /* ERROR_BAD_FORMAT */);
+            return nullptr;
+        }
+        uint64_t fsz = (st.st_size >= 0) ? (uint64_t)st.st_size : 0ull;
+        auto res_valid = [&](const WIM_RESHDR_DISK_SHORT_ &r, bool required) -> bool {
+            uint64_t rsz = wim_reshdr_size(r);
+            if (r.Offset == 0 && rsz == 0 && r.OriginalSize == 0) return !required;
+            return r.Offset >= sizeof(WIM_HEADER_) && rsz > 0 &&
+                   r.Offset <= fsz && rsz <= fsz - r.Offset;
+        };
+        bool hdr_ok = (rn == (ssize_t)sizeof(arch->hdr)) &&
+                      (arch->hdr.cbSize == sizeof(WIM_HEADER_)) &&
+                      (arch->hdr.dwVersion == 0x00010D00u || arch->hdr.dwVersion == 0x00000E00u) &&
+                      (arch->hdr.usPartNumber >= 1 && arch->hdr.usTotalParts >= arch->hdr.usPartNumber) &&
+                      res_valid(arch->hdr.rhOffsetTable, arch->hdr.dwImageCount > 0) &&
+                      res_valid(arch->hdr.rhXmlData, arch->hdr.dwImageCount > 0) &&
+                      res_valid(arch->hdr.rhBootMetadata, false) &&
+                      res_valid(arch->hdr.rhIntegrity, false);
+        if (!hdr_ok) {
+            tt_set_last_error(ERROR_INVALID_DATA);
             return nullptr;
         }
         if (arch->hdr.dwFlags & 0x00100000u) arch->compression = 3;

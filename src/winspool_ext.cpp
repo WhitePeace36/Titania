@@ -5338,8 +5338,10 @@ static WINAPI LONG tt_CreatePrintAsyncNotifyChannel(LPCWSTR name, const ws_guid_
 
 static WINAPI DWORD tt_DeleteJobNamedProperty(HANDLE hp, DWORD job_id, LPCWSTR name)
 {
+    bool is_srv = false;
     tt_printer_desc d{};
-    if (!tt_ws_is_valid_handle(hp, nullptr, &d, nullptr)) return ERR_INVALID_HANDLE_;
+    if (!tt_ws_is_valid_handle(hp, &is_srv, &d, nullptr)) return ERR_INVALID_HANDLE_;
+    if (is_srv) return ERR_INVALID_PARAM_;
     if (!non_empty_wstr(name)) return ERR_INVALID_PARAM_;
     tt_wstr pname = lower_w(read_str_arg(name, true));
     spooler_state &s = S();
@@ -5426,8 +5428,10 @@ static WINAPI DWORD tt_EnumJobNamedProperties(HANDLE hp, DWORD job_id, DWORD *cn
         return ERR_INVALID_PARAM_;
     *cnt = 0;
     *props = nullptr;
+    bool is_srv = false;
     tt_printer_desc d{};
-    if (!tt_ws_is_valid_handle(hp, nullptr, &d, nullptr)) return ERR_INVALID_HANDLE_;
+    if (!tt_ws_is_valid_handle(hp, &is_srv, &d, nullptr)) return ERR_INVALID_HANDLE_;
+    if (is_srv) return ERR_INVALID_PARAM_;
     std::vector<std::shared_ptr<stored_job_prop>> snap;
     {
         spooler_state &s = S();
@@ -5513,8 +5517,10 @@ static WINAPI LONG tt_GetCorePrinterDriversA(LPCSTR srv, LPCSTR env, LPCSTR deps
 
 static WINAPI DWORD tt_GetJobNamedPropertyValue(HANDLE hp, DWORD job_id, LPCWSTR name, void *val)
 {
+    bool is_srv = false;
     tt_printer_desc d{};
-    if (!tt_ws_is_valid_handle(hp, nullptr, &d, nullptr)) return ERR_INVALID_HANDLE_;
+    if (!tt_ws_is_valid_handle(hp, &is_srv, &d, nullptr)) return ERR_INVALID_HANDLE_;
+    if (is_srv) return ERR_INVALID_PARAM_;
     NTSTATUS st = 0;
     if (!non_empty_wstr(name) || !val || !tt_probe_write_range(val, sizeof(PrintPropertyValue_), &st))
         return ERR_INVALID_PARAM_;
@@ -5679,8 +5685,10 @@ static WINAPI LONG tt_ReportJobProcessingProgress(HANDLE hp, ULONG job_id, DWORD
 
 static WINAPI DWORD tt_SetJobNamedProperty(HANDLE hp, DWORD job_id, const void *prop)
 {
+    bool is_srv = false;
     tt_printer_desc d{};
-    if (!tt_ws_is_valid_handle(hp, nullptr, &d, nullptr)) return ERR_INVALID_HANDLE_;
+    if (!tt_ws_is_valid_handle(hp, &is_srv, &d, nullptr)) return ERR_INVALID_HANDLE_;
+    if (is_srv) return ERR_INVALID_PARAM_;
     NTSTATUS st = 0;
     if (!prop || !tt_probe_read_range(prop, sizeof(PrintNamedProperty_), &st)) return ERR_INVALID_PARAM_;
     PrintNamedProperty_ p{};

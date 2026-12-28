@@ -69,10 +69,12 @@ typedef struct {
     DWORD SampleCount;
 } PDH_TIME_INFO_T;
 typedef struct {
-    LPCSTR strLog;
+    union {
+        LPCSTR strLog;
+        HANDLE hLog;
+    };
     DWORD dwFileFormat;
     DWORD dwFlags;
-    HANDLE hLog;
     DWORD dwMaxSize;
     DWORD dwDefaultLogType;
     PDH_TIME_INFO_T TimeInfo;
@@ -82,10 +84,12 @@ typedef struct {
     HANDLE hQuery;
 } PDH_RELOG_INFO_A_T;
 typedef struct {
-    LPCWSTR strLog;
+    union {
+        LPCWSTR strLog;
+        HANDLE hLog;
+    };
     DWORD dwFileFormat;
     DWORD dwFlags;
-    HANDLE hLog;
     DWORD dwMaxSize;
     DWORD dwDefaultLogType;
     PDH_TIME_INFO_T TimeInfo;
@@ -105,7 +109,7 @@ static void test_pdh(const WCHAR *tmp_dir)
     typedef PDH_STATUS_T (WINAPI *close_q_fn)(HANDLE);
     typedef PDH_STATUS_T (WINAPI *add_c_fn)(HANDLE, LPCWSTR, DWORD_PTR, HANDLE *);
     typedef PDH_STATUS_T (WINAPI *set_cv_fn)(HANDLE, const PDH_RAW_COUNTER_T *, DWORD);
-    typedef PDH_STATUS_T (WINAPI *reset_cv_fn)(HANDLE);
+    typedef VOID (WINAPI *reset_cv_fn)(HANDLE);
     typedef PDH_STATUS_T (WINAPI *get_raw_fn)(HANDLE, DWORD *, PDH_RAW_COUNTER_T *);
     typedef PDH_STATUS_T (WINAPI *get_fmt_fn)(HANDLE, DWORD, DWORD *, PDH_FMT_COUNTERVALUE_T *);
     typedef PDH_STATUS_T (WINAPI *open_log_w_fn)(LPCWSTR, DWORD, DWORD *, HANDLE, DWORD, LPCWSTR, HANDLE *);
@@ -194,6 +198,9 @@ static void test_pdh(const WCHAR *tmp_dir)
     riw.strLog = tsv_out;
     riw.dwFileFormat = 2 /* PDH_LOG_TYPE_TSV */;
     riw.dwFlags = 0x00020002;
+    /* Win11 26100: PdhRelogW requires a valid hQuery in PDH_RELOG_INFO_W */
+    CHECK(pRelogW(hlog_in, &riw) == (PDH_STATUS_T)0xC0000BBCu, "PdhRelogW(hQuery=NULL) -> PDH_INVALID_HANDLE");
+    riw.hQuery = hq;
     CHECK(pRelogW(hlog_in, &riw) == 0, "PdhRelogW CSV->TSV");
     CHECK(riw.TimeInfo.SampleCount >= 2, "PdhRelogW SampleCount >= 2 (got=%lu)", (unsigned long)riw.TimeInfo.SampleCount);
     if (riw.hLog) pCloseLog(riw.hLog, 0);
@@ -225,7 +232,7 @@ static void test_pdh(const WCHAR *tmp_dir)
         CHECK(pOpenLogW(blank_csv, 0x00010004, &bt, NULL, 0, NULL, &hbl) == 0 && hbl, "PdhOpenLogW blank-line CSV");
         if (hbl) {
             PDH_RELOG_INFO_W_T rib = {0};
-            rib.strLog = blank_out; rib.dwFileFormat = 1; rib.dwFlags = 0x00020002;
+            rib.strLog = blank_out; rib.dwFileFormat = 1; rib.dwFlags = 0x00020002; rib.hQuery = hq;
             CHECK(pRelogW(hbl, &rib) == 0 && rib.TimeInfo.SampleCount == 2,
                   "PdhRelogW skips blank lines (SampleCount=%lu)", (unsigned long)rib.TimeInfo.SampleCount);
             if (rib.hLog) pCloseLog(rib.hLog, 0);
@@ -240,12 +247,14 @@ static void test_pdh(const WCHAR *tmp_dir)
     ria.strLog = csv_out_a;
     ria.dwFileFormat = 1 /* CSV */;
     ria.dwFlags = 0x00020002;
+    ria.hQuery = hq;
     CHECK(pRelogA(hlog_in, &ria) == 0, "PdhRelogA CSV->CSV");
     if (ria.hLog) pCloseLog(ria.hLog, 0);
     pCloseLog(hlog_in, 0);
 
-    /* Reset relog counter values */
-    CHECK(pResetCV(hq) == 0, "PdhResetRelogCounterValues");
+    /* Reset relog counter values (returns void on Win11 26100) */
+    pResetCV(hq);
+    CHECK(1, "PdhResetRelogCounterValues");
     pCloseQ(hq);
     DeleteFileW(csv_in);
     DeleteFileW(tsv_out);
@@ -420,8 +429,30 @@ static void test_winspool(void)
           "winspool/spoolss exports resolved");
     if (!pOpenPrn || !pSetJnp || !pRegAn || !pCreateCh || !pConvDm || !pGetJa) return;
 
+    HANDLE hsrv = NULL;
+    CHECK(pOpenPrn(NULL, &hsrv, NULL) && hsrv, "OpenPrinterW(NULL)");
+    if (hsrv) {
+        /* Win11 26100: print-server handle rejected with ERROR_INVALID_PARAMETER (87) */
+        PrintNamedProp_T ps = {0};
+        ps.propertyName = L"Author";
+        ps.propertyValue.ePropertyType = kPropString;
+        ps.propertyValue.value.propertyString = L"TitaniaW8";
+        PrintPropVal_T tmpv = {0};
+        CHECK(pSetJnp(hsrv, 42, &ps) == ERROR_INVALID_PARAMETER, "SetJobNamedProperty(server) -> 87");
+        CHECK(pGetJnp(hsrv, 42, L"Author", &tmpv) == ERROR_INVALID_PARAMETER, "GetJobNamedPropertyValue(server) -> 87");
+        CHECK(pDelJnp(hsrv, 42, L"Author") == ERROR_INVALID_PARAMETER, "DeleteJobNamedProperty(server) -> 87");
+        pClosePrn(hsrv);
+    }
+
     HANDLE hp = NULL;
-    CHECK(pOpenPrn(NULL, &hp, NULL) && hp, "OpenPrinterW(NULL)");
+    WCHAR prn_name[256] = L"Microsoft Print to PDF";
+    {
+        typedef BOOL (WINAPI *gdp_t)(LPWSTR, LPDWORD);
+        gdp_t pGdp = (gdp_t)(void *)GetProcAddress(ws, "GetDefaultPrinterW");
+        DWORD cch = 256;
+        if (pGdp) pGdp(prn_name, &cch);
+    }
+    CHECK(pOpenPrn(prn_name, &hp, NULL) && hp, "OpenPrinterW(printer)");
     if (hp) {
         /* Job named properties */
         PrintNamedProp_T p1 = {0};

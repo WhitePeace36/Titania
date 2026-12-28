@@ -558,7 +558,8 @@ static void test_dnsapi_overflow(void)
     }
     if (pValW && pValA) {
         DWORD ips[2] = { 0x0100007Fu, 0x0100007Fu };
-        CHECK(pValW(2, ips, NULL) == 0, "DnsValidateServerArray_W normal");
+        CHECK(pValW(2, ips, L"") == 0, "DnsValidateServerArray_W normal");
+        CHECK(pValW(2, ips, NULL) == ERROR_INVALID_PARAMETER, "DnsValidateServerArray_W NULL query");
         CHECK(pValW(0x40000001u, ips, NULL) == ERROR_INVALID_PARAMETER, "DnsValidateServerArray_W wrap");
         CHECK(pValA(0x40000001u, ips, NULL) == ERROR_INVALID_PARAMETER, "DnsValidateServerArray_A wrap");
     }

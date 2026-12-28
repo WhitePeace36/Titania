@@ -3845,19 +3845,38 @@ static WINAPI HANDLE tt_EvtQuery(HANDLE session, const WCHAR *path, const WCHAR 
     }
 
     DWORD err = 0;
-    std::u16string q_str;
+    std::u16string q_str, qt;
     if (query) {
         if (!read_guest_wstr(query, 65536, q_str, &err)) {
             tt_set_last_error(err);
             return nullptr;
         }
-        std::u16string qt = trim_u16(q_str);
-        if (!qt.empty() && qt.front() == u'<' && !validate_xml_query(qt)) {
+        qt = trim_u16(q_str);
+        if (qt.empty()) {
+            tt_set_last_error(ERROR_EVT_INVALID_QUERY_);
+            return nullptr;
+        }
+    }
+    std::u16string file_p;
+    if (path && src_kind == EVT_QUERY_FILE_PATH) {
+        if (!read_guest_wstr(path, 32768, file_p, &err)) {
+            tt_set_last_error(err);
+            return nullptr;
+        }
+        LogInfoData tmp;
+        DWORD fe = inspect_evtx_file(file_p, tmp);
+        if (fe != ERROR_SUCCESS) {
+            tt_set_last_error(fe == ERROR_EVT_INVALID_EVENT_DATA_ ? 1287u /* ERROR_UNIDENTIFIED_ERROR */ : fe);
+            return nullptr;
+        }
+    }
+    if (query) {
+        if (qt.front() == u'<' && !validate_xml_query(qt)) {
             set_extended_status(u"Malformed structured XML query");
             tt_set_last_error(ERROR_EVT_MALFORMED_XML_TEXT_);
             return nullptr;
         }
-        if ((qt.empty() || qt.front() != u'<') && !xpath_query_ok(qt)) {
+        if (qt.front() != u'<' && !xpath_query_ok(qt)) {
             tt_set_last_error(ERROR_EVT_INVALID_QUERY_);
             return nullptr;
         }
@@ -3867,12 +3886,12 @@ static WINAPI HANDLE tt_EvtQuery(HANDLE session, const WCHAR *path, const WCHAR 
     if (!obj) { tt_set_last_error(ERROR_OUTOFMEMORY); return nullptr; }
     obj->flags = flags;
     if (path) {
-        std::u16string p;
-        if (!read_guest_wstr(path, 32768, p, &err)) {
-            tt_set_last_error(err);
-            return nullptr;
-        }
         if (src_kind == EVT_QUERY_CHANNEL_PATH) {
+            std::u16string p;
+            if (!read_guest_wstr(path, 32768, p, &err)) {
+                tt_set_last_error(err);
+                return nullptr;
+            }
             if (!is_valid_channel_path(p)) {
                 tt_set_last_error(ERROR_EVT_INVALID_CHANNEL_PATH_);
                 return nullptr;
@@ -3893,16 +3912,10 @@ static WINAPI HANDLE tt_EvtQuery(HANDLE session, const WCHAR *path, const WCHAR 
                 }
             }
         } else {
-            LogInfoData tmp;
-            DWORD fe = inspect_evtx_file(p, tmp);
-            if (fe != ERROR_SUCCESS) {
-                tt_set_last_error(fe);
-                return nullptr;
-            }
-            obj->query_names.push_back(p);
+            obj->query_names.push_back(file_p);
             obj->query_statuses.push_back(ERROR_SUCCESS);
             std::vector<EvtEventData> file_ev;
-            load_local_evtx_records(p, (flags & EVT_QUERY_REVERSE) != 0, file_ev);
+            load_local_evtx_records(file_p, (flags & EVT_QUERY_REVERSE) != 0, file_ev);
             for (auto &ev : file_ev) {
                 if (q_str.empty() || xpath_matches_event(q_str, ev)) {
                     if (!tt::try_vec_grow(obj->events, obj->events.size() + 1u)) break;

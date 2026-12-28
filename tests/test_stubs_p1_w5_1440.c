@@ -947,7 +947,7 @@ static BOOL write_omap_pdb(const char *path)
      * 8: Stream 1 (PDB info stream: 28 bytes matching RSDS Age=1, GUID=0)
      */
     const DWORD B = 4096;
-    const DWORD NB = 9;
+    const DWORD NB = 10;
     BYTE *buf = (BYTE *)calloc(NB, B);
     if (!buf) return FALSE;
 
@@ -957,8 +957,8 @@ static BOOL write_omap_pdb(const char *path)
     wr32_le(buf + 36, 1);      /* FreeBlockMapBlock */
     wr32_le(buf + 40, NB);     /* NumBlocks */
     /* Stream Directory: 6 streams (0..5):
-     * count(4) + 6 sizes(24) + block lists: s0(0), s1(1 blk=8), s2(0), s3(1 blk=5), s4(1 blk=6), s5(1 blk=7) => 4 + 24 + 16 = 44 bytes */
-    wr32_le(buf + 44, 44);     /* NumDirectoryBytes */
+     * count(4) + 6 sizes(24) + block lists: s0(0), s1(1 blk=8), s2(1 blk=9), s3(1 blk=5), s4(1 blk=6), s5(1 blk=7) => 4 + 24 + 20 = 48 bytes */
+    wr32_le(buf + 44, 48);     /* NumDirectoryBytes */
     wr32_le(buf + 48, 0);      /* Unknown */
     wr32_le(buf + 52, 3);      /* BlockMapAddr = block 3 */
 
@@ -969,22 +969,30 @@ static BOOL write_omap_pdb(const char *path)
     BYTE *sd = buf + 4 * B;
     wr32_le(sd + 0, 6);        /* NumStreams = 6 */
     wr32_le(sd + 4, 0);        /* stream 0 size */
-    wr32_le(sd + 8, 28);       /* stream 1 (PDB info): 28 bytes */
-    wr32_le(sd + 12, 0);       /* stream 2 size */
+    wr32_le(sd + 8, 48);       /* stream 1 (PDB info + empty Named Stream Map): 48 bytes */
+    wr32_le(sd + 12, 56);      /* stream 2 (TPI header): 56 bytes */
     wr32_le(sd + 16, 76);      /* stream 3 (DBI): 64 + 12 = 76 bytes */
     wr32_le(sd + 20, 16);      /* stream 4 (OMAP_TO_SRC): 2 * 8 = 16 bytes */
     wr32_le(sd + 24, 8);       /* stream 5 (OMAP_FROM_SRC): 1 * 8 = 8 bytes */
     wr32_le(sd + 28, 8);       /* stream 1 block = 8 */
-    wr32_le(sd + 32, 5);       /* stream 3 block = 5 */
-    wr32_le(sd + 36, 6);       /* stream 4 block = 6 */
-    wr32_le(sd + 40, 7);       /* stream 5 block = 7 */
+    wr32_le(sd + 32, 9);       /* stream 2 block = 9 */
+    wr32_le(sd + 36, 5);       /* stream 3 block = 5 */
+    wr32_le(sd + 40, 6);       /* stream 4 block = 6 */
+    wr32_le(sd + 44, 7);       /* stream 5 block = 7 */
 
-    /* Block 8: Stream 1 (PDB info stream) */
+    /* Block 8: Stream 1 (PDB info stream + empty Named Stream Map) */
     BYTE *s1 = buf + 8 * B;
     wr32_le(s1 + 0, 20000404u); /* Version = VC70 */
     wr32_le(s1 + 4, 0x65000001u); /* Signature */
     wr32_le(s1 + 8, 1);         /* Age = 1 */
-    /* GUID at s1 + 12..27 = all zero, matching write_pe_with_pdb RSDS */
+    /* GUID at s1 + 12..27 = all zero, matching write_pe_with_pdb RSDS; bytes 28..47 = 0 (empty named stream map) */
+
+    /* Block 9: Stream 2 (valid 56-byte TPI header, 0 type records) */
+    BYTE *s2 = buf + 9 * B;
+    wr32_le(s2 + 0, 20040203u); /* Version = V80 */
+    wr32_le(s2 + 4, 56u);       /* HeaderSize = 56 */
+    wr32_le(s2 + 8, 0x1000u);   /* TypeIndexBegin */
+    wr32_le(s2 + 12, 0x1000u);  /* TypeIndexEnd */
 
     /* Block 5: Stream 3 (DBI) */
     BYTE *dbi = buf + 5 * B;
@@ -1217,8 +1225,8 @@ static void test_dbghelp(void)
         if (pSetDia && pGetDia) {
             FakeDia dia = { &g_fdia_vtbl, 1 };
             void *got = NULL;
-            CHECK(!pSetDia((HANDLE)(ULONG_PTR)0xBADF00Du, b_virt, &dia) && GetLastError() == ERROR_INVALID_HANDLE && dia.ref == 1,
-                  "SetDiaSession bad proc -> 6 & releases COM (%ld, gle=%lu)", (long)dia.ref, GetLastError());
+            CHECK(!pSetDia((HANDLE)(ULONG_PTR)0xBADF00Du, b_virt, &dia) && GetLastError() == 0x80070057u && dia.ref == 1,
+                  "SetDiaSession bad proc -> E_INVALIDARG & releases COM (%ld, gle=0x%lx)", (long)dia.ref, (unsigned long)GetLastError());
             CHECK(!pSetDia(proc, 0x77770000ULL, &dia) && GetLastError() == ERROR_MOD_NOT_FOUND && dia.ref == 1,
                   "SetDiaSession missing mod -> 126 & releases COM (%ld, gle=%lu)", (long)dia.ref, GetLastError());
             CHECK(!pGetDia(proc, b_virt, &got), "GetDiaSession before set");

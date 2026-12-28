@@ -61,6 +61,28 @@ static void make_temp_path(WCHAR *out, size_t cap, const WCHAR *suffix)
     out[cap - 1] = 0;
 }
 
+static void build_valid_vhd_footer(BYTE ftr[512], ULONGLONG vsz)
+{
+    memset(ftr, 0, 512);
+    memcpy(ftr, "conectix", 8);
+    ftr[11] = 2;                                      /* Features = 2 */
+    ftr[13] = 1;                                      /* File Format Version = 0x00010000 */
+    memset(ftr + 16, 0xFF, 8);                        /* Data Offset = ~0ULL (Fixed VHD) */
+    for (int b = 0; b < 8; b++) {
+        BYTE v = (BYTE)((vsz >> ((7 - b) * 8)) & 0xFFu);
+        ftr[40 + b] = v;
+        ftr[48 + b] = v;
+    }
+    ftr[63] = 2;                                      /* Disk Type = Fixed hard disk */
+    DWORD sum = 0;
+    for (int b = 0; b < 512; b++) sum += ftr[b];
+    DWORD ck = ~sum;
+    ftr[64] = (BYTE)((ck >> 24) & 0xFFu);
+    ftr[65] = (BYTE)((ck >> 16) & 0xFFu);
+    ftr[66] = (BYTE)((ck >> 8) & 0xFFu);
+    ftr[67] = (BYTE)(ck & 0xFFu);
+}
+
 static void test_h11o_10_vhd_unterminated_and_big(void)
 {
     HMODULE vd = LoadLibraryA("virtdisk.dll");
@@ -81,8 +103,7 @@ static void test_h11o_10_vhd_unterminated_and_big(void)
         off.QuadPart = total_sz - 512LL;
         CHECK(SetFilePointerEx(hf, off, NULL, FILE_BEGIN), "SetFilePointerEx(>2GiB) failed (%lu)", (unsigned long)GetLastError());
         BYTE ftr[512];
-        memset(ftr, 0, sizeof(ftr));
-        memcpy(ftr, "conectix", 8);
+        build_valid_vhd_footer(ftr, (ULONGLONG)(total_sz - 512LL));
         DWORD written = 0;
         CHECK(WriteFile(hf, ftr, sizeof(ftr), &written, NULL) && written == sizeof(ftr),
               "WriteFile(VHD footer) failed (%lu, w=%lu)", (unsigned long)GetLastError(), (unsigned long)written);
@@ -95,6 +116,21 @@ static void test_h11o_10_vhd_unterminated_and_big(void)
         CHECK(rc == ERROR_SUCCESS && hvd != INVALID_HANDLE_VALUE,
               "OpenVirtualDisk(>2GiB VHD) failed: rc=%lu hvd=%p", (unsigned long)rc, hvd);
         if (rc == ERROR_SUCCESS && hvd != INVALID_HANDLE_VALUE) CloseHandle(hvd);
+
+        /* Corrupt checksum with intact "conectix" magic on >2 GiB file must return ERROR_FILE_CORRUPT (1392) */
+        hf = CreateFileW(big_path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(hf != INVALID_HANDLE_VALUE, "reopen big VHD for bad cksum failed");
+        if (hf != INVALID_HANDLE_VALUE) {
+            CHECK(SetFilePointerEx(hf, off, NULL, FILE_BEGIN), "SetFilePointerEx bad cksum failed");
+            ftr[67] ^= 0xFFu;
+            written = 0;
+            CHECK(WriteFile(hf, ftr, sizeof(ftr), &written, NULL) && written == sizeof(ftr), "WriteFile bad cksum failed");
+            CloseHandle(hf);
+        }
+        hvd = (HANDLE)(ULONG_PTR)0x5678;
+        rc = pOpen(&vst, big_path, 0, 0, NULL, &hvd);
+        CHECK(rc == 1392 /* ERROR_FILE_CORRUPT */ && hvd == INVALID_HANDLE_VALUE,
+              "OpenVirtualDisk(>2GiB bad cksum) got rc=%lu hvd=%p", (unsigned long)rc, hvd);
 
         /* Corrupt footer on >2 GiB file must return ERROR_FILE_CORRUPT (1392) */
         hf = CreateFileW(big_path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -319,8 +355,7 @@ static void test_h11_eintr_open_paths(void)
     CHECK(hf != INVALID_HANDLE_VALUE, "create small vhd failed");
     if (hf != INVALID_HANDLE_VALUE) {
         BYTE ftr[512];
-        memset(ftr, 0, sizeof(ftr));
-        memcpy(ftr, "conectix", 8);
+        build_valid_vhd_footer(ftr, 4096ull);
         DWORD w = 0;
         WriteFile(hf, ftr, sizeof(ftr), &w, NULL);
         CloseHandle(hf);

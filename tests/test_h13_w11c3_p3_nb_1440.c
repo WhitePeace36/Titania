@@ -1079,6 +1079,19 @@ static void test_h13z16_virtdisk(void)
         BYTE sec[512];
         memset(sec, 0, sizeof(sec));
         memcpy(sec, "conectix", 8);
+        sec[11] = 2;                          /* Features = 2 */
+        sec[13] = 1;                          /* File Format Version = 0x00010000 */
+        memset(sec + 16, 0xFF, 8);            /* Data Offset = ~0ULL (Fixed VHD) */
+        sec[46] = 0x10;                       /* Original Size = 4096 (BE) */
+        sec[54] = 0x10;                       /* Current Size = 4096 (BE) */
+        sec[63] = 2;                          /* Disk Type = Fixed hard disk */
+        DWORD sum = 0;
+        for (int b = 0; b < 512; b++) sum += sec[b];
+        DWORD ck = ~sum;
+        sec[64] = (BYTE)((ck >> 24) & 0xFFu);
+        sec[65] = (BYTE)((ck >> 16) & 0xFFu);
+        sec[66] = (BYTE)((ck >> 8) & 0xFFu);
+        sec[67] = (BYTE)(ck & 0xFFu);
         DWORD wr = 0;
         WriteFile(hf, sec, sizeof(sec), &wr, NULL);
         CloseHandle(hf);

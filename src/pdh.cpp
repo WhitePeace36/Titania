@@ -3331,10 +3331,12 @@ struct alignas(8) PDH_TIME_INFO_ {
 static_assert(sizeof(PDH_TIME_INFO_) == 24, "PDH_TIME_INFO");
 
 template <class C> struct PDH_RELOG_INFO_T {
-    C *strLog;
+    union {
+        C *strLog;
+        void *hLog;
+    };
     DWORD dwFileFormat;
     DWORD dwFlags;
-    void *hLog;
     DWORD dwMaxSize;
     DWORD dwDefaultLogType;
     PDH_TIME_INFO_ TimeInfo;
@@ -3343,6 +3345,8 @@ template <class C> struct PDH_RELOG_INFO_T {
     DWORD dwReserved;
     void *hQuery;
 };
+static_assert(offsetof(PDH_RELOG_INFO_T<WCHAR>, TimeInfo) == 24, "PDH_RELOG_INFO_W TimeInfo offset");
+static_assert(sizeof(PDH_RELOG_INFO_T<WCHAR>) == (sizeof(void *) == 8 ? 72 : 64), "PDH_RELOG_INFO_W ABI size");
 
 static std::string pdh_format_ts(LONGLONG ft100)
 {
@@ -3475,6 +3479,11 @@ static PDH_STATUS pdh_open_log_common(std::string fn, DWORD access_flags, DWORD 
                 delete lo;
                 return PDH_FILE_NOT_FOUND_;
             }
+            if (st.st_size <= 0) {
+                close(fd);
+                delete lo;
+                return (PDH_STATUS)0xC0000BCBu /* PDH_LOG_FILE_OPEN_ERROR */;
+            }
             lo->fd = fd;
             lo->file_size = (LONGLONG)st.st_size;
             if (*log_type == PDH_LOG_TYPE_UNDEFINED_ && st.st_size >= 4) {
@@ -3486,6 +3495,28 @@ static PDH_STATUS pdh_open_log_common(std::string fn, DWORD access_flags, DWORD 
                     size_t hn = (size_t)std::min<int64_t>(st.st_size, sizeof(head) - 1);
                     if (hn && tt_pread_all(fd, head, hn, 0) && memchr(head, '\t', hn))
                         lo->log_type = PDH_LOG_TYPE_TSV_;
+                }
+            }
+            if (lo->log_type == PDH_LOG_TYPE_CSV_ || lo->log_type == PDH_LOG_TYPE_TSV_) {
+                char head[512] = {};
+                size_t hn = (size_t)std::min<int64_t>(st.st_size, sizeof(head));
+                if (hn < 9 || !tt_pread_all(fd, head, hn, 0) ||
+                    (memcmp(head, "\"(PDH-CSV", 9) != 0 && memcmp(head, "\"(PDH-TSV", 9) != 0)) {
+                    delete lo;
+                    return (PDH_STATUS)0xC0000BCBu /* PDH_LOG_FILE_OPEN_ERROR */;
+                }
+                bool has_nl = memchr(head, '\n', hn) != nullptr;
+                uint64_t scan_off = hn;
+                char chunk[4096];
+                while (!has_nl && scan_off < (uint64_t)st.st_size) {
+                    ssize_t r = tt_pread_some(fd, chunk, sizeof(chunk), scan_off);
+                    if (r <= 0) break;
+                    if (memchr(chunk, '\n', (size_t)r)) { has_nl = true; break; }
+                    scan_off += (uint64_t)r;
+                }
+                if (!has_nl) {
+                    delete lo;
+                    return PDH_NO_DATA_;
                 }
             }
         }
@@ -4044,6 +4075,7 @@ static PDH_STATUS pdh_relog_impl(void *h_log, PDH_RELOG_INFO_T<C> *param)
     if (!h_log) return PDH_INVALID_HANDLE_;
     PDH_RELOG_INFO_T<C> ri{};
     memcpy(&ri, param, sizeof(ri));
+    if (!ri.hQuery) return PDH_INVALID_HANDLE_;
     std::string out_name;
     bool has_out = false;
     if constexpr (std::is_same_v<C, char>) {
@@ -4060,7 +4092,7 @@ static PDH_STATUS pdh_relog_impl(void *h_log, PDH_RELOG_INFO_T<C> *param)
     {
         tt::ScopedLock l(pdh_lock);
         PdhLogObj *src = as_log_locked(h_log);
-        if (!src) return PDH_INVALID_HANDLE_;
+        if (!src || !as_query_locked(ri.hQuery)) return PDH_INVALID_HANDLE_;
         in_type = src->log_type;
         in_upath = src->unix_path;
         if (src->fd >= 0) in_fd = fcntl(src->fd, F_DUPFD_CLOEXEC, 0);
@@ -4227,12 +4259,12 @@ static WINAPI PDH_STATUS tt_PdhGetExplainText(void *hc, WCHAR *buf, DWORD *pcch)
     return copy_string_out_w(explain.c_str(), buf, pcch);
 }
 
-static WINAPI PDH_STATUS tt_PdhResetRelogCounterValues(void *h_query)
+static WINAPI void tt_PdhResetRelogCounterValues(void *h_query)
 {
-    if (!h_query) return PDH_INVALID_HANDLE_;
+    if (!h_query) return;
     tt::ScopedLock l(pdh_lock);
     query *q = as_query_locked(h_query);
-    if (!q) return PDH_INVALID_HANDLE_;
+    if (!q) return;
     for (counter *c : q->counters) {
         if (!c) continue;
         for (auto &inst : c->instances) {
@@ -4241,12 +4273,16 @@ static WINAPI PDH_STATUS tt_PdhResetRelogCounterValues(void *h_query)
             inst.samples = 0;
         }
     }
-    return PDH_CSTATUS_VALID_DATA_;
 }
 
 static WINAPI PDH_STATUS tt_PdhSetCounterValue(void *hc, const void *raw_val, DWORD flags)
 {
     (void)flags;
+    if (!hc) return PDH_INVALID_HANDLE_;
+    {
+        tt::ScopedLock l(pdh_lock);
+        if (!as_counter_locked(hc)) return PDH_INVALID_HANDLE_;
+    }
     if (!raw_val || !tt_mem_readable(raw_val, sizeof(PDH_RAW_COUNTER_))) return PDH_INVALID_ARGUMENT_;
     PDH_RAW_COUNTER_ rv{};
     memcpy(&rv, raw_val, sizeof(rv));

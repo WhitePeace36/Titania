@@ -7490,7 +7490,8 @@ static WINAPI LONG tt_DnsQueryRaw(const void *req, void *cancel)
             if (!tt_peek_copy(&cs, &rq.customServers[i], sizeof cs)) return ERROR_INVALID_PARAMETER;
             sockaddr_storage ss = {};
             socklen_t sl = 0;
-            if (dns_sockaddr_from_win(cs.MaxSa, ss, sl, 53)) servers.push_back(ss);
+            if (!dns_sockaddr_from_win(cs.MaxSa, ss, sl, 53)) return ERROR_INVALID_PARAMETER;
+            servers.push_back(ss);
         }
         if (servers.empty()) return ERROR_INVALID_PARAMETER;
     } else {
@@ -7672,8 +7673,10 @@ static WINAPI DWORD tt_DnsValidateServer_A(const DWORD *ip, const char *query, D
 static DWORD validate_server_array_u8(DWORD cnt, const DWORD *ips, const std::string *query_u8)
 {
     size_t bytes = 0;
-    if (!cnt || !ips || !tt::checked_mul((size_t)cnt, sizeof(DWORD), &bytes) || !tt_mem_readable(ips, bytes))
+    if (!cnt || !ips || !tt::checked_mul((size_t)cnt, sizeof(DWORD), &bytes) || !tt_mem_readable(ips, bytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return ERROR_INVALID_PARAMETER;
+    }
     BYTE q[1472];
     DWORD qlen = sizeof q;
     bool do_probe = query_u8 && !query_u8->empty();
@@ -7687,9 +7690,15 @@ static DWORD validate_server_array_u8(DWORD cnt, const DWORD *ips, const std::st
     }
     for (DWORD i = 0; i < cnt; i++) {
         DWORD ip_net = 0;
-        if (!tt_peek_copy(&ip_net, ips + i, sizeof ip_net)) return ERROR_INVALID_PARAMETER;
+        if (!tt_peek_copy(&ip_net, ips + i, sizeof ip_net)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return ERROR_INVALID_PARAMETER;
+        }
         uint32_t ip = ntohl(ip_net);
-        if (ip == 0 || (ip >> 28) == 0xE) return ERROR_INVALID_PARAMETER;
+        if (ip == 0 || (ip >> 28) == 0xE) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return ERROR_INVALID_PARAMETER;
+        }
         if (ip == 0xFFFFFFFFu) return VALSVR_NO_RESPONSE_;
         if (do_probe) {
             sockaddr_storage ss = {};
@@ -7706,26 +7715,24 @@ static DWORD validate_server_array_u8(DWORD cnt, const DWORD *ips, const std::st
 }
 static WINAPI DWORD tt_DnsValidateServerArray_W(DWORD cnt, const DWORD *ips, const WCHAR *query)
 {
+    if (!query) { tt_set_last_error(ERROR_INVALID_PARAMETER); return ERROR_INVALID_PARAMETER; }
+    size_t qn = 0;
+    if (!tt_safe_cwcsnlen(query, 1024, &qn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return ERROR_INVALID_PARAMETER; }
     std::string q8;
-    if (query) {
-        size_t qn = 0;
-        if (!tt_safe_cwcsnlen(query, 1024, &qn)) return ERROR_INVALID_PARAMETER;
-        if (qn) {
-            std::u16string w((const char16_t *)query, qn);
-            q8 = to8((const WCHAR *)w.c_str(), CS_UNICODE);
-        }
+    if (qn) {
+        std::u16string w((const char16_t *)query, qn);
+        q8 = to8((const WCHAR *)w.c_str(), CS_UNICODE);
     }
-    return validate_server_array_u8(cnt, ips, query ? &q8 : nullptr);
+    return validate_server_array_u8(cnt, ips, &q8);
 }
 static WINAPI DWORD tt_DnsValidateServerArray_A(DWORD cnt, const DWORD *ips, const char *query)
 {
+    if (!query) { tt_set_last_error(ERROR_INVALID_PARAMETER); return ERROR_INVALID_PARAMETER; }
+    size_t qn = 0;
+    if (!tt_safe_cstrnlen(query, 1024, &qn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return ERROR_INVALID_PARAMETER; }
     std::string q8;
-    if (query) {
-        size_t qn = 0;
-        if (!tt_safe_cstrnlen(query, 1024, &qn)) return ERROR_INVALID_PARAMETER;
-        if (qn) q8.assign(query, qn);
-    }
-    return validate_server_array_u8(cnt, ips, query ? &q8 : nullptr);
+    if (qn) q8.assign(query, qn);
+    return validate_server_array_u8(cnt, ips, &q8);
 }
 static WINAPI DWORD tt_DnsResolverOp(DWORD op, void *in, void *out) { (void)op; (void)in; (void)out; return 0; }
 static WINAPI DWORD tt_DnsResolverQueryHvsi(const WCHAR *name, WORD type, DWORD opts, DNS_RECORD_ **out,

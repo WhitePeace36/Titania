@@ -2718,10 +2718,12 @@ typedef struct {
 } P8_PDH_TIME_INFO;
 
 typedef struct {
-    LPCWSTR strLog;
+    union {
+        LPCWSTR strLog;
+        HANDLE hLog;
+    };
     DWORD dwFileFormat;
     DWORD dwFlags;
-    HANDLE hLog;
     DWORD dwMaxSize;
     DWORD dwDefaultLogType;
     P8_PDH_TIME_INFO TimeInfo;
@@ -3354,7 +3356,7 @@ static void etw_dbg_stage2_seed(sf_config_t *cfg, uint64_t seed) {
                                 ri.strLog = tsvp; ri.dwFileFormat = 2; ri.dwFlags = 0x00020002;
                                 rc = pRL(hli, &ri);
                                 scnt = ri.TimeInfo.SampleCount;
-                                if (ri.hLog) pCL(ri.hLog, 0);
+                                if (rc == 0 && ri.hLog) pCL(ri.hLog, 0);
                                 pCL(hli, 0);
                             }
                         }
@@ -3644,7 +3646,7 @@ static void etw_dbg_stage3a(sf_config_t *cfg) {
                         P8_PDH_RELOG_W ri; memset(&ri, 0, sizeof(ri));
                         ri.strLog = po; ri.dwFileFormat = 2; ri.dwFlags = 0x00020002;
                         prc = pRL(hli, &ri);
-                        if (ri.hLog) pCL(ri.hLog, 0);
+                        if (prc == 0 && ri.hLog) pCL(ri.hLog, 0);
                         pCL(hli, 0);
                     }
                 } SF_CATCH(seh_p) {

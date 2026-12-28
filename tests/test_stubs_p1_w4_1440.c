@@ -366,7 +366,7 @@ static void test_dnsapi(void)
     {
         TEST_DNS_CUSTOM_SERVER cs_arr[2];
         memset(cs_arr, 0, sizeof cs_arr);
-        /* Server 0: unused/zero AF (skipped); Server 1: real loopback UDP server (verifies 56B stride!) */
+        /* Win11 26100: invalid/zero MaxSa in any customServers entry must fail with ERROR_INVALID_PARAMETER (87). */
         cs_arr[0].dwServerType = 1;
         cs_arr[1].dwServerType = 1;
         struct sockaddr_in s4 = { 0 };
@@ -389,6 +389,10 @@ static void test_dnsapi(void)
         rq.protocol = 1; /* UDP */
         BYTE cancel[32] = { 0 };
 
+        CHECK(pQRaw(&rq, cancel) == ERROR_INVALID_PARAMETER, "DnsQueryRaw rejects zero MaxSa entry");
+        /* Now populate cs_arr[0] with valid IPv4 loopback as well (verifies 56B stride across both entries). */
+        memcpy(cs_arr[0].MaxSa, &s4, sizeof s4);
+
         LONG rc = pQRaw(&rq, cancel);
         CHECK(rc == 9506 /* DNS_REQUEST_PENDING */, "DnsQueryRaw(UDP, customServersSize=2) rc=%ld", (long)rc);
         if (rc == 9506) {
@@ -402,6 +406,7 @@ static void test_dnsapi(void)
         ResetEvent(st.ev);
         st.status = -1; st.raw_sz = 0; st.ip4 = 0; st.res_ptr = NULL;
         s4.sin_port = htons(srv.tcp_port);
+        memcpy(cs_arr[0].MaxSa, &s4, sizeof s4);
         memcpy(cs_arr[1].MaxSa, &s4, sizeof s4);
         rq.protocol = 2; /* TCP */
         rc = pQRaw(&rq, cancel);
@@ -425,7 +430,9 @@ static void test_dnsapi(void)
         CHECK(pValA(1, NULL, NULL) == ERROR_INVALID_PARAMETER, "DnsValidateServerArray_A(1, NULL, NULL) == 87");
         CHECK(pValA(1, &zero_ip, NULL) == ERROR_INVALID_PARAMETER, "DnsValidateServerArray_A(0.0.0.0) == 87");
         DWORD lo_ip = htonl(INADDR_LOOPBACK);
-        CHECK(pValW(1, &lo_ip, NULL) == 0, "DnsValidateServerArray_W(127.0.0.1, NULL) == 0");
+        SetLastError(0);
+        CHECK(pValW(1, &lo_ip, NULL) == ERROR_INVALID_PARAMETER && GetLastError() == ERROR_INVALID_PARAMETER,
+              "DnsValidateServerArray_W(127.0.0.1, NULL) == 87 (gle=%lu)", (unsigned long)GetLastError());
         /* Query against loopback port 53 (no server in bwrap) must NOT silently return 0 */
         DWORD probe_st = pValW(1, &lo_ip, L"example.invalid");
         CHECK(probe_st != 0, "DnsValidateServerArray_W(127.0.0.1, query) must probe (got %lu)", (unsigned long)probe_st);

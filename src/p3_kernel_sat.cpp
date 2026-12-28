@@ -3816,10 +3816,24 @@ static bool vd_probe_image(int fd, uint64_t file_sz, ULONGLONG *out_vsize, bool 
     if (file_sz >= 512) {
         BYTE ftr[512] = {};
         if (tt_pread_all(fd, ftr, 512, file_sz - 512) && memcmp(ftr, "conectix", 8) == 0) {
-            if (out_vhdx) *out_vhdx = false;
-            if (out_vsize) *out_vsize = tt_rd64_be(ftr + 48);
-            if (out_uid) memcpy(out_uid, ftr + 68, 16);
-            return true;
+            uint32_t fmt_ver = tt_rd32_be(ftr + 12);
+            uint64_t data_off = tt_rd64_be(ftr + 16);
+            ULONGLONG vsize = tt_rd64_be(ftr + 48);
+            uint32_t disk_type = tt_rd32_be(ftr + 60);
+            uint32_t stored_cksum = tt_rd32_be(ftr + 64);
+            uint32_t sum = 0;
+            for (int i = 0; i < 512; i++) {
+                if (i >= 64 && i < 68) continue;
+                sum += ftr[i];
+            }
+            if (fmt_ver == 0x00010000u && (disk_type == 2u || disk_type == 3u || disk_type == 4u) &&
+                vsize >= 512ull && (vsize % 512ull) == 0 && ~sum == stored_cksum &&
+                (disk_type != 2u || data_off == 0xFFFFFFFFFFFFFFFFull)) {
+                if (out_vhdx) *out_vhdx = false;
+                if (out_vsize) *out_vsize = vsize;
+                if (out_uid) memcpy(out_uid, ftr + 68, 16);
+                return true;
+            }
         }
     }
     return false;

@@ -1881,7 +1881,7 @@ static ULONG64 open_trace_impl(etw_trace_logfile *lf, bool wide)
     struct stat st = {};
     if (fstat(fd, &st) != 0 || st.st_size < (off_t)(ETL_WMI_HDR_SZ + ETL_SYS_HDR_SZ + sizeof(etw_trace_logfile_header))) {
         close(fd);
-        tt_set_last_error(ERROR_INVALID_DATA);
+        tt_set_last_error(1392u /* ERROR_FILE_CORRUPT */);
         return INVALID_PROCESSTRACE;
     }
     etl_wmi_buf_hdr wh = {};
@@ -1894,7 +1894,7 @@ static ULONG64 open_trace_impl(etw_trace_logfile *lf, bool wide)
         wh.SavedOffset < ETL_WMI_HDR_SZ || wh.SavedOffset > wh.BufferSize ||
         sh.Marker != ETL_HDR_MARKER) {
         close(fd);
-        tt_set_last_error(ERROR_INVALID_DATA);
+        tt_set_last_error(1392u /* ERROR_FILE_CORRUPT */);
         return INVALID_PROCESSTRACE;
     }
     lf->LogfileHeader = lh;

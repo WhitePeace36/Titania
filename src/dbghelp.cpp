@@ -2687,9 +2687,11 @@ bool parse_pdb_file(const char *unix_path, module_info &mi, HANDLE proc_handle)
         /* Stream 1: PDB info stream -> named streams ("srcsrv", "/names") */
         uint32_t srcsrv_stream = 0xFFFFFFFFu;
         uint32_t names_stream = 0xFFFFFFFFu;
+        bool s1_has_map = false;
         if (nstreams > 1) {
             MsfBuf s1;
             if (read_stream(1u, s1) && s1.size() >= 32) {
+                s1_has_map = true;
                 size_t p1 = 28;
                 uint32_t names_sz = 0;
                 if (read_u32_le(s1.data(), s1.size(), p1, names_sz) && names_sz <= s1.size() - p1) {
@@ -2733,10 +2735,26 @@ bool parse_pdb_file(const char *unix_path, module_info &mi, HANDLE proc_handle)
         }
 
         /* Stream 2: TPI stream */
+        bool s2_valid_tpi = false;
         if (nstreams > 2) {
             MsfBuf s2;
-            if (read_stream(2u, s2))
+            if (read_stream(2u, s2)) {
+                if (s2.size() >= 56) {
+                    size_t toff = 0;
+                    uint32_t tver = 0, thdr = 0, tib = 0, tie = 0, trec = 0;
+                    size_t tend = 0;
+                    if (read_u32_le(s2.data(), s2.size(), toff, tver) &&
+                        read_u32_le(s2.data(), s2.size(), toff, thdr) &&
+                        read_u32_le(s2.data(), s2.size(), toff, tib) &&
+                        read_u32_le(s2.data(), s2.size(), toff, tie) &&
+                        read_u32_le(s2.data(), s2.size(), toff, trec) &&
+                        tver == 20040203u && thdr >= 56u && tib >= 0x1000u &&
+                        tie >= tib && tie <= 0xEFFFFFFFu &&
+                        !__builtin_add_overflow((size_t)thdr, (size_t)trec, &tend) && tend <= s2.size())
+                        s2_valid_tpi = true;
+                }
                 parse_tpi_stream(s2.data(), s2.size(), mi);
+            }
         }
 
         /* Stream 3: DBI stream -> module C13 line tables (DEBUG_S_LINES / DEBUG_S_FILECHKSMS) */
@@ -2784,7 +2802,7 @@ bool parse_pdb_file(const char *unix_path, module_info &mi, HANDLE proc_handle)
                                   !__builtin_add_overflow(opt_off, (size_t)src_info_sz, &opt_off) &&
                                   !__builtin_add_overflow(opt_off, (size_t)type_srv_sz, &opt_off) &&
                                   !__builtin_add_overflow(opt_off, (size_t)ec_sz, &opt_off);
-                    if (opt_ok && opt_dbg_sz >= 8 && opt_off <= s3.size() && s3.size() - opt_off >= 8) {
+                    if (s1_has_map && s2_valid_tpi && opt_ok && opt_dbg_sz >= 8 && opt_off <= s3.size() && s3.size() - opt_off >= 8) {
                         auto parse_omap_stream = [&](uint16_t strm_idx, std::vector<omap_entry> &dst) {
                             if (strm_idx >= nstreams) return;
                             MsfBuf ob;
@@ -9925,7 +9943,7 @@ static WINAPI BOOL tt_SymSetDiaSession(HANDLE process, DWORD64 base, void *sessi
         tt::ScopedLock l(sym_lock);
         sym_process *p = find_proc(process);
         if (!p) {
-            fail_err = tt_get_last_error();
+            fail_err = 0x80070057u /* E_INVALIDARG */;
         } else {
             module_info *m = module_at(p, base);
             if (!m) {

@@ -2467,8 +2467,8 @@ static WINAPI BOOL tt_GetDeltaInfoB(DELTA_INPUT_ Delta, DELTA_HEADER_INFO_ *lpHe
         return FALSE;
     }
     const uint8_t *buf = static_cast<const uint8_t *>(Delta.lpcStart);
-    /* PA19 basic header inspection support */
-    if (Delta.uSize >= 16 && memcmp(buf, "PA19", 4) == 0) {
+    /* PA19 basic header inspection support (Win11 26100 msdelta requires >= 28B) */
+    if (Delta.uSize >= 28 && memcmp(buf, "PA19", 4) == 0) {
         DELTA_HEADER_INFO_ out{};
         out.FileTypeSet = DELTA_FILE_TYPE_RAW_;
         out.FileType = DELTA_FILE_TYPE_RAW_;

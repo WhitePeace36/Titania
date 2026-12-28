@@ -335,10 +335,10 @@ struct TargetHandle {
     }
 };
 
-static HRESULT snap_target(DebugClientObj *o, TargetHandle &th)
+static HRESULT snap_target(DebugClientObj *o, TargetHandle &th, bool require_event = false)
 {
     tt::ScopedLock l(o->lock);
-    if (!o->attached) return E_UNEXPECTED_;
+    if (!o->attached || (require_event && !o->event_waited)) return E_UNEXPECTED_;
     th.target_64bit = o->target_64bit;
     if (o->self_target) {
         th.h = (HANDLE)(LONG_PTR)-1;
@@ -2577,7 +2577,7 @@ static HRESULT ctl_disassemble_impl(DebugClientObj *o, uint64_t offset, ULONG fl
 {
     (void)flags;
     TargetHandle th;
-    HRESULT hr = snap_target(o, th);
+    HRESULT hr = snap_target(o, th, true);
     if (hr_failed(hr)) return hr;
     uint8_t code[16] = {};
     size_t got = 0;
