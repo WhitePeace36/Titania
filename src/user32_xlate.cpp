@@ -416,7 +416,9 @@ static LRESULT dual_dispatch(int slot, bool is_w, HWND h, UINT m, WPARAM wp, LPA
                 return call_proc_in_ctx(w, base, h, m2, a, b);
             });
     }
-    return w ? call_proc_in_ctx(w, base, h, m, wp, lp) : base(h, m, wp, lp);
+    if (w) return call_proc_in_ctx(w, base, h, m, wp, lp);
+    tt::AppCall app;
+    return base(h, m, wp, lp);
 }
 template <int I> static LRESULT WINAPI dual_proc_a(HWND h, UINT m, WPARAM wp, LPARAM lp) { return dual_dispatch(I, false, h, m, wp, lp); }
 template <int I> static LRESULT WINAPI dual_proc_w(HWND h, UINT m, WPARAM wp, LPARAM lp) { return dual_dispatch(I, true, h, m, wp, lp); }

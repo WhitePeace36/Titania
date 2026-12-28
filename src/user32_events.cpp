@@ -55,7 +55,14 @@ void tool_min_track(DWORD style, DWORD ex, POINT *min);
         restdc_t rest;
         HDC dc;
         int sv;
-        static void undo(void *p) { auto *g = static_cast<PrintDcGuard *>(p); if (g->sv && g->rest) g->rest(g->dc, g->sv); }
+        static void undo(void *p)
+        {
+            auto *g = static_cast<PrintDcGuard *>(p);
+            if (!g) return;
+            PrintDcGuard copy = *g;
+            delete g;
+            if (copy.sv && copy.rest) copy.rest(copy.dc, copy.sv);
+        }
     };
     HDC dc = (HDC)wp;
     RECT wc = tt_rect_load(&w->client);
@@ -69,8 +76,9 @@ void tool_min_track(DWORD style, DWORD ex, POINT *min);
         RECT wr = { 0, 0, r0.right - r0.left, r0.bottom - r0.top };
         if (wr.right > 0 && wr.bottom > 0) {
             tt_nc_parts n; tt_nc_layout(w, &n);
-            PrintDcGuard ncg = { pRest, dc, pSave ? pSave(dc) : 0 };
-            tt::UnwindUndo nc_undo(&ncg, PrintDcGuard::undo);
+            int ncsv = pSave ? pSave(dc) : 0;
+            auto *ncg = ncsv ? new (std::nothrow) PrintDcGuard{ pRest, dc, ncsv } : nullptr;
+            tt::UnwindUndo nc_undo(ncg, PrintDcGuard::undo);
             HBRUSH face = pGscb ? pGscb(15 /* COLOR_BTNFACE */) : nullptr;
             if (pFill && face) {
                 RECT strips[4] = {
@@ -107,14 +115,16 @@ void tool_min_track(DWORD style, DWORD ex, POINT *min);
             if (n.sizebox.right > n.sizebox.left && n.sizebox.bottom > n.sizebox.top && pFill && face)
                 pFill(dc, &n.sizebox, face);
             nc_undo.end();
-            if (ncg.sv && pRest) pRest(dc, ncg.sv);
+            delete ncg;
+            if (ncsv && pRest) pRest(dc, ncsv);
             tt_set_last_error(0);
         }
     }
     bool do_client_pass = (lp & (0x08 /* PRF_ERASEBKGND */ | 0x04 /* PRF_CLIENT */ | 0x10 /* PRF_CHILDREN */)) != 0;
     if (do_client_pass) {
-        PrintDcGuard clg = { pRest, dc, (do_nc && dc && pSave) ? pSave(dc) : 0 };
-        tt::UnwindUndo cl_undo(&clg, PrintDcGuard::undo);
+        int clsv = (do_nc && dc && pSave) ? pSave(dc) : 0;
+        auto *clg = clsv ? new (std::nothrow) PrintDcGuard{ pRest, dc, clsv } : nullptr;
+        tt::UnwindUndo cl_undo(clg, PrintDcGuard::undo);
         if (do_nc && dc) {
             if (pIcr) pIcr(dc, wc.left, wc.top, wc.right, wc.bottom);
             if (pOvo && (wc.left || wc.top)) pOvo(dc, wc.left, wc.top, nullptr);
@@ -122,25 +132,34 @@ void tool_min_track(DWORD style, DWORD ex, POINT *min);
         if (lp & 0x08 /* PRF_ERASEBKGND */) send_message(h, WM_ERASEBKGND, wp, 0);
         if (lp & 0x04 /* PRF_CLIENT */) send_message(h, 0x0318 /* WM_PRINTCLIENT */, wp, lp);
         if ((lp & (0x10 /* PRF_CHILDREN */ | 0x04 /* PRF_CLIENT */)) == (0x10 | 0x04)) {
-            std::vector<HWND> kids;
-            pthread_mutex_lock(&win_lock);
-            sorted_children(h, kids);
-            pthread_mutex_unlock(&win_lock);
-            for (int i = (int)kids.size() - 1; i >= 0; i--) {
-                tt_window *cw = tt_window_get(kids[i]);
-                if (!cw || cw->destroyed || !(cw->style & WS_VISIBLE)) continue;
-                RECT cr = cw->rect;
-                PrintDcGuard kg = { pRest, dc, pSave ? pSave(dc) : 0 };
-                tt::UnwindUndo k_undo(&kg, PrintDcGuard::undo);
-                if (pIcr) pIcr(dc, cr.left, cr.top, cr.right, cr.bottom);
-                if (pOvo) pOvo(dc, cr.left, cr.top, nullptr);
-                send_message(kids[i], 0x0317 /* WM_PRINT */, wp, 0x02 | 0x04 | 0x08 | 0x10);
-                k_undo.end();
-                if (kg.sv && pRest) pRest(dc, kg.sv);
+            auto *kids = new (std::nothrow) std::vector<HWND>();
+            if (kids) {
+                pthread_mutex_lock(&win_lock);
+                sorted_children(h, *kids);
+                pthread_mutex_unlock(&win_lock);
+                tt::UnwindUndo kids_undo(kids, [](void *p) { delete static_cast<std::vector<HWND> *>(p); });
+                for (int i = (int)kids->size() - 1; i >= 0; i--) {
+                    HWND kh = (*kids)[i];
+                    tt_window *cw = tt_window_get(kh);
+                    if (!cw || cw->destroyed || !(cw->style & WS_VISIBLE)) continue;
+                    RECT cr = cw->rect;
+                    int ksv = (dc && pSave) ? pSave(dc) : 0;
+                    auto *kg = ksv ? new (std::nothrow) PrintDcGuard{ pRest, dc, ksv } : nullptr;
+                    tt::UnwindUndo k_undo(kg, PrintDcGuard::undo);
+                    if (pIcr) pIcr(dc, cr.left, cr.top, cr.right, cr.bottom);
+                    if (pOvo) pOvo(dc, cr.left, cr.top, nullptr);
+                    send_message(kh, 0x0317 /* WM_PRINT */, wp, 0x02 | 0x04 | 0x08 | 0x10);
+                    k_undo.end();
+                    delete kg;
+                    if (ksv && pRest) pRest(dc, ksv);
+                }
+                kids_undo.end();
+                delete kids;
             }
         }
         cl_undo.end();
-        if (clg.sv && pRest) pRest(dc, clg.sv);
+        delete clg;
+        if (clsv && pRest) pRest(dc, clsv);
     }
     return 1;
 }

@@ -1610,14 +1610,19 @@ static HRESULT dp8net_send_common(DP8NetObj *s, bool to_server_only, DWORD dpnid
     bool no_loopback = (dwFlags & 0x0008u /* DPNSEND_NOLOOPBACK */) != 0;
     if (!sync && phAsyncHandle && !tt_mem_writable(phAsyncHandle, sizeof(DWORD))) return E_POINTER;
 
-    tt::TryBuf payload;
+    struct SendState {
+        tt::TryBuf payload;
+        std::vector<DP8NetObj *> targets;
+    };
+    auto *state = new (std::nothrow) SendState();
+    if (!state) return E_OUTOFMEMORY;
     for (DWORD i = 0; i < cBufDesc; ++i) {
         DPN_BUFFER_DESC_ bd = {};
         memcpy(&bd, (const BYTE *)pBufDesc + (size_t)i * sizeof(DPN_BUFFER_DESC_), sizeof(bd));
         if (bd.dwBufferSize > 0) {
-            if (payload.size() > 0xFFFFFFFFu - (size_t)bd.dwBufferSize) return E_INVALIDARG;
-            if (!bd.pBufferData || !tt_mem_readable(bd.pBufferData, bd.dwBufferSize)) return E_POINTER;
-            if (!payload.append(bd.pBufferData, bd.dwBufferSize)) return E_OUTOFMEMORY;
+            if (state->payload.size() > 0xFFFFFFFFu - (size_t)bd.dwBufferSize) { delete state; return E_INVALIDARG; }
+            if (!bd.pBufferData || !tt_mem_readable(bd.pBufferData, bd.dwBufferSize)) { delete state; return E_POINTER; }
+            if (!state->payload.append(bd.pBufferData, bd.dwBufferSize)) { delete state; return E_OUTOFMEMORY; }
         }
     }
 
@@ -1625,12 +1630,10 @@ static HRESULT dp8net_send_common(DP8NetObj *s, bool to_server_only, DWORD dpnid
     void *sender_uctx = nullptr;
     DWORD sender_id = 0;
     DWORD op = 0;
-    auto *targets = new (std::nothrow) std::vector<DP8NetObj *>();
-    if (!targets) return E_OUTOFMEMORY;
     bool found_session = false;
     {
         tt::ScopedLock l(s->mtx);
-        if (!s->initialized) { delete targets; return DPNERR_UNINITIALIZED_; }
+        if (!s->initialized) { delete state; return DPNERR_UNINITIALIZED_; }
         sender_handler = (PFNDPNMESSAGEHANDLER_)s->msg_handler;
         sender_uctx = s->user_ctx;
         sender_id = s->local_dpnid ? s->local_dpnid : 1;
@@ -1642,65 +1645,69 @@ static HRESULT dp8net_send_common(DP8NetObj *s, bool to_server_only, DWORD dpnid
                 if (e.owner != host_key) continue;
                 found_session = true;
                 if (to_server_only) {
-                    if (e.owner && e.owner != s && dp8net_try_addref(e.owner)) targets->push_back(e.owner);
+                    if (e.owner && e.owner != s && dp8net_try_addref(e.owner)) state->targets.push_back(e.owner);
                 } else if (dpnid_target == 0 /* DPNID_ALL_PLAYERS_GROUP */) {
                     for (const auto &kv : e.peers) {
                         if (!kv.second) continue;
                         if (kv.second == s && (no_loopback || s->role == DP8Role::Server)) continue;
-                        if (dp8net_try_addref(kv.second)) targets->push_back(kv.second);
+                        if (dp8net_try_addref(kv.second)) state->targets.push_back(kv.second);
                     }
                 } else {
                     auto pit = e.peers.find(dpnid_target);
                     if (pit != e.peers.end() && pit->second && dp8net_try_addref(pit->second)) {
-                        targets->push_back(pit->second);
+                        state->targets.push_back(pit->second);
                     }
                 }
                 break;
             }
         }
     }
-    if (!to_server_only && dpnid_target != 0 && targets->empty() && found_session) {
-        delete targets;
+    if (!to_server_only && dpnid_target != 0 && state->targets.empty() && found_session) {
+        delete state;
         return (HRESULT)0x801583A0; /* DPNERR_INVALIDPLAYER */
     }
     if (!sync && phAsyncHandle) *phAsyncHandle = op;
 
-    tt::UnwindUndo tgt_undo(targets, [](void *p) {
-        auto *v = static_cast<std::vector<DP8NetObj *> *>(p);
-        for (DP8NetObj *t : *v) if (t) dp8net_Release(t);
-        delete v;
-    }, true);
+    tt::UnwindUndo tgt_undo(state, [](void *p) {
+        auto *st = static_cast<SendState *>(p);
+        for (DP8NetObj *t : st->targets) if (t) dp8net_Release(t);
+        delete st;
+    });
     tt::UnwindUndo self_undo(s, [](void *p) { dp8net_Release((DP8NetObj *)p); });
     dp8net_AddRef(s);
 
-    for (DP8NetObj *t : *targets) {
+    for (DP8NetObj *t : state->targets) {
         PFNDPNMESSAGEHANDLER_ th = nullptr;
         void *tctx = nullptr;
         DWORD bh = 0;
-        BYTE *gbuf = (BYTE *)tt_heap_alloc(payload.size() ? payload.size() : 1u, false);
+        BYTE *gbuf = (BYTE *)tt_heap_alloc(state->payload.size() ? state->payload.size() : 1u, false);
         if (!gbuf) continue;
-        if (payload.size()) memcpy(gbuf, payload.data(), payload.size());
+        if (state->payload.size()) memcpy(gbuf, state->payload.data(), state->payload.size());
+        struct RecvBufGuard { DP8NetObj *t; DWORD bh; };
+        auto *rbg = new (std::nothrow) RecvBufGuard{ t, 0 };
+        if (!rbg) { tt_heap_free(gbuf); continue; }
         {
             tt::ScopedLock tl(t->mtx);
-            if (!t->initialized) { tt_heap_free(gbuf); continue; }
+            if (!t->initialized) { delete rbg; tt_heap_free(gbuf); continue; }
             th = (PFNDPNMESSAGEHANDLER_)t->msg_handler;
             tctx = t->user_ctx;
-            if (!th || !tt_code_callable((const void *)th)) { tt_heap_free(gbuf); continue; }
+            if (!th || !tt_code_callable((const void *)th)) { delete rbg; tt_heap_free(gbuf); continue; }
             bh = ++t->next_id;
+            rbg->bh = bh;
             /* Publish in pending_bufs before callback so ReturnBuffer from another thread never misses or leaks. */
             t->pending_bufs[bh] = gbuf;
         }
-        struct RecvBufGuard { DP8NetObj *t; DWORD bh; };
-        RecvBufGuard rbg = { t, bh };
-        tt::UnwindUndo buf_undo(&rbg, [](void *p) {
+        tt::UnwindUndo buf_undo(rbg, [](void *p) {
             auto *g = static_cast<RecvBufGuard *>(p);
+            RecvBufGuard copy = *g;
+            delete g;
             void *to_free = nullptr;
             {
-                tt::ScopedLock tl(g->t->mtx);
-                auto it = g->t->pending_bufs.find(g->bh);
-                if (it != g->t->pending_bufs.end()) {
+                tt::ScopedLock tl(copy.t->mtx);
+                auto it = copy.t->pending_bufs.find(copy.bh);
+                if (it != copy.t->pending_bufs.end()) {
                     to_free = it->second;
-                    g->t->pending_bufs.erase(it);
+                    copy.t->pending_bufs.erase(it);
                 }
             }
             if (to_free) tt_heap_free(to_free);
@@ -1709,11 +1716,12 @@ static HRESULT dp8net_send_common(DP8NetObj *s, bool to_server_only, DWORD dpnid
         rcv.dwSize = sizeof(rcv);
         rcv.dpnidSender = sender_id;
         rcv.pReceiveData = gbuf;
-        rcv.dwReceiveDataSize = (DWORD)payload.size();
+        rcv.dwReceiveDataSize = (DWORD)state->payload.size();
         rcv.hBufferHandle = bh;
         HRESULT rhr = DPN_OK_;
         { tt::AppCall app; rhr = th(tctx, 0xFFFF0015u /* DPN_MSGID_RECEIVE */, &rcv); }
         buf_undo.end();
+        delete rbg;
         if (rhr != (HRESULT)0x0015800E /* DPNSUCCESS_PENDING */) {
             void *to_free = nullptr;
             {
@@ -1741,8 +1749,8 @@ static HRESULT dp8net_send_common(DP8NetObj *s, bool to_server_only, DWORD dpnid
     self_undo.end();
     dp8net_Release(s);
     tgt_undo.end();
-    for (DP8NetObj *t : *targets) if (t) dp8net_Release(t);
-    delete targets;
+    for (DP8NetObj *t : state->targets) if (t) dp8net_Release(t);
+    delete state;
     return sync ? DPN_OK_ : (HRESULT)0x0015800E; /* DPNSUCCESS_PENDING */
 }
 

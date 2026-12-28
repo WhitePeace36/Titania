@@ -2327,38 +2327,65 @@ static WINAPI BOOL tt_WIMCommitImageHandle(HANDLE image, DWORD flags, HANDLE *ne
     return TRUE;
 }
 
+struct WimCopyState {
+    int sfd = -1;
+    int dfd = -1;
+    std::string ud;
+    uint8_t buf[65536];
+    ~WimCopyState()
+    {
+        if (sfd >= 0) close(sfd);
+        if (dfd >= 0) close(dfd);
+        if (!ud.empty()) unlink(ud.c_str());
+    }
+};
+
 static WINAPI BOOL tt_WIMCopyFile(const WCHAR *existing, const WCHAR *dest, void *cb, void *data, BOOL *cancel, DWORD flags)
 {
     (void)flags;
-    u16str s, d;
-    if (!probe_wstr(existing, s) || s.empty() || !probe_wstr(dest, d) || d.empty()) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
     if (cancel && !tt_mem_readable(cancel, sizeof(BOOL))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::string us = win_to_unix_u16(s), ud = win_to_unix_u16(d);
-    if (us.empty() || ud.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
-    int sfd = tt_open_regular_ro(us.c_str(), nullptr, true);
-    if (sfd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
-    struct stat st{};
-    if (fstat(sfd, &st) != 0) { close(sfd); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    int dfd = -1;
-    do { dfd = open(ud.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); } while (dfd < 0 && errno == EINTR);
-    if (dfd < 0) { close(sfd); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[65536]);
-    if (!buf) { close(sfd); close(dfd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    uint64_t total = (uint64_t)st.st_size, copied = 0;
+    WimCopyState *raw = nullptr;
+    uint64_t total = 0;
+    {
+        u16str s, d;
+        if (!probe_wstr(existing, s) || s.empty() || !probe_wstr(dest, d) || d.empty()) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        std::string us = win_to_unix_u16(s), ud = win_to_unix_u16(d);
+        if (us.empty() || ud.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+        int sfd = tt_open_regular_ro(us.c_str(), nullptr, true);
+        if (sfd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+        struct stat st{};
+        if (fstat(sfd, &st) != 0) { close(sfd); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        int dfd = -1;
+        do { dfd = open(ud.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); } while (dfd < 0 && errno == EINTR);
+        if (dfd < 0) { close(sfd); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        raw = new (std::nothrow) WimCopyState();
+        if (!raw) { close(sfd); close(dfd); unlink(ud.c_str()); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        raw->sfd = sfd;
+        raw->dfd = dfd;
+        raw->ud = std::move(ud);
+        total = (uint64_t)st.st_size;
+    }
+    tt::UnwindUndo copy_undo(raw, [](void *p) { delete static_cast<WimCopyState *>(p); }, true);
+    uint64_t copied = 0;
     bool ok = true;
     while (true) {
-        if (cancel && *cancel) { ok = false; tt_set_last_error(1223 /* ERROR_CANCELLED */); break; }
+        BOOL cancelled = FALSE;
+        if (cancel && (!tt_peek_copy(&cancelled, cancel, sizeof(cancelled)) || cancelled)) {
+            ok = false;
+            tt_set_last_error(cancelled ? 1223 /* ERROR_CANCELLED */ : ERROR_INVALID_PARAMETER);
+            break;
+        }
         ssize_t n;
-        do { n = read(sfd, buf.get(), 65536); } while (n < 0 && errno == EINTR);
+        do { n = read(raw->sfd, raw->buf, sizeof(raw->buf)); } while (n < 0 && errno == EINTR);
         if (n < 0) { ok = false; tt_set_last_error(ERROR_ACCESS_DENIED); break; }
         if (n == 0) break;
-        if (!tt_write_all_fd(dfd, buf.get(), (size_t)n)) { ok = false; tt_set_last_error(ERROR_WRITE_FAULT_); break; }
+        if (!tt_write_all_fd(raw->dfd, raw->buf, (size_t)n)) { ok = false; tt_set_last_error(ERROR_WRITE_FAULT_); break; }
         copied += (uint64_t)n;
         if (cb && tt_code_callable(cb)) {
             typedef DWORD (WINAPI *pcb_t)(int64_t, int64_t, int64_t, int64_t, DWORD, DWORD, HANDLE, HANDLE, void *);
@@ -2367,9 +2394,9 @@ static WINAPI BOOL tt_WIMCopyFile(const WCHAR *existing, const WCHAR *dest, void
             if (r == 1 /* PROGRESS_CANCEL */) { ok = false; tt_set_last_error(1223); break; }
         }
     }
-    close(sfd);
-    close(dfd);
-    if (!ok) unlink(ud.c_str());
+    copy_undo.end();
+    if (ok) raw->ud.clear();
+    delete raw;
     return ok ? TRUE : FALSE;
 }
 
@@ -2464,62 +2491,78 @@ static WINAPI BOOL tt_WIMDeleteImageMounts(DWORD flags)
 struct WimEnumFileCtx {
     const u16str *rel_path;
 };
+struct WimEnumState {
+    std::vector<WimEntry> entries;
+    u16str filter;
+    WimEnumFileCtx ctx{ nullptr };
+};
 static thread_local std::vector<const WimEnumFileCtx *> tls_wim_enum_ctxs;
 static void wim_enum_ctx_undo(void *p)
 {
     auto it = std::find(tls_wim_enum_ctxs.rbegin(), tls_wim_enum_ctxs.rend(), static_cast<const WimEnumFileCtx *>(p));
     if (it != tls_wim_enum_ctxs.rend()) tls_wim_enum_ctxs.erase(std::next(it).base());
 }
+static void wim_enum_state_undo(void *p)
+{
+    auto *st = static_cast<WimEnumState *>(p);
+    wim_enum_ctx_undo(&st->ctx);
+    delete st;
+}
 
 static WINAPI BOOL tt_WIMEnumImageFiles(HANDLE image, void *enum_file, void *cb, void *data)
 {
     if (!cb || !tt_code_callable(cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::vector<WimEntry> entries;
+    auto *st = new (std::nothrow) WimEnumState();
+    if (!st) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     {
         tt::ScopedLock l(wim_lock);
         auto it = wim_handles.find((uintptr_t)image);
         if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::IMAGE_H) {
+            delete st;
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return FALSE;
         }
-        entries = it->second->entries;
+        st->entries = it->second->entries;
     }
     /* Drain any jumped-out callback frames below this CFA before validating PWIM_ENUM_FILE. */
     tt_undo_left();
-    u16str filter;
     if (enum_file) {
         /* Win11 PWIM_ENUM_FILE is an opaque handle passed into WIMEnumImageFilesCallback. */
         const WimEnumFileCtx *found = nullptr;
         for (const WimEnumFileCtx *p : tls_wim_enum_ctxs) {
             if (p == enum_file) { found = p; break; }
         }
-        if (!found) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        filter = *found->rel_path;
+        if (!found) { delete st; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        st->filter = *found->rel_path;
     }
+    tt::UnwindUndo state_undo(st, wim_enum_state_undo);
     /* Win11 WIMEnumImageFilesCallback: HRESULT CALLBACK cb(PWIM_FIND_DATA, PWIM_ENUM_FILE, PVOID). */
     typedef LONG (WINAPI *enum_cb_t)(WIM_FIND_DATA_ *, void *, void *);
-    for (const auto &e : entries) {
-        if (!filter.empty()) {
-            if (e.rel_path.size() <= filter.size() ||
-                !wim_ieq_u16(e.rel_path.substr(0, filter.size()), filter) ||
-                e.rel_path[filter.size()] != u'\\')
+    for (const auto &e : st->entries) {
+        if (!st->filter.empty()) {
+            if (e.rel_path.size() <= st->filter.size() ||
+                !wim_ieq_u16(e.rel_path.substr(0, st->filter.size()), st->filter) ||
+                e.rel_path[st->filter.size()] != u'\\')
                 continue;
         }
         WIM_FIND_DATA_ fd{};
         wim_fill_find_data(e, fd);
-        WimEnumFileCtx ctx{ &e.rel_path };
-        tt::UnwindUndo ctx_undo(&ctx, wim_enum_ctx_undo);
-        tls_wim_enum_ctxs.push_back(&ctx);
+        st->ctx.rel_path = &e.rel_path;
+        tls_wim_enum_ctxs.push_back(&st->ctx);
         LONG hr;
-        { tt::AppCall app; hr = ((enum_cb_t)cb)(&fd, &ctx, data); }
-        ctx_undo.end();
-        wim_enum_ctx_undo(&ctx);
+        { tt::AppCall app; hr = ((enum_cb_t)cb)(&fd, &st->ctx, data); }
+        state_undo.back();
+        wim_enum_ctx_undo(&st->ctx);
         if (hr == 1 /* S_FALSE */) break;
         if (hr < 0 /* FAILED(hr) */) {
+            state_undo.end();
+            delete st;
             tt_set_last_error((DWORD)hr);
             return FALSE;
         }
     }
+    state_undo.end();
+    delete st;
     tt_set_last_error(0);
     return TRUE;
 }

@@ -2428,7 +2428,7 @@ HRESULT WINAPI Surface::EndDraw()
     }
     tt::UnwindUndo drop_dt(dt, [](void *p) { rel(p); });
     TileNode *added = NULL;
-    tt::UnwindUndo drop_added(&added, [](void *p) { free_tiles(*(TileNode **)p); });
+    tt::UnwindUndo drop_added(nullptr, [](void *p) { free_tiles(static_cast<TileNode *>(p)); });
     HRESULT hr = S_OK;
     {
         Ctx c(d3d);
@@ -2440,12 +2440,12 @@ HRESULT WINAPI Surface::EndDraw()
                 TileNode *ex = find_tile(tiles, gx, gy);
                 void *dst = ex ? ex->tex : NULL;
                 if (!dst) {
-                    TileNode *nd = new (std::nothrow) TileNode{ gx, gy, NULL, added };
-                    if (!nd) { hr = E_OUTOFMEMORY; break; }
                     dst = make_texture(d3d, c.ctx, VIRT_TILE, VIRT_TILE, cur_fmt, NULL);
-                    if (!dst) { delete nd; hr = E_OUTOFMEMORY; break; }
-                    nd->tex = dst;
+                    if (!dst) { hr = E_OUTOFMEMORY; break; }
+                    TileNode *nd = new (std::nothrow) TileNode{ gx, gy, dst, added };
+                    if (!nd) { rel(dst); hr = E_OUTOFMEMORY; break; }
                     added = nd;
+                    drop_added.held(added);
                 }
                 if (copy) {
                     UINT cx0 = gx * VIRT_TILE, cy0 = gy * VIRT_TILE;
@@ -2460,6 +2460,7 @@ HRESULT WINAPI Surface::EndDraw()
     TileNode *drop = NULL;
     {
         Lock l;
+        drop_added.end();
         if (hr == S_OK) {
             while (added) {
                 TileNode *nx = added->next;
@@ -2475,7 +2476,6 @@ HRESULT WINAPI Surface::EndDraw()
         busy = false;
         clear_busy.end();
     }
-    drop_added.end();
     drop_dt.end();
     free_tiles(drop);
     rel(dt);
@@ -2564,17 +2564,17 @@ HRESULT WINAPI Surface::Scroll(const RECT *scroll, const RECT *clip, int dx, int
     }
     if (use_sparse) {
         TileNode *built = NULL;
-        tt::UnwindUndo drop_built(&built, [](void *p) { free_tiles(*(TileNode **)p); });
+        tt::UnwindUndo drop_built(nullptr, [](void *p) { free_tiles(static_cast<TileNode *>(p)); });
         auto copy = vf<void (WINAPI *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const Box *)>(ctx, CTX_CopySubresourceRegion);
         HRESULT hr = S_OK;
         auto rebuild_cell = [&](UINT gx, UINT gy) {
             if (hr != S_OK || find_tile(built, gx, gy)) return;
-            TileNode *nd = new (std::nothrow) TileNode{ gx, gy, NULL, built };
-            if (!nd) { hr = E_OUTOFMEMORY; return; }
             void *nt = make_texture(d3d, ctx, VIRT_TILE, VIRT_TILE, cur_fmt, NULL);
-            if (!nt) { delete nd; hr = E_OUTOFMEMORY; return; }
-            nd->tex = nt;
+            if (!nt) { hr = E_OUTOFMEMORY; return; }
+            TileNode *nd = new (std::nothrow) TileNode{ gx, gy, nt, built };
+            if (!nd) { rel(nt); hr = E_OUTOFMEMORY; return; }
             built = nd;
+            drop_built.held(built);
             int64_t cx0 = (int64_t)gx * VIRT_TILE, cy0 = (int64_t)gy * VIRT_TILE;
             int64_t cx1 = cx0 + VIRT_TILE, cy1 = cy0 + VIRT_TILE;
             int64_t il = std::max(cx0, l0), it = std::max(cy0, t0), ir = std::min(cx1, r0), ib = std::min(cy1, b0);
@@ -2616,6 +2616,7 @@ HRESULT WINAPI Surface::Scroll(const RECT *scroll, const RECT *clip, int dx, int
         TileNode *drop = NULL;
         {
             Lock l;
+            drop_built.end();
             if (hr == S_OK) {
                 while (built) {
                     TileNode *bn = built;
@@ -2639,7 +2640,6 @@ HRESULT WINAPI Surface::Scroll(const RECT *scroll, const RECT *clip, int dx, int
             busy = false;
             clear_busy.end();
         }
-        drop_built.end();
         free_tiles(drop);
         return hr;
     }
@@ -2761,7 +2761,7 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
     }
     if (want_sparse) {
         TileNode *built = NULL;
-        tt::UnwindUndo drop_built(&built, [](void *p) { free_tiles(*(TileNode **)p); });
+        tt::UnwindUndo drop_built(nullptr, [](void *p) { free_tiles(static_cast<TileNode *>(p)); });
         auto copy = c.ctx ? vf<void (WINAPI *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const Box *)>(c.ctx, CTX_CopySubresourceRegion) : NULL;
         HRESULT hr = S_OK;
         if (old_tex) {
@@ -2769,12 +2769,12 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
             UINT gx1 = (kw - 1) / VIRT_TILE, gy1 = (kh - 1) / VIRT_TILE;
             for (UINT gy = 0; gy <= gy1 && hr == S_OK; gy++) {
                 for (UINT gx = 0; gx <= gx1; gx++) {
-                    TileNode *nd = new (std::nothrow) TileNode{ gx, gy, NULL, built };
-                    if (!nd) { hr = E_OUTOFMEMORY; break; }
                     void *nt = make_texture(d3d, c.ctx, VIRT_TILE, VIRT_TILE, cur_fmt, NULL);
-                    if (!nt) { delete nd; hr = E_OUTOFMEMORY; break; }
-                    nd->tex = nt;
+                    if (!nt) { hr = E_OUTOFMEMORY; break; }
+                    TileNode *nd = new (std::nothrow) TileNode{ gx, gy, nt, built };
+                    if (!nd) { rel(nt); hr = E_OUTOFMEMORY; break; }
                     built = nd;
+                    drop_built.held(built);
                     if (copy) {
                         UINT cx0 = gx * VIRT_TILE, cy0 = gy * VIRT_TILE;
                         Box b = { cx0, cy0, 0, std::min(cx0 + VIRT_TILE, kw), std::min(cy0 + VIRT_TILE, kh), 1 };
@@ -2787,12 +2787,12 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
                 UINT cx0 = tl->gx * VIRT_TILE, cy0 = tl->gy * VIRT_TILE;
                 if (cx0 >= nw || cy0 >= nh) continue;
                 if (!((nw < old_w && cx0 + VIRT_TILE > nw) || (nh < old_h && cy0 + VIRT_TILE > nh))) continue;
-                TileNode *nd = new (std::nothrow) TileNode{ tl->gx, tl->gy, NULL, built };
-                if (!nd) { hr = E_OUTOFMEMORY; break; }
                 void *nt = make_texture(d3d, c.ctx, VIRT_TILE, VIRT_TILE, cur_fmt, NULL);
-                if (!nt) { delete nd; hr = E_OUTOFMEMORY; break; }
-                nd->tex = nt;
+                if (!nt) { hr = E_OUTOFMEMORY; break; }
+                TileNode *nd = new (std::nothrow) TileNode{ tl->gx, tl->gy, nt, built };
+                if (!nd) { rel(nt); hr = E_OUTOFMEMORY; break; }
                 built = nd;
+                drop_built.held(built);
                 if (copy) {
                     Box b = { 0, 0, 0, std::min(VIRT_TILE, nw - cx0), std::min(VIRT_TILE, nh - cy0), 1 };
                     copy(c.ctx, nt, 0, 0, 0, 0, tl->tex, 0, &b);
@@ -2803,6 +2803,7 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
         TileNode *drop_tiles = NULL;
         {
             Lock l;
+            drop_built.end();
             if (hr == S_OK) {
                 if (old_tex) {
                     drop_tex = tex; tex = NULL;
@@ -2829,7 +2830,6 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
             busy = false;
             clear_busy.end();
         }
-        drop_built.end();
         rel(drop_tex);
         free_tiles(drop_tiles);
         return hr;
@@ -4997,20 +4997,30 @@ static WINAPI HRESULT tt_CompileEffectDescription(void *a1, void **ppOut)
     *ppOut = nullptr;
     DCompEffectObj *src_obj = dcomp_pin_effect(a1);
     if (!src_obj) return E_INVALIDARG;
-    std::vector<uint8_t> hlsl;
-    bool oom = !tt::try_vec_grow(hlsl, src_obj->hlsl_.size());
-    if (!oom) hlsl = src_obj->hlsl_;
+    tt::CallRefs refs;
+    auto *hlsl = new (std::nothrow) std::vector<uint8_t>();
+    bool oom = !hlsl || !tt::try_vec_grow(*hlsl, src_obj->hlsl_.size());
+    if (!oom) *hlsl = src_obj->hlsl_;
     src_obj->drop();
-    if (oom) return E_OUTOFMEMORY;
-    if (hlsl.empty()) return E_INVALIDARG;
+    if (oom) { delete hlsl; return E_OUTOFMEMORY; }
+    refs.hold(hlsl, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); });
+    if (hlsl->empty()) return E_INVALIDARG;
 
     typedef HRESULT (WINAPI *d3dc_t)(const void *, SIZE_T, const char *, const void *, void *,
                                      const char *, const char *, UINT, UINT, void **, void **);
     auto pCompile = (d3dc_t)tt_builtin_lookup("d3dcompiler_47", "D3DCompile");
     if (!pCompile) return E_FAIL;
     void *code_blob = nullptr, *err_blob = nullptr;
-    HRESULT hr = pCompile(hlsl.data(), hlsl.size(), "dcomp_effect.hlsl", nullptr, nullptr,
+    HRESULT hr = pCompile(hlsl->data(), hlsl->size(), "dcomp_effect.hlsl", nullptr, nullptr,
                           "main", "ps_4_0", 0, 0, &code_blob, &err_blob);
+    if (code_blob) {
+        refs.hold(code_blob, [](void *p) {
+            if (tt_probe_com_slots(p, { 2 }, false)) {
+                tt::AppCall app;
+                static_cast<tt::IUnknown *>(p)->Release();
+            }
+        });
+    }
     if (err_blob) {
         if (tt_probe_com_slots(err_blob, { 2 }, false)) {
             tt::AppCall app;
@@ -5019,13 +5029,6 @@ static WINAPI HRESULT tt_CompileEffectDescription(void *a1, void **ppOut)
     }
     if (hr < 0 || !code_blob) return hr < 0 ? hr : E_FAIL;
 
-    tt::CallRefs refs;
-    refs.hold(code_blob, [](void *p) {
-        if (tt_probe_com_slots(p, { 2 }, false)) {
-            tt::AppCall app;
-            static_cast<tt::IUnknown *>(p)->Release();
-        }
-    });
     if (!tt_probe_com_slots(code_blob, { 3, 4 }, false)) return E_FAIL;
     void *bp = nullptr;
     SIZE_T bsz = 0;
@@ -5036,12 +5039,14 @@ static WINAPI HRESULT tt_CompileEffectDescription(void *a1, void **ppOut)
         bsz = b->GetBufferSize();
     }
     if (!bp || !bsz || !tt_mem_readable(bp, bsz)) return E_FAIL;
-    std::vector<uint8_t> dxbc;
-    if (!tt::try_vec_grow(dxbc, bsz)) return E_OUTOFMEMORY;
-    dxbc.resize(bsz);
-    memcpy(dxbc.data(), bp, bsz);
+    auto *dxbc = new (std::nothrow) std::vector<uint8_t>();
+    if (!dxbc || !tt::try_vec_grow(*dxbc, bsz)) { delete dxbc; return E_OUTOFMEMORY; }
+    refs.hold(dxbc, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); });
+    dxbc->resize(bsz);
+    memcpy(dxbc->data(), bp, bsz);
+    refs.undo(code_blob);
 
-    auto *out_obj = new (std::nothrow) DCompEffectObj(std::move(hlsl), std::move(dxbc), 1u);
+    auto *out_obj = new (std::nothrow) DCompEffectObj(std::move(*hlsl), std::move(*dxbc), 1u);
     if (!out_obj) return E_OUTOFMEMORY;
     *ppOut = static_cast<IDCompEffectBlob *>(out_obj);
     return S_OK;

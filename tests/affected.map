@@ -19254,3 +19254,15 @@ src/dshow_base.cpp                    ^test_h23_s5_p0_1440\b
 src/mftransform.cpp                   ^test_h23_s5_p0_1440\b
 src/mfwriter.cpp                      ^test_h23_s5_p0_1440\b
 tests/test_h23_s5_p0_1440.c           ^test_h23_s5_p0_1440\b
+# test_h23_sys_c1_1440: Bug Hunt 23 Class 1 stack-pointer UnwindUndo + Class 4 AppCall callbacks
+src/dcomp.cpp                         ^test_h23_sys_c1_1440\b
+src/dplay.cpp                         ^test_h23_sys_c1_1440\b
+src/imm.cpp                           ^test_h23_sys_c1_1440\b
+src/p2_inst_ext.cpp                   ^test_h23_sys_c1_1440\b
+src/user32_events.cpp                 ^test_h23_sys_c1_1440\b
+src/usrmarshal.cpp                    ^test_h23_sys_c1_1440\b
+src/loader_api.cpp                    ^test_h23_sys_c1_1440\b
+src/marshal.cpp                       ^test_h23_sys_c1_1440\b
+src/user32_display.cpp                ^test_h23_sys_c1_1440\b
+src/user32_xlate.cpp                  ^test_h23_sys_c1_1440\b
+tests/test_h23_sys_c1_1440.c          ^test_h23_sys_c1_1440\b

@@ -1969,9 +1969,9 @@ void tt_user32::call_timer_in_ctx(tt_window *w, void (WINAPI *proc)(HWND, UINT, 
     bool act_pushed = w && actctx_push_for_window(w, &wact, &act_cookie, &caller_empty);
     if (act_pushed) {
         tt::UnwindUndo act_undo((void *)(uintptr_t)act_cookie, [](void *ck) { ::tt_actctx_leave_own((ULONG_PTR)(uintptr_t)ck); });
-        proc(h, m, id, time);
+        { tt::AppCall app; proc(h, m, id, time); }
     } else {
-        proc(h, m, id, time);
+        { tt::AppCall app; proc(h, m, id, time); }
     }
     if (act_pushed) actctx_pop_for_window(wact, act_cookie, caller_empty);
 }

@@ -3342,7 +3342,9 @@ static WINAPI BOOL tt_EnumResourceTypesW(HMODULE h, enum_types_w fn, LONG_PTR p)
             WCHAR b[256], *id = res_id(c, &e[i], b, 256);
             if (!id) continue;
             if (!tt_code_callable((const void *)fn)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-            if (!fn(h, id, p)) return enum_user_stop();
+            BOOL cont = FALSE;
+            { tt::AppCall app; cont = fn(h, id, p); }
+            if (!cont) return enum_user_stop();
         }
         return TRUE;
     });
@@ -3364,7 +3366,9 @@ static WINAPI BOOL tt_EnumResourceNamesW(HMODULE h, LPCWSTR type, enum_names_w f
             WCHAR b[256], *id = res_id(c, &e[i], b, 256);
             if (!id) continue;
             if (!tt_code_callable((const void *)fn)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-            if (!fn(h, type, id, p)) return enum_user_stop();
+            BOOL cont = FALSE;
+            { tt::AppCall app; cont = fn(h, type, id, p); }
+            if (!cont) return enum_user_stop();
         }
         return TRUE;
     });
@@ -3433,7 +3437,8 @@ static WINAPI BOOL types_a_thunk(HMODULE h, LPWSTR t, LONG_PTR p)
     char *a = res_id_a(t, &a1);
     if (((uintptr_t)t >> 16) && !a) { c->oom = true; return FALSE; }
     tt::UnwindUndo u1(a1, heap_free_if_nonnull);
-    BOOL r = ((BOOL (WINAPI *)(HMODULE, LPSTR, LONG_PTR))c->fn)(h, a, c->p);
+    BOOL r = FALSE;
+    { tt::AppCall app; r = ((BOOL (WINAPI *)(HMODULE, LPSTR, LONG_PTR))c->fn)(h, a, c->p); }
     u1.end();
     heap_free_if_nonnull(a1);
     return r;
@@ -3449,7 +3454,8 @@ static WINAPI BOOL names_a_thunk(HMODULE h, LPCWSTR t, LPWSTR n, LONG_PTR p)
     }
     tt::UnwindUndo u1(a1, heap_free_if_nonnull);
     tt::UnwindUndo u2(a2, heap_free_if_nonnull);
-    BOOL r = ((BOOL (WINAPI *)(HMODULE, LPCSTR, LPSTR, LONG_PTR))c->fn)(h, ta, na, c->p);
+    BOOL r = FALSE;
+    { tt::AppCall app; r = ((BOOL (WINAPI *)(HMODULE, LPCSTR, LPSTR, LONG_PTR))c->fn)(h, ta, na, c->p); }
     u2.end(); u1.end();
     heap_free_if_nonnull(a2); heap_free_if_nonnull(a1);
     return r;

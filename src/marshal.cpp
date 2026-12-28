@@ -599,12 +599,25 @@ struct EcCallArg { tt::IUnknown *identity; BOOL last_closes; bool add; };
 void extconn_call_thunk(void *arg)
 {
     EcCallArg *a = static_cast<EcCallArg *>(arg);
+    if (!tt_probe_com_slots(a->identity, { 0 }, false)) return;
     IExternalConnection_m *ec = nullptr;
     GUID giid_ec = IID_IExternalConnection_m;
-    if (a->identity->QueryInterface(giid_ec, (void **)&ec) >= 0 && ec) {
-        if (a->add) ec->AddConnection(1 /* EXTCONN_STRONG */, 0);
-        else ec->ReleaseConnection(1 /* EXTCONN_STRONG */, 0, a->last_closes);
-        ec->Release();
+    HRESULT hr = E_NOINTERFACE;
+    { tt::AppCall app; hr = a->identity->QueryInterface(giid_ec, (void **)&ec); }
+    if (hr >= 0 && ec) {
+        tt::UnwindUndo ec_u(ec, [](void *p) {
+            if (tt_probe_com_slots(p, { 2 }, false)) {
+                tt::AppCall app;
+                static_cast<tt::IUnknown *>(p)->Release();
+            }
+        });
+        if (a->add) {
+            if (tt_probe_com_slots(ec, { 3 }, false)) { tt::AppCall app; ec->AddConnection(1 /* EXTCONN_STRONG */, 0); }
+        } else {
+            if (tt_probe_com_slots(ec, { 4 }, false)) { tt::AppCall app; ec->ReleaseConnection(1 /* EXTCONN_STRONG */, 0, a->last_closes); }
+        }
+        ec_u.end();
+        if (tt_probe_com_slots(ec, { 2 }, false)) { tt::AppCall app; ec->Release(); }
     }
 }
 void invoke_extconn(tt::IUnknown *identity, void *orig_vtbl, bool add, bool last_closes)
@@ -1804,7 +1817,11 @@ struct InprocProxyManager {
                     if (tt::IUnknown *mf_u = tt_com_current_message_filter()) {
                         auto *mf = static_cast<IMessageFilter_m *>(mf_u);
                         INTERFACEINFO_m info = { c->cf, IID_IClassFactory_m, c->method };
-                        DWORD sc = mf->HandleInComingCall(1 /* CALLTYPE_TOPLEVEL */, (HANDLE)(uintptr_t)c->caller_tid, 0, &info);
+                        DWORD sc = 0 /* SERVERCALL_ISHANDLED */;
+                        if (tt_probe_com_slots(mf, { 3 }, false)) {
+                            tt::AppCall app;
+                            sc = mf->HandleInComingCall(1 /* CALLTYPE_TOPLEVEL */, (HANDLE)(uintptr_t)c->caller_tid, 0, &info);
+                        }
                         if (sc == 1 /* SERVERCALL_REJECTED */ || sc == 2 /* SERVERCALL_RETRYLATER */) {
                             c->servercall = sc;
                             return;
@@ -1812,7 +1829,7 @@ struct InprocProxyManager {
                     }
                     tt::IUnknown *saved = tt_com_ei_take();
                     DWORD code = 0;
-                    bool ok = tt_seh_guard([](void *q) { auto *x = static_cast<CallCtx *>(q); x->hr = (*x->fn)(x->cf); },
+                    bool ok = tt_seh_guard([](void *q) { auto *x = static_cast<CallCtx *>(q); tt::AppCall app; x->hr = (*x->fn)(x->cf); },
                                            c, tt_com_seh_filter, nullptr, &code);
                     c->ei = tt_com_ei_take();
                     tt_com_ei_set(saved);
@@ -1836,7 +1853,11 @@ struct InprocProxyManager {
                 DWORD elapsed = (DWORD)((tt_monotonic_100ns() - t0) / 10000);
                 if (tt::IUnknown *cmf_u = tt_com_current_message_filter()) {
                     auto *cmf = static_cast<IMessageFilter_m *>(cmf_u);
-                    DWORD act = cmf->RetryRejectedCall((HANDLE)(uintptr_t)callee_tid, elapsed, ctx.servercall);
+                    DWORD act = 0xFFFFFFFFu;
+                    if (tt_probe_com_slots(cmf, { 4 }, false)) {
+                        tt::AppCall app;
+                        act = cmf->RetryRejectedCall((HANDLE)(uintptr_t)callee_tid, elapsed, ctx.servercall);
+                    }
                     if (act == 0xFFFFFFFFu) return RPC_E_CALL_REJECTED_M;
                     if (act >= 100) {
                         auto slp = (void (WINAPI *)(DWORD))tt_builtin_lookup("kernel32", "Sleep");

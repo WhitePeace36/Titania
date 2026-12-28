@@ -5111,17 +5111,21 @@ static WINAPI DWORD tt_ImmPutImeMenuItemsIntoMappedFile(void *himc)
     void *view = pMap(hm, 0x0002 /* FILE_MAP_WRITE */, 0, 0, total);
     if (!view) { pClose(hm); return 0; }
     struct MapCleanup { HANDLE hm; void *view; uvof_t pUnmap; ch_t pClose; };
-    MapCleanup mc{ hm, view, pUnmap, pClose };
+    auto *mc = new (std::nothrow) MapCleanup{ hm, view, pUnmap, pClose };
+    if (!mc) { pUnmap(view); pClose(hm); return 0; }
     DWORD written = 0;
     {
-        tt::UnwindUndo map_guard(&mc, [](void *p) {
+        tt::UnwindUndo map_guard(mc, [](void *p) {
             auto *m = static_cast<MapCleanup *>(p);
-            if (m->view) m->pUnmap(m->view);
-            if (m->hm) m->pClose(m->hm);
+            MapCleanup copy = *m;
+            delete m;
+            if (copy.view) copy.pUnmap(copy.view);
+            if (copy.hm) copy.pClose(copy.hm);
         });
         written = tt_ImmGetImeMenuItemsW(himc, 0, 0, nullptr, (BYTE *)view + sizeof(DWORD), (DWORD)items_bytes);
         memcpy(view, &written, sizeof(DWORD));
         map_guard.end();
+        delete mc;
     }
     pUnmap(view);
     pClose(hm);
