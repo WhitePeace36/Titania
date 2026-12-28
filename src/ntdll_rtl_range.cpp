@@ -1744,7 +1744,8 @@ static WINAPI NTSTATUS tt_RtlCreateMemoryBlockLookaside(void **out, ULONG flags,
     NTSTATUS pst = 0;
     if (!out) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
-    *out = nullptr;
+    void *nil = nullptr;
+    if (!tt_poke_copy(out, &nil, sizeof nil)) return ST_ACCESS_VIOLATION;
     MemRefPtr<MemLookasideObj> o(new (std::nothrow) MemLookasideObj());
     if (!o) return ST_INSUFFICIENT_RESOURCES;
     o->block_size = max_block ? (SIZE_T)max_block : 64u;
@@ -1752,7 +1753,15 @@ static WINAPI NTSTATUS tt_RtlCreateMemoryBlockLookaside(void **out, ULONG flags,
     uintptr_t id = (g_mla_next += 4u) | 2u;
     g_mla_map[id] = std::move(o);
     pthread_mutex_unlock(&g_mla_mu);
-    *out = (void *)id;
+    void *val = (void *)id;
+    if (!tt_poke_copy(out, &val, sizeof val)) {
+        MemRefPtr<MemLookasideObj> gone;
+        pthread_mutex_lock(&g_mla_mu);
+        auto it = g_mla_map.find(id);
+        if (it != g_mla_map.end()) { gone = std::move(it->second); g_mla_map.erase(it); }
+        pthread_mutex_unlock(&g_mla_mu);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 
@@ -1771,7 +1780,8 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryBlockLookaside(void *h, ULONG size, v
     NTSTATUS pst = 0;
     if (!block) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(block, sizeof *block, &pst)) return pst;
-    *block = nullptr;
+    void *nil = nullptr;
+    if (!tt_poke_copy(block, &nil, sizeof nil)) return ST_ACCESS_VIOLATION;
     MemRefPtr<MemLookasideObj> o;
     pthread_mutex_lock(&g_mla_mu);
     auto it = g_mla_map.find((uintptr_t)h);
@@ -1781,17 +1791,35 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryBlockLookaside(void *h, ULONG size, v
     pthread_mutex_lock(&o->mu);
     SIZE_T sz = std::max<SIZE_T>(size ? size : 1u, o->block_size);
     void *p = nullptr;
+    bool from_free = false;
     if (sz <= o->block_size && !o->free_list.empty()) {
         p = o->free_list.back();
         o->free_list.pop_back();
         o->all_blocks[p] = false;
+        from_free = true;
     } else {
         p = tt_heap_alloc(sz, true);
         if (p) o->all_blocks.emplace(p, false);
     }
     pthread_mutex_unlock(&o->mu);
     if (!p) return ST_INSUFFICIENT_RESOURCES;
-    *block = p;
+    if (!tt_poke_copy(block, &p, sizeof p)) {
+        bool do_free = false;
+        pthread_mutex_lock(&o->mu);
+        auto bit = o->all_blocks.find(p);
+        if (bit != o->all_blocks.end() && !bit->second) {
+            if (from_free) {
+                bit->second = true;
+                o->free_list.push_back(p);
+            } else {
+                o->all_blocks.erase(bit);
+                do_free = true;
+            }
+        }
+        pthread_mutex_unlock(&o->mu);
+        if (do_free) tt_heap_free(p);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 
@@ -1844,7 +1872,8 @@ static WINAPI NTSTATUS tt_RtlCreateMemoryZone(void **out, SIZE_T init_size, ULON
     NTSTATUS pst = 0;
     if (!out) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
-    *out = nullptr;
+    void *nil = nullptr;
+    if (!tt_poke_copy(out, &nil, sizeof nil)) return ST_ACCESS_VIOLATION;
     MemRefPtr<MemZoneObj> o(new (std::nothrow) MemZoneObj());
     if (!o) return ST_INSUFFICIENT_RESOURCES;
     o->seg_size = std::max<SIZE_T>(init_size, 4096u);
@@ -1852,7 +1881,15 @@ static WINAPI NTSTATUS tt_RtlCreateMemoryZone(void **out, SIZE_T init_size, ULON
     uintptr_t id = (g_mzone_next += 4u) | 2u;
     g_mzone_map[id] = std::move(o);
     pthread_mutex_unlock(&g_mzone_mu);
-    *out = (void *)id;
+    void *val = (void *)id;
+    if (!tt_poke_copy(out, &val, sizeof val)) {
+        MemRefPtr<MemZoneObj> gone;
+        pthread_mutex_lock(&g_mzone_mu);
+        auto it = g_mzone_map.find(id);
+        if (it != g_mzone_map.end()) { gone = std::move(it->second); g_mzone_map.erase(it); }
+        pthread_mutex_unlock(&g_mzone_mu);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 
@@ -1871,7 +1908,8 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryZone(void *h, SIZE_T size, void **blo
     NTSTATUS pst = 0;
     if (!block) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(block, sizeof *block, &pst)) return pst;
-    *block = nullptr;
+    void *nil = nullptr;
+    if (!tt_poke_copy(block, &nil, sizeof nil)) return ST_ACCESS_VIOLATION;
     MemRefPtr<MemZoneObj> o;
     pthread_mutex_lock(&g_mzone_mu);
     auto it = g_mzone_map.find((uintptr_t)h);
@@ -1882,17 +1920,35 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryZone(void *h, SIZE_T size, void **blo
     SIZE_T need = (size + 15u) & ~(SIZE_T)15u;
     if (!need) need = 16u;
     pthread_mutex_lock(&o->mu);
+    bool pushed_seg = false;
     if (o->segs.empty() || o->segs.back().cap - o->segs.back().used < need) {
         SIZE_T cap = std::max(o->seg_size, need);
         uint8_t *base = (uint8_t *)tt_heap_alloc(cap, true);
         if (!base) { pthread_mutex_unlock(&o->mu); return ST_INSUFFICIENT_RESOURCES; }
         o->segs.push_back({ base, cap, 0 });
+        pushed_seg = true;
     }
     auto &seg = o->segs.back();
-    void *p = seg.base + seg.used;
+    SIZE_T prev_used = seg.used;
+    void *p = seg.base + prev_used;
     seg.used += need;
     pthread_mutex_unlock(&o->mu);
-    *block = p;
+    if (!tt_poke_copy(block, &p, sizeof p)) {
+        uint8_t *free_base = nullptr;
+        pthread_mutex_lock(&o->mu);
+        if (!o->segs.empty()) {
+            auto &last = o->segs.back();
+            if (pushed_seg && last.base == p && last.used == need) {
+                free_base = last.base;
+                o->segs.pop_back();
+            } else if (!pushed_seg && last.base + prev_used == p && last.used == prev_used + need) {
+                last.used = prev_used;
+            }
+        }
+        pthread_mutex_unlock(&o->mu);
+        if (free_base) tt_heap_free(free_base);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 

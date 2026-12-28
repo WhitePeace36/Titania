@@ -13,6 +13,7 @@
 #include "console_session.h"
 #include "frame_trace.h"
 #include "util/call_site.h"
+#include "util/guest_copy.h"
 #include "util/exit_code.h"
 #include "util/rwlock.h"
 #include "util/kernel_callback.h"
@@ -763,7 +764,17 @@ static WINAPI DWORD tt_RtlAddGrowableFunctionTable(void **h, RUNTIME_FUNCTION *t
     bool ok = dyn_add_locked(d);
     pthread_mutex_unlock(&dyn_lock);
     if (!ok) { free(d); return 0xC0000017u; }
-    *h = d;
+    void *hp = d;
+    if (!tt_poke_copy(h, &hp, sizeof hp)) {
+        pthread_mutex_lock(&dyn_lock);
+        auto it = dyn_growables.find(d);
+        if (it != dyn_growables.end()) {
+            dyn_growables.erase(it);
+            dyn_delete_locked(d);
+        }
+        pthread_mutex_unlock(&dyn_lock);
+        return 0xC0000005u;   /* STATUS_ACCESS_VIOLATION */
+    }
     return 0;
 }
 static WINAPI void tt_RtlGrowFunctionTable(void *h, DWORD n)

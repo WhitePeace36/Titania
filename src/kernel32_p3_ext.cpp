@@ -53,6 +53,7 @@ extern ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest);
 #include "util/run_dir.h"
 #include "util/sd_tail.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/win_path.h"
 #include "codepage.h"
 #include "fingerprint.h"
@@ -3785,12 +3786,24 @@ static std::u16string get_console_input_exe_locked()
     if (g_con_input_exe.empty()) {
         static void *s_gmfn;
         auto pGMFN = k32_fn<DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD)>(&s_gmfn, "GetModuleFileNameW");
-        WCHAR path[1024] = {};
-        DWORD n = pGMFN ? pGMFN(nullptr, path, 1024) : 0;
-        if (n > 0) {
-            const WCHAR *base = path;
-            for (DWORD i = 0; i < n; i++) if (path[i] == '\\' || path[i] == '/') base = path + i + 1;
-            if (*base) g_con_input_exe = wptr_to_u16(base);
+        if (pGMFN) {
+            DWORD saved_err = tt_thread_has_teb() ? tt_get_last_error() : 0;
+            std::vector<WCHAR> path;
+            DWORD cap = 260, n = 0;
+            for (;;) {
+                if (!tt::try_vec_grow(path, cap)) { n = 0; break; }
+                path.resize(cap);
+                n = pGMFN(nullptr, path.data(), cap);
+                if (n == 0 || n < cap) break;
+                if (cap > UINT32_MAX / 2u) { n = 0; break; }
+                cap *= 2u;
+            }
+            if (tt_thread_has_teb()) tt_set_last_error(saved_err);
+            if (n > 0 && n < cap) {
+                const WCHAR *base = path.data();
+                for (DWORD i = 0; i < n; i++) if (path[i] == '\\' || path[i] == '/') base = path.data() + i + 1;
+                if (*base) g_con_input_exe = wptr_to_u16(base);
+            }
         }
         if (g_con_input_exe.empty()) g_con_input_exe = u"cmd.exe";
     }

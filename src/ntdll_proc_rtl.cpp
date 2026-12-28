@@ -1614,7 +1614,10 @@ static WINAPI void tt_RtlUnsubscribeFromFeatureUsageNotifications(const void *su
 static WINAPI NTSTATUS tt_RtlQueryFeatureUsageNotificationSubscriptions(void *subs, SIZE_T *count)
 {
     if (subs && !count) return ST_INVALID_PARAMETER;
-    if (count) *count = 0;
+    if (count) {
+        SIZE_T z = 0;
+        if (!tt_poke_copy(count, &z, sizeof z)) return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlQueryInternalFeatureConfiguration(ULONG id, ULONG type, ULONG64 *stamp, void *cfg)
@@ -1624,7 +1627,14 @@ static WINAPI NTSTATUS tt_RtlQueryAllInternalFeatureConfigurations(ULONG type, U
 static WINAPI NTSTATUS tt_RtlQueryAllInternalRuntimeFeatureConfigurations(ULONG64 *stamp, void *cfgs, SIZE_T *count)
 { return tt_RtlQueryAllFeatureConfigurations(0, stamp, cfgs, count); }
 static WINAPI NTSTATUS tt_RtlGetFeatureToggleConfiguration(const void *id, void *out)
-{ (void)id; if (out) memset(out, 0, sizeof(ULONG)); return ST_NOT_FOUND_P; }
+{
+    (void)id;
+    if (out) {
+        ULONG z = 0;
+        if (!tt_poke_copy(out, &z, sizeof z)) return ST_ACCESS_VIOLATION;
+    }
+    return ST_NOT_FOUND_P;
+}
 static WINAPI ULONG64 tt_RtlGetFeatureTogglesChangeToken(void) { return tt_RtlQueryFeatureConfigurationChangeStamp(); }
 static WINAPI NTSTATUS tt_RtlNotifyFeatureToggleUsage(const void *id, ULONG flags) { (void)id; (void)flags; return ST_SUCCESS; }
 static WINAPI BOOLEAN tt_RtlIsFeatureEnabledForEnterprise(ULONG feat_id) { (void)feat_id; return FALSE; }
@@ -1649,7 +1659,24 @@ static WINAPI NTSTATUS tt_RtlCreateUmsCompletionList(void **out)
         id = (g_ums_next += 4u) | 2u;
         g_ums_lists[id] = std::move(o);
     }
-    *out = (void *)id;
+    void *val = (void *)id;
+    if (!tt_poke_copy(out, &val, sizeof val)) {
+        std::unique_ptr<UmsListObj> gone;
+        {
+            tt::ScopedLock l(g_ums_mu);
+            auto it = g_ums_lists.find(id);
+            if (it != g_ums_lists.end()) {
+                gone = std::move(it->second);
+                g_ums_lists.erase(it);
+            }
+        }
+        if (gone && gone->ev) {
+            KeepLastError keep;
+            PAPI(ch, "kernel32", CloseHandle, WINAPI BOOL (*CloseHandle_t)(HANDLE));
+            if (ch) ch(gone->ev);
+        }
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 
@@ -1674,7 +1701,10 @@ static WINAPI NTSTATUS tt_RtlDeleteUmsCompletionList(void *list)
 static WINAPI NTSTATUS tt_RtlDequeueUmsCompletionListItems(void *list, ULONG timeout, void **out_item)
 {
     (void)list; (void)timeout;
-    if (out_item) *out_item = nullptr;
+    if (out_item) {
+        void *nil = nullptr;
+        if (!tt_poke_copy(out_item, &nil, sizeof nil)) return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 
@@ -1683,7 +1713,8 @@ static WINAPI NTSTATUS tt_RtlGetUmsCompletionListEvent(void *list, HANDLE *ev_ou
     NTSTATUS pst = 0;
     if (!ev_out) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(ev_out, sizeof *ev_out, &pst)) return pst;
-    *ev_out = nullptr;
+    HANDLE nil = nullptr;
+    if (!tt_poke_copy(ev_out, &nil, sizeof nil)) return ST_ACCESS_VIOLATION;
     HANDLE ev = nullptr;
     {
         tt::ScopedLock l(g_ums_mu);
@@ -1691,7 +1722,7 @@ static WINAPI NTSTATUS tt_RtlGetUmsCompletionListEvent(void *list, HANDLE *ev_ou
         if (it == g_ums_lists.end()) return ST_INVALID_PARAMETER;
         ev = it->second->ev;
     }
-    *ev_out = ev;
+    if (!tt_poke_copy(ev_out, &ev, sizeof ev)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1708,7 +1739,12 @@ static WINAPI NTSTATUS tt_RtlCreateUmsThreadContext(void **out)
         id = (g_ums_next += 4u) | 2u;
         g_ums_ctxs[id] = std::move(o);
     }
-    *out = (void *)id;
+    void *val = (void *)id;
+    if (!tt_poke_copy(out, &val, sizeof val)) {
+        tt::ScopedLock l(g_ums_mu);
+        g_ums_ctxs.erase(id);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 
@@ -1726,29 +1762,59 @@ static WINAPI NTSTATUS tt_RtlExecuteUmsThread(void *ctx) { (void)ctx; return ST_
 static WINAPI void *tt_RtlGetCurrentUmsThread(void) { return nullptr; }
 static WINAPI void *tt_RtlGetNextUmsListItem(void *item) { (void)item; return nullptr; }
 static WINAPI NTSTATUS tt_RtlQueryUmsThreadInformation(void *ctx, ULONG cls, void *buf, ULONG len, ULONG *ret)
-{ (void)ctx; (void)cls; (void)buf; (void)len; if (ret) *ret = 0; return ST_NOT_SUPPORTED_P; }
+{
+    (void)ctx; (void)cls; (void)buf; (void)len;
+    if (ret) {
+        ULONG z = 0;
+        if (!tt_poke_copy(ret, &z, sizeof z)) return ST_ACCESS_VIOLATION;
+    }
+    return ST_NOT_SUPPORTED_P;
+}
 static WINAPI NTSTATUS tt_RtlSetUmsThreadInformation(void *ctx, ULONG cls, void *buf, ULONG len)
 { (void)ctx; (void)cls; (void)buf; (void)len; return ST_NOT_SUPPORTED_P; }
 static WINAPI BOOLEAN tt_RtlUmsThreadYield(void *param) { (void)param; return FALSE; }
 
 /* ---- 6. BootStatus / Placeholder / AvailableCpus / System (44) ---- */
 
-static WINAPI NTSTATUS tt_RtlCheckBootStatusIntegrity(HANDLE h, BOOLEAN *ok) { (void)h; if (ok) *ok = TRUE; return ST_SUCCESS; }
-static WINAPI NTSTATUS tt_RtlCheckSystemBootStatusIntegrity(BOOLEAN *ok) { if (ok) *ok = TRUE; return ST_SUCCESS; }
+static WINAPI NTSTATUS tt_RtlCheckBootStatusIntegrity(HANDLE h, BOOLEAN *ok)
+{
+    (void)h;
+    if (ok) {
+        BOOLEAN v = TRUE;
+        if (!tt_poke_copy(ok, &v, sizeof v)) return ST_ACCESS_VIOLATION;
+    }
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_RtlCheckSystemBootStatusIntegrity(BOOLEAN *ok)
+{
+    if (ok) {
+        BOOLEAN v = TRUE;
+        if (!tt_poke_copy(ok, &v, sizeof v)) return ST_ACCESS_VIOLATION;
+    }
+    return ST_SUCCESS;
+}
 static WINAPI NTSTATUS tt_RtlGetSystemBootStatus(ULONG item, void *buf, ULONG len, ULONG *ret)
 {
     static const uint8_t size[] = { 4, 4, 1, 1, 1, 1, 1, 0x20, 1, 1, 4, 4, 4, 0x14, 0x40, 1, 0x20, 4, 0xC };   /* recorded, sweep310 */
     if (!TT_64 || item >= sizeof size) return ST_INVALID_PARAMETER;
     if (!item && len < 4) return ST_BUFFER_TOO_SMALL_P;   /* (only recorded for item 0) */
     const ULONG n = std::min<ULONG>(len, size[item]);
-    if (buf && n) memset(buf, 0, n);
-    if (ret) *ret = n;
+    if (buf && n && !tt_poke_zero(buf, n)) return ST_ACCESS_VIOLATION;
+    if (ret && !tt_poke_copy(ret, &n, sizeof n)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlGetSystemBootStatusEx(ULONG item, void *buf, ULONG len)
-{ (void)item; if (buf && len) memset(buf, 0, len); return ST_SUCCESS; }
+{
+    (void)item;
+    if (buf && len && !tt_poke_zero(buf, len)) return ST_ACCESS_VIOLATION;
+    return ST_SUCCESS;
+}
 static WINAPI NTSTATUS tt_RtlSetSystemBootStatus(ULONG item, const void *buf, ULONG len, ULONG *ret)
-{ (void)item; (void)buf; (void)len; if (ret) *ret = len; return ST_SUCCESS; }
+{
+    (void)item; (void)buf;
+    if (ret && !tt_poke_copy(ret, &len, sizeof len)) return ST_ACCESS_VIOLATION;
+    return ST_SUCCESS;
+}
 static WINAPI NTSTATUS tt_RtlSetSystemBootStatusEx(ULONG item, const void *buf, ULONG len)
 { return tt_RtlSetSystemBootStatus(item, buf, len, nullptr); }
 static WINAPI NTSTATUS tt_RtlRestoreBootStatusDefaults(HANDLE h) { (void)h; return ST_SUCCESS; }
@@ -1763,7 +1829,7 @@ static WINAPI NTSTATUS tt_RtlCheckPortableOperatingSystem(BOOLEAN *is_portable)
         tt::ScopedLock l(g_proc_rtl_ext_mu);
         val = g_portable_os;
     }
-    *is_portable = val;
+    if (!tt_poke_copy(is_portable, &val, sizeof val)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlSetPortableOperatingSystem(BOOLEAN is_portable)
@@ -1858,31 +1924,62 @@ static WINAPI char tt_RtlSetProcessPlaceholderCompatibilityMode(char mode)
     return prev;
 }
 
+static NTSTATUS validate_query_cpus_proc(HANDLE proc)
+{
+    if (proc == (HANDLE)(LONG_PTR)-1) return ST_SUCCESS;
+    tt::Ref r;
+    DWORD rights = 0;
+    if (NTSTATUS st = tt_nt_ref_rights(proc, TT_OBJ_PROCESS, r, &rights)) return st;
+    if (!tt_rights_any(rights, 0x1000u /* PROCESS_QUERY_LIMITED_INFORMATION */ | 0x0400u /* PROCESS_QUERY_INFORMATION */))
+        return ST_ACCESS_DENIED;
+    return ST_SUCCESS;
+}
+
 static WINAPI NTSTATUS tt_RtlQueryProcessAvailableCpusCount(HANDLE proc, ULONG *count, ULONG64 *seq)
 {
-    (void)proc;
+    NTSTATUS pst = 0;
     if (!count) return ST_INVALID_PARAMETER;
-    *count = online_cpu_count();
-    if (seq) *seq = 1;
+    if (!tt_probe_write_range(count, sizeof *count, &pst)) return pst;
+    if (seq && !tt_probe_write_range(seq, sizeof *seq, &pst)) return pst;
+    if (NTSTATUS st = validate_query_cpus_proc(proc)) return st;
+    ULONG n = online_cpu_count();
+    if (!tt_poke_copy(count, &n, sizeof n)) return ST_ACCESS_VIOLATION;
+    if (seq) {
+        ULONG64 s = 1;
+        if (!tt_poke_copy(seq, &s, sizeof s)) return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlQueryProcessAvailableCpus(HANDLE proc, KAFFINITY_EX_ *aff, ULONG64 obs_seq, ULONG64 *seq)
 {
-    (void)proc; (void)obs_seq;
+    (void)obs_seq;
     NTSTATUS pst = 0;
     if (seq && !tt_probe_write_range(seq, sizeof *seq, &pst)) return pst;
-    if (seq) *seq = 1;
     if (!aff) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(aff, sizeof *aff, &pst)) return pst;
+    if (NTSTATUS st = validate_query_cpus_proc(proc)) return st;
+    if (seq) {
+        ULONG64 s = 1;
+        if (!tt_poke_copy(seq, &s, sizeof s)) return ST_ACCESS_VIOLATION;
+    }
+    KAFFINITY_EX_ out = {};
+    if (!tt_peek_copy(&out, aff, sizeof out)) return ST_ACCESS_VIOLATION;
     ULONG n = online_cpu_count();
     ULONG_PTR mask = (n >= sizeof(ULONG_PTR) * 8) ? ~(ULONG_PTR)0 : (((ULONG_PTR)1 << n) - 1u);
-    aff->Count = 1;
-    if (aff->Size == 0) aff->Size = 1;
-    aff->Bitmap[0] = mask;
+    out.Count = 1;
+    if (out.Size == 0) out.Size = 1;
+    out.Bitmap[0] = mask;
+    if (!tt_poke_copy(aff, &out, sizeof out)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlRegisterAvailableCpusChangeNotification(HANDLE proc, void *cb, void *ctx, void **reg)
-{ (void)proc; (void)cb; (void)ctx; if (!reg) return ST_INVALID_PARAMETER; *reg = (void *)(uintptr_t)0xC0000002u; return ST_SUCCESS; }
+{
+    (void)proc; (void)cb; (void)ctx;
+    if (!reg) return ST_INVALID_PARAMETER;
+    void *tok = (void *)(uintptr_t)0xC0000002u;
+    if (!tt_poke_copy(reg, &tok, sizeof tok)) return ST_ACCESS_VIOLATION;
+    return ST_SUCCESS;
+}
 static WINAPI void tt_RtlUnregisterAvailableCpusChangeNotification(void *reg) { (void)reg; }
 
 extern bool tt_kuser_page(void);
@@ -1910,7 +2007,13 @@ static WINAPI TT_NOSP USHORT tt_RtlGetCurrentThreadPrimaryGroup(void)
     return tt_peek_u16(tt_teb() + (TT_64 ? 0x1744u : 0x0F74u), &grp) ? grp : 0u;
 }
 static WINAPI NTSTATUS tt_RtlGetSessionProperties(ULONG flags, ULONG *props)
-{ (void)flags; if (!props) return ST_INVALID_PARAMETER; *props = 0; return ST_SUCCESS; }
+{
+    (void)flags;
+    if (!props) return ST_INVALID_PARAMETER;
+    ULONG z = 0;
+    if (!tt_poke_copy(props, &z, sizeof z)) return ST_ACCESS_VIOLATION;
+    return ST_SUCCESS;
+}
 static WINAPI TT_NOSP ULONG tt_RtlGetSuiteMask(void) { return kuser_u32(0x7FFE02D0u, 0x100u /* VER_SUITE_SINGLEUSERTS */); }
 static WINAPI NTSTATUS tt_RtlGetSystemGlobalData(ULONG id, void *buf, ULONG size)
 {

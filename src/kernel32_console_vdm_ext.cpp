@@ -151,17 +151,13 @@ static Fn builtin_fn(void **slot, const char *dll, const char *name)
 template <typename T>
 static bool read_guest(const T *p, T *out)
 {
-    if (!tt_probe_read(p, sizeof(T))) return false;
-    memcpy(out, p, sizeof(T));
-    return true;
+    return p && tt_peek_copy(out, p, sizeof(T));
 }
 
 template <typename T>
 static bool write_guest(T *p, const T &val)
 {
-    if (!tt_probe_write(p, sizeof(T))) return false;
-    memcpy(p, &val, sizeof(T));
-    return true;
+    return p && tt_poke_copy(p, &val, sizeof(T));
 }
 
 static bool probe_copy_wstr(const WCHAR *p, std::u16string &out, size_t max_chars, DWORD *err = nullptr)
@@ -616,7 +612,7 @@ static WINAPI BOOL tt_SetConsoleNumberOfCommandsW(DWORD dwNumber, const WCHAR *l
 {
     std::u16string exe;
     DWORD err = 0;
-    if (!probe_copy_wstr(lpExeName, exe, 512, &err)) {
+    if (!probe_copy_wstr(lpExeName, exe, SIZE_MAX, &err)) {
         tt_set_last_error(err);
         return FALSE;
     }
@@ -628,7 +624,7 @@ static WINAPI BOOL tt_SetConsoleNumberOfCommandsA(DWORD dwNumber, const char *lp
 {
     std::string exe_a;
     DWORD err = 0;
-    if (!probe_copy_astr(lpExeName, exe_a, 512, &err)) {
+    if (!probe_copy_astr(lpExeName, exe_a, SIZE_MAX, &err)) {
         tt_set_last_error(err);
         return FALSE;
     }
@@ -641,7 +637,11 @@ static WINAPI BOOL tt_SetConsoleNumberOfCommandsA(DWORD dwNumber, const char *lp
         tt_set_last_error(ERR_NO_UNICODE_TRANS_K32);
         return FALSE;
     }
-    std::u16string exe_w((size_t)need, u'\0');
+    std::u16string exe_w;
+    if (!tt::try_str_reset_resize(exe_w, (size_t)need)) {
+        tt_set_last_error(ERR_NOT_ENOUGH_MEM_K32);
+        return FALSE;
+    }
     int got = tt_mb_to_utf16(tt_console_cp(false), exe_a.data(), (int)exe_a.size(),
                              reinterpret_cast<WCHAR *>(&exe_w[0]), need);
     if (got <= 0) {
@@ -772,7 +772,11 @@ static WINAPI BOOL tt_DosPathToSessionPathW(DWORD SessionId, const WCHAR *InPath
         return FALSE;
     }
     memcpy(buf, res.c_str(), bytes);
-    write_guest(OutPath, buf);
+    if (!write_guest(OutPath, buf)) {
+        tt_LocalFree((HANDLE)buf);
+        tt_set_last_error(ERR_NOACCESS_K32);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -828,7 +832,11 @@ static WINAPI BOOL tt_DosPathToSessionPathA(DWORD SessionId, const char *InPath,
         tt_set_last_error(ERR_NO_UNICODE_TRANS_K32);
         return FALSE;
     }
-    write_guest(OutPath, buf);
+    if (!write_guest(OutPath, buf)) {
+        tt_LocalFree((HANDLE)buf);
+        tt_set_last_error(ERR_NOACCESS_K32);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1238,13 +1246,13 @@ static WINAPI NTSTATUS tt_BaseQueryModuleData(const char *ModuleName,
     if (!ModuleName) return ST_INVALID_PARAM_K32;
     std::string name;
     DWORD err = 0;
-    if (!probe_copy_astr(ModuleName, name, 4096, &err)) {
-        return err == ERR_NOACCESS_K32 ? ST_ACCESS_VIOL_K32 : ST_INVALID_PARAM_K32;
+    if (!probe_copy_astr(ModuleName, name, SIZE_MAX, &err)) {
+        return err == ERR_NOACCESS_K32 ? ST_ACCESS_VIOL_K32 : (err == ERR_NOT_ENOUGH_MEM_K32 ? ST_NO_MEMORY_K32 : ST_INVALID_PARAM_K32);
     }
     if (ModuleVersion) {
         std::string ver;
-        if (!probe_copy_astr(ModuleVersion, ver, 1024, &err)) {
-            return err == ERR_NOACCESS_K32 ? ST_ACCESS_VIOL_K32 : ST_INVALID_PARAM_K32;
+        if (!probe_copy_astr(ModuleVersion, ver, SIZE_MAX, &err)) {
+            return err == ERR_NOACCESS_K32 ? ST_ACCESS_VIOL_K32 : (err == ERR_NOT_ENOUGH_MEM_K32 ? ST_NO_MEMORY_K32 : ST_INVALID_PARAM_K32);
         }
     }
     if (DataBufferSize) {
@@ -1346,7 +1354,11 @@ static BOOL str_to_dynamic_unicode_string(UNICODE_STRING *UnicodeString, const c
     out.Length        = (USHORT)((size_t)written * sizeof(WCHAR));
     out.MaximumLength = (USHORT)(((size_t)written + 1u) * sizeof(WCHAR));
     out.Buffer        = buf;
-    write_guest(UnicodeString, out);
+    if (!write_guest(UnicodeString, out)) {
+        tt_heap_free(buf);
+        tt_set_last_error(ERR_NOACCESS_K32);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1425,7 +1437,22 @@ static WINAPI NTSTATUS tt_BasepAllocateActivationContextActivationBlock(DWORD Fl
         return ST_NO_MEMORY_K32;
     }
 
-    write_guest(ActivationBlock, (void *)blk);
+    if (!write_guest(ActivationBlock, (void *)blk)) {
+        bool erased = false;
+        {
+            tt::ScopedLock lk(g_actctx_blk_lock);
+            erased = (g_actctx_blocks.erase(blk) != 0);
+        }
+        if (erased) {
+            tt_heap_free(blk);
+            if (h_cur) {
+                static void *s_rel_actctx;
+                typedef void (WINAPI *ReleaseActCtx_t)(HANDLE);
+                if (auto pRel = builtin_fn<ReleaseActCtx_t>(&s_rel_actctx, "kernel32", "ReleaseActCtx")) pRel(h_cur);
+            }
+        }
+        return ST_ACCESS_VIOL_K32;
+    }
     return ST_SUCCESS_K32;
 }
 
@@ -1821,8 +1848,8 @@ static WINAPI HRESULT tt_WerpNotifyLoadStringResourceEx(HMODULE hModule,
     if (!hModule || !lpszString) return E_INVALIDARG;
     std::u16string str;
     DWORD err = 0;
-    if (!probe_copy_wstr(lpszString, str, 4096, &err)) {
-        return err == ERR_NOACCESS_K32 ? hr_from_win32_k32(ERR_NOACCESS_K32) : E_INVALIDARG;
+    if (!probe_copy_wstr(lpszString, str, SIZE_MAX, &err)) {
+        return err == ERR_NOACCESS_K32 ? hr_from_win32_k32(ERR_NOACCESS_K32) : (err == ERR_NOT_ENOUGH_MEM_K32 ? hr_from_win32_k32(ERR_NOT_ENOUGH_MEM_K32) : E_INVALIDARG);
     }
 
     tt::ScopedLock lk(g_wer_str_lock);
@@ -1855,7 +1882,8 @@ static WINAPI HRESULT tt_WerpStringLookup(void *pAddress, void *pOutInfo)
         }
         found_mod = it->second.h_module;
     }
-    write_guest((HMODULE *)pOutInfo, found_mod);
+    if (!write_guest((HMODULE *)pOutInfo, found_mod))
+        return hr_from_win32_k32(ERR_NOACCESS_K32);
     return S_OK;
 }
 

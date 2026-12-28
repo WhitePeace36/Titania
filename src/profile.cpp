@@ -780,10 +780,25 @@ void reg_enum_values(HKEY k, std::vector<std::pair<ws, ws>> &out, bool sz_only)
 {
     static void *slot; auto fn = (reg_enumval_t)tt_cached_builtin(&slot, "advapi32", "RegEnumValueW");
     if (!fn) return;
+    std::vector<WCHAR> nbuf;
+    if (!tt::try_vec_grow(nbuf, 512)) return;
+    nbuf.resize(512);
     for (DWORD idx = 0; ; idx++) {
-        WCHAR nbuf[512]; DWORD nlen = 512, type = 0;
-        if (fn(k, idx, nbuf, &nlen, nullptr, &type, nullptr, nullptr) != 0) break;
-        ws nm((const char16_t *)nbuf, nlen);
+        DWORD type = 0, nlen = 0;
+        LONG r = 0;
+        for (;;) {
+            nlen = (DWORD)nbuf.size();
+            r = fn(k, idx, nbuf.data(), &nlen, nullptr, &type, nullptr, nullptr);
+            if (r != 234 /* ERROR_MORE_DATA */) break;
+            size_t next = (nlen >= nbuf.size()) ? (size_t)nlen + 1u : nbuf.size() * 2u;
+            if (next <= nbuf.size() || next > (size_t)UINT32_MAX || !tt::try_vec_grow(nbuf, next)) {
+                r = 14 /* ERROR_OUTOFMEMORY */;
+                break;
+            }
+            nbuf.resize(next);
+        }
+        if (r != 0) break;
+        ws nm((const char16_t *)nbuf.data(), nlen);
         if (nm.find(u'\0') != ws::npos) continue;   /* (NtSetValueKey makes them) no name for a Win32 call: up to its NUL it is another value */
         if (sz_only) {
             if (type != REG_SZ_) continue;

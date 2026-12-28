@@ -1672,11 +1672,28 @@ static ULONG sxs_str_hash(const WCHAR *w, size_t wn)
 }
 static void build_sxs_sections(sxs_set &set)
 {
-    auto append_pad4 = [](std::vector<BYTE> &buf, const void *src, size_t n) -> uint32_t {
-        if (buf.size() > UINT32_MAX - 3u) return 0;
-        size_t off = (buf.size() + 3u) & ~(size_t)3u;
-        if (n > (size_t)UINT32_MAX - off) return 0;
-        buf.resize(off + n, 0);
+    auto init_sec = [](std::vector<BYTE> &sec, size_t hdr_sz, size_t count, size_t ent_sz) -> bool {
+        size_t idx_bytes = 0, hdr_end = 0;
+        if (!tt::checked_mul(count, ent_sz, &idx_bytes) ||
+            __builtin_add_overflow(hdr_sz, idx_bytes, &hdr_end) ||
+            !tt::try_vec_grow(sec, hdr_end))
+            return false;
+        sec.assign(hdr_end, 0);
+        return true;
+    };
+    auto try_resize_pad = [](std::vector<BYTE> &buf, size_t align_mask, size_t extra, size_t *off_out) -> bool {
+        if (buf.size() > (size_t)UINT32_MAX - align_mask) return false;
+        size_t off = (buf.size() + align_mask) & ~align_mask;
+        size_t total = 0;
+        if (__builtin_add_overflow(off, extra, &total) || total > (size_t)UINT32_MAX || !tt::try_vec_grow(buf, total))
+            return false;
+        buf.resize(total, 0);
+        *off_out = off;
+        return true;
+    };
+    auto append_pad4 = [&](std::vector<BYTE> &buf, const void *src, size_t n) -> uint32_t {
+        size_t off = 0;
+        if (!try_resize_pad(buf, 3u, n, &off)) return 0;
         if (n) memcpy(buf.data() + off, src, n);
         return (uint32_t)off;
     };
@@ -1686,97 +1703,110 @@ static void build_sxs_sections(sxs_set &set)
         size_t wn = w ? tt_wcslen(w) : 0;
         uint32_t off = w ? append_pad4(buf, w, (wn + 1) * sizeof(WCHAR)) : 0;
         free(w);
-        if (out_bytes) *out_bytes = (ULONG)(wn * sizeof(WCHAR));
+        if (out_bytes) *out_bytes = off ? (ULONG)(wn * sizeof(WCHAR)) : 0;
         return off;
     };
     if (!set.classes.empty()) {
         std::vector<BYTE> &sec = set.class_sec;
-        size_t idx_count = set.classes.size() * 2;
-        size_t hdr_end = sizeof(sxs_guidsection_hdr) + idx_count * sizeof(sxs_guid_index);
-        sec.assign(hdr_end, 0);
-        bool any_clr = false;
-        for (const sxs_class &c : set.classes) if (c.is_clr) { any_clr = true; break; }
-        ULONG mscoree_up_len = 0, mscoree_lo_len = 0;
-        uint32_t mscoree_up_off = any_clr ? append_u16(sec, "MSCOREE.DLL", &mscoree_up_len) : 0;
-        uint32_t mscoree_lo_off = any_clr ? append_u16(sec, "mscoree.dll", &mscoree_lo_len) : 0;
-        std::vector<sxs_guid_index> idx(idx_count);
-        for (size_t i = 0; i < set.classes.size(); i++) {
-            sxs_class &c = set.classes[i];
-            c.sec_off = append_pad4(sec, c.data.data(), c.data.size());
-            c.sec_len = (uint32_t)c.data.size();
-            /* comclass_redirect::name_offset and clrclass_redirect::mod_off are relative to lpSectionBase,
-             * whereas progid_offset / clr_offset are relative to the record itself */
-            if (c.sec_len >= sizeof(comclass_redirect)) {
-                comclass_redirect hdr_c;
-                memcpy(&hdr_c, sec.data() + c.sec_off, sizeof hdr_c);
-                if (c.is_clr) {
-                    hdr_c.name_len = mscoree_up_len;
-                    hdr_c.name_offset = mscoree_up_off;
-                    memcpy(sec.data() + c.sec_off, &hdr_c, sizeof hdr_c);
-                    if (hdr_c.clr_offset <= c.sec_len && hdr_c.clr_len >= sizeof(clrclass_redirect) &&
-                        hdr_c.clr_len <= c.sec_len - hdr_c.clr_offset) {
-                        clrclass_redirect cr;
-                        memcpy(&cr, sec.data() + c.sec_off + hdr_c.clr_offset, sizeof cr);
-                        cr.mod_len = mscoree_lo_len;
-                        cr.mod_off = mscoree_lo_off;
-                        memcpy(sec.data() + c.sec_off + hdr_c.clr_offset, &cr, sizeof cr);
+        size_t idx_count = 0;
+        std::vector<sxs_guid_index> idx;
+        if (tt::checked_mul(set.classes.size(), (size_t)2, &idx_count) &&
+            init_sec(sec, sizeof(sxs_guidsection_hdr), idx_count, sizeof(sxs_guid_index)) &&
+            tt::try_vec_grow(idx, idx_count)) {
+            idx.resize(idx_count);
+            bool any_clr = false;
+            for (const sxs_class &c : set.classes) if (c.is_clr) { any_clr = true; break; }
+            ULONG mscoree_up_len = 0, mscoree_lo_len = 0;
+            uint32_t mscoree_up_off = any_clr ? append_u16(sec, "MSCOREE.DLL", &mscoree_up_len) : 0;
+            uint32_t mscoree_lo_off = any_clr ? append_u16(sec, "mscoree.dll", &mscoree_lo_len) : 0;
+            for (size_t i = 0; i < set.classes.size(); i++) {
+                sxs_class &c = set.classes[i];
+                c.sec_off = append_pad4(sec, c.data.data(), c.data.size());
+                c.sec_len = c.sec_off ? (uint32_t)c.data.size() : 0;
+                /* comclass_redirect::name_offset and clrclass_redirect::mod_off are relative to lpSectionBase,
+                 * whereas progid_offset / clr_offset are relative to the record itself */
+                if (c.sec_off && c.sec_len >= sizeof(comclass_redirect)) {
+                    comclass_redirect hdr_c;
+                    memcpy(&hdr_c, sec.data() + c.sec_off, sizeof hdr_c);
+                    if (c.is_clr) {
+                        hdr_c.name_len = mscoree_up_len;
+                        hdr_c.name_offset = mscoree_up_off;
+                        memcpy(sec.data() + c.sec_off, &hdr_c, sizeof hdr_c);
+                        if (hdr_c.clr_offset <= c.sec_len && hdr_c.clr_len >= sizeof(clrclass_redirect) &&
+                            hdr_c.clr_len <= c.sec_len - hdr_c.clr_offset) {
+                            clrclass_redirect cr;
+                            memcpy(&cr, sec.data() + c.sec_off + hdr_c.clr_offset, sizeof cr);
+                            cr.mod_len = mscoree_lo_len;
+                            cr.mod_off = mscoree_lo_off;
+                            memcpy(sec.data() + c.sec_off + hdr_c.clr_offset, &cr, sizeof cr);
+                        }
+                    } else if (!c.dll_name.empty()) {
+                        ULONG nlen = 0;
+                        uint32_t noff = append_u16(sec, c.dll_name, &nlen);
+                        hdr_c.name_len = nlen;
+                        hdr_c.name_offset = noff;
+                        memcpy(sec.data() + c.sec_off, &hdr_c, sizeof hdr_c);
                     }
-                } else if (!c.dll_name.empty()) {
-                    ULONG nlen = 0;
-                    uint32_t noff = append_u16(sec, c.dll_name, &nlen);
-                    hdr_c.name_len = nlen;
-                    hdr_c.name_offset = noff;
-                    memcpy(sec.data() + c.sec_off, &hdr_c, sizeof hdr_c);
                 }
+                idx[i * 2] = { c.clsid, c.sec_off, c.sec_len, c.roster };
+                idx[i * 2 + 1] = { c.alias, c.sec_off, c.sec_len, c.roster };
             }
-            idx[i * 2] = { c.clsid, c.sec_off, c.sec_len, c.roster };
-            idx[i * 2 + 1] = { c.alias, c.sec_off, c.sec_len, c.roster };
+            sxs_guidsection_hdr hdr = {};
+            hdr.magic = 0x64487347u;   /* "GsHd" */
+            hdr.size = sizeof hdr;
+            hdr.count = (ULONG)idx_count;
+            hdr.index_offset = sizeof hdr;
+            memcpy(sec.data(), &hdr, sizeof hdr);
+            memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_guid_index));
+        } else {
+            sec.clear();
         }
-        sxs_guidsection_hdr hdr = {};
-        hdr.magic = 0x64487347u;   /* "GsHd" */
-        hdr.size = sizeof hdr;
-        hdr.count = (ULONG)idx_count;
-        hdr.index_offset = sizeof hdr;
-        memcpy(sec.data(), &hdr, sizeof hdr);
-        memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_guid_index));
     }
     if (!set.proxies.empty()) {
         std::vector<BYTE> &sec = set.proxy_sec;
-        size_t hdr_end = sizeof(sxs_guidsection_hdr) + set.proxies.size() * sizeof(sxs_guid_index);
-        sec.assign(hdr_end, 0);
-        std::vector<sxs_guid_index> idx(set.proxies.size());
-        for (size_t i = 0; i < set.proxies.size(); i++) {
-            sxs_proxy &p = set.proxies[i];
-            p.sec_off = append_pad4(sec, p.data.data(), p.data.size());
-            p.sec_len = (uint32_t)p.data.size();
-            idx[i] = { p.iid, p.sec_off, p.sec_len, p.roster };
+        std::vector<sxs_guid_index> idx;
+        if (init_sec(sec, sizeof(sxs_guidsection_hdr), set.proxies.size(), sizeof(sxs_guid_index)) &&
+            tt::try_vec_grow(idx, set.proxies.size())) {
+            idx.resize(set.proxies.size());
+            for (size_t i = 0; i < set.proxies.size(); i++) {
+                sxs_proxy &p = set.proxies[i];
+                p.sec_off = append_pad4(sec, p.data.data(), p.data.size());
+                p.sec_len = p.sec_off ? (uint32_t)p.data.size() : 0;
+                idx[i] = { p.iid, p.sec_off, p.sec_len, p.roster };
+            }
+            sxs_guidsection_hdr hdr = {};
+            hdr.magic = 0x64487347u;
+            hdr.size = sizeof hdr;
+            hdr.count = (ULONG)set.proxies.size();
+            hdr.index_offset = sizeof hdr;
+            memcpy(sec.data(), &hdr, sizeof hdr);
+            memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_guid_index));
+        } else {
+            sec.clear();
         }
-        sxs_guidsection_hdr hdr = {};
-        hdr.magic = 0x64487347u;
-        hdr.size = sizeof hdr;
-        hdr.count = (ULONG)set.proxies.size();
-        hdr.index_offset = sizeof hdr;
-        memcpy(sec.data(), &hdr, sizeof hdr);
-        memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_guid_index));
     }
     if (!set.surrogates.empty()) {
         std::vector<BYTE> &sec = set.surrogate_sec;
-        size_t hdr_end = sizeof(sxs_guidsection_hdr) + set.surrogates.size() * sizeof(sxs_guid_index);
-        sec.assign(hdr_end, 0);
-        std::vector<sxs_guid_index> idx(set.surrogates.size());
-        for (size_t i = 0; i < set.surrogates.size(); i++) {
-            sxs_surrogate &s = set.surrogates[i];
-            s.sec_off = append_pad4(sec, s.data.data(), s.data.size());
-            s.sec_len = (uint32_t)s.data.size();
-            idx[i] = { s.clsid, s.sec_off, s.sec_len, s.roster };
+        std::vector<sxs_guid_index> idx;
+        if (init_sec(sec, sizeof(sxs_guidsection_hdr), set.surrogates.size(), sizeof(sxs_guid_index)) &&
+            tt::try_vec_grow(idx, set.surrogates.size())) {
+            idx.resize(set.surrogates.size());
+            for (size_t i = 0; i < set.surrogates.size(); i++) {
+                sxs_surrogate &s = set.surrogates[i];
+                s.sec_off = append_pad4(sec, s.data.data(), s.data.size());
+                s.sec_len = s.sec_off ? (uint32_t)s.data.size() : 0;
+                idx[i] = { s.clsid, s.sec_off, s.sec_len, s.roster };
+            }
+            sxs_guidsection_hdr hdr = {};
+            hdr.magic = 0x64487347u;
+            hdr.size = sizeof hdr;
+            hdr.count = (ULONG)set.surrogates.size();
+            hdr.index_offset = sizeof hdr;
+            memcpy(sec.data(), &hdr, sizeof hdr);
+            memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_guid_index));
+        } else {
+            sec.clear();
         }
-        sxs_guidsection_hdr hdr = {};
-        hdr.magic = 0x64487347u;
-        hdr.size = sizeof hdr;
-        hdr.count = (ULONG)set.surrogates.size();
-        hdr.index_offset = sizeof hdr;
-        memcpy(sec.data(), &hdr, sizeof hdr);
-        memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_guid_index));
     }
     struct progid_item { std::string orig, low; size_t cls_idx; };
     std::vector<progid_item> items;
@@ -1785,126 +1815,145 @@ static void build_sxs_sections(sxs_set &set)
         for (const std::string &pid : set.classes[i].progids) {
             std::string lp = lower(pid.c_str());
             if (lp.empty() || !seen_pid.insert(lp).second) continue;
+            if (!tt::try_vec_grow(items, items.size() + 1)) break;
             items.push_back({ pid, std::move(lp), i });
         }
     }
     if (!items.empty()) {
         std::vector<BYTE> &sec = set.progid_sec;
-        size_t hdr_end = sizeof(sxs_strsection_hdr) + items.size() * sizeof(sxs_strsection_entry);
-        sec.assign(hdr_end, 0);
-        uint32_t guids_off = (uint32_t)sec.size();
-        std::vector<uint32_t> alias_offs(set.classes.size(), 0);
-        for (size_t i = 0; i < set.classes.size(); i++) {
-            alias_offs[i] = append_pad4(sec, &set.classes[i].alias, sizeof(GUID));
+        std::vector<uint32_t> alias_offs;
+        std::vector<sxs_strsection_entry> idx;
+        if (init_sec(sec, sizeof(sxs_strsection_hdr), items.size(), sizeof(sxs_strsection_entry)) &&
+            tt::try_vec_grow(alias_offs, set.classes.size()) &&
+            tt::try_vec_grow(idx, items.size())) {
+            alias_offs.assign(set.classes.size(), 0);
+            idx.resize(items.size());
+            uint32_t guids_off = (uint32_t)sec.size();
+            for (size_t i = 0; i < set.classes.size(); i++) {
+                alias_offs[i] = append_pad4(sec, &set.classes[i].alias, sizeof(GUID));
+            }
+            uint32_t guids_len = (uint32_t)(sec.size() - guids_off);
+            for (size_t i = 0; i < items.size(); i++) {
+                const progid_item &it = items[i];
+                WCHAR *w = tt_u2w(it.orig.c_str(), -1);
+                size_t wn = w ? tt_wcslen(w) : 0;
+                ULONG h = w ? sxs_str_hash(w, wn) : 0;
+                uint32_t name_off = w ? append_pad4(sec, w, (wn + 1) * sizeof(WCHAR)) : 0;
+                free(w);
+                sxs_progid_redirect pr = { sizeof(sxs_progid_redirect), 0, alias_offs[it.cls_idx] };
+                uint32_t data_off = append_pad4(sec, &pr, sizeof pr);
+                ULONG roster = set.classes[it.cls_idx].roster;
+                if (data_off) {
+                    set.progid_map[it.low] = data_off;
+                    set.progid_roster[it.low] = roster;
+                }
+                idx[i] = { h, name_off, name_off ? (ULONG)(wn * sizeof(WCHAR)) : 0, data_off, data_off ? (ULONG)sizeof(sxs_progid_redirect) : 0, roster };
+            }
+            sxs_strsection_hdr hdr = {};
+            hdr.magic = 0x64487353u;   /* "SsHd" */
+            hdr.size = sizeof hdr;
+            hdr.count = (ULONG)items.size();
+            hdr.index_offset = sizeof hdr;
+            hdr.global_offset = guids_off;
+            hdr.global_len = guids_len;
+            memcpy(sec.data(), &hdr, sizeof hdr);
+            memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_strsection_entry));
+        } else {
+            sec.clear();
         }
-        uint32_t guids_len = (uint32_t)(sec.size() - guids_off);
-        std::vector<sxs_strsection_entry> idx(items.size());
-        for (size_t i = 0; i < items.size(); i++) {
-            const progid_item &it = items[i];
-            WCHAR *w = tt_u2w(it.orig.c_str(), -1);
-            size_t wn = w ? tt_wcslen(w) : 0;
-            ULONG h = w ? sxs_str_hash(w, wn) : 0;
-            uint32_t name_off = w ? append_pad4(sec, w, (wn + 1) * sizeof(WCHAR)) : 0;
-            free(w);
-            sxs_progid_redirect pr = { sizeof(sxs_progid_redirect), 0, alias_offs[it.cls_idx] };
-            uint32_t data_off = append_pad4(sec, &pr, sizeof pr);
-            ULONG roster = set.classes[it.cls_idx].roster;
-            set.progid_map[it.low] = data_off;
-            set.progid_roster[it.low] = roster;
-            idx[i] = { h, name_off, (ULONG)(wn * sizeof(WCHAR)), data_off, (ULONG)sizeof(sxs_progid_redirect), roster };
-        }
-        sxs_strsection_hdr hdr = {};
-        hdr.magic = 0x64487353u;   /* "SsHd" */
-        hdr.size = sizeof hdr;
-        hdr.count = (ULONG)items.size();
-        hdr.index_offset = sizeof hdr;
-        hdr.global_offset = guids_off;
-        hdr.global_len = guids_len;
-        memcpy(sec.data(), &hdr, sizeof hdr);
-        memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_strsection_entry));
     }
     struct dll_item { std::string low; ULONG roster; };
     std::vector<dll_item> dll_items;
     std::unordered_set<std::string> seen_dll;
     for (const std::string &f : set.own_files)
-        if (!f.empty() && seen_dll.insert(f).second) dll_items.push_back({ f, 1 });
+        if (!f.empty() && seen_dll.insert(f).second && tt::try_vec_grow(dll_items, dll_items.size() + 1)) dll_items.push_back({ f, 1 });
     for (size_t i = 0; i < set.asms.size(); i++)
         for (const std::string &f : set.asms[i].files)
-            if (!f.empty() && seen_dll.insert(f).second) dll_items.push_back({ f, (ULONG)i + 2 });
+            if (!f.empty() && seen_dll.insert(f).second && tt::try_vec_grow(dll_items, dll_items.size() + 1)) dll_items.push_back({ f, (ULONG)i + 2 });
     if (!dll_items.empty()) {
         std::vector<BYTE> &sec = set.dll_sec;
-        size_t hdr_end = sizeof(sxs_strsection_hdr) + dll_items.size() * sizeof(sxs_strsection_entry);
-        sec.assign(hdr_end, 0);
-        std::vector<sxs_strsection_entry> idx(dll_items.size());
-        static const ULONG dll_redir_data[5] = { 20, 2, 0, 0, 0 };
-        for (size_t i = 0; i < dll_items.size(); i++) {
-            const dll_item &it = dll_items[i];
-            WCHAR *w = tt_u2w(it.low.c_str(), -1);
-            size_t wn = w ? tt_wcslen(w) : 0;
-            ULONG h = w ? sxs_str_hash(w, wn) : 0;
-            uint32_t name_off = w ? append_pad4(sec, w, (wn + 1) * sizeof(WCHAR)) : 0;
-            free(w);
-            uint32_t data_off = append_pad4(sec, dll_redir_data, sizeof dll_redir_data);
-            set.dll_map[it.low] = { data_off, (uint32_t)sizeof dll_redir_data, it.roster };
-            idx[i] = { h, name_off, (ULONG)(wn * sizeof(WCHAR)), data_off, (ULONG)sizeof dll_redir_data, it.roster };
+        std::vector<sxs_strsection_entry> idx;
+        if (init_sec(sec, sizeof(sxs_strsection_hdr), dll_items.size(), sizeof(sxs_strsection_entry)) &&
+            tt::try_vec_grow(idx, dll_items.size())) {
+            idx.resize(dll_items.size());
+            static const ULONG dll_redir_data[5] = { 20, 2, 0, 0, 0 };
+            for (size_t i = 0; i < dll_items.size(); i++) {
+                const dll_item &it = dll_items[i];
+                WCHAR *w = tt_u2w(it.low.c_str(), -1);
+                size_t wn = w ? tt_wcslen(w) : 0;
+                ULONG h = w ? sxs_str_hash(w, wn) : 0;
+                uint32_t name_off = w ? append_pad4(sec, w, (wn + 1) * sizeof(WCHAR)) : 0;
+                free(w);
+                uint32_t data_off = append_pad4(sec, dll_redir_data, sizeof dll_redir_data);
+                if (data_off) set.dll_map[it.low] = { data_off, (uint32_t)sizeof dll_redir_data, it.roster };
+                idx[i] = { h, name_off, name_off ? (ULONG)(wn * sizeof(WCHAR)) : 0, data_off, data_off ? (ULONG)sizeof dll_redir_data : 0, it.roster };
+            }
+            sxs_strsection_hdr hdr = {};
+            hdr.magic = 0x64487353u;   /* "SsHd" */
+            hdr.size = sizeof hdr;
+            hdr.count = (ULONG)dll_items.size();
+            hdr.index_offset = sizeof hdr;
+            memcpy(sec.data(), &hdr, sizeof hdr);
+            memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_strsection_entry));
+        } else {
+            sec.clear();
         }
-        sxs_strsection_hdr hdr = {};
-        hdr.magic = 0x64487353u;   /* "SsHd" */
-        hdr.size = sizeof hdr;
-        hdr.count = (ULONG)dll_items.size();
-        hdr.index_offset = sizeof hdr;
-        memcpy(sec.data(), &hdr, sizeof hdr);
-        memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_strsection_entry));
     }
     if (!set.wndclasses.empty()) {
         std::vector<const sxs_wndclass *> wc_items;
         std::unordered_set<std::string> seen_wc;
         for (const sxs_wndclass &wc : set.wndclasses)
-            if (!wc.low.empty() && seen_wc.insert(wc.low).second) wc_items.push_back(&wc);
+            if (!wc.low.empty() && seen_wc.insert(wc.low).second && tt::try_vec_grow(wc_items, wc_items.size() + 1)) wc_items.push_back(&wc);
         if (!wc_items.empty()) {
             std::vector<BYTE> &sec = set.wndclass_sec;
-            size_t hdr_end = sizeof(sxs_strsection_hdr) + wc_items.size() * sizeof(sxs_strsection_entry);
-            sec.assign(hdr_end, 0);
-            std::vector<sxs_strsection_entry> idx(wc_items.size());
-            for (size_t i = 0; i < wc_items.size(); i++) {
-                const sxs_wndclass &wc = *wc_items[i];
-                WCHAR *kw = tt_u2w(wc.orig.c_str(), -1);
-                size_t kwn = kw ? tt_wcslen(kw) : 0;
-                ULONG h = kw ? sxs_str_hash(kw, kwn) : 0;
-                uint32_t name_off = kw ? append_pad4(sec, kw, (kwn + 1) * sizeof(WCHAR)) : 0;
-                free(kw);
+            std::vector<sxs_strsection_entry> idx;
+            if (init_sec(sec, sizeof(sxs_strsection_hdr), wc_items.size(), sizeof(sxs_strsection_entry)) &&
+                tt::try_vec_grow(idx, wc_items.size())) {
+                idx.resize(wc_items.size());
+                for (size_t i = 0; i < wc_items.size(); i++) {
+                    const sxs_wndclass &wc = *wc_items[i];
+                    WCHAR *kw = tt_u2w(wc.orig.c_str(), -1);
+                    size_t kwn = kw ? tt_wcslen(kw) : 0;
+                    ULONG h = kw ? sxs_str_hash(kw, kwn) : 0;
+                    uint32_t name_off = kw ? append_pad4(sec, kw, (kwn + 1) * sizeof(WCHAR)) : 0;
+                    free(kw);
 
-                WCHAR *rw = tt_u2w(wc.redir.c_str(), -1);
-                size_t rwn = rw ? tt_wcslen(rw) : 0;
-                WCHAR *mw = tt_u2w(wc.dll.c_str(), -1);
-                size_t mwn = mw ? tt_wcslen(mw) : 0;
+                    WCHAR *rw = tt_u2w(wc.redir.c_str(), -1);
+                    size_t rwn = rw ? tt_wcslen(rw) : 0;
+                    WCHAR *mw = tt_u2w(wc.dll.c_str(), -1);
+                    size_t mwn = mw ? tt_wcslen(mw) : 0;
 
-                ULONG name_bytes = (ULONG)(rwn * sizeof(WCHAR));
-                ULONG mod_bytes = (ULONG)(mwn * sizeof(WCHAR));
-                ULONG total_len = (ULONG)sizeof(wndclass_redirect_data) + name_bytes + (ULONG)sizeof(WCHAR) + mod_bytes + (ULONG)sizeof(WCHAR);
-                size_t data_off = (sec.size() + 3u) & ~(size_t)3u;
-                sec.resize(data_off + total_len, 0);
-                wndclass_redirect_data rec = {
-                    (ULONG)sizeof(wndclass_redirect_data), 0,
-                    name_bytes, (ULONG)sizeof(wndclass_redirect_data),
-                    mod_bytes, (ULONG)(data_off + sizeof(wndclass_redirect_data) + name_bytes + sizeof(WCHAR))
-                };
-                memcpy(sec.data() + data_off, &rec, sizeof rec);
-                if (rw) memcpy(sec.data() + data_off + sizeof(wndclass_redirect_data), rw, (rwn + 1) * sizeof(WCHAR));
-                if (mw) memcpy(sec.data() + rec.module_offset, mw, (mwn + 1) * sizeof(WCHAR));
-                free(rw);
-                free(mw);
-
-                set.wndclass_map[wc.low] = { (uint32_t)data_off, (uint32_t)total_len, wc.roster };
-                idx[i] = { h, name_off, (ULONG)(kwn * sizeof(WCHAR)), (ULONG)data_off, total_len, wc.roster };
+                    ULONG name_bytes = (ULONG)(rwn * sizeof(WCHAR));
+                    ULONG mod_bytes = (ULONG)(mwn * sizeof(WCHAR));
+                    ULONG total_len = (ULONG)sizeof(wndclass_redirect_data) + name_bytes + (ULONG)sizeof(WCHAR) + mod_bytes + (ULONG)sizeof(WCHAR);
+                    size_t data_off = 0;
+                    if (try_resize_pad(sec, 3u, total_len, &data_off)) {
+                        wndclass_redirect_data rec = {
+                            (ULONG)sizeof(wndclass_redirect_data), 0,
+                            name_bytes, (ULONG)sizeof(wndclass_redirect_data),
+                            mod_bytes, (ULONG)(data_off + sizeof(wndclass_redirect_data) + name_bytes + sizeof(WCHAR))
+                        };
+                        memcpy(sec.data() + data_off, &rec, sizeof rec);
+                        if (rw) memcpy(sec.data() + data_off + sizeof(wndclass_redirect_data), rw, (rwn + 1) * sizeof(WCHAR));
+                        if (mw) memcpy(sec.data() + rec.module_offset, mw, (mwn + 1) * sizeof(WCHAR));
+                        set.wndclass_map[wc.low] = { (uint32_t)data_off, (uint32_t)total_len, wc.roster };
+                        idx[i] = { h, name_off, name_off ? (ULONG)(kwn * sizeof(WCHAR)) : 0, (ULONG)data_off, total_len, wc.roster };
+                    } else {
+                        idx[i] = { h, name_off, name_off ? (ULONG)(kwn * sizeof(WCHAR)) : 0, 0, 0, wc.roster };
+                    }
+                    free(rw);
+                    free(mw);
+                }
+                sxs_strsection_hdr hdr = {};
+                hdr.magic = 0x64487353u;   /* "SsHd" */
+                hdr.size = sizeof hdr;
+                hdr.count = (ULONG)wc_items.size();
+                hdr.index_offset = sizeof hdr;
+                memcpy(sec.data(), &hdr, sizeof hdr);
+                memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_strsection_entry));
+            } else {
+                sec.clear();
             }
-            sxs_strsection_hdr hdr = {};
-            hdr.magic = 0x64487353u;   /* "SsHd" */
-            hdr.size = sizeof hdr;
-            hdr.count = (ULONG)wc_items.size();
-            hdr.index_offset = sizeof hdr;
-            memcpy(sec.data(), &hdr, sizeof hdr);
-            memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_strsection_entry));
         }
     }
     if (!set.activatables.empty()) {
@@ -1912,124 +1961,144 @@ static void build_sxs_sections(sxs_set &set)
         std::vector<const sxs_activatable *> ac_items;
         std::unordered_set<std::string> seen_ac;
         for (const sxs_activatable &ac : set.activatables)
-            if (!ac.low.empty() && seen_ac.insert(ac.low).second) ac_items.push_back(&ac);
+            if (!ac.low.empty() && seen_ac.insert(ac.low).second && tt::try_vec_grow(ac_items, ac_items.size() + 1)) ac_items.push_back(&ac);
         if (!ac_items.empty()) {
             std::vector<BYTE> &sec = set.activatable_sec;
-            size_t hdr_end = sizeof(sxs_strsection_hdr) + ac_items.size() * sizeof(sxs_strsection_entry);
-            sec.assign(hdr_end, 0);
-            std::vector<sxs_strsection_entry> idx(ac_items.size());
-            for (size_t i = 0; i < ac_items.size(); i++) {
-                const sxs_activatable &ac = *ac_items[i];
-                WCHAR *kw = tt_u2w(ac.orig.c_str(), -1);
-                size_t kwn = kw ? tt_wcslen(kw) : 0;
-                ULONG h = kw ? sxs_str_hash(kw, kwn) : 0;
-                uint32_t name_off = kw ? append_pad4(sec, kw, (kwn + 1) * sizeof(WCHAR)) : 0;
-                free(kw);
-                ULONG mod_bytes = 0;
-                uint32_t mod_off = append_u16(sec, ac.module, &mod_bytes);
-                activatable_class_rec rec = { (ULONG)sizeof(activatable_class_rec), 0, mod_bytes, mod_off, ac.threading_model };
-                uint32_t data_off = append_pad4(sec, &rec, sizeof rec);
-                set.activatable_map[ac.low] = { data_off, (uint32_t)sizeof rec, ac.roster };
-                idx[i] = { h, name_off, (ULONG)(kwn * sizeof(WCHAR)), data_off, (ULONG)sizeof rec, ac.roster };
+            std::vector<sxs_strsection_entry> idx;
+            if (init_sec(sec, sizeof(sxs_strsection_hdr), ac_items.size(), sizeof(sxs_strsection_entry)) &&
+                tt::try_vec_grow(idx, ac_items.size())) {
+                idx.resize(ac_items.size());
+                for (size_t i = 0; i < ac_items.size(); i++) {
+                    const sxs_activatable &ac = *ac_items[i];
+                    WCHAR *kw = tt_u2w(ac.orig.c_str(), -1);
+                    size_t kwn = kw ? tt_wcslen(kw) : 0;
+                    ULONG h = kw ? sxs_str_hash(kw, kwn) : 0;
+                    uint32_t name_off = kw ? append_pad4(sec, kw, (kwn + 1) * sizeof(WCHAR)) : 0;
+                    free(kw);
+                    ULONG mod_bytes = 0;
+                    uint32_t mod_off = append_u16(sec, ac.module, &mod_bytes);
+                    activatable_class_rec rec = { (ULONG)sizeof(activatable_class_rec), 0, mod_bytes, mod_off, ac.threading_model };
+                    uint32_t data_off = append_pad4(sec, &rec, sizeof rec);
+                    if (data_off) set.activatable_map[ac.low] = { data_off, (uint32_t)sizeof rec, ac.roster };
+                    idx[i] = { h, name_off, name_off ? (ULONG)(kwn * sizeof(WCHAR)) : 0, data_off, data_off ? (ULONG)sizeof rec : 0, ac.roster };
+                }
+                sxs_strsection_hdr hdr = {};
+                hdr.magic = 0x64487353u;   /* "SsHd" */
+                hdr.size = sizeof hdr;
+                hdr.count = (ULONG)ac_items.size();
+                hdr.index_offset = sizeof hdr;
+                memcpy(sec.data(), &hdr, sizeof hdr);
+                memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_strsection_entry));
+            } else {
+                sec.clear();
             }
-            sxs_strsection_hdr hdr = {};
-            hdr.magic = 0x64487353u;   /* "SsHd" */
-            hdr.size = sizeof hdr;
-            hdr.count = (ULONG)ac_items.size();
-            hdr.index_offset = sizeof hdr;
-            memcpy(sec.data(), &hdr, sizeof hdr);
-            memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_strsection_entry));
         }
     }
     if (!set.asm_infos.empty()) {
         std::vector<BYTE> &sec = set.asm_info_sec;
-        size_t hdr_end = sizeof(sxs_strsection_hdr) + set.asm_infos.size() * sizeof(sxs_strsection_entry);
-        sec.assign(hdr_end, 0);
-        std::vector<sxs_strsection_entry> idx(set.asm_infos.size());
-        for (size_t i = 0; i < set.asm_infos.size(); i++) {
-            sxs_asm_info &ai = set.asm_infos[i];
-            WCHAR *kw = ai.encoded_id.empty() ? nullptr : tt_u2w(ai.encoded_id.c_str(), -1);
-            size_t kwn = kw ? tt_wcslen(kw) : 0;
-            ULONG kh = kw ? sxs_str_hash(kw, kwn) : 0;
-            uint32_t key_off = kw ? append_pad4(sec, kw, (kwn + 1) * sizeof(WCHAR)) : 0;
-            free(kw);
-            size_t rec_off = (sec.size() + 7u) & ~(size_t)7u;
-            sec.resize(rec_off + sizeof(sxs_asm_info_hdr), 0);
-            sxs_asm_info_hdr h = {};
-            h.size = sizeof h;
-            h.flags = (i == 0) ? 1u /* ROOT_ASSEMBLY */ : 0u;
-            h.metadata_roster = (ULONG)(i + 1);
-            h.file_count = ai.file_count;
-            h.encoded_id_off = append_u16(sec, ai.encoded_id, &h.encoded_id_len);
-            h.manifest_path_type = ai.manifest_win.empty() ? 1u /* NONE */ : 2u /* WIN32_FILE */;
-            h.manifest_path_off = append_u16(sec, ai.manifest_win, &h.manifest_path_len);
-            h.asm_dir_off = append_u16(sec, ai.dir_win, &h.asm_dir_len);
-            memcpy(sec.data() + rec_off, &h, sizeof h);
-            ai.sec_off = (uint32_t)rec_off;
-            ai.sec_len = (uint32_t)sizeof(sxs_asm_info_hdr);
-            idx[i] = { kh, key_off, (ULONG)(kwn * sizeof(WCHAR)), ai.sec_off, ai.sec_len, (ULONG)(i + 1) };
+        std::vector<sxs_strsection_entry> idx;
+        if (init_sec(sec, sizeof(sxs_strsection_hdr), set.asm_infos.size(), sizeof(sxs_strsection_entry)) &&
+            tt::try_vec_grow(idx, set.asm_infos.size())) {
+            idx.resize(set.asm_infos.size());
+            for (size_t i = 0; i < set.asm_infos.size(); i++) {
+                sxs_asm_info &ai = set.asm_infos[i];
+                WCHAR *kw = ai.encoded_id.empty() ? nullptr : tt_u2w(ai.encoded_id.c_str(), -1);
+                size_t kwn = kw ? tt_wcslen(kw) : 0;
+                ULONG kh = kw ? sxs_str_hash(kw, kwn) : 0;
+                uint32_t key_off = kw ? append_pad4(sec, kw, (kwn + 1) * sizeof(WCHAR)) : 0;
+                free(kw);
+                size_t rec_off = 0;
+                if (try_resize_pad(sec, 7u, sizeof(sxs_asm_info_hdr), &rec_off)) {
+                    sxs_asm_info_hdr h = {};
+                    h.size = sizeof h;
+                    h.flags = (i == 0) ? 1u /* ROOT_ASSEMBLY */ : 0u;
+                    h.metadata_roster = (ULONG)(i + 1);
+                    h.file_count = ai.file_count;
+                    h.encoded_id_off = append_u16(sec, ai.encoded_id, &h.encoded_id_len);
+                    h.manifest_path_type = ai.manifest_win.empty() ? 1u /* NONE */ : 2u /* WIN32_FILE */;
+                    h.manifest_path_off = append_u16(sec, ai.manifest_win, &h.manifest_path_len);
+                    h.asm_dir_off = append_u16(sec, ai.dir_win, &h.asm_dir_len);
+                    memcpy(sec.data() + rec_off, &h, sizeof h);
+                    ai.sec_off = (uint32_t)rec_off;
+                    ai.sec_len = (uint32_t)sizeof(sxs_asm_info_hdr);
+                } else {
+                    ai.sec_off = 0;
+                    ai.sec_len = 0;
+                }
+                idx[i] = { kh, key_off, key_off ? (ULONG)(kwn * sizeof(WCHAR)) : 0, ai.sec_off, ai.sec_len, (ULONG)(i + 1) };
+            }
+            sxs_strsection_hdr sh = {};
+            sh.magic = 0x64487353u;   /* "SsHd" */
+            sh.size = sizeof sh;
+            sh.count = (ULONG)set.asm_infos.size();
+            sh.index_offset = sizeof sh;
+            memcpy(sec.data(), &sh, sizeof sh);
+            memcpy(sec.data() + sizeof sh, idx.data(), idx.size() * sizeof(sxs_strsection_entry));
+        } else {
+            sec.clear();
         }
-        sxs_strsection_hdr sh = {};
-        sh.magic = 0x64487353u;   /* "SsHd" */
-        sh.size = sizeof sh;
-        sh.count = (ULONG)set.asm_infos.size();
-        sh.index_offset = sizeof sh;
-        memcpy(sec.data(), &sh, sizeof sh);
-        memcpy(sec.data() + sizeof sh, idx.data(), idx.size() * sizeof(sxs_strsection_entry));
     }
     if (!set.typelibs.empty()) {
         std::vector<BYTE> &sec = set.tlib_sec;
-        size_t hdr_end = sizeof(sxs_guidsection_hdr) + set.typelibs.size() * sizeof(sxs_guid_index);
-        sec.assign(hdr_end, 0);
-        std::unordered_map<std::string, std::pair<uint32_t, ULONG>> name_map;
-        uint32_t names_off = (uint32_t)sec.size();
-        for (const sxs_typelib &tl : set.typelibs) {
-            std::string key = lower(tl.dll.c_str());
-            if (name_map.find(key) == name_map.end()) {
-                ULONG nlen = 0;
-                uint32_t noff = append_u16(sec, tl.dll, &nlen);
-                name_map[key] = { noff, nlen };
+        std::vector<sxs_guid_index> idx;
+        if (init_sec(sec, sizeof(sxs_guidsection_hdr), set.typelibs.size(), sizeof(sxs_guid_index)) &&
+            tt::try_vec_grow(idx, set.typelibs.size())) {
+            idx.resize(set.typelibs.size());
+            std::unordered_map<std::string, std::pair<uint32_t, ULONG>> name_map;
+            uint32_t names_off = (uint32_t)sec.size();
+            for (const sxs_typelib &tl : set.typelibs) {
+                std::string key = lower(tl.dll.c_str());
+                if (name_map.find(key) == name_map.end()) {
+                    ULONG nlen = 0;
+                    uint32_t noff = append_u16(sec, tl.dll, &nlen);
+                    name_map[key] = { noff, nlen };
+                }
             }
+            uint32_t names_len = (uint32_t)(sec.size() - names_off);
+            set.tlib_names_off = names_off;
+            set.tlib_names_len = names_len;
+            for (size_t i = 0; i < set.typelibs.size(); i++) {
+                sxs_typelib &tl = set.typelibs[i];
+                auto it = name_map.find(lower(tl.dll.c_str()));
+                WCHAR *hw = tl.helpdir.empty() ? nullptr : tt_u2w(tl.helpdir.c_str(), -1);
+                size_t hwn = hw ? tt_wcslen(hw) : 0;
+                ULONG help_bytes = (ULONG)(hwn * sizeof(WCHAR));
+                ULONG total_len = (ULONG)sizeof(tlibredirect_data) + (hwn ? (help_bytes + (ULONG)sizeof(WCHAR)) : 0u);
+                size_t data_off = 0;
+                if (try_resize_pad(sec, 3u, total_len, &data_off)) {
+                    tlibredirect_data rec = {};
+                    rec.size = (ULONG)sizeof(tlibredirect_data);
+                    rec.name_len = it != name_map.end() ? it->second.second : 0u;
+                    rec.name_offset = it != name_map.end() ? it->second.first : 0u;
+                    rec.langid = tl.langid;
+                    rec.flags = tl.flags;
+                    rec.help_len = help_bytes;
+                    rec.help_offset = hwn ? (ULONG)sizeof(tlibredirect_data) : 0u;
+                    rec.major_version = tl.major;
+                    rec.minor_version = tl.minor;
+                    memcpy(sec.data() + data_off, &rec, sizeof rec);
+                    if (hw && hwn) memcpy(sec.data() + data_off + sizeof(tlibredirect_data), hw, (hwn + 1) * sizeof(WCHAR));
+                    tl.sec_off = (uint32_t)data_off;
+                    tl.sec_len = total_len;
+                } else {
+                    tl.sec_off = 0;
+                    tl.sec_len = 0;
+                }
+                free(hw);
+                idx[i] = { tl.tlbid, tl.sec_off, tl.sec_len, tl.roster };
+            }
+            sxs_guidsection_hdr hdr = {};
+            hdr.magic = 0x64487347u;   /* "GsHd" */
+            hdr.size = sizeof hdr;
+            hdr.count = (ULONG)set.typelibs.size();
+            hdr.index_offset = sizeof hdr;
+            hdr.names_offset = names_off;
+            hdr.names_len = names_len;
+            memcpy(sec.data(), &hdr, sizeof hdr);
+            memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_guid_index));
+        } else {
+            sec.clear();
         }
-        uint32_t names_len = (uint32_t)(sec.size() - names_off);
-        set.tlib_names_off = names_off;
-        set.tlib_names_len = names_len;
-        std::vector<sxs_guid_index> idx(set.typelibs.size());
-        for (size_t i = 0; i < set.typelibs.size(); i++) {
-            sxs_typelib &tl = set.typelibs[i];
-            auto it = name_map.find(lower(tl.dll.c_str()));
-            WCHAR *hw = tl.helpdir.empty() ? nullptr : tt_u2w(tl.helpdir.c_str(), -1);
-            size_t hwn = hw ? tt_wcslen(hw) : 0;
-            ULONG help_bytes = (ULONG)(hwn * sizeof(WCHAR));
-            ULONG total_len = (ULONG)sizeof(tlibredirect_data) + (hwn ? (help_bytes + (ULONG)sizeof(WCHAR)) : 0u);
-            size_t data_off = (sec.size() + 3u) & ~(size_t)3u;
-            sec.resize(data_off + total_len, 0);
-            tlibredirect_data rec = {};
-            rec.size = (ULONG)sizeof(tlibredirect_data);
-            rec.name_len = it != name_map.end() ? it->second.second : 0u;
-            rec.name_offset = it != name_map.end() ? it->second.first : 0u;
-            rec.langid = tl.langid;
-            rec.flags = tl.flags;
-            rec.help_len = help_bytes;
-            rec.help_offset = hwn ? (ULONG)sizeof(tlibredirect_data) : 0u;
-            rec.major_version = tl.major;
-            rec.minor_version = tl.minor;
-            memcpy(sec.data() + data_off, &rec, sizeof rec);
-            if (hw && hwn) memcpy(sec.data() + data_off + sizeof(tlibredirect_data), hw, (hwn + 1) * sizeof(WCHAR));
-            free(hw);
-            tl.sec_off = (uint32_t)data_off;
-            tl.sec_len = total_len;
-            idx[i] = { tl.tlbid, tl.sec_off, tl.sec_len, tl.roster };
-        }
-        sxs_guidsection_hdr hdr = {};
-        hdr.magic = 0x64487347u;   /* "GsHd" */
-        hdr.size = sizeof hdr;
-        hdr.count = (ULONG)set.typelibs.size();
-        hdr.index_offset = sizeof hdr;
-        hdr.names_offset = names_off;
-        hdr.names_len = names_len;
-        memcpy(sec.data(), &hdr, sizeof hdr);
-        memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_guid_index));
     }
 }
 /* Records retired by tt_sxs_flush stay alive so lpData previously returned by FindActCtxSectionGuid never dangles (under sxs_lock). */

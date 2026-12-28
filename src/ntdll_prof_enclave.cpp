@@ -464,6 +464,7 @@ NTSTATUS pss_win32_to_nt(DWORD err)
     case 87:  return ST_INVALID_PARAMETER;
     case 122: return ST_BUFFER_TOO_SMALL;
     case 259: return ST_NO_MORE_ENTRIES;
+    case 998: return ST_ACCESS_VIOLATION;
     default:  return (NTSTATUS)0xC0000001;
     }
 }

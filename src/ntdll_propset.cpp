@@ -962,7 +962,7 @@ static WINAPI NTSTATUS tt_RtlCreatePropertySet(void *ms, USHORT Flags, const GUI
     if (!pnp) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(pnp, sizeof(void *), &pst)) return pst;
     void *nil = nullptr;
-    memcpy(pnp, &nil, sizeof(nil));
+    if (!tt_poke_copy(pnp, &nil, sizeof(nil))) return ST_ACCESS_VIOLATION;
 
     GUID fmtid = {};
     if (pguid) {
@@ -986,7 +986,15 @@ static WINAPI NTSTATUS tt_RtlCreatePropertySet(void *ms, USHORT Flags, const GUI
         g_propsets.insert(obj);
     }
     void *out = obj;
-    memcpy(pnp, &out, sizeof(out));
+    if (!tt_poke_copy(pnp, &out, sizeof(out))) {
+        bool erased = false;
+        {
+            tt::ScopedLock l(g_propset_lock);
+            erased = (g_propsets.erase(obj) != 0);
+        }
+        if (erased) delete obj;
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 
@@ -1095,6 +1103,7 @@ static WINAPI NTSTATUS tt_RtlSetProperties(void *np, ULONG cprop, const PROPSPEC
             if (!spec.lpwstr) { item.err = ST_INVALID_PARAMETER; break; }
             size_t wlen = 0;
             if (!probe_wstr_len(spec.lpwstr, &wlen)) { item.err = ST_ACCESS_VIOLATION; break; }
+            if (!tt::try_str_reserve(item.name, wlen)) { item.err = ST_NO_MEMORY; break; }
             item.name.assign(reinterpret_cast<const char16_t *>(spec.lpwstr), wlen);
         } else {
             item.err = ST_INVALID_PARAMETER;
@@ -1206,6 +1215,7 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
             if (!spec.lpwstr) { q.err = ST_INVALID_PARAMETER; break; }
             size_t wlen = 0;
             if (!probe_wstr_len(spec.lpwstr, &wlen)) { q.err = ST_ACCESS_VIOLATION; break; }
+            if (!tt::try_str_reserve(q.name, wlen)) { q.err = ST_NO_MEMORY; break; }
             q.name.assign(reinterpret_cast<const char16_t *>(spec.lpwstr), wlen);
         } else {
             q.err = ST_INVALID_PARAMETER;
@@ -1246,12 +1256,18 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
                     if (s.raw.puuid) { memcpy(&s.guid, s.raw.puuid, sizeof(GUID)); s.has_ptr = true; }
                     break;
                 case VT_LPSTR_:
-                    if (s.raw.pszVal) { s.astr.assign(s.raw.pszVal); s.has_ptr = true; }
+                    if (s.raw.pszVal) {
+                        size_t alen = strlen(s.raw.pszVal);
+                        if (!tt::try_str_reserve(s.astr, alen)) { res = ST_NO_MEMORY; break; }
+                        s.astr.assign(s.raw.pszVal, alen);
+                        s.has_ptr = true;
+                    }
                     break;
                 case VT_LPWSTR_:
                     if (s.raw.pwszVal) {
                         size_t n = 0;
                         while (s.raw.pwszVal[n]) n++;
+                        if (!tt::try_str_reserve(s.wstr, n)) { res = ST_NO_MEMORY; break; }
                         s.wstr.assign(reinterpret_cast<const char16_t *>(s.raw.pwszVal), n);
                         s.has_ptr = true;
                     }
@@ -1266,7 +1282,9 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
                     if (s.raw.pwszVal) {
                         UINT blen = 0;
                         memcpy(&blen, reinterpret_cast<const BYTE *>(s.raw.pwszVal) - 4u, sizeof(blen));
-                        s.wstr.assign(reinterpret_cast<const char16_t *>(s.raw.pwszVal), blen / 2u);
+                        size_t wn = blen / 2u;
+                        if (!tt::try_str_reserve(s.wstr, wn)) { res = ST_NO_MEMORY; break; }
+                        s.wstr.assign(reinterpret_cast<const char16_t *>(s.raw.pwszVal), wn);
                         s.has_ptr = true;
                     }
                     break;
@@ -1278,10 +1296,10 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
     }
     if (res != ST_SUCCESS) {
         if (rgpropid) {
-            for (size_t i = 0; i < n_snaps; i++) memcpy(&rgpropid[i], &snaps[i].pid, sizeof(ULONG));
+            for (size_t i = 0; i < n_snaps; i++) tt_poke_copy(&rgpropid[i], &snaps[i].pid, sizeof(ULONG));
         }
         PROPVARIANT_ zero = {};
-        for (size_t i = 0; i < n_snaps; i++) memcpy(&rgpropvar[i], &zero, sizeof(zero));
+        for (size_t i = 0; i < n_snaps; i++) tt_poke_copy(&rgpropvar[i], &zero, sizeof(zero));
         return res;
     }
 
@@ -1338,21 +1356,40 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
             if (!ok) {
                 for (size_t j = 0; j < i; j++) pv_free_owned(out_vars[j]);
                 if (rgpropid) {
-                    for (size_t j = 0; j <= i; j++) memcpy(&rgpropid[j], &snaps[j].pid, sizeof(ULONG));
+                    for (size_t j = 0; j <= i; j++) tt_poke_copy(&rgpropid[j], &snaps[j].pid, sizeof(ULONG));
                 }
                 PROPVARIANT_ zero = {};
-                for (size_t j = 0; j < i; j++) memcpy(&rgpropvar[j], &zero, sizeof(zero));
+                for (size_t j = 0; j < i; j++) tt_poke_copy(&rgpropvar[j], &zero, sizeof(zero));
                 return ST_NO_MEMORY;
             }
             found++;
         }
         out_vars[i] = out;
     }
-    for (size_t i = 0; i < n_snaps; i++) {
-        if (rgpropid) memcpy(&rgpropid[i], &snaps[i].pid, sizeof(ULONG));
-        memcpy(&rgpropvar[i], &out_vars[i], sizeof(PROPVARIANT_));
+    auto rollback_query = [&](size_t written_vars) {
+        PROPVARIANT_ zero = {};
+        for (size_t j = 0; j < written_vars; j++) tt_poke_copy(&rgpropvar[j], &zero, sizeof(zero));
+        for (size_t j = 0; j < n_snaps; j++) pv_free_owned(out_vars[j]);
+        if (pcpropFound) { ULONG z = 0; tt_poke_copy(pcpropFound, &z, sizeof(z)); }
+    };
+    if (rgpropid) {
+        for (size_t i = 0; i < n_snaps; i++) {
+            if (!tt_poke_copy(&rgpropid[i], &snaps[i].pid, sizeof(ULONG))) {
+                rollback_query(0);
+                return ST_ACCESS_VIOLATION;
+            }
+        }
     }
-    if (pcpropFound) memcpy(pcpropFound, &found, sizeof(found));
+    for (size_t i = 0; i < n_snaps; i++) {
+        if (!tt_poke_copy(&rgpropvar[i], &out_vars[i], sizeof(PROPVARIANT_))) {
+            rollback_query(i);
+            return ST_ACCESS_VIOLATION;
+        }
+    }
+    if (pcpropFound && !tt_poke_copy(pcpropFound, &found, sizeof(found))) {
+        rollback_query(n_snaps);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 
@@ -1378,6 +1415,7 @@ static WINAPI NTSTATUS tt_RtlEnumerateProperties(void *np, ULONG Flags, ULONG *p
     };
     std::vector<EnumSnap> snaps;
     ULONG got = 0;
+    NTSTATUS enum_err = ST_SUCCESS;
     {
         tt::ScopedLock l(g_propset_lock);
         NtPropSetObj *obj = lookup_propset_locked(np);
@@ -1392,15 +1430,22 @@ static WINAPI NTSTATUS tt_RtlEnumerateProperties(void *np, ULONG Flags, ULONG *p
                 es.propid = kv.first;
                 es.vt = kv.second.vt;
                 auto nit = obj->names.find(kv.first);
-                if (nit != obj->names.end()) { es.has_name = true; es.name = nit->second; }
+                if (nit != obj->names.end()) {
+                    es.has_name = true;
+                    if (!tt::try_str_reserve(es.name, nit->second.size())) { enum_err = ST_NO_MEMORY; break; }
+                    es.name = nit->second;
+                }
+                if (!tt::try_vec_grow(snaps, snaps.size() + 1)) { enum_err = ST_NO_MEMORY; break; }
                 snaps.push_back(std::move(es));
             }
             got++;
             idx++;
         }
     }
+    if (enum_err != ST_SUCCESS) return enum_err;
+    FallibleArr<STATPROPSTG_> out;
     if (rgstat) {
-        std::vector<STATPROPSTG_> out(snaps.size());
+        if (!out.alloc(snaps.size())) return ST_NO_MEMORY;
         for (size_t i = 0; i < snaps.size(); i++) {
             out[i].propid = snaps[i].propid;
             out[i].vt = snaps[i].vt;
@@ -1412,7 +1457,7 @@ static WINAPI NTSTATUS tt_RtlEnumerateProperties(void *np, ULONG Flags, ULONG *p
                         if (out[j].lpwstrName) tt_heap_free(out[j].lpwstrName);
                     }
                     STATPROPSTG_ zero = {};
-                    for (size_t j = 0; j < i; j++) memcpy(&rgstat[j], &zero, sizeof(zero));
+                    for (size_t j = 0; j < i; j++) tt_poke_copy(&rgstat[j], &zero, sizeof(zero));
                     return ST_NO_MEMORY;
                 }
                 memcpy(ws, snaps[i].name.data(), n * sizeof(WCHAR));
@@ -1420,11 +1465,37 @@ static WINAPI NTSTATUS tt_RtlEnumerateProperties(void *np, ULONG Flags, ULONG *p
                 out[i].lpwstrName = ws;
             }
         }
-        for (size_t i = 0; i < out.size(); i++) memcpy(&rgstat[i], &out[i], sizeof(STATPROPSTG_));
+        auto rollback_enum = [&](size_t written_stats) {
+            STATPROPSTG_ zero = {};
+            for (size_t j = 0; j < written_stats; j++) tt_poke_copy(&rgstat[j], &zero, sizeof(zero));
+            for (size_t j = 0; j < snaps.size(); j++) {
+                if (out[j].lpwstrName) tt_heap_free(out[j].lpwstrName);
+            }
+        };
+        for (size_t i = 0; i < snaps.size(); i++) {
+            if (!tt_poke_copy(&rgstat[i], &out[i], sizeof(STATPROPSTG_))) {
+                rollback_enum(i);
+                return ST_ACCESS_VIOLATION;
+            }
+        }
+        ULONG next_key = key + got;
+        if (!tt_poke_copy(pkey, &next_key, sizeof(next_key))) {
+            rollback_enum(snaps.size());
+            return ST_ACCESS_VIOLATION;
+        }
+        if (!tt_poke_copy(pcprop, &got, sizeof(got))) {
+            tt_poke_copy(pkey, &key, sizeof(key));
+            rollback_enum(snaps.size());
+            return ST_ACCESS_VIOLATION;
+        }
+        return ST_SUCCESS;
     }
     ULONG next_key = key + got;
-    memcpy(pkey, &next_key, sizeof(next_key));
-    memcpy(pcprop, &got, sizeof(got));
+    if (!tt_poke_copy(pkey, &next_key, sizeof(next_key))) return ST_ACCESS_VIOLATION;
+    if (!tt_poke_copy(pcprop, &got, sizeof(got))) {
+        tt_poke_copy(pkey, &key, sizeof(key));
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 
@@ -1464,6 +1535,10 @@ static WINAPI NTSTATUS tt_RtlSetPropertyNames(void *np, ULONG cprop, const ULONG
                 item.err = ST_ACCESS_VIOLATION;
                 break;
             }
+            if (!tt::try_str_reserve(item.name, wlen)) {
+                item.err = ST_NO_MEMORY;
+                break;
+            }
             item.name.assign(reinterpret_cast<const char16_t *>(ws), wlen);
         }
     }
@@ -1500,6 +1575,7 @@ static WINAPI NTSTATUS tt_RtlQueryPropertyNames(void *np, ULONG cprop, const ULO
 
     FallibleArr<std::pair<bool, std::u16string>> found_names;
     if (!found_names.alloc(cprop)) return ST_NO_MEMORY;
+    NTSTATUS qn_err = ST_SUCCESS;
     {
         tt::ScopedLock l(g_propset_lock);
         NtPropSetObj *obj = lookup_propset_locked(np);
@@ -1507,11 +1583,13 @@ static WINAPI NTSTATUS tt_RtlQueryPropertyNames(void *np, ULONG cprop, const ULO
         for (ULONG i = 0; i < cprop; i++) {
             auto it = obj->names.find(pids[i]);
             if (it != obj->names.end()) {
+                if (!tt::try_str_reserve(found_names[i].second, it->second.size())) { qn_err = ST_NO_MEMORY; break; }
                 found_names[i].first = true;
                 found_names[i].second = it->second;
             }
         }
     }
+    if (qn_err != ST_SUCCESS) return qn_err;
 
     FallibleArr<WCHAR *> outs;
     if (!outs.alloc(cprop)) return ST_NO_MEMORY;
@@ -1523,7 +1601,7 @@ static WINAPI NTSTATUS tt_RtlQueryPropertyNames(void *np, ULONG cprop, const ULO
                 for (ULONG j = 0; j < i; j++) {
                     if (outs[j]) tt_heap_free(outs[j]);
                     WCHAR *nil = nullptr;
-                    memcpy(&rglpwstrName[j], &nil, sizeof(nil));
+                    tt_poke_copy(&rglpwstrName[j], &nil, sizeof(nil));
                 }
                 return ST_NO_MEMORY;
             }
@@ -1532,7 +1610,14 @@ static WINAPI NTSTATUS tt_RtlQueryPropertyNames(void *np, ULONG cprop, const ULO
             outs[i] = out;
         }
     }
-    for (ULONG i = 0; i < cprop; i++) memcpy(&rglpwstrName[i], &outs[i], sizeof(WCHAR *));
+    for (ULONG i = 0; i < cprop; i++) {
+        if (!tt_poke_copy(&rglpwstrName[i], &outs[i], sizeof(WCHAR *))) {
+            WCHAR *nil = nullptr;
+            for (ULONG j = 0; j < i; j++) tt_poke_copy(&rglpwstrName[j], &nil, sizeof(nil));
+            for (ULONG j = 0; j < cprop; j++) if (outs[j]) tt_heap_free(outs[j]);
+            return ST_ACCESS_VIOLATION;
+        }
+    }
     return ST_SUCCESS;
 }
 

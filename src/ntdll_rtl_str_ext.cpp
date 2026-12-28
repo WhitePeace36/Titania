@@ -1095,13 +1095,17 @@ static WINAPI NTSTATUS tt_RtlLockBootStatusData(HANDLE *file_handle)
     o->u.custom.kind = BSD_CUSTOM_KIND;
     o->u.custom.data = bs;
     o->u.custom.destroy = bsd_destroy;
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     HANDLE h = tt_handle_alloc(o);
     if (!h) {
         tt_object_release(o);
+        tt_object_release(o);
         return ST_NO_MEMORY;
     }
-    *file_handle = h;
-    return ST_SUCCESS;
+    bool poked = tt_poke_copy(file_handle, &h, sizeof h);
+    if (!poked) tt_handle_close_if(h, o);
+    tt_object_release(o);
+    return poked ? ST_SUCCESS : ST_ACCESS_VIOLATION;
 }
 
 static WINAPI NTSTATUS tt_RtlGetSetBootStatusData(HANDLE file_handle, BOOLEAN read_mode,
@@ -1109,39 +1113,34 @@ static WINAPI NTSTATUS tt_RtlGetSetBootStatusData(HANDLE file_handle, BOOLEAN re
 {
     NTSTATUS st = ST_SUCCESS;
     if (ret_len && !tt_probe_write_val(ret_len, (ULONG)0, &st)) return st;
-    tt_object *o = tt_handle_get(file_handle, TT_OBJ_CUSTOM);
+    tt::Ref o(tt_handle_get(file_handle, TT_OBJ_CUSTOM));
     if (!o) return ST_INVALID_HANDLE;
-    if (o->u.custom.kind != BSD_CUSTOM_KIND || !o->u.custom.data) {
-        tt_object_release(o);
+    if (o->u.custom.kind != BSD_CUSTOM_KIND || !o->u.custom.data)
         return ST_INVALID_HANDLE;
-    }
-    if (data_class >= kBsdItemCount) {
-        tt_object_release(o);
+    if (data_class >= kBsdItemCount)
         return ST_INVALID_PARAMETER;
-    }
     const bsd_item_desc &desc = kBsdItems[data_class];
-    if (ret_len) *ret_len = desc.size;
-    if (buf_size < desc.size) {
-        tt_object_release(o);
+    if (ret_len) {
+        ULONG sz = desc.size;
+        if (!tt_poke_copy(ret_len, &sz, sizeof sz)) return ST_ACCESS_VIOLATION;
+    }
+    if (buf_size < desc.size)
         return ST_BUFFER_TOO_SMALL;
-    }
-    if (!buffer) {
-        tt_object_release(o);
+    if (!buffer)
         return ST_INVALID_PARAMETER;
-    }
     if (read_mode) {
-        if (!tt_probe_write_range(buffer, desc.size, &st)) { tt_object_release(o); return st; }
+        if (!tt_probe_write_range(buffer, desc.size, &st)) return st;
         BYTE tmp[64];
         {
             tt::ScopedLock lk(g_bsd_lock);
             bsd_init_defaults_locked();
             memcpy(tmp, g_bsd_data + desc.offset, desc.size);
         }
-        memcpy(buffer, tmp, desc.size);
+        if (!tt_poke_copy(buffer, tmp, desc.size)) return ST_ACCESS_VIOLATION;
     } else {
-        if (!tt_probe_read_range(buffer, desc.size, &st)) { tt_object_release(o); return st; }
+        if (!tt_probe_read_range(buffer, desc.size, &st)) return st;
         BYTE tmp[64];
-        memcpy(tmp, buffer, desc.size);
+        if (!tt_peek_copy(tmp, buffer, desc.size)) return ST_ACCESS_VIOLATION;
         bsd_handle_state *bs = static_cast<bsd_handle_state *>(o->u.custom.data);
         uint64_t my_gen = 0;
         {
@@ -1152,7 +1151,6 @@ static WINAPI NTSTATUS tt_RtlGetSetBootStatusData(HANDLE file_handle, BOOLEAN re
         }
         bsd_flush_file(bs->unix_path, my_gen, true);
     }
-    tt_object_release(o);
     return ST_SUCCESS;
 }
 

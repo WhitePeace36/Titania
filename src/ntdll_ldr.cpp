@@ -360,6 +360,54 @@ static bool same_wdir(std::u16string a, std::u16string b)
     return true;
 }
 
+template <class Call>
+static std::u16string query_dir(Call call)
+{
+    WCHAR tmp[260] = {};
+    DWORD n = call(tmp, 260);
+    if (!n) return {};
+    if (n < 260) return std::u16string((const char16_t *)tmp, n);
+    for (DWORD cap = n + 1;;) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)cap, sizeof(WCHAR), &bytes) || !tt::can_alloc_hw(bytes)) return {};
+        std::unique_ptr<WCHAR[]> dyn(new (std::nothrow) WCHAR[cap]);
+        if (!dyn) return {};
+        DWORD n2 = call(dyn.get(), cap);
+        if (!n2) return {};
+        if (n2 < cap) {
+            std::u16string out;
+            if (!tt::try_str_reserve(out, n2)) return {};
+            out.assign((const char16_t *)dyn.get(), n2);
+            return out;
+        }
+        if (n2 >= UINT32_MAX) return {};
+        cap = n2 + 1;
+    }
+}
+
+static bool append_env_path(std::u16string &result, DWORD (WINAPI *genv)(const WCHAR *, WCHAR *, DWORD))
+{
+    if (!genv) return true;
+    static const WCHAR kPathVar[] = { 'P', 'A', 'T', 'H', 0 };
+    DWORD pn = genv(kPathVar, nullptr, 0);
+    if (pn <= 1) return true;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)pn, sizeof(WCHAR), &bytes) || !tt::try_alloc_probe(bytes))
+        return false;
+    std::vector<WCHAR> env_path(pn);
+    DWORD got = genv(kPathVar, env_path.data(), pn);
+    if (got > 0 && got < pn) {
+        size_t len = got;
+        while (len > 3 && (env_path[len - 1] == '\\' || env_path[len - 1] == '/')) len--;
+        size_t need = 0;
+        if (__builtin_add_overflow(result.size(), len + 1u, &need) || !tt::try_str_reserve(result, need))
+            return false;
+        if (!result.empty()) result.push_back(u';');
+        result.append((const char16_t *)env_path.data(), len);
+    }
+    return true;
+}
+
 /* LdrGetDllPath: returns a semicolon-separated UTF-16 DLL search path allocated on the process heap
  * (freed via RtlReleasePath / RtlFreeHeap), matching Windows / Titania's loader search order. */
 static WINAPI NTSTATUS tt_LdrGetDllPath(const WCHAR *module, ULONG flags, WCHAR **path, WCHAR **unknown)
@@ -409,17 +457,8 @@ static WINAPI NTSTATUS tt_LdrGetDllPath(const WCHAR *module, ULONG flags, WCHAR 
     API(genv, "kernel32", GetEnvironmentVariableW, DWORD (WINAPI *GetEnvironmentVariableW_t)(const WCHAR *, WCHAR *, DWORD));
     API(gph, "kernel32", GetProcessHeap, HANDLE (WINAPI *GetProcessHeap_t)(void));
     API(halloc, "ntdll", RtlAllocateHeap, void *(WINAPI *RtlAllocateHeap_t)(HANDLE, ULONG, SIZE_T));
+    API(hfree, "ntdll", RtlFreeHeap, BOOLEAN (WINAPI *RtlFreeHeap_t)(HANDLE, ULONG, void *));
 
-    auto query_dir = [](auto call) -> std::u16string {
-        WCHAR tmp[260] = {};
-        DWORD n = call(tmp, 260);
-        if (!n) return {};
-        if (n < 260) return std::u16string((const char16_t *)tmp, n);
-        std::unique_ptr<WCHAR[]> dyn(new (std::nothrow) WCHAR[(size_t)n + 1]);
-        if (!dyn) return {};
-        DWORD n2 = call(dyn.get(), n + 1);
-        return (n2 && n2 <= n) ? std::u16string((const char16_t *)dyn.get(), n2) : std::u16string();
-    };
     std::u16string sys = gsys ? query_dir([&](WCHAR *p, DWORD c) -> DWORD { return gsys(p, c); }) : std::u16string();
     std::u16string win = gwin ? query_dir([&](WCHAR *p, DWORD c) -> DWORD { return gwin(p, c); }) : std::u16string();
     std::u16string dlldir = gdll ? query_dir([&](WCHAR *p, DWORD c) -> DWORD { return gdll(c, p); }) : std::u16string();
@@ -469,24 +508,20 @@ static WINAPI NTSTATUS tt_LdrGetDllPath(const WCHAR *module, ULONG flags, WCHAR 
             append_search_dir(result, win);
         }
         if (dlldir.empty()) append_search_dir(result, u".");
-        if (genv) {
-            static const WCHAR kPathVar[] = { 'P', 'A', 'T', 'H', 0 };
-            DWORD pn = genv(kPathVar, nullptr, 0);
-            if (pn > 1) {
-                std::vector<WCHAR> env_path(pn);
-                DWORD got = genv(kPathVar, env_path.data(), pn);
-                if (got > 0 && got < pn) append_search_dir(result, std::u16string((const char16_t *)env_path.data(), got));
-            }
-        }
+        if (!append_env_path(result, genv)) return ST_NO_MEMORY;
     }
 
     SIZE_T bytes = (result.size() + 1) * sizeof(WCHAR);
-    WCHAR *buf = (halloc && gph) ? (WCHAR *)halloc(gph(), 0, bytes) : nullptr;
+    HANDLE heap = gph ? gph() : nullptr;
+    WCHAR *buf = (halloc && heap) ? (WCHAR *)halloc(heap, 0, bytes) : nullptr;
     if (!buf) return ST_NO_MEMORY;
     if (!result.empty()) memcpy(buf, result.data(), result.size() * sizeof(WCHAR));
     buf[result.size()] = 0;
-    *path = buf;
-    if (unknown) *unknown = nullptr;
+    WCHAR *nil = nullptr;
+    if ((unknown && !tt_poke_copy(unknown, &nil, sizeof nil)) || !tt_poke_copy(path, &buf, sizeof buf)) {
+        if (hfree) hfree(heap, 0, buf);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 
@@ -532,10 +567,10 @@ static NTSTATUS build_search_path(bool exe_mode, const WCHAR *exe_name, WCHAR **
     API(genv, "kernel32", GetEnvironmentVariableW, DWORD (WINAPI *GetEnvironmentVariableW_t)(const WCHAR *, WCHAR *, DWORD));
     API(gph,  "kernel32", GetProcessHeap, HANDLE (WINAPI *GetProcessHeap_t)(void));
     API(halloc, "ntdll", RtlAllocateHeap, void *(WINAPI *RtlAllocateHeap_t)(HANDLE, ULONG, SIZE_T));
+    API(hfree, "ntdll", RtlFreeHeap, BOOLEAN (WINAPI *RtlFreeHeap_t)(HANDLE, ULONG, void *));
 
-    WCHAR sys[512] = {}, win[512] = {};
-    UINT sys_n = gsys ? gsys(sys, 512) : 0;
-    UINT win_n = gwin ? gwin(win, 512) : 0;
+    std::u16string sys = gsys ? query_dir([&](WCHAR *p, DWORD c) -> DWORD { return gsys(p, c); }) : std::u16string();
+    std::u16string win = gwin ? query_dir([&](WCHAR *p, DWORD c) -> DWORD { return gwin(p, c); }) : std::u16string();
     std::u16string app_dir;
     {
         tt::ScopedLock l(tt_loader_lock);
@@ -558,28 +593,23 @@ static NTSTATUS build_search_path(bool exe_mode, const WCHAR *exe_name, WCHAR **
     std::u16string result;
     append_search_dir(result, app_dir);
     if (include_cwd && !safe_mode) append_search_dir(result, u".");
-    if (sys_n) append_search_dir(result, std::u16string((const char16_t *)sys, sys_n));
-    if (win_n) {
-        std::u16string wdir((const char16_t *)win, win_n);
-        append_search_dir(result, wdir + u"\\system");
-        append_search_dir(result, wdir);
+    if (!sys.empty()) append_search_dir(result, sys);
+    if (!win.empty()) {
+        append_search_dir(result, win + u"\\system");
+        append_search_dir(result, win);
     }
     if (include_cwd && safe_mode) append_search_dir(result, u".");
-    if (genv) {
-        static const WCHAR kPathVar[] = { 'P', 'A', 'T', 'H', 0 };
-        DWORD pn = genv(kPathVar, nullptr, 0);
-        if (pn > 1) {
-            std::vector<WCHAR> env_path(pn);
-            DWORD got = genv(kPathVar, env_path.data(), pn);
-            if (got > 0 && got < pn) append_search_dir(result, std::u16string((const char16_t *)env_path.data(), got));
-        }
-    }
+    if (!append_env_path(result, genv)) return ST_NO_MEMORY;
     SIZE_T bytes = (result.size() + 1) * sizeof(WCHAR);
-    WCHAR *buf = (halloc && gph) ? (WCHAR *)halloc(gph(), 0, bytes) : nullptr;
+    HANDLE heap = gph ? gph() : nullptr;
+    WCHAR *buf = (halloc && heap) ? (WCHAR *)halloc(heap, 0, bytes) : nullptr;
     if (!buf) return ST_NO_MEMORY;
     if (!result.empty()) memcpy(buf, result.data(), result.size() * sizeof(WCHAR));
     buf[result.size()] = 0;
-    *out_path = buf;
+    if (!tt_poke_copy(out_path, &buf, sizeof buf)) {
+        if (hfree) hfree(heap, 0, buf);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 

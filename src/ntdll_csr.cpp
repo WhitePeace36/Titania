@@ -15,6 +15,7 @@
 #include "nt_internal.h"
 #include "nt_hook_call.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -372,7 +373,8 @@ static WINAPI NTSTATUS tt_CsrCaptureMessageMultiUnicodeStringsInPlace(
         UNICODE_STRING orig;
     };
     std::vector<SavedStr> saved;
-    saved.reserve(NumberOfStringsToCapture);
+    if (!tt::try_vec_grow(saved, (size_t)NumberOfStringsToCapture))
+        return ST_NO_MEMORY;
     size_t total_data = 0;
     for (ULONG i = 0; i < NumberOfStringsToCapture; i++) {
         UNICODE_STRING *us = StringsToCapture[i];

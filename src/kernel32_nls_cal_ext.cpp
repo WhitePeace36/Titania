@@ -2154,7 +2154,11 @@ static WINAPI BOOL tt_CreateVirtualBuffer(VIRTUAL_BUFFER_K2 *Buffer, SIZE_T Comm
     vb.PageSize     = (ULONG)kPage;
     vb.CommitLimit  = (uint8_t *)base + commit;
     vb.ReserveLimit = (uint8_t *)base + reserve;
-    memcpy(Buffer, &vb, sizeof(vb));
+    if (!tt_poke_copy(Buffer, &vb, sizeof(vb))) {
+        tt_virtual_free(base, 0, MEM_RELEASE_K2);
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -3160,15 +3164,15 @@ static WINAPI NTSTATUS tt_TermsrvSetKeySecurity(HANDLE hKey, DWORD secInfo, void
 static WINAPI NTSTATUS tt_TermsrvGetPreSetValue(HANDLE hKey, void *name, ULONG type, void **out)
 {
     (void)hKey; (void)name; (void)type;
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return (NTSTATUS)0xC0000005;
-    *out = nullptr;
+    void *nil = nullptr;
+    if (!out || !tt_poke_copy(out, &nil, sizeof(nil))) return (NTSTATUS)0xC0000005;
     return (NTSTATUS)0xC0000034;
 }
 
 static WINAPI NTSTATUS tt_TermsrvOpenUserClasses(DWORD access, HANDLE *out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return (NTSTATUS)0xC0000005;
-    *out = nullptr;
+    HANDLE nil = nullptr;
+    if (!out || !tt_poke_copy(out, &nil, sizeof(nil))) return (NTSTATUS)0xC0000005;
     static void *slot_;
     auto fn = (LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *))
         tt_cached_builtin(&slot_, "advapi32", "RegOpenKeyExW");
@@ -3177,7 +3181,12 @@ static WINAPI NTSTATUS tt_TermsrvOpenUserClasses(DWORD access, HANDLE *out)
     HANDLE hk = nullptr;
     LONG r = fn((HANDLE)(uintptr_t)0x80000001u /* HKEY_CURRENT_USER */, sub, 0, access ? access : 0x20019u, &hk);
     if (r != 0) return (NTSTATUS)0xC0000034;
-    *out = hk;
+    if (!tt_poke_copy(out, &hk, sizeof(hk))) {
+        static void *close_slot_;
+        auto fn_close = (LONG (WINAPI *)(HANDLE))tt_cached_builtin(&close_slot_, "advapi32", "RegCloseKey");
+        if (fn_close) fn_close(hk);
+        return (NTSTATUS)0xC0000005;
+    }
     return 0;
 }
 
