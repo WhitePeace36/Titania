@@ -1097,7 +1097,7 @@ void release_now(channel *c, const frame &f)
 }
 const size_t max_remote_bufs = 128;   /* live images of one channel (vkCreateSwapchainKHR takes up to 64) */
 remote_buf *find(channel *c, uint32_t id) { for (remote_buf *b : c->bufs) if (b->id == id && b->alive) return b; return NULL; }
-void frame_done(void *data);
+void frame_done(void *data, uint64_t gen);
 uint64_t now_ns() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 /* TITANIA_XP_STATS & XP_PRESENTED feedback: the compositor showed a frame, or never will (Wayland event thread) */
 struct shown_frame { struct channel *c; uint32_t id; uint64_t stamp, present_id; bool want_feedback; };
@@ -1148,13 +1148,12 @@ bool show(channel *c, const frame &f)
      * mistake, and committing it would be a protocol error (or a frame shown before it is rendered) */
     bool sync = f.point != 0;
     if (sync != (b->release != NULL) || (sync && !c->acquire)) { release_now(c, f); return false; }
-    tt_wl_frame wf = { c->acquire, b->release, f.point, NULL, NULL };
+    tt_wl_frame wf = { c->acquire, b->release, f.point, NULL, NULL, ++c->generation };
     bool timed = f.stamp != 0;   /* TITANIA_XP_STATS in the presenter */
     bool need_cb = timed || f.want_feedback;
     shown_frame *sf = need_cb ? new (std::nothrow) shown_frame{ c, f.id, f.stamp, f.present_id, f.want_feedback } : NULL;   /* frame_shown's, once the buffer is committed */
     if (sf) { channel_ref(c); wf.shown = frame_shown; wf.shown_data = sf; }
     channel_ref(c);   /* frame_done's ref */
-    c->generation++;
     if (!tt_wl_present_buffer(w, b->buf, b->w, b->h, frame_done, (void *)c, &wf)) {
         if (sf) { delete sf; channel_unref(c); }
         channel_unref(c);
@@ -1232,22 +1231,21 @@ bool show_embed(channel *c, const frame &f)
     unpark(c);
     c->in_flight = false;
     if (e->dead || !b || !b->buf) { release_now(c, f); return false; }
-    /* a swapchain's frame while the child is not on screen: held for a frame's time as for a hidden
-     * toplevel (the presenter stays paced), the newest kept for when it is shown again */
-    if (!c->ctl && !e->viewable) {
+    /* a swapchain's frame while the child is not on screen (or detached before relayout_one):
+     * held for a frame's time as for a hidden toplevel, the newest kept for when it is shown again */
+    if (!c->ctl && (!e->viewable || !tt_wl_embed_placed(e->over))) {
         c->parked = f; c->has_parked = true;
         c->in_flight = true; c->flight_since = now_ms();
         return true;
     }
     bool sync = f.point != 0;
     if (sync != (b->release != NULL) || (sync && !c->acquire)) { release_now(c, f); return false; }
-    tt_wl_frame wf = { c->acquire, b->release, f.point, NULL, NULL };
+    tt_wl_frame wf = { c->acquire, b->release, f.point, NULL, NULL, ++c->generation };
     bool timed = f.stamp != 0;
     bool need_cb = timed || f.want_feedback;
     shown_frame *sf = need_cb ? new (std::nothrow) shown_frame{ c, f.id, f.stamp, f.present_id, f.want_feedback } : NULL;
     if (sf) { channel_ref(c); wf.shown = frame_shown; wf.shown_data = sf; }
     channel_ref(c);   /* frame_done's ref */
-    c->generation++;
     if (!tt_wl_embed_present(c->ctl ? e->surf : e->over, b->buf, b->w, b->h, c->ctl ? &f.dmg : NULL, frame_done, (void *)c, &wf)) {
         if (sf) { delete sf; channel_unref(c); }
         channel_unref(c);
@@ -1332,7 +1330,38 @@ void relayout_one(embed *e, int level = 0)
         if (!same) TT_TRACE("embedded child %p (depth %d): at %ld,%ld-%ld,%ld of %p, visible %ld,%ld-%ld,%ld\n", e->child, e->depth,
                             (long)pos.left, (long)pos.top, (long)pos.right, (long)pos.bottom, top, (long)vis.left, (long)vis.top, (long)vis.right, (long)vis.bottom);
         bool shows = ok && vis.right > vis.left && vis.bottom > vis.top;
-        e->viewable = shows && tt_wl_embed_placed(e->surf);   /* on a shown host surface (toplevel, layer, or popup) */
+        e->viewable = shows && tt_wl_embed_placed(e->surf) && (!e->over || tt_wl_embed_placed(e->over));   /* on a shown host surface (toplevel, layer, or popup) */
+        if (!e->viewable) {
+            for (channel *c : channels) {
+                if (c->e != e || c->ctl || c->closed) continue;
+                /* Unmapped subsurface will never fire its pending wl_surface.frame callback: drop stale
+                 * in_flight and drain any FIFO backlog down to at most one newest parked frame so a shared
+                 * GPU thread never stalls waiting on dead callbacks. */
+                if (c->in_flight && !c->has_parked) {
+                    c->in_flight = false;
+                    c->generation++;
+                    while (c->queue.size() > 1) { release_now(c, c->queue.front()); c->queue.pop_front(); }
+                    if (!c->queue.empty()) {
+                        frame q = c->queue.front(); c->queue.pop_front();
+                        show_embed(c, q);
+                    }
+                } else if (c->has_parked && !c->queue.empty()) {
+                    unpark(c);
+                    while (c->queue.size() > 1) { release_now(c, c->queue.front()); c->queue.pop_front(); }
+                    frame q = c->queue.front(); c->queue.pop_front();
+                    show_embed(c, q);
+                }
+            }
+        } else {
+            for (channel *c : channels) {
+                if (c->e != e || c->ctl || c->closed || !c->has_parked) continue;
+                frame pf = c->parked;
+                c->has_parked = false;
+                c->in_flight = false;
+                if (show_embed(c, pf)) e->reparked++;
+                else advance(c);
+            }
+        }
         e->shows = shows;
         bool can_input = input && e->child_input;
         e->input = can_input;
@@ -1399,6 +1428,7 @@ void advance(channel *c)
 {
     unpark(c);
     c->in_flight = false;
+    c->generation++;
     /* a frame that goes straight back does not leave the ones queued behind it waiting */
     while (!c->closed && !c->queue.empty()) {
         frame f = c->queue.front(); c->queue.pop_front();
@@ -1406,13 +1436,12 @@ void advance(channel *c)
     }
 }
 /* the compositor wants the next frame (Wayland event thread, under tt_wl_lock) */
-void frame_done(void *data)
+void frame_done(void *data, uint64_t gen)
 {
     channel *c = (channel *)data;
-    /* a parked frame was not committed and has no callback: this one is a late one of an earlier
-     * commit (given up after 100 ms), and must not send back the frame kept for when the window is
-     * free again */
-    if (!c->closed && !c->has_parked) advance(c);
+    /* A stale wl_surface.frame callback from an earlier commit (e.g. before hide/re-show or 100ms
+     * timeout) carries an older generation and must not prematurely advance the current in-flight frame. */
+    if (!c->closed && !c->has_parked && c->in_flight && gen == c->generation) advance(c);
     channel_unref(c);
 }
 void present(channel *c, const frame &f, uint32_t mode)
@@ -1655,7 +1684,7 @@ void *channel_thread(void *arg)
         tt_wl_lock();
         flush_out(c);
         tt_window *cw = c->e ? NULL : tt_window_get(c->hwnd);   /* an embedded child's surface is its own: nothing blocks it */
-        bool blocked = cw ? tt_wl_remote_blocked(cw) : (c->e && !c->ctl && !c->e->viewable);   /* a swapchain on a child not on screen */
+        bool blocked = cw ? tt_wl_remote_blocked(cw) : (c->e && !c->ctl && (!c->e->viewable || !tt_wl_embed_placed(c->e->over)));   /* a swapchain on a child not on screen */
         /* the last presenter of our own left the window: the frame held for it is shown (an
          * application that only presents when something changed would otherwise show nothing) */
         if (c->has_parked && !blocked) {
@@ -2205,6 +2234,98 @@ int64_t tt_xembed_test(HWND top, int x, int y, uint64_t out[4])
     int64_t px = -1;
     out[0] = out[1] = out[2] = out[3] = 0;
     if (x == -12) { extern int tt_wl_test_embed_steam(HWND, int, uint64_t[4]); return tt_wl_test_embed_steam(top, y, out); }
+    if (x == -13) {
+        /* Symptom 1A/1B regression hook: test show_embed parking on !placed, hide draining dead
+         * in_flight + FIFO backlog, and immediate parked-frame flush in relayout_one (0ms wait). */
+        tt_wl_lock();
+        embed *e = NULL;
+        for (embed *it : embeds) if (!it->dead && it->top == top && it->over) { e = it; break; }
+        channel *c = NULL;
+        if (e) for (channel *ch : channels) if (ch->e == e && !ch->ctl && !ch->closed) { c = ch; break; }
+        if (!e || !c) { tt_wl_unlock(); return -1; }
+        if (y == 0) {
+            /* Ensure a live shm buffer (id=9001,9002) exists on the swapchain channel for present testing. */
+            auto add_buf = [&](uint32_t id) -> bool {
+                if (find(c, id)) return true;
+                int mfd = memfd_create("steam-1ab", MFD_CLOEXEC);
+                if (mfd < 0 || !tt_fd_fill(mfd, 4096)) { if (mfd >= 0) close(mfd); return false; }
+                remote_buf *rb = new (std::nothrow) remote_buf{ id, NULL, 16, 16, c, true, NULL };
+                if (!rb) { close(mfd); return false; }
+                rb->buf = tt_wl_shm_create(mfd, 16, 16, 64, 1 /* WL_SHM_FORMAT_XRGB8888 */, buffer_released, rb);
+                close(mfd);
+                if (!rb->buf) { delete rb; return false; }
+                channel_ref(c); c->bufs.push_back(rb);
+                return true;
+            };
+            bool ok = add_buf(9001) && add_buf(9002);
+            tt_wl_unlock();
+            return ok ? 1 : 0;
+        }
+        if (y == 1) {
+            /* Present 9001 on live e->over (sets in_flight=true, keeps frame). */
+            frame f = { 9001, 0, 0, 0, false, {} };
+            bool ok = show_embed(c, f);
+            out[0] = c->in_flight ? 1u : 0u;
+            out[1] = c->has_parked ? 1u : 0u;
+            out[2] = e->reparked;
+            out[3] = c->committed;
+            tt_wl_unlock();
+            return ok ? 1 : 0;
+        }
+        if (y == 2) {
+            /* Simulate embeds_detach race (e->viewable still true, e->over !placed) -> show_embed MUST park 9002. */
+            tt_window *tw = tt_window_get(top);
+            if (tw && tw->wl) {
+                extern void tt_wl_test_embeds_detach(struct tt_wl_window *ww);
+                tt_wl_test_embeds_detach(tw->wl);
+            }
+            c->in_flight = false;
+            frame f = { 9002, 0, 0, 0, false, {} };
+            bool ok = show_embed(c, f);
+            out[0] = c->in_flight ? 1u : 0u;
+            out[1] = c->has_parked ? 1u : 0u;
+            out[2] = c->parked.id;
+            out[3] = tt_wl_embed_placed(e->over) ? 1u : 0u;
+            tt_wl_unlock();
+            return ok ? 1 : 0;
+        }
+        if (y == 3) {
+            /* Queue 2 FIFO frames behind a live in_flight callback (simulating dxvk-submit before SW_HIDE). */
+            frame f1 = { 9001, 0, 0, 0, false, {} }, f2 = { 9002, 0, 0, 0, false, {} };
+            c->queue.push_back(f1);
+            c->queue.push_back(f2);
+            out[0] = c->in_flight ? 1u : 0u;
+            out[1] = c->has_parked ? 1u : 0u;
+            out[2] = (uint64_t)c->queue.size();
+            out[3] = e->reparked;
+            tt_wl_unlock();
+            return 1;
+        }
+        if (y == 4) {
+            /* Inspect channel + embed state. */
+            out[0] = c->in_flight ? 1u : 0u;
+            out[1] = c->has_parked ? 1u : 0u;
+            out[2] = (uint64_t)c->queue.size();
+            out[3] = e->reparked;
+            tt_wl_unlock();
+            return 1;
+        }
+        if (y == 5 || y == 6) {
+            /* R1 regression: y==5 fires a stale frame_done (generation-1) after hide/re-show -> must NOT
+             * advance; y==6 fires the current generation -> MUST advance the queued frame cleanly. */
+            uint64_t gen = (y == 5) ? (c->generation - 1) : c->generation;
+            channel_ref(c);
+            frame_done(c, gen);
+            out[0] = c->in_flight ? 1u : 0u;
+            out[1] = c->has_parked ? 1u : 0u;
+            out[2] = (uint64_t)c->queue.size();
+            out[3] = c->committed;
+            tt_wl_unlock();
+            return 1;
+        }
+        tt_wl_unlock();
+        return -1;
+    }
     if (x == -4) {   /* swapchain frames on embedded children of top shown again after a hide (review 104b M3) */
         int64_t n = 0;
         tt_wl_lock();

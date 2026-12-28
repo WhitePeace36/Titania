@@ -157,10 +157,11 @@ struct tt_wl_frame {
      * output's refresh period in ns (0 if unknown) */
     void (*shown)(void *data, int64_t ns, uint32_t refresh_ns);
     void *shown_data;
+    uint64_t gen;                                                 /* caller generation echoed to frame_done */
 };
 /* false: not on screen (or a presenter of our own has the surface: the buffer was not committed); frame_done
  * (Wayland event thread, under tt_wl_lock) when the compositor wants the next frame */
-bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, void (*frame_done)(void *), void *data, const tt_wl_frame *f = NULL);
+bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, void (*frame_done)(void *, uint64_t), void *data, const tt_wl_frame *f = NULL);
 /* TITANIA_EXPLICIT_SYNC=0 turns explicit sync off (either side of a channel). For tests,
  * TITANIA_EXPLICIT_SYNC=poll keeps it and waits for release points with timed waits, as on kernels
  * without DRM_IOCTL_SYNCOBJ_EVENTFD (before Linux 6.6). */
@@ -296,7 +297,7 @@ bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis
 bool tt_wl_embed_stale(struct tt_wl_embed *e, tt_window *top, struct tt_wl_embed *above = NULL);
 unsigned tt_wl_embed_reshown(struct tt_wl_embed *e);
 bool tt_wl_embed_placed(struct tt_wl_embed *e);   /* placed on a shown toplevel surface that is no popup */   /* test hook: swapchain frames kept through a hide and shown again */
-bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int bh, const RECT *damage, void (*frame_done)(void *), void *data, const tt_wl_frame *f);
+bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int bh, const RECT *damage, void (*frame_done)(void *, uint64_t), void *data, const tt_wl_frame *f);
 void tt_wl_embed_forget(struct tt_wl_embed *e, struct wl_buffer *b);   /* b is being destroyed */
 struct wl_buffer *tt_wl_shm_create(int fd, int w, int h, int stride, uint32_t format, void (*release)(void *), void *data);
 

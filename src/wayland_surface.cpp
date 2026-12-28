@@ -290,6 +290,11 @@ static uint32_t background_fill(const struct tt_wl_window *ww)
 {
     bool bars = fullscreen_bars(ww);
     if (!bars && (tt_window_is_unredirected_layered(ww->win) || (ww->win && (ww->win->exstyle & 0x00200000u /* WS_EX_NOREDIRECTIONBITMAP */)))) return 0;
+    /* Unpainted composited or embedded-host popups/layers (e.g. Steam CEF dropdowns & tray menu) stay
+     * transparent until their child subsurface attaches, avoiding transient black boxes on fast show/hide. */
+    if (!bars && (ww->is_popup || ww->is_layer) && ww->gdi_last < 0 &&
+        ((ww->win && (ww->win->exstyle & 0x02000000u /* WS_EX_COMPOSITED */)) || embeds_has(ww->surface)))
+        return 0;
     /* glass that nothing was drawn on shows what is behind it (1) or the frame colour (2), except fullscreen bars */
     if (!bars && ww->c_pixel_alpha == 1 && ww->vk_opaque_state != 1) return 0;
     if (!bars && ww->c_pixel_alpha == 2 && ww->vk_opaque_state != 1) {
@@ -2315,14 +2320,14 @@ int tt_wl_activate(struct tt_wl_window *ww)
     else if (ww->is_layer && !ww->layer_note && ww->configured && wl.keyboard_focus != ww && tt_wl_has_runtime_token()) { startup_activate(ww); }
     else if (!ww->top || ww->is_popup || wl.keyboard_focus == ww) {}   /* nothing to ask for */
     else if (!ww->configured) {                                   /* asked for when it is mapped */
-        if (wl.focus_away && !have_startup_token()) r = 0;        /* nothing will be able to ask (review 241 L3) */
+        if (wl.focus_away && !have_startup_token() && !tray_menu_pending()) r = 0;        /* nothing will be able to ask (review 241 L3) */
         else { ww->want_focus = true; ww->want_attention = false; }
     }
     else if (tt_wl_has_runtime_token() && is_tray_placeholder_toplevel(ww)) {}
     else if ((wl.keyboard_focus && !tt_wl_has_runtime_token()) ? (focus_request(ww) || startup_activate(ww))
                                                                : (startup_activate(ww) || focus_request(ww))) {}   /* (ours: the launcher's token stays for a child) */
     else if (wl.keyboard_focus) {}                                /* ours, but the compositor has no xdg_activation_v1 */
-    else if (wl.focus_away) r = 0;                                /* another program is in front: not ours to take */
+    else if (wl.focus_away && !tray_menu_pending()) r = 0;        /* another program is in front: not ours to take */
     tt_wl_unlock();
     flush();
     return r;
@@ -2331,7 +2336,7 @@ bool tt_wl_may_activate(void)
 {
     if (!wl.ok) return true;
     tt_wl_lock();
-    bool r = wl.keyboard_focus || !wl.focus_away || have_startup_token();
+    bool r = wl.keyboard_focus || !wl.focus_away || have_startup_token() || tray_menu_pending();
     tt_wl_unlock();
     return r;
 }
@@ -2538,20 +2543,35 @@ static bool apply_suspended_locked(struct tt_wl_window *ww, bool suspended, int 
     if (suspended == was) return false;
     return suspended ? unmap_child_popups(ww, true, true, lost_out) : map_child_popups(ww);
 }
+/* under the lock: when a toplevel loses activation (Alt-Tab), unmap non-grabbing, non-WS_EX_TOPMOST
+ * child xdg_popups so KWin's PopupLayer does not pin them above other desktop windows; re-map on reactivation. */
+static bool apply_activated_locked(struct tt_wl_window *ww, bool activated, int *lost_out = NULL)
+{
+    bool deact = !activated;
+    if (deact == ww->deactivated) return false;
+    ww->deactivated = deact;
+    return deact ? unmap_child_popups(ww, false, true, lost_out, true) : map_child_popups(ww);
+}
 int tt_wl_test_suspended(struct tt_wl_window *ww, int op)
 {
     if (!ww) return -1;
     int lost = 0;
     tt_wl_lock();
     bool sent = false;
+    int r = ww->cfg_suspended ? 1 : 0;
     if ((op == 1 || op == 2) && ww->win && !ww->is_popup) {
         ww->pending_suspended = (op == 1);
         if (ww->shown && ww->configured) sent = apply_suspended_locked(ww, ww->pending_suspended, &lost);
+        r = ww->cfg_suspended ? 1 : 0;
+    } else if ((op == 3 || op == 4) && ww->win && !ww->is_popup) {
+        ww->pending_act = (op == 4);
+        ww->activated = ww->pending_act;
+        if (ww->shown && ww->configured) sent = apply_activated_locked(ww, ww->activated, &lost);
+        r = ww->deactivated ? 1 : 0;
     }
-    int r = ww->cfg_suspended ? 1 : 0;
     tt_window *w = ww->win;
     tt_wl_unlock();
-    if (sent) flush();
+    if (sent) { flush(); tt_xembed_relayout(); }
     if (w && (lost & 1)) { tt_user_on_pointer_enter(w, false); tt_user_on_pointer_buttons_lost(); }
     return r;
 }
@@ -2584,6 +2604,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
         ww->maximized = ww->pending_max;
         if (m_settled) ww->max_req = 0;
     }
+    bool prev_act = ww->activated;
     ww->activated = ww->pending_act;
     double s = dpi_scale_locked(ww);
     int prev_app_w = ww->app_w, prev_app_h = ww->app_h;
@@ -2648,10 +2669,13 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     state_on_configure(ww, ww->pending_fs, ww->pending_max, settled != 0, m_settled);
     if (mapped_now) {
         ww->cfg_suspended = ww->pending_suspended;
+        ww->deactivated = !ww->activated && wl.focus_away;
         owner_mapped(ww);
         activated_now = activate_mapped(ww);
     } else {
         suspended_changed |= apply_suspended_locked(ww, ww->pending_suspended, &lost);
+        if (ww->activated != prev_act && !ww->minimized && (ww->activated || !minimize_sync_in_flight_locked(ww)))
+            suspended_changed |= apply_activated_locked(ww, ww->activated, &lost);
     }
     tt_window *w = ww->win;
     bool fs = ww->cfg_fullscreen, mx = ww->cfg_maximized, act = ww->activated;
@@ -2666,6 +2690,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     tt_wl_unlock();
     wl_mark_flush();
     if (inhibit_changed || activated_now || suspended_changed) flush();
+    if (suspended_changed) tt_xembed_relayout();
     if (w && (lost & 1)) { tt_user_on_pointer_enter(w, false); tt_user_on_pointer_buttons_lost(); }
     if (w) tt_user_on_configure(w, report_w, report_h, fs, mx, act, sized, settled);
 }

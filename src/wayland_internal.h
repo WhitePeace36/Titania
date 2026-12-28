@@ -118,7 +118,7 @@ struct tt_wl_window {
     int content_x, content_y;     /* the client area's offset in the surface (menu bar, left scroll bar) */
     double scale;
     uint32_t scale120;      /* exact 120ths preferred_scale from wp_fractional_scale_v1 (0: unset) */
-    bool configured, shown, want_show, fullscreen, maximized, minimized, cfg_fullscreen, cfg_maximized, cfg_tiled, pending_suspended, cfg_suspended, activated, resizable, decorated;
+    bool configured, shown, want_show, fullscreen, maximized, minimized, cfg_fullscreen, cfg_maximized, cfg_tiled, pending_suspended, cfg_suspended, activated, deactivated, resizable, decorated;
     /* the title bar (deco_send): `decorated` is the mode wanted, deco_sent the one asked for last */
     bool deco_sent, deco_wait;   /* deco_wait: that one is not answered yet */
     bool deco_answer;            /* the decoration's configure came, the xdg_surface's is next */
@@ -186,6 +186,7 @@ struct tt_wl_window {
     bool passive;              /* shown without activation (SW_SHOWNOACTIVATE, SWP_NOACTIVATE) and not activated since */
     bool layer_note;           /* is_layer for such a window: no keyboard, no menu (a click elsewhere leaves it) */
     bool note_keys;            /* it was activated since: it may have the keyboard */
+    bool layer_excl_pending;   /* tray layer started EXCLUSIVE; downgrade to ON_DEMAND once kb_enter arrives */
     int64_t passive_ns;        /* when it was shown */
     uint8_t surf_role;         /* 0 none, 1 xdg, 2 layer, 3 subsurface (a wl_surface's role is permanent in Wayland) */
     int layer_x, layer_y, layer_w, layer_h;
@@ -453,6 +454,7 @@ extern int icon_sets;
 extern bool keyboard_grabbed_away;
 void mark_grab_focus_loss_locked(void);
 void clear_grab_focus_loss_locked(void);
+void clear_held_leave_locked(void);
 void test_stale_top_close(struct tt_wl_window *ww);
 extern const struct wl_keyboard_listener keyboard_listener;
 void key_event(uint32_t key, bool down, bool repeat);
@@ -461,7 +463,8 @@ void ksi_focus_lost(struct tt_wl_window *ww);
 extern int ngrab;
 void owner_gone(struct tt_wl_window *ww);
 bool map_child_popups(struct tt_wl_window *parent);
-bool unmap_child_popups(struct tt_wl_window *parent, bool dismiss_grabs = false, bool keep_subsurfaces = false, int *lost_out = NULL);
+bool unmap_child_popups(struct tt_wl_window *parent, bool dismiss_grabs = false, bool keep_subsurfaces = false, int *lost_out = NULL, bool only_non_topmost = false);
+bool minimize_sync_in_flight_locked(struct tt_wl_window *ww);
 bool reposition_child_popups_locked(struct tt_wl_window *parent, bool commit_parent = true, int depth = 0);
 void send_input_region(struct tt_wl_window *ww);
 void own_tearing(struct tt_wl_window *ww, bool mine);

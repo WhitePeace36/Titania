@@ -1006,6 +1006,12 @@ void tt_wl::clear_grab_focus_loss_locked(void)
     keyboard_grabbed_away = false;
     pending_grab_focus_loss = false;
 }
+void tt_wl::clear_held_leave_locked(void)
+{
+    held_leave = NULL;
+    held_dead = false;
+    held_shown = false;
+}
 static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s, struct wl_array *keys)
 {
     tt_wl_lock();
@@ -1019,7 +1025,7 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
         int depth = 0;
         while (ww->is_popup && ww->parent && depth++ < 16) ww = ww->parent;
         wl.keyboard_focus = ww;
-        held_leave = NULL;   /* the program keeps the keyboard */
+        held_leave = NULL; held_dead = false;   /* the program keeps the keyboard */
         tt_window *owner = ww->win;
         tt_window *recon = left ? left : (prev && prev->win ? prev->win : owner);
         tt_wl_unlock();
@@ -1033,13 +1039,20 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     struct tt_wl_window *prev = wl.keyboard_focus;
     wl.keyboard_focus = ww;
     tt_window *left = ww ? held_leave : NULL;
-    if (ww) held_leave = NULL;
+    if (ww) { held_leave = NULL; held_dead = false; }
     else if (!held_leave && keyboard_grabbed_away && prev && prev->win && !(prev->is_layer && !prev->layer_note)) {
         held_leave = prev->win; held_shown = prev->shown;   /* it went to our menu, which is gone before its enter came */
         clear_grab_focus_loss_locked();
         ksi_focus_lost(prev);
     }
     if (!ww && held_leave) { held_dead = true; wl.focus_away = false; __atomic_store_n(&pending_layer_leave_count, 1, __ATOMIC_RELEASE); }   /* its keys go at the batch's end */
+    bool layer_downgrade = false;
+    if (ww && ww->is_layer && !ww->layer_note && ww->layer_surf && ww->layer_excl_pending) {
+        ww->layer_excl_pending = false;
+        zwlr_layer_surface_v1_set_keyboard_interactivity(ww->layer_surf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
+        if (ww->surface && ww->configured) wl_surface_commit(ww->surface);
+        layer_downgrade = true;
+    }
     /* shortcut: the protocol does not say why a window gets the keyboard: within a second of its show because it is new, later
      * and the next time because the user chose it (Alt+Tab) */
     bool unasked = ww && ww->win && ((ww->passive && !ww->note_keys && mono_ns() - ww->passive_ns < 1000000000) || (ww->win->exstyle & 0x08000000u /* WS_EX_NOACTIVATE */));
@@ -1057,6 +1070,7 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     tt_window *win = (!back && ww) ? ww->win : NULL;
     tt_window *back_win = (back && ww) ? ww->win : NULL;
     tt_wl_unlock();
+    if (layer_downgrade) flush();
     clip_set_pending(serial);   /* a selection set without the focus */
     const uint32_t *held = keys ? (const uint32_t *)keys->data : NULL;
     size_t nheld = keys ? keys->size / sizeof(uint32_t) : 0;

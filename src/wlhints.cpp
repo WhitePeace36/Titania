@@ -318,6 +318,7 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     if (what == 0x59) return hooks_on() && w ? tt_wl_test_tray_classify(w) : -1;
     if (what == 0x5A) { if (!hooks_on()) return -1; tt_wl_set_tray_activation_token("titania-test-tray-token"); return 1; }
     if (what == 0x5B) return hooks_on() && w && w->wl ? (tt_wl_layer_update(w->wl) ? 1 : 0) : -1;
+    if (what == 0x5F) return hooks_on() ? (tt_wl_may_activate() ? 1 : 0) : -1;
     if (what == 0x64) return hooks_on() ? tt_wl_test_h17b12() : -1;
     if (what == 0x65 && w) {
         return tt_wl_test_h18a_popup(w) | tt_wl_test_h18a_surface(w) |
@@ -364,6 +365,9 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     case 0x54: return tt_wl_test_suspended(w->wl, 2);
     case 0x55: return tt_wl_test_layer(w->wl, 9);
     case 0x56: return tt_wl_test_layer(w->wl, 10);
+    case 0x5C: return tt_wl_test_suspended(w->wl, 3);
+    case 0x5D: return tt_wl_test_suspended(w->wl, 4);
+    case 0x5E: return tt_wl_test_layer(w->wl, 11);
     }
     if (what >= 0x100) return tt_wl_test_icon(w->wl, what);
     return -1;

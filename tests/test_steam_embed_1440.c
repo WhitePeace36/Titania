@@ -128,6 +128,13 @@ static void check_steam_hook(HWND host, int want_sync, const char *what)
           what, bits, need, want_sync);
 }
 
+static LRESULT CALLBACK unpainted_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_ERASEBKGND) return 1;
+    if (m == WM_PAINT) { ValidateRect(h, NULL); return 0; }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
 static void test_hover_switch_and_siblings(HWND owner, int want_sync)
 {
     unsigned long long wi[4] = { 0 }, ei[4] = { 0 };
@@ -178,6 +185,9 @@ static void test_hover_switch_and_siblings(HWND owner, int want_sync)
     CHECK(ei[0] == 0 && (ei[1] & 0x1F) == 16 && ei[3] == 0,
           "popA hide must detach both e->surf and e->over with kept frame (surf=0x%llx over=0x%llx pser=%llu)",
           ei[0], ei[1], ei[3]);
+    /* Symptom 1A: racing tt_wl_embed_present while unplaced (!placed) must NOT wipe kept/buf */
+    CHECK(p_xembed(popA, -12, 6 | (0 << 4), ei) == 1 && (ei[1] & 0x1F) == 16,
+          "Symptom 1A: present while !placed must preserve kept frame (over=0x%llx)", ei[1]);
 
     /* Hover back to tab A (2nd show): re-show popA, re-place slot 0, hide popB. */
     ShowWindow(popA, SW_SHOWNA);
@@ -287,6 +297,68 @@ static void test_hover_switch_and_siblings(HWND owner, int want_sync)
     p_xembed(sub_pop, -12, 5 | (0 << 4), NULL);
     DestroyWindow(sub_pop);
     pump();
+
+    /* 4. Symptom 1C: unpainted WS_EX_COMPOSITED popup gets transparent 0x00000000 bg + opaque_state=0. */
+    WNDCLASSW uwc = { 0, unpainted_proc, 0, 0, GetModuleHandleW(NULL), NULL,
+                      LoadCursorW(NULL, (LPCWSTR)IDC_ARROW), NULL, NULL, L"se1440unpainted" };
+    RegisterClassW(&uwc);
+    HWND pop_comp = CreateWindowExW(WS_EX_COMPOSITED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"se1440unpainted", L"comp",
+                                    WS_POPUP | WS_CLIPSIBLINGS,
+                                    100, 100, 128, 120, owner, NULL, NULL, NULL);
+    CHECK(pop_comp != NULL, "create WS_EX_COMPOSITED popup");
+    ShowWindow(pop_comp, SW_SHOWNA);
+    UNTIL((p_hints(pop_comp, 0x4A) & 0x07) == 0x07);
+    CHECK(p_xembed(pop_comp, -12, 1, wi) == 1 && (wi[3] & 48) == 48,
+          "Symptom 1C: unpainted WS_EX_COMPOSITED popup must be transparent & non-opaque (flags=0x%llx)", wi[3]);
+    DestroyWindow(pop_comp);
+
+    /* 5. Symptom 2: Alt-Tab parent deactivation unmaps non-grabbing non-WS_EX_TOPMOST xdg_popups
+     *    (keeping WS_EX_TOPMOST mapped and Win32 visibility untouched) and re-maps on reactivation. */
+    HWND pop_norm = CreateWindowExW(WS_EX_COMPOSITED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"se1440host", L"norm_drop",
+                                    WS_POPUP | WS_CLIPSIBLINGS,
+                                    90, 90, 128, 160, owner, NULL, NULL, NULL);
+    HWND pop_top  = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"se1440host", L"top_drop",
+                                    WS_POPUP | WS_CLIPSIBLINGS,
+                                    230, 90, 128, 160, owner, NULL, NULL, NULL);
+    CHECK(pop_norm && pop_top, "create Symptom 2 popups");
+    ShowWindow(pop_norm, SW_SHOWNA);
+    ShowWindow(pop_top, SW_SHOWNA);
+    UNTIL((p_hints(pop_norm, 0x4A) & 0x07) == 0x07 && (p_hints(pop_top, 0x4A) & 0x07) == 0x07);
+    CHECK((p_hints(pop_norm, 0x4A) & 0x07) == 0x07, "pop_norm mapped before Alt-Tab");
+    CHECK((p_hints(pop_top, 0x4A) & 0x07) == 0x07, "pop_top mapped before Alt-Tab");
+
+    /* Simulate parent toplevel losing XDG_TOPLEVEL_STATE_ACTIVATED (Alt-Tab away) */
+    CHECK(p_hints(owner, 0x5C) == 1, "owner deactivated (0x5C)");
+    pump();
+    CHECK((p_hints(pop_norm, 0x4A) & 0x06) == 0,
+          "Symptom 2: non-topmost xdg_popup must unmap on parent deactivation (0x4A=0x%x)", p_hints(pop_norm, 0x4A));
+    CHECK(IsWindowVisible(pop_norm), "Symptom 2: Win32 visibility preserved while deactivated");
+    CHECK((p_hints(pop_top, 0x4A) & 0x07) == 0x07,
+          "Symptom 2: WS_EX_TOPMOST xdg_popup must STAY mapped on parent deactivation (0x4A=0x%x)", p_hints(pop_top, 0x4A));
+
+    /* While parent is deactivated, newly shown non-topmost popup must stay unmapped until reactivation */
+    HWND pop_while_deact = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"se1440host", L"deact_drop",
+                                           WS_POPUP | WS_CLIPSIBLINGS,
+                                           110, 110, 100, 80, owner, NULL, NULL, NULL);
+    CHECK(pop_while_deact != NULL, "create pop_while_deact");
+    ShowWindow(pop_while_deact, SW_SHOWNA);
+    pump();
+    CHECK((p_hints(pop_while_deact, 0x4A) & 0x06) == 0,
+          "Symptom 2: popup shown while parent deactivated must wait (0x4A=0x%x)", p_hints(pop_while_deact, 0x4A));
+
+    /* Simulate parent regaining XDG_TOPLEVEL_STATE_ACTIVATED (Alt-Tab back) */
+    CHECK(p_hints(owner, 0x5D) == 0, "owner reactivated (0x5D)");
+    UNTIL((p_hints(pop_norm, 0x4A) & 0x07) == 0x07 && (p_hints(pop_while_deact, 0x4A) & 0x07) == 0x07);
+    CHECK((p_hints(pop_norm, 0x4A) & 0x07) == 0x07,
+          "Symptom 2: pop_norm must remap on parent reactivation (0x4A=0x%x)", p_hints(pop_norm, 0x4A));
+    CHECK((p_hints(pop_while_deact, 0x4A) & 0x07) == 0x07,
+          "Symptom 2: pop_while_deact must map on parent reactivation (0x4A=0x%x)", p_hints(pop_while_deact, 0x4A));
+    CHECK((p_hints(pop_top, 0x4A) & 0x07) == 0x07, "Symptom 2: pop_top still mapped");
+
+    DestroyWindow(pop_while_deact);
+    DestroyWindow(pop_top);
+    DestroyWindow(pop_norm);
+    pump();
 }
 
 int main(int argc, char **argv)
@@ -374,6 +446,54 @@ int main(int argc, char **argv)
     CHECK(p_xembed(popup, -10, 0, out) == 2, "re-shown popup e->over must be placed");
     SendMessageW(e, M_FILL, RGB(0xAB, 0xCD, 0xEF), 0);
     check_color(popup, 0xABCDEF, &frames, "re-shown popup GDI frame");
+
+    /* Symptom 1A + 1B live channel regression:
+     *  - XP_PRESENT arriving after embeds_detach (!placed, stale viewable) parks instead of dropping
+     *  - SW_HIDE clears stale in_flight + drains FIFO queue to 1 newest parked frame (no 100ms stall)
+     *  - SW_SHOWNA flushes parked frame immediately inside relayout_one (no 50ms sleep) */
+    {
+        unsigned long long s1[4] = { 0 };
+        CHECK(p_xembed(popup, -13, 0, s1) == 1, "1AB: attach swapchain test buffers");
+        CHECK(p_xembed(popup, -13, 1, s1) == 1 && s1[0] == 1 && s1[1] == 0,
+              "1AB: initial swapchain present in_flight=%llu parked=%llu", s1[0], s1[1]);
+        unsigned long long rep0 = s1[2];
+        /* 1A: embeds_detach leaves !placed while viewable still stale -> show_embed parks 9002 */
+        CHECK(p_xembed(popup, -13, 2, s1) == 1 && s1[1] == 1 && s1[2] == 9002 && s1[3] == 0,
+              "1A: show_embed after embeds_detach must park 9002 (in_flight=%llu parked=%llu id=%llu placed=%llu)",
+              s1[0], s1[1], s1[2], s1[3]);
+        ShowWindow(popup, SW_HIDE);
+        pump();
+        ShowWindow(popup, SW_SHOWNA);
+        UNTIL((p_hints(popup, 0x4A) & 0x07) == 0x07);
+        CHECK(p_xembed(popup, -13, 4, s1) == 1 && s1[1] == 0 && s1[3] > rep0,
+              "1A/1B: relayout_one flushed parked frame on re-show (parked=%llu reparked=%llu > %llu)",
+              s1[1], s1[3], rep0);
+        rep0 = s1[3];
+        /* 1B: dead in_flight + 2 queued FIFO frames -> SW_HIDE clears in_flight & drains queue immediately */
+        CHECK(p_xembed(popup, -13, 1, s1) == 1 && s1[0] == 1, "1B: present live frame before hide");
+        CHECK(p_xembed(popup, -13, 3, s1) == 1 && s1[2] == 2, "1B: queue 2 FIFO frames behind in_flight");
+        ShowWindow(popup, SW_HIDE);
+        pump();
+        CHECK(p_xembed(popup, -13, 4, s1) == 1 && s1[1] == 1 && s1[2] == 0,
+              "1B: SW_HIDE drained dead in_flight + FIFO queue to 1 parked frame (in_flight=%llu parked=%llu q=%llu)",
+              s1[0], s1[1], s1[2]);
+        ShowWindow(popup, SW_SHOWNA);
+        UNTIL((p_hints(popup, 0x4A) & 0x07) == 0x07);
+        CHECK(p_xembed(popup, -13, 4, s1) == 1 && s1[1] == 0 && s1[3] > rep0,
+              "1B: SW_SHOWNA flushed parked frame immediately in relayout_one (parked=%llu reparked=%llu > %llu)",
+              s1[1], s1[3], rep0);
+        /* R1 regression: stale pre-hide wl_surface.frame callback (generation-1) arriving after
+         * hide/re-show must be ignored, while the current generation advances the queued frame. */
+        CHECK(p_xembed(popup, -13, 1, s1) == 1 && s1[0] == 1, "R1: fresh live frame in_flight");
+        unsigned long long com0 = s1[3];
+        CHECK(p_xembed(popup, -13, 3, s1) == 1 && s1[2] == 2, "R1: queue 2 frames behind fresh live frame");
+        CHECK(p_xembed(popup, -13, 5, s1) == 1 && s1[0] == 1 && s1[2] == 2 && s1[3] == com0,
+              "R1: stale frame_done(gen-1) must NOT advance (in_flight=%llu q=%llu com=%llu want %llu)",
+              s1[0], s1[2], s1[3], com0);
+        CHECK(p_xembed(popup, -13, 6, s1) == 1 && s1[0] == 1 && s1[2] == 1 && s1[3] == com0 + 1,
+              "R1: current frame_done(gen) must advance queued frame (in_flight=%llu q=%llu com=%llu want %llu)",
+              s1[0], s1[2], s1[3], com0 + 1);
+    }
 
     /* Issue #2B: kept-frame hide -> re-show (and explicit-sync syncobj drop when compositor has it)
      * tested on BOTH the xdg_popup and the toplevel host. */

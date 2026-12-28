@@ -197,11 +197,11 @@ static int run_post_child(HINSTANCE hi, int want_x, int want_y)
                                  0, 0, 32, 32, NULL, NULL, hi, NULL);
     CHECK(dummy != NULL, "dummy owner created");
 
-    /* Part 3a + 4: Steam 0xa0060 first-open lifecycle:
-     * created 2x1 -> shown (maps as throwaway 2x1 xdg_toplevel, must NOT burn SNI token) ->
-     * focused + embedded child attached -> resized 148x456 with WM_NCCALCSIZE ->
-     * atomic in-place promotion to zwlr_layer_surface_v1 with ZERO WM_ACTIVATE(WA_INACTIVE)/WM_KILLFOCUS,
-     * single surface replace (surf_serial + 1), and layer_configure consumes SNI token once. */
+    /* Part 3a + 4: Steam 0xf0060 first-open lifecycle (Symptoms 3A + 3C):
+     * created 2x1 -> ShowWindow while tray_menu_pending() is DEFERRED (zero throwaway 1x1 xdg_toplevel,
+     * zero SNI token burn) -> resized 148x456 with WM_NCCALCSIZE -> maps DIRECTLY as zwlr_layer_surface_v1
+     * with pace_replaced == 0, ZERO WM_ACTIVATE(WA_INACTIVE)/WM_KILLFOCUS, starts EXCLUSIVE interactivity
+     * -> downgrades to ON_DEMAND on kb_enter, and layer_configure consumes SNI token once. */
     HWND menu1 = CreateWindowExW(steam_ex, L"SteamTrayNC1440", L"Menu",
                                  steam_style, want_x, want_y, 2, 1, dummy, NULL, hi, NULL);
     CHECK(menu1 != NULL, "menu1 created");
@@ -211,31 +211,17 @@ static int run_post_child(HINSTANCE hi, int want_x, int want_y)
     ShowWindow(menu1, SW_SHOW);
     pump();
 
-    unsigned long long st_before[4] = { 0 }, st_after[4] = { 0 }, emb[4] = { 0 };
+    unsigned long long st_before[4] = { 0 }, st_after[4] = { 0 };
     int has_wl = p_xembed ? (p_xembed(menu1, -12, 1, st_before) == 1) : 0;
     int has_layer = p_hints(NULL, 0x45) == 1;
-    int emb_attached = 0;
     if (has_wl) {
-        CHECK(wait_wl_configured(menu1, 2000, st_before) == 1, "menu1 2x1 toplevel configured on Wayland");
-        if (has_layer) {
-            /* With zwlr_layer_shell_v1: throwaway 2x1 xdg_toplevel must NOT burn the one-shot SNI activation token */
-            CHECK(p_hints(NULL, 0x48) == 1, "2x1 toplevel must NOT consume tray token (0x48=%d)", p_hints(NULL, 0x48));
-            CHECK(p_hints(NULL, 0x40) == used_before, "2x1 toplevel must NOT call startup_activate (used=%d want %d)",
-                  p_hints(NULL, 0x40), used_before);
-        } else if (p_hints(menu1, 7) == 1) {
-            /* Without zwlr_layer_shell_v1: no promotion will happen, so the toplevel must activate with the SNI token */
-            CHECK(p_hints(NULL, 0x40) == used_before + 1,
-                  "non-layer compositor 2x1 toplevel must activate with SNI token (used=%d want %d)",
-                  p_hints(NULL, 0x40), used_before + 1);
-            CHECK(p_hints(NULL, 0x48) == 0, "non-layer compositor consumed SNI token (0x48=%d)", p_hints(NULL, 0x48));
-        }
-        /* Attach embedded child (simulating 0x30065) and give keyboard focus (simulating KWin kb_enter) */
-        CHECK(p_xembed(menu1, -12, 2, emb) == 1, "attach embedded child to 2x1 menu1");
-        emb_attached = 1;
-        CHECK(p_hints(menu1, 12) >= 0, "simulate wl_keyboard.enter on 2x1 menu1");
-        pump();
-        CHECK(p_hints(menu1, 10) == 1, "menu1 holds wl.keyboard_focus before promotion");
-        CHECK(p_xembed(menu1, -12, 1, st_before) == 1, "query menu1 state before promotion");
+        /* Symptom 3A: 2x1 placeholder MUST be deferred (not shown/configured as 1x1 xdg_toplevel!) */
+        CHECK((st_before[3] & 6u) == 0,
+              "Symptom 3A: 2x1 tray placeholder must be deferred (flags=%#llx want shown=0,cfg=0)", st_before[3]);
+        CHECK(p_hints(menu1, 0x44) == 0, "deferred 2x1 menu1 has no layer_surface yet");
+        CHECK(p_hints(NULL, 0x48) == 1, "deferred 2x1 menu1 must NOT consume tray token (0x48=%d)", p_hints(NULL, 0x48));
+        CHECK(p_hints(NULL, 0x40) == used_before, "deferred 2x1 menu1 must NOT call startup_activate (used=%d want %d)",
+              p_hints(NULL, 0x40), used_before);
     }
 
     int mx = want_x >= 100 ? want_x - 100 : 20;
@@ -245,29 +231,38 @@ static int run_post_child(HINSTANCE hi, int want_x, int want_y)
     g_killfocus_cnt = 0;
     CHECK(SetWindowPos(menu1, NULL, mx, my, 148, 456, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED),
           "menu1 SetWindowPos 148x456");
+    /* Symptom 3C: immediately after create_layer_role (before event-thread kb_enter), layer_excl_pending == 1 */
+    int excl_before_enter = (has_layer && has_wl) ? p_hints(menu1, 0x5E) : -1;
     pump();
     g_track_hwnd = NULL;
-    CHECK(g_inactive_cnt == 0, "atomic promotion must NOT fire WM_ACTIVATE(WA_INACTIVE) (got %d)", g_inactive_cnt);
-    CHECK(g_killfocus_cnt == 0, "atomic promotion must NOT fire WM_KILLFOCUS (got %d)", g_killfocus_cnt);
+    CHECK(g_inactive_cnt == 0, "direct tray layer map must NOT fire WM_ACTIVATE(WA_INACTIVE) (got %d)", g_inactive_cnt);
+    CHECK(g_killfocus_cnt == 0, "direct tray layer map must NOT fire WM_KILLFOCUS (got %d)", g_killfocus_cnt);
 
     int c_m1 = p_hints(menu1, 0x59);
     CHECK((c_m1 & 5) == 5, "menu1 after 148x456 classify=%#x want tray_fits|pending (0x5)", c_m1);
     if (has_layer) {
-        CHECK(p_hints(menu1, 0x44) == 1, "menu1 promoted to live zwlr_layer_surface_v1");
+        CHECK(p_hints(menu1, 0x44) == 1, "menu1 mapped directly as live zwlr_layer_surface_v1");
         if (has_wl) {
-            CHECK(p_xembed(menu1, -12, 1, st_after) == 1, "query menu1 state after promotion");
-            CHECK(st_after[0] == st_before[0] + 1,
-                  "atomic promotion must replace surface once (serial %llu -> %llu)", st_before[0], st_after[0]);
-            CHECK(st_after[1] == st_before[1] + 1,
-                  "atomic promotion must increment pace_replaced once (%llu -> %llu)", st_before[1], st_after[1]);
-            /* Embedded child detached from old surface & re-attaches cleanly to new layer surface */
-            CHECK(p_xembed(menu1, -12, 3, emb) == 1 && (emb[0] & 3u) == 0 && (emb[1] & 16u) != 0,
-                  "embedded child detached with kept frame (surf=%#llx over=%#llx)", emb[0], emb[1]);
-            CHECK(p_xembed(menu1, -12, 4, emb) == 1 && (emb[0] & 3u) == 3u && emb[3] == st_after[0],
-                  "embedded child re-placed on promoted layer surface (surf=%#llx pser=%llu want %llu)",
-                  emb[0], emb[3], st_after[0]);
-            /* Wait for layer_configure and verify cross-process SNI token consumed once */
-            CHECK(wait_wl_configured(menu1, 2000, st_after) == 1, "promoted layer_surface configured");
+            CHECK(p_xembed(menu1, -12, 1, st_after) == 1, "query menu1 state after direct layer map");
+            /* No 1x1 xdg_toplevel was ever mapped, so zero replace_surface bounce occurred! */
+            CHECK(st_after[1] == st_before[1],
+                  "Symptom 3A: direct layer map must have 0 surface replacements (pace_replaced %llu -> %llu)",
+                  st_before[1], st_after[1]);
+            CHECK(wait_wl_configured(menu1, 2000, st_after) == 1, "direct layer_surface configured");
+            /* Symptom 3C: starts EXCLUSIVE (excl_before_enter==1 or KWin already delivered kb_enter) and
+             * downgrades to ON_DEMAND (0x5E==0) on kb_enter. */
+            if (p_hints(menu1, 10) == 0) {
+                CHECK(excl_before_enter == 1, "Symptom 3C: tray layer starts EXCLUSIVE (0x5E=%d)", excl_before_enter);
+                CHECK(p_hints(menu1, 12) >= 0, "simulate wl_keyboard.enter on tray layer");
+                pump();
+            } else {
+                CHECK(excl_before_enter == 1 || p_hints(menu1, 0x5E) == 0,
+                      "Symptom 3C: KWin focused EXCLUSIVE tray layer and downgraded to ON_DEMAND (before=%d now=%d)",
+                      excl_before_enter, p_hints(menu1, 0x5E));
+            }
+            CHECK(p_hints(menu1, 0x5E) == 0, "Symptom 3C: tray layer downgraded to ON_DEMAND after kb_enter (0x5E=%d)",
+                  p_hints(menu1, 0x5E));
+            CHECK(p_hints(menu1, 10) == 1, "Symptom 3C: tray layer holds keyboard focus");
             if (p_hints(menu1, 7) == 1) {
                 CHECK(p_hints(NULL, 0x40) == used_before + 1,
                       "layer_configure must activate with cross-process SNI token (used=%d want %d)",
@@ -276,10 +271,26 @@ static int run_post_child(HINSTANCE hi, int want_x, int want_y)
                       "cross-process SNI token must be consumed once (0x48=%d)", p_hints(NULL, 0x48));
             }
         }
+    } else if (has_wl) {
+        /* Non-layer compositor (Weston): deferred 2x1 maps directly at 148x456 as xdg_toplevel */
+        CHECK(wait_wl_configured(menu1, 2000, st_after) == 1, "non-layer menu1 configured at 148x456");
+        if (p_hints(menu1, 7) == 1) {
+            CHECK(p_hints(NULL, 0x40) == used_before + 1,
+                  "non-layer menu1 activated with SNI token (used=%d want %d)", p_hints(NULL, 0x40), used_before + 1);
+            CHECK(p_hints(NULL, 0x48) == 0, "non-layer menu1 consumed SNI token (0x48=%d)", p_hints(NULL, 0x48));
+        }
     }
-    if (emb_attached) p_xembed(menu1, -12, 5, emb);
+    /* Symptom 3C: tt_wl_may_activate() must allow activation during tray_menu_pending() even without token + focus_away */
+    if (has_wl) {
+        CHECK(p_hints(menu1, 11) >= 0, "simulate wl_keyboard.leave -> focus_away");
+        pump();
+        CHECK(p_hints(NULL, 0x58) == 1, "tray_menu_pending still active");
+        CHECK(p_hints(NULL, 0x5F) == 1, "Symptom 3C: tt_wl_may_activate()==1 while tray_menu_pending() even when focus_away");
+    }
 
-    /* Part 4b: Direct Hunt 24 P1 regression: tt_wl_layer_update() MUST return true (1) on promotion */
+    /* Part 4b: Direct Hunt 24 P1 + Symptom 3B regression: tt_wl_layer_update() MUST return true (1) on
+     * in-place promotion, replace surface once, AND clear stale held_leave/held_dead so a late async
+     * kb_leave(old) cannot fire WM_ACTIVATE(WA_INACTIVE) at the promoted tray menu. */
     if (has_layer && has_wl) {
         /* Map as xdg_toplevel first by adding WS_EX_APPWINDOW (rejected by tray_fits), with custom_frame=1 */
         HWND menu_p1 = CreateWindowExW(steam_ex | WS_EX_APPWINDOW, L"SteamTrayNC1440", L"MenuP1",
@@ -292,6 +303,8 @@ static int run_post_child(HINSTANCE hi, int want_x, int want_y)
         CHECK(p_hints(menu_p1, 0x44) == 0, "menu_p1 starts as xdg_toplevel (not layer)");
         CHECK(p_hints(menu_p1, 12) >= 0, "simulate wl_keyboard.enter on menu_p1");
         pump();
+        /* Seed stale held_leave + held_dead before promotion (simulating KWin async S1 enter/leave race) */
+        CHECK(p_hints(menu_p1, 13) == 0, "seed stale held_leave/held_dead on menu_p1");
         /* Remove WS_EX_APPWINDOW without SetWindowPos so tt_wl_layer_update() runs directly via 0x5B */
         SetWindowLongW(menu_p1, GWL_EXSTYLE, (LONG)steam_ex);
         CHECK(p_xembed(menu_p1, -12, 1, p1_before) == 1, "query menu_p1 before 0x5B");
@@ -299,12 +312,14 @@ static int run_post_child(HINSTANCE hi, int want_x, int want_y)
         g_inactive_cnt = 0;
         g_killfocus_cnt = 0;
         int lu_ret = p_hints(menu_p1, 0x5B);
+        /* Late async kb_leave(NULL/retired S1) arriving after promotion must NOT deactivate menu_p1! */
+        p_hints(NULL, 0x4F);
         pump();
         g_track_hwnd = NULL;
         CHECK(lu_ret == 1, "Hunt 24 P1: tt_wl_layer_update() must return true (1) on promotion (got %d)", lu_ret);
         CHECK(p_hints(menu_p1, 0x44) == 1, "menu_p1 promoted to layer_surface by tt_wl_layer_update");
         CHECK(g_inactive_cnt == 0 && g_killfocus_cnt == 0,
-              "menu_p1 promotion fired no focus loss (inact=%d kill=%d)", g_inactive_cnt, g_killfocus_cnt);
+              "Symptom 3B: promotion + late kb_leave(S1) fired no focus loss (inact=%d kill=%d)", g_inactive_cnt, g_killfocus_cnt);
         CHECK(p_xembed(menu_p1, -12, 1, p1_after) == 1 && p1_after[0] == p1_before[0] + 1,
               "menu_p1 promotion replaced surface once (%llu -> %llu)", p1_before[0], p1_after[0]);
         DestroyWindow(menu_p1);

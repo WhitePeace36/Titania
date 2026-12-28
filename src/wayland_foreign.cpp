@@ -231,13 +231,13 @@ void tt_wl_buffer_destroy(struct wl_buffer *b)
     tt_wl_unlock();
     flush();
 }
-struct remote_frame { void (*cb)(void *); void *data; };
+struct remote_frame { void (*cb)(void *, uint64_t); void *data; uint64_t gen; };
 static void remote_frame_done(void *d, struct wl_callback *cb, uint32_t t)
 {
     (void)t;
     remote_frame *f = (remote_frame *)d;
     wl_callback_destroy(cb);
-    tt_wl_lock(); f->cb(f->data); tt_wl_unlock();
+    tt_wl_lock(); f->cb(f->data, f->gen); tt_wl_unlock();
     delete f;
 }
 static const struct wl_callback_listener remote_frame_listener = { remote_frame_done };
@@ -326,7 +326,7 @@ static bool before_attach_commit(struct wl_surface *s, bool prev_opaque, bool ne
     wl_surface_commit(s);
     return true;
 }
-bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, void (*frame_done)(void *), void *data, const tt_wl_frame *f)
+bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, void (*frame_done)(void *, uint64_t), void *data, const tt_wl_frame *f)
 {
     if (!wl.ok || !w || !b) return false;
     tt_wl_lock();
@@ -348,7 +348,7 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
             if (sync && !ww->syncobj) {
                 on = false;
             } else {
-                remote_frame *rf = (frame_done && !__builtin_expect(h15a_fail_remote_frame, 0)) ? new (std::nothrow) remote_frame{ frame_done, data } : NULL;
+                remote_frame *rf = (frame_done && !__builtin_expect(h15a_fail_remote_frame, 0)) ? new (std::nothrow) remote_frame{ frame_done, data, f ? f->gen : 0 } : NULL;
                 if (frame_done && !rf) {
                     on = false;
                 } else {
@@ -438,6 +438,7 @@ void tt_wl::embeds_detach(struct wl_surface *s)
         e->placed = false;
     }
 }
+void tt_wl_test_embeds_detach(struct tt_wl_window *ww) { if (ww && ww->surface) embeds_detach(ww->surface); }
 bool tt_wl::embeds_has(struct wl_surface *s)
 {
     if (!s) return false;
@@ -620,11 +621,13 @@ bool tt_wl_embed_stale(struct tt_wl_embed *e, tt_window *top, struct tt_wl_embed
 bool tt_wl_embed_placed(struct tt_wl_embed *e) { if (!e) return false; tt_wl_lock(); bool p = e->placed; tt_wl_unlock(); return p; }
 unsigned tt_wl_embed_reshown(struct tt_wl_embed *e) { if (!e) return 0; tt_wl_lock(); unsigned n = e->reshown; tt_wl_unlock(); return n; }
 int tt_wl_test_cursor_idc(void) { tt_wl_lock(); int i = wl.cursor_idc; tt_wl_unlock(); return i; }
-bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int bh, const RECT *damage, void (*frame_done)(void *), void *data, const tt_wl_frame *f)
+bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int bh, const RECT *damage, void (*frame_done)(void *, uint64_t), void *data, const tt_wl_frame *f)
 {
     if (!e || !b || !wl.ok || !e->surface) return false;
     bool sync = f && f->point;
     tt_wl_lock();
+    if (!e->placed) { tt_wl_unlock(); return false; }
+    struct wl_buffer *obuf = e->buf;
     int obw = e->bw, obh = e->bh;
     bool was = e->mapped;
     e->buf = b; e->bw = bw; e->bh = bh;
@@ -634,14 +637,18 @@ bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int
         e->syncobj = wp_linux_drm_syncobj_manager_v1_get_surface(wl.syncobj_mgr, e->surface);
         if (!e->syncobj) on = false;
     }
-    remote_frame *rf = (on && frame_done && !__builtin_expect(h15a_fail_remote_frame, 0)) ? new (std::nothrow) remote_frame{ frame_done, data } : NULL;
+    remote_frame *rf = (on && frame_done && !__builtin_expect(h15a_fail_remote_frame, 0)) ? new (std::nothrow) remote_frame{ frame_done, data, f ? f->gen : 0 } : NULL;
     if (on && frame_done && !rf) on = false;
-    if (!on) {   /* not on screen (the frame goes back): nothing stays attached */
-        bool detached = was || e->kept;
-        if (detached) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); e->opaque = false; }
+    if (!on) {   /* not on screen (the frame goes back): preserve any kept frame, else nothing stays attached */
+        if (e->kept) {
+            e->buf = obuf; e->bw = obw; e->bh = obh;
+            tt_wl_unlock();
+            return false;
+        }
+        if (was) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); e->opaque = false; }
         e->mapped = false; e->buf = NULL; e->kept = false;
         tt_wl_unlock();
-        if (detached) flush();
+        if (was) flush();
         return false;
     }
     bool next_opaque = !((dmabuf_rel *)wl_buffer_get_user_data(b))->alpha;
@@ -756,9 +763,10 @@ int tt_wl_h14a_foreign_test(HWND h)
         struct tt_wl_embed *live = ww ? tt_wl_embed_create() : NULL;
         int mfd = live ? memfd_create("h14a-emb", MFD_CLOEXEC) : -1;
         if (mfd >= 0 && tt_fd_fill(mfd, 4096)) {
-            auto noop_done = +[](void *) {};
-            struct wl_buffer *b_op = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_XRGB8888, noop_done, NULL);
-            struct wl_buffer *b_al = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_ARGB8888, noop_done, NULL);
+            auto noop_rel = +[](void *) {};
+            auto noop_done = +[](void *, uint64_t) {};
+            struct wl_buffer *b_op = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_XRGB8888, noop_rel, NULL);
+            struct wl_buffer *b_al = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_ARGB8888, noop_rel, NULL);
             if (b_op && b_al) {
                 tt_wl_lock();
                 live->placed = true;
@@ -790,8 +798,9 @@ int tt_wl_h15a_foreign_test(HWND h)
     int ok = 0;
     int mfd = memfd_create("h15a3-emb", MFD_CLOEXEC);
     if (mfd >= 0 && tt_fd_fill(mfd, 4096)) {
-        auto noop_done = +[](void *) {};
-        struct wl_buffer *b = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_XRGB8888, noop_done, NULL);
+        auto noop_rel = +[](void *) {};
+        auto noop_done = +[](void *, uint64_t) {};
+        struct wl_buffer *b = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_XRGB8888, noop_rel, NULL);
         if (b) {
             tt_wl_lock();
             live->placed = true;
@@ -823,9 +832,10 @@ int tt_wl_test_h24_foreign(HWND h)
     int bits = 0;
     int mfd = memfd_create("h24-for", MFD_CLOEXEC);
     if (mfd < 0 || !tt_fd_fill(mfd, 4096)) { if (mfd >= 0) close(mfd); return 0; }
-    auto noop_done = +[](void *) {};
-    struct wl_buffer *b_op = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_XRGB8888, noop_done, NULL);
-    struct wl_buffer *b_al = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_ARGB8888, noop_done, NULL);
+    auto noop_rel = +[](void *) {};
+    auto noop_done = +[](void *, uint64_t) {};
+    struct wl_buffer *b_op = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_XRGB8888, noop_rel, NULL);
+    struct wl_buffer *b_al = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_ARGB8888, noop_rel, NULL);
     if (b_op && b_al) {
         if (struct tt_wl_embed *live = tt_wl_embed_create()) {
             tt_wl_lock();
@@ -919,7 +929,9 @@ int tt_wl_test_embed_steam(HWND h, int op, uint64_t out[4])
         out[0] = ww->surf_serial;
         out[1] = ww->pace_replaced;
         out[2] = embeds_has(ww->surface) ? 1u : 0u;
-        out[3] = (ww->surface ? 1u : 0u) | (ww->shown ? 2u : 0u) | (ww->configured ? 4u : 0u) | (ww->opaque_state == -1 ? 8u : 0u);
+        out[3] = (ww->surface ? 1u : 0u) | (ww->shown ? 2u : 0u) | (ww->configured ? 4u : 0u) |
+                 (ww->opaque_state == -1 ? 8u : 0u) | (ww->opaque_state == 0 ? 16u : 0u) |
+                 ((ww->bg && ww->bg_fill == 0) ? 32u : 0u);
         int ok = (wl.ok && wl.display && wl_display_get_error(wl.display) == 0) ? 1 : 0;
         tt_wl_unlock();
         return ok;
@@ -932,8 +944,9 @@ int tt_wl_test_embed_steam(HWND h, int op, uint64_t out[4])
         sl->over = tt_wl_embed_create();
         sl->mfd = memfd_create("steam-hover", MFD_CLOEXEC);
         if (!sl->surf || !sl->over || sl->mfd < 0 || !tt_fd_fill(sl->mfd, 4096)) { steam_slot_clear(sl); return 0; }
-        auto noop_done = +[](void *) {};
-        sl->buf = tt_wl_shm_create(sl->mfd, 16, 16, 64, WL_SHM_FORMAT_XRGB8888, noop_done, NULL);
+        auto noop_rel = +[](void *) {};
+        auto noop_done = +[](void *, uint64_t) {};
+        sl->buf = tt_wl_shm_create(sl->mfd, 16, 16, 64, WL_SHM_FORMAT_XRGB8888, noop_rel, NULL);
         if (!sl->buf) { steam_slot_clear(sl); return 0; }
         RECT r = { 0, 0, 16, 16 };
         tt_wl_embed_place(sl->surf, w, r, r, NULL);
@@ -958,13 +971,24 @@ int tt_wl_test_embed_steam(HWND h, int op, uint64_t out[4])
         steam_slot_clear(&g_steam_slots[idx]);
         return 1;
     }
+    if (cmd == 6) {
+        /* Symptom 1A regression: presenting onto an unplaced (detached) embed must return false
+         * WITHOUT wiping e->kept or e->buf. */
+        steam_test_slot *sl = &g_steam_slots[idx];
+        if (!sl->over || !sl->buf) return 0;
+        auto noop_done = +[](void *, uint64_t) {};
+        bool ok = tt_wl_embed_present(sl->over, sl->buf, 16, 16, NULL, noop_done, NULL, NULL);
+        int rep = steam_slot_report(sl, out);
+        return (!ok && rep == 1) ? 1 : 0;
+    }
     struct tt_wl_embed *live = ww ? tt_wl_embed_create() : NULL;
     if (!live) return 0;
     int bits = 0;
     int mfd = memfd_create("steam-emb", MFD_CLOEXEC);
     if (mfd >= 0 && tt_fd_fill(mfd, 4096)) {
-        auto noop_done = +[](void *) {};
-        struct wl_buffer *b = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_XRGB8888, noop_done, NULL);
+        auto noop_rel = +[](void *) {};
+        auto noop_done = +[](void *, uint64_t) {};
+        struct wl_buffer *b = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_XRGB8888, noop_rel, NULL);
         if (b) {
             RECT r = { 0, 0, 16, 16 }, empty = { 0, 0, 0, 0 };
             tt_wl_embed_place(live, w, r, r, NULL);
