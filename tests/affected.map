@@ -19375,3 +19375,6 @@ src/dshow_base.cpp                    ^test_h23_c3b_tail_1440\b
 src/mfwriter.cpp                      ^test_h23_c3b_tail_1440\b
 src/winspool.cpp                      ^test_h23_c3b_tail_1440\b
 tests/test_h23_c3b_tail_1440.c        ^test_h23_c3b_tail_1440\b
+src/user32_msg.cpp                   ^test_h23_c4_timer_1440\b
+src/user32_display.cpp               ^test_h23_c4_timer_1440\b
+tests/test_h23_c4_timer_1440.c       ^test_h23_c4_timer_1440\b
