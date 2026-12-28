@@ -6155,6 +6155,7 @@ static WINAPI HRESULT tt_profapi_ord_stub(void) { return (HRESULT)0x80004001u; /
 /* profapi #104: GetBasicProfileFolderPath(folder_id, pszSid, pszPath, cchPath) */
 static WINAPI HRESULT tt_profapi_GetBasicProfileFolderPath(ULONG folder_id, const WCHAR *sid, WCHAR *path, size_t cch)
 {
+    if (folder_id < 1u || folder_id > 9u) return (HRESULT)0x80070032u; /* HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) */
     if (!path || !cch || cch > (SIZE_MAX / sizeof(WCHAR))) return (HRESULT)0x80070057u; /* E_INVALIDARG */
     std::u16string sid_str;
     if (sid) {

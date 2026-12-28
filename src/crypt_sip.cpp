@@ -32,6 +32,7 @@ using namespace cr;
 namespace {
 
 constexpr DWORD ERROR_INSUFFICIENT_BUFFER_ = 122;
+constexpr DWORD ERROR_NOINTERFACE_ = 632;
 constexpr DWORD ERROR_FILE_NOT_FOUND_ = 2;
 constexpr DWORD TRUST_E_SUBJECT_FORM_UNKNOWN_ = 0x800B0003;
 constexpr DWORD TRUST_E_BAD_DIGEST_ = 0x80096010;
@@ -1348,21 +1349,25 @@ static WINAPI BOOL tt_CryptSIPGetSealedDigest(void *pSubjectInfo, const BYTE *pS
 
     /* Dispatch to custom registered SIP's pfnGetSealedDigest if present */
     GUID_ subj{};
-    if (sis.pgSubjectType && tt_peek_copy(&subj, sis.pgSubjectType, sizeof subj) && !is_builtin_sip(subj)) {
+    if (!sis.pgSubjectType || !tt_peek_copy(&subj, sis.pgSubjectType, sizeof subj))
+        return fail(ERROR_INVALID_PARAMETER);
+    if (!is_builtin_sip(subj)) {
         typedef BOOL (WINAPI *sealed_t)(SIP_SUBJECTINFO_ *, const BYTE *, DWORD, BYTE *, DWORD *);
         sealed_t custom_sealed = nullptr;
         bool in_cache = false;
+        bool loaded_sip = false;
         {
             tt::ScopedLock l(sip_lock);
             if (g_sip_cache) {
                 for (const auto &e : *g_sip_cache) {
-                    if (guid_eq(e.guid, subj)) { custom_sealed = e.pfGetSealedDigest; in_cache = true; break; }
+                    if (guid_eq(e.guid, subj)) { custom_sealed = e.pfGetSealedDigest; in_cache = true; loaded_sip = true; break; }
                 }
             }
         }
         if (!in_cache) {
             SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
             if (tt_CryptSIPLoad(&subj, 0, &d)) {
+                loaded_sip = true;
                 tt::ScopedLock l(sip_lock);
                 if (g_sip_cache) {
                     for (const auto &e : *g_sip_cache) {
@@ -1381,9 +1386,13 @@ static WINAPI BOOL tt_CryptSIPGetSealedDigest(void *pSubjectInfo, const BYTE *pS
             tt::AppCall app;
             return custom_sealed((SIP_SUBJECTINFO_ *)pSubjectInfo, pSig, dwSig, pbDigest, pcbDigest);
         }
+        if (loaded_sip) return fail(ERROR_NOINTERFACE_);
         *pcbDigest = 0;
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
+    /* Win11 26100: Flat/CAT/CAB/MSI built-in SIPs do not implement sealing -> ERROR_NOINTERFACE (632), *pcbDigest untouched. */
+    if (!guid_eq(subj, GUID_SIP_PE))
+        return fail(ERROR_NOINTERFACE_);
 
     /* Built-in SIPs (PE, CAB, MSI, CAT, FLAT): compute Authenticode subject digest (+ sealing signature if supplied) */
     std::string alg_oid_buf = "2.16.840.1.101.3.4.2.1"; /* SHA-256 default for sealing */

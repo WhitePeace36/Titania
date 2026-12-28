@@ -1457,6 +1457,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     const DWORD dos = attrs && existed && truncate && !is_ads && have_fst && S_ISREG(fst.st_mode) ? attrs_of_new_contents(fd, disp == CREATE_ALWAYS, flags, &created) : 0;
     if (dos == NEW_CONTENTS_REFUSED) { tt_object_release(o); set_file_win_err(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
     /* a file this call created is empty already: no change event for it */
+    const bool want_truncate = truncate;
     truncate = truncate && have_fst && fst.st_size;
     if (truncate) {
         extern bool tt_vm_file_is_mapped(dev_t dev, ino_t ino);
@@ -1464,7 +1465,27 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
             tt_object_release(o); set_file_win_err(1224 /* ERROR_USER_MAPPED_FILE */); return INVALID_HANDLE_VALUE;
         }
     }
-    const bool keep_ref = truncate || dos != 0 || (existed && disp == CREATE_ALWAYS && (flags & FILE_ATTRIBUTE_READONLY));
+    /* NTFS CREATE_ALWAYS / FILE_OVERWRITE_IF / FILE_SUPERSEDE / TRUNCATE_EXISTING on the base file purges named ADSes. */
+    bool purge_ads = false;
+    std::string purge_path;
+    if (existed && want_truncate && !is_ads && have_fst && S_ISREG(fst.st_mode)) {
+        if (link != TT_LINK_NONE) {
+            char lnk[48];
+            snprintf(lnk, sizeof lnk, "/proc/self/fd/%d", fd);
+            std::string resolved;
+            struct stat rst{};
+            if (readlink_str(lnk, resolved) && !resolved.empty() && resolved[0] == '/' &&
+                lstat(resolved.c_str(), &rst) == 0 && rst.st_dev == fst.st_dev && rst.st_ino == fst.st_ino &&
+                tt_file_may_have_streams(resolved.c_str())) {
+                purge_ads = true;
+                purge_path = std::move(resolved);
+            }
+        } else if (tt_file_may_have_streams(o->u.file.path)) {
+            purge_ads = true;
+            purge_path = o->u.file.path;
+        }
+    }
+    const bool keep_ref = truncate || purge_ads || dos != 0 || (existed && disp == CREATE_ALWAYS && (flags & FILE_ATTRIBUTE_READONLY));
     if (keep_ref) __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* fd stays this file's until post-publish cut/attrs finish */
     tt::Ref held(keep_ref ? o : nullptr);
     o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
@@ -1479,6 +1500,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (DWORD e = truncate ? tt_share_cut(fd, fst, 0) : 0) {   /* (1224: another process has it mapped) */
         o->u.file.delete_on_close = false;
         tt_handle_close_if(h, o); set_file_win_err(e); return INVALID_HANDLE_VALUE;
+    }
+    if (purge_ads) {
+        fremovexattr(fd, TT_STREAMS_XATTR);
+        tt_streams_unlink(purge_path.c_str());
     }
     if (dos) {
         tt_dos_attrib_set(fd, { dos, created });   /* (before the mode: user.* attributes need write permission) */

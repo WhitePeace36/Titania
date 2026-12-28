@@ -252,8 +252,9 @@ static void test_crypt_sip_sealed_digest(void)
     CHECK(pSealed != NULL, "3: GetProcAddress CryptSIPGetSealedDigest");
     if (!pSealed) return;
 
-    /* Minimal flat-file subject via MS_ADDINFO_BLOB */
+    /* Win11 26100 (p8s2 steps 6-8): flat SIP does not support sealing -> FALSE, GLE=632 (ERROR_NOINTERFACE), cb untouched */
     static const GUID guid_flat = { 0xDE351A42, 0x8E59, 0x11D0, { 0x8C, 0x47, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE } };
+    static const GUID guid_pe   = { 0xC689AAB8, 0x8E78, 0x11D0, { 0x8C, 0x47, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE } };
     BYTE payload[64];
     for (int i = 0; i < 64; i++) payload[i] = (BYTE)(i + 1);
     MS_ADDINFO_BLOB blob;
@@ -262,20 +263,35 @@ static void test_crypt_sip_sealed_digest(void)
     blob.cbMemObject = sizeof payload;
     blob.pbMemObject = payload;
 
-    SIP_SUBJECTINFO si;
-    memset(&si, 0, sizeof si);
-    si.cbSize = sizeof si;
-    si.pgSubjectType = (GUID *)&guid_flat;
-    si.DigestAlgorithm.pszObjId = (LPSTR)szOID_NIST_sha256;
-    si.dwUnionChoice = MSSIP_ADDINFO_BLOB;
-    si.psBlob = &blob;
+    SIP_SUBJECTINFO si_flat;
+    memset(&si_flat, 0, sizeof si_flat);
+    si_flat.cbSize = sizeof si_flat;
+    si_flat.pgSubjectType = (GUID *)&guid_flat;
+    si_flat.DigestAlgorithm.pszObjId = (LPSTR)szOID_NIST_sha256;
+    si_flat.dwUnionChoice = MSSIP_ADDINFO_BLOB;
+    si_flat.psBlob = &blob;
 
     BYTE sig1[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
     BYTE sig2[16] = { 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 11, 12, 13, 14, 15, 16 };
     BYTE d1[64], d2[64], d3[64];
     DWORD cb = 0;
 
+    SetLastError(0);
+    CHECK(!pSealed(&si_flat, sig1, sizeof sig1, NULL, &cb) && GetLastError() == 632 /* ERROR_NOINTERFACE */ && cb == 0,
+          "3: CryptSIPGetSealedDigest flat SIP -> ERROR_NOINTERFACE (632)");
+
+    /* Positive sealed-digest coverage via PE SIP on this test binary */
+    WCHAR exe_path[MAX_PATH];
+    CHECK(GetModuleFileNameW(NULL, exe_path, MAX_PATH) > 0, "3: GetModuleFileNameW");
+    SIP_SUBJECTINFO si;
+    memset(&si, 0, sizeof si);
+    si.cbSize = sizeof si;
+    si.pgSubjectType = (GUID *)&guid_pe;
+    si.pwsFileName = exe_path;
+    si.DigestAlgorithm.pszObjId = (LPSTR)szOID_NIST_sha256;
+
     /* Size query */
+    cb = 0;
     CHECK(pSealed(&si, sig1, sizeof sig1, NULL, &cb) && cb == 32,
           "3: CryptSIPGetSealedDigest size query (SHA-256 = 32)");
     /* Buffer too small */

@@ -238,12 +238,14 @@ namespace {
 
 WINAPI int tt_GetGeoInfoW(LONG id, DWORD type, WCHAR *buf, int len, WORD lang)
 {
+    if (id == GEOID_NOT_AVAILABLE) return 0;   /* Win11 26100: returns 0 without altering LastError */
     const geo *g = by_id(id);
     if (!g || len < 0 || (len && !buf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return geo_info(*g, type, buf, len, lang);
 }
 WINAPI int tt_GetGeoInfoA(LONG id, DWORD type, char *buf, int len, WORD lang)
 {
+    if (id == GEOID_NOT_AVAILABLE) return 0;   /* Win11 26100: returns 0 without altering LastError */
     const geo *g = by_id(id);
     if (!g || len < 0 || (len && !buf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     WCHAR w[128];

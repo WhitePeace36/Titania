@@ -662,10 +662,13 @@ static void test_wintrust_cat(PCCERT_CONTEXT test_cert)
     wtms_t pIsMs = (wtms_t)GetProcAddress(hw, "WTHelperIsChainedToMicrosoft");
     CHECK(pIsMs != NULL, "WTHelperIsChainedToMicrosoft exported");
     if (pIsMs && test_cert) {
-        CHECK(pIsMs(test_cert, NULL, FALSE) == FALSE, "Self-signed cert is NOT chained to Microsoft");
-        /* Check against a Microsoft Root CA in the system ROOT store */
+        SetLastError(0);
+        CHECK(pIsMs(test_cert, NULL, FALSE) == FALSE && GetLastError() == ERROR_INVALID_PARAMETER,
+              "WTHelperIsChainedToMicrosoft(cert, NULL) -> FALSE, ERROR_INVALID_PARAMETER");
+        /* Check against a Microsoft Root CA in the system ROOT store (arg 2 is HCERTSTORE hSiblingStore) */
         HCERTSTORE hRoot = CertOpenSystemStoreW(0, L"ROOT");
         if (hRoot) {
+            CHECK(pIsMs(test_cert, hRoot, FALSE) == FALSE, "Self-signed cert is NOT chained to Microsoft");
             PCCERT_CONTEXT cur = NULL;
             int found_ms = 0;
             while ((cur = CertEnumCertificatesInStore(hRoot, cur)) != NULL) {
@@ -674,7 +677,7 @@ static void test_wintrust_cat(PCCERT_CONTEXT test_cert)
                 if (strstr(name, "Microsoft Root Certificate Authority 2010") ||
                     strstr(name, "Microsoft Root Certificate Authority 2011")) {
                     found_ms = 1;
-                    CHECK(pIsMs(cur, NULL, FALSE) == TRUE, "Microsoft Root CA '%s' IS chained to Microsoft", name);
+                    CHECK(pIsMs(cur, hRoot, FALSE) == TRUE, "Microsoft Root CA '%s' IS chained to Microsoft", name);
                     CertFreeCertificateContext(cur);
                     break;
                 }

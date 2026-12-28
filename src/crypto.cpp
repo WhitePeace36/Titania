@@ -3283,7 +3283,8 @@ static WINAPI NTSTATUS_ tt_BCryptDecapsulate(void *hKey, BYTE *pbCipherText, ULO
     if (cbCipherText && (!pbCipherText || !tt_mem_readable(pbCipherText, cbCipherText))) return ST_INVALID_PARAMETER;
     if (cbSecretKey && (!pbSecretKey || !tt_mem_writable(pbSecretKey, cbSecretKey))) return ST_INVALID_PARAMETER;
     if (!ak || ak->kind != AK_MLKEM) return ST_NOT_SUPPORTED;
-    if (!ak->finalized || !ak->pk || !ak->priv) return ST_INVALID_HANDLE;
+    if (!ak->finalized || !ak->pk) return ST_INVALID_HANDLE;
+    if (!ak->priv) return ST_INVALID_PARAMETER;
     int ps = ak->mlkem_set ? ak->mlkem_set : mlkem_ps_from_pkey(ak->pk);
     ULONG ct_need = mlkem_ct_bytes(ps), ss_need = 32u;
     if (!ct_need) return ST_INTERNAL_ERROR;

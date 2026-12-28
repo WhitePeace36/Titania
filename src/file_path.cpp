@@ -482,6 +482,7 @@ static bool has_streams(const char *u, bool copying)
     if (all) { tt::ScopedLock l(lock); read_before.insert({ st.st_dev, st.st_ino }); }
     return !read || std::binary_search(with.begin(), with.end(), tt_name_fold(leaf, strlen(leaf)));
 }
+bool tt_file_may_have_streams(const char *u) { return has_streams(u, false); }
 
 /* ------------------------------------------------------------------ path-based APIs */
 

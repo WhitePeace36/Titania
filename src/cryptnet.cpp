@@ -1891,6 +1891,7 @@ static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicodeWithFlags(DWORD dwFlags, 
     constexpr DWORD NTE_BUFFER_TOO_SMALL_ = 0x80090028u;
     constexpr DWORD ERROR_INVALID_NAME_   = 123u;
     constexpr DWORD FLAG_TO_ASCII_        = 0x02000000u;
+    constexpr DWORD FLAG_TO_UNICODE_      = 0x00020000u;
 
     if (!pcchOutput || !tt_mem_writable(pcchOutput, sizeof *pcchOutput)) {
         tt_raise_av(1, pcchOutput);
@@ -1938,7 +1939,8 @@ static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicodeWithFlags(DWORD dwFlags, 
     }
     if (!dst.empty()) memcpy(pwszOutput, dst.data(), dst.size() * sizeof(WCHAR));
     pwszOutput[dst.size()] = 0;
-    if ((dwFlags & FLAG_TO_ASCII_) && dst.empty())
+    /* Win11 26100 prepends "http://" (7 chars) for schemeless inputs under TO_ASCII/TO_UNICODE and adjusts *pcchOutput by -7. */
+    if ((dwFlags & (FLAG_TO_ASCII_ | FLAG_TO_UNICODE_)) && dst.find(u"://") == std::u16string::npos)
         *pcchOutput = cap >= 7u ? cap - 7u : 0u;
     return TRUE;
 }

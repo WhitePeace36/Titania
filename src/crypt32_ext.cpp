@@ -3689,16 +3689,9 @@ static WINAPI BOOL tt_CryptVerifyTimeStampSignature(const BYTE *ts_enc, DWORD ts
 }
 static WINAPI BOOL tt_CryptSIPGetSealedDigest(void *info, const BYTE *sig, DWORD sig_len, BYTE *digest, DWORD *digest_len)
 {
-    (void)info;
-    if (!digest_len || !tt_mem_writable(digest_len, sizeof *digest_len)) return fail(ERROR_INVALID_PARAMETER);
-    if (!sig || !sig_len || !tt_mem_readable(sig, sig_len)) return fail(ERROR_INVALID_PARAMETER);
-    if (!digest) { *digest_len = 32; return TRUE; }
-    if (*digest_len < 32) { *digest_len = 32; return fail(ERROR_MORE_DATA); }
-    if (!tt_mem_writable(digest, 32)) return fail(ERROR_INVALID_PARAMETER);
-    unsigned int outlen = 32;
-    if (!EVP_Digest(sig, sig_len, digest, &outlen, EVP_sha256(), nullptr)) return fail(E_BAD_ENCODE);
-    *digest_len = outlen;
-    return TRUE;
+    auto fn = api<BOOL (WINAPI *)(void *, const BYTE *, DWORD, BYTE *, DWORD *)>("wintrust", "CryptSIPGetSealedDigest");
+    if (fn) return fn(info, sig, sig_len, digest, digest_len);
+    return fail(ERROR_NOT_SUPPORTED);
 }
 static WINAPI BOOL tt_CryptUpdateProtectedState(void *sid, const WCHAR *old_pwd, DWORD flags, DWORD *unchanged, DWORD *recovered)
 {

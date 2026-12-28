@@ -6407,9 +6407,8 @@ static WINAPI LONG tt_WTHelperGetFileHash(const WCHAR *pwszFilename, DWORD dwFla
     return ret;
 }
 
-static WINAPI BOOL tt_WTHelperIsChainedToMicrosoft(const void *pCertContext, void *pvReserved, BOOL fCheckTestRoots)
+static BOOL is_chained_to_ms_impl(const void *pCertContext, void *hAdditionalStore, BOOL fCheckTestRoots)
 {
-    (void)pvReserved;
     if (!pCertContext || !tt_mem_readable(pCertContext, sizeof(CERT_CONTEXT))) return fail(ERROR_INVALID_PARAMETER);
     struct CHAIN_PARA_ { DWORD cbSize; DWORD req_type; DWORD req_cnt; char **req_oids; };
     struct POLICY_PARA_ { DWORD cbSize; DWORD dwFlags; void *pvExtra; };
@@ -6424,7 +6423,7 @@ static WINAPI BOOL tt_WTHelperIsChainedToMicrosoft(const void *pCertContext, voi
     CHAIN_PARA_ cp = {};
     cp.cbSize = sizeof(cp);
     const void *chain = nullptr;
-    if (!pGetChain(nullptr, pCertContext, nullptr, nullptr, &cp, 0, nullptr, &chain) || !chain)
+    if (!pGetChain(nullptr, pCertContext, nullptr, hAdditionalStore, &cp, 0, nullptr, &chain) || !chain)
         return FALSE;
     POLICY_PARA_ pp = {};
     pp.cbSize = sizeof(pp);
@@ -6436,6 +6435,13 @@ static WINAPI BOOL tt_WTHelperIsChainedToMicrosoft(const void *pCertContext, voi
     if (ok && ps.dwError == 0) return TRUE;
     if (ps.dwError) tt_set_last_error(ps.dwError);
     return FALSE;
+}
+
+static WINAPI BOOL tt_WTHelperIsChainedToMicrosoft(const void *pCertContext, void *hSiblingStore, BOOL fCheckTestRoots)
+{
+    /* Win11 26100: requires non-NULL HCERTSTORE hSiblingStore as arg 2 (ERROR_INVALID_PARAMETER otherwise). */
+    if (!pCertContext || !hSiblingStore) return fail(ERROR_INVALID_PARAMETER);
+    return is_chained_to_ms_impl(pCertContext, hSiblingStore, fCheckTestRoots);
 }
 
 static WINAPI BOOL tt_WTHelperIsChainedToMicrosoftFromStateData(HANDLE hWVTStateData, BOOL fCheckTestRoots)
@@ -6450,6 +6456,10 @@ static WINAPI BOOL tt_WTHelperIsChainedToMicrosoftFromStateData(HANDLE hWVTState
     if (!pProvData || !pGetSgnr || !pGetCert) return FALSE;
     void *pd = pProvData(hWVTStateData);
     if (!pd) return fail(ERROR_INVALID_PARAMETER);
+    void *hStore = nullptr;
+    PROV_DATA pd_snap{};
+    if (tt_peek_copy(&pd_snap, pd, sizeof(pd_snap)) && pd_snap.chStores > 0 && pd_snap.pahStores)
+        tt_peek_copy(&hStore, pd_snap.pahStores, sizeof(hStore));
     void *sgnr = pGetSgnr(pd, 0, FALSE, 0);
     if (!sgnr) return FALSE;
     void *pcert_info = pGetCert(sgnr, 0);
@@ -6457,7 +6467,7 @@ static WINAPI BOOL tt_WTHelperIsChainedToMicrosoftFromStateData(HANDLE hWVTState
     PROV_CERT pc{};
     memcpy(&pc, pcert_info, sizeof(pc));
     if (!pc.pCert) return FALSE;
-    return tt_WTHelperIsChainedToMicrosoft(pc.pCert, nullptr, fCheckTestRoots);
+    return is_chained_to_ms_impl(pc.pCert, hStore, fCheckTestRoots);
 }
 
 static WINAPI BOOL tt_TrustDecode(void *pfnAlloc, DWORD dwEncoding, const char *lpszStructType,

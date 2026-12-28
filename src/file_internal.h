@@ -60,6 +60,7 @@ extern HANDLE tt_comm_open(const char *, DWORD, DWORD);
 extern DWORD tt_share_open(tt_object *o, DWORD access, DWORD share, bool delete_on_close);
 extern DWORD tt_share_open_st(tt_object *o, DWORD access, DWORD share, bool delete_on_close, const struct stat *st_hint);
 extern DWORD tt_ads_resolve_unix_ex(const char *wpath, char *sbo_buf, size_t sbo_cap, char **out_unix, char **out_base_unix, bool *is_ads, struct stat *out_st, int *out_state);
+extern bool tt_file_may_have_streams(const char *u);
 
 /* defined in one file of the group, declared nowhere else */
 DWORD tt_path_error(const char *unix_path, int e);

@@ -18747,3 +18747,17 @@ src/loadperf.cpp                     ^test_p8r7_fuzz_net_dir_1440\b
 src/utildll.cpp                      ^test_p8r7_fuzz_net_dir_1440\b
 tests/seq_fuzz/seq_fuzz_common.h     ^test_p8r7_fuzz_net_dir_1440\b
 tests/test_p8r7_fuzz_net_dir_1440.c  ^test_p8r7_fuzz_net_dir_1440\b
+
+# test_fuzz_f11_f12_1440: Pass-1 Win11 26100 Waves F11 + F12 (Bugs #46-#52)
+src/file.cpp                         ^test_fuzz_f11_f12_1440\b
+src/file_path.cpp                    ^test_fuzz_f11_f12_1440\b
+src/file_internal.h                  ^test_fuzz_f11_f12_1440\b
+src/nls_geo.cpp                      ^test_fuzz_f11_f12_1440\b
+src/nls_geo_table.inc                ^test_fuzz_f11_f12_1440\b
+src/kernel32_p3_ext.cpp              ^test_fuzz_f11_f12_1440\b
+src/crypto.cpp                       ^test_fuzz_f11_f12_1440\b
+src/cryptnet.cpp                     ^test_fuzz_f11_f12_1440\b
+src/crypt_sip.cpp                    ^test_fuzz_f11_f12_1440\b
+src/crypt32_ext.cpp                  ^test_fuzz_f11_f12_1440\b
+src/wintrust_cat.cpp                 ^test_fuzz_f11_f12_1440\b
+tests/test_fuzz_f11_f12_1440.c       ^test_fuzz_f11_f12_1440\b
