@@ -259,9 +259,19 @@ static void test_init_common_controls_ex(void)
     SetLastError(SEED);
     CHECK(pInit(icc) && GetLastError() == SEED, "InitCommonControlsEx(0xFFFF0000) -> TRUE, GLE kept");
 
+    /* Win11 26100 comctl32 v5 (Wave F8 #36): max v5 mask is 0x3FFF; both v6-only
+     * ICC_STANDARD_CLASSES (0x4000) and ICC_LINK_CLASS (0x8000) return FALSE. */
+    icc[0] = 8; icc[1] = 0x00003FFFu;
+    SetLastError(SEED);
+    CHECK(pInit(icc) && GetLastError() == SEED, "v5 InitCommonControlsEx(0x3FFF) -> TRUE");
+
+    icc[0] = 8; icc[1] = 0x00004000u;
+    SetLastError(SEED);
+    CHECK(!pInit(icc) && GetLastError() == SEED, "v5 InitCommonControlsEx(ICC_STANDARD_CLASSES 0x4000) -> FALSE");
+
     icc[0] = 8; icc[1] = 0x00007FFFu;
     SetLastError(SEED);
-    CHECK(pInit(icc) && GetLastError() == SEED, "InitCommonControlsEx(0x7FFF) -> TRUE");
+    CHECK(!pInit(icc) && GetLastError() == SEED, "v5 InitCommonControlsEx(0x7FFF) -> FALSE");
 
     icc[0] = 8; icc[1] = 0x00008000u;
     SetLastError(SEED);
