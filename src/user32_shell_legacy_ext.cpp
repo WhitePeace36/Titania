@@ -860,7 +860,17 @@ static WINAPI BOOL tt_CheckProcessForClipboardAccess(DWORD dwProcessId, BOOL *pb
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    BOOL allowed = TRUE;
+    DWORD saved_err = tt_get_last_error();
+    typedef HWND (WINAPI *gfg_t)(void);
+    typedef DWORD (WINAPI *wtpid_t)(HWND, DWORD *);
+    static void *s_gfg = nullptr, *s_wtpid = nullptr;
+    auto pGfg = u32_fn<gfg_t>(&s_gfg, "user32", "GetForegroundWindow");
+    auto pWtpid = u32_fn<wtpid_t>(&s_wtpid, "user32", "GetWindowThreadProcessId");
+    HWND fg = pGfg ? pGfg() : nullptr;
+    DWORD fg_pid = 0;
+    if (fg && pWtpid) pWtpid(fg, &fg_pid);
+    tt_set_last_error(saved_err);
+    BOOL allowed = (fg && fg_pid == dwProcessId) ? TRUE : FALSE;
     memcpy(pbAllowed, &allowed, sizeof(allowed));
     return TRUE;
 }

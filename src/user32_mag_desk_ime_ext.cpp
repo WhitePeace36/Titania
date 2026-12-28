@@ -29,6 +29,7 @@ namespace {
 constexpr DWORD U32_ERR_ACCESS_DENIED            = 5u;
 constexpr DWORD U32_ERR_INVALID_HANDLE           = 6u;
 constexpr DWORD U32_ERR_NOT_ENOUGH_MEMORY        = 8u;
+constexpr DWORD U32_ERR_NOT_SUPPORTED            = 50u;
 constexpr DWORD U32_ERR_INVALID_PARAMETER        = 87u;
 constexpr DWORD U32_ERR_INSUFFICIENT_BUFFER      = 122u;
 constexpr DWORD U32_ERR_NOACCESS                 = 998u;
@@ -441,6 +442,7 @@ double g_mag_scale = 1.0;
 int g_mag_xoff = 0;
 int g_mag_yoff = 0;
 DWORD g_mag_sampling_mode = 0;
+bool g_mag_sampling_set = false;
 DWORD g_mag_dwm_offset_flags = 0;
 uint32_t g_mag_dwm_offset_gen = 0;
 bool g_mag_input_xform_enabled = false;
@@ -631,6 +633,7 @@ static WINAPI BOOL tt_ControlMagnification(DWORD dwControl, void *pData)
             g_mag_xoff = 0;
             g_mag_yoff = 0;
             g_mag_sampling_mode = 0;
+            g_mag_sampling_set = false;
             g_mag_color_effect = mag_identity_color();
             g_mag_input_xform_enabled = false;
             g_mag_input_src = {};
@@ -733,9 +736,15 @@ static WINAPI BOOL tt_GetMagnificationDesktopSamplingMode(DWORD *pMode)
         return FALSE;
     }
     DWORD mode;
+    bool avail;
     {
         tt::ScopedLock l(g_u32_mag_lock);
+        avail = g_mag_active || g_mag_sampling_set;
         mode = g_mag_sampling_mode;
+    }
+    if (!avail) {
+        tt_set_last_error(U32_ERR_NOT_SUPPORTED);
+        return FALSE;
     }
     memcpy(pMode, &mode, sizeof(mode));
     return TRUE;
@@ -750,6 +759,7 @@ static WINAPI BOOL tt_SetMagnificationDesktopSamplingMode(DWORD dwMode)
     {
         tt::ScopedLock l(g_u32_mag_lock);
         g_mag_sampling_mode = dwMode;
+        g_mag_sampling_set = true;
     }
     return TRUE;
 }
@@ -1326,6 +1336,15 @@ static WINAPI BOOL tt_GetDesktopID(HANDLE hDesktop, ULONG_PTR *pDesktopId)
     }
     if (!tt_probe_write(pDesktopId, sizeof(ULONG_PTR))) {
         tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
+    if (!is_valid_desktop_handle(hDesktop)) {
+        tt_set_last_error(U32_ERR_INVALID_HANDLE);
+        return FALSE;
+    }
+    /* Win11 26100 NtUserGetDesktopID requires SeTcbPrivilege (p8r5 desk_id_check: d1=0). */
+    if (!tt_privilege_enabled(7 /* SeTcbPrivilege */)) {
+        tt_set_last_error(U32_ERR_ACCESS_DENIED);
         return FALSE;
     }
     return get_desktop_id_internal(hDesktop, pDesktopId) ? TRUE : FALSE;

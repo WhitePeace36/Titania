@@ -18877,3 +18877,15 @@ src/eat_grouped_sat.cpp              ^test_fuzz_r3_1440\b
 src/security_objects.cpp             ^test_fuzz_r3_1440\b
 src/licensing.cpp                    ^test_fuzz_r3_1440\b
 tests/test_fuzz_r3_1440.c            ^test_fuzz_r3_1440\b
+
+# test_fuzz_r4_1440: Pass-2 Wave R4 Win11 26100 parity (p8r5 UI pools)
+src/user32_ext.cpp                   ^test_fuzz_r4_1440\b
+src/user32_more.cpp                  ^test_fuzz_r4_1440\b
+src/user32_rim_inject_ext.cpp        ^test_fuzz_r4_1440\b
+src/user32_mag_desk_ime_ext.cpp      ^test_fuzz_r4_1440\b
+src/user32_shell_legacy_ext.cpp      ^test_fuzz_r4_1440\b
+src/cursoricon.cpp                   ^test_fuzz_r4_1440\b
+src/ui_satellites.cpp                ^test_fuzz_r4_1440\b
+src/dialog.cpp                       ^test_fuzz_r4_1440\b
+src/stdctrls.cpp                     ^test_fuzz_r4_1440\b
+tests/test_fuzz_r4_1440.c            ^test_fuzz_r4_1440\b

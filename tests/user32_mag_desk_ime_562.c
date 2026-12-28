@@ -480,13 +480,16 @@ int main(void)
         HDESK def_desk = fn_GetInputDesktop();
         CHECK(def_desk != NULL, "GetInputDesktop non-null");
         ULONG_PTR id_def = 0, id_custom = 0;
-        CHECK(fn_GetDesktopID(def_desk, &id_def) && id_def == 1u, "GetDesktopID Default == 1");
+        SetLastError(0);
+        CHECK(!fn_GetDesktopID(def_desk, &id_def) && GetLastError() == ERROR_ACCESS_DENIED,
+              "GetDesktopID requires SeTcbPrivilege (Win11 26100 p8r5)");
 
         HDESK custom_desk = CreateDesktopW(L"U32_3_TestDesk", NULL, NULL, 0, GENERIC_ALL, NULL);
         CHECK(custom_desk != NULL, "CreateDesktopW");
         if (custom_desk) {
-            CHECK(fn_GetDesktopID(custom_desk, &id_custom) && id_custom != 0 && id_custom != id_def,
-                  "GetDesktopID custom distinct (%lu)", (unsigned long)id_custom);
+            SetLastError(0);
+            CHECK(!fn_GetDesktopID(custom_desk, &id_custom) && GetLastError() == ERROR_ACCESS_DENIED,
+                  "GetDesktopID custom requires SeTcbPrivilege (err=%lu)", (unsigned long)GetLastError());
             CHECK(fn_SwitchDesktopWithFade(custom_desk, 150, 1), "SwitchDesktopWithFade custom");
             CHECK(fn_GetInputDesktop() == custom_desk, "GetInputDesktop reflects SwitchDesktopWithFade");
             /* M3 regression: GetDesktopWindow() stays on Default desktop even after SwitchDesktop */

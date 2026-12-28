@@ -2144,10 +2144,13 @@ static WINAPI BOOL tt_GetInputLocaleInfo(HANDLE hkl, WCHAR *pwszLayoutName)
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    HANDLE eff = hkl ? hkl : tt_user_thread_hkl();
+    if (!hkl) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
     WCHAR out[KL_LEN] = {};
-    if (!tt_kbd_name(eff, out)) {
-        uint32_t id = (uint32_t)(uintptr_t)eff;
+    if (!tt_kbd_name(hkl, out)) {
+        uint32_t id = (uint32_t)(uintptr_t)hkl;
         if (id == 0) id = 0x00000409u;
         if ((id >> 16) == (id & 0xFFFFu)) id &= 0xFFFFu;
         static const char hex[] = "0123456789ABCDEF";

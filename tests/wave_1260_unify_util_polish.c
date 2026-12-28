@@ -78,9 +78,9 @@ static void test_probes_and_strconv(void)
             SetLastError(0);
             CHECK(fnClip(GetCurrentProcessId(), (BOOL *)bad) == FALSE && GetLastError() == ERROR_NOACCESS,
                   "CheckProcessForClipboardAccess bad ptr err=%lu", (unsigned long)GetLastError());
-            BOOL ok = FALSE;
-            CHECK(fnClip(GetCurrentProcessId(), &ok) == TRUE && ok == TRUE,
-                  "CheckProcessForClipboardAccess valid");
+            BOOL ok = TRUE;
+            CHECK(fnClip(GetCurrentProcessId(), &ok) == TRUE && ok == FALSE,
+                  "CheckProcessForClipboardAccess valid (no foreground window)");
         } else {
             CHECK(0, "CheckProcessForClipboardAccess missing");
         }

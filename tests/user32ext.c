@@ -3507,7 +3507,8 @@ int main(void)
         CHECK(LockWindowUpdate(b) && LockWindowUpdate(NULL));
         SetLastError(0);
         CHECK(!LockWindowUpdate((HWND)(ULONG_PTR)0xdead) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
-        CHECK(LockWindowUpdate(NULL));   /* nothing locked */
+        SetLastError(0);
+        CHECK(!LockWindowUpdate(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);   /* nothing locked (Win11 26100 p8r5) */
         DestroyWindow(a); DestroyWindow(b);
     }
     DisableProcessWindowsGhosting();   /* Godot: no return value, nothing to break */

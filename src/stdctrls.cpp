@@ -1593,10 +1593,21 @@ bool replace_sel(HWND h, edit *e, std::u16string ins, bool undoable, bool notify
     }
     if (truncated && ins.empty() && hi == lo) { notify(h, EN_MAXTEXT); return false; }
     if (undoable) {
-        e->undo_pos = (size_t)lo;
-        e->undo_del.assign(e->text, (size_t)lo, (size_t)(hi - lo));
-        e->undo_ins_len = ins.size();
-        e->undo_anchor = e->anchor; e->undo_caret = e->caret; e->can_undo = true;
+        if (e->can_undo && lo < hi &&
+            (size_t)lo >= e->undo_pos && (size_t)hi <= e->undo_pos + e->undo_ins_len) {
+            /* Win11 26100: replacing/deleting within the pending UNDO_INSERT span adjusts
+             * that span instead of copying just-inserted text into undo_del. */
+            e->undo_ins_len = e->undo_ins_len - (size_t)(hi - lo) + ins.size();
+            if (e->undo_del.empty() && e->undo_ins_len == 0) {
+                e->can_undo = false;
+                e->undo_pos = 0;
+            }
+        } else {
+            e->undo_pos = (size_t)lo;
+            e->undo_del.assign(e->text, (size_t)lo, (size_t)(hi - lo));
+            e->undo_ins_len = ins.size();
+            e->undo_anchor = e->anchor; e->undo_caret = e->caret; e->can_undo = true;
+        }
     } else {
         e->can_undo = false; e->undo_del.clear(); e->undo_pos = 0; e->undo_ins_len = 0;
     }
@@ -2182,7 +2193,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_CLEAR_: if (sel_lo(e) != sel_hi(e) && !(style_of(h) & ES_READONLY)) replace_sel(h, e, u"", true, true); return 0;
-    case WM_UNDO_: case 0x00C7:                                                              /* EM_UNDO */
+    case WM_UNDO_: case 0x00C7: {                                                            /* EM_UNDO */
         if (!e->can_undo) return !multiline(h);   /* a single-line edit answers TRUE all the same (Win11 26100) */
         if (e->undo_pos <= e->text.size() && e->undo_ins_len <= e->text.size() - e->undo_pos) {
             std::u16string cur_ins = e->text.substr(e->undo_pos, e->undo_ins_len);
@@ -2191,9 +2202,13 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             e->undo_del = std::move(cur_ins);
         }
         std::swap(e->anchor, e->undo_anchor); std::swap(e->caret, e->undo_caret);
+        int tlen = (int)e->text.size();
+        if (e->anchor > tlen) e->anchor = tlen;
+        if (e->caret > tlen) e->caret = tlen;
         e->lines_dirty = true;
         changed(h, e, true);
         return TRUE;
+    }
     case 0x00B0: {                                                                           /* EM_GETSEL */
         DWORD lo = (DWORD)sel_lo(e), hi = (DWORD)sel_hi(e);
         if (wp) *(DWORD *)wp = lo;

@@ -100,13 +100,15 @@ static bool desktop_name(HANDLE d, WCHAR *buf, DWORD len)
 }
 static WINAPI BOOL tt_EnumDesktopWindows(HANDLE desk, wndenum_t fn, LPARAM lp)
 {
-    if (!fn) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    bool other_desk = false;
     if (desk) {
         WCHAR name[64], mine[64];
         if (!desktop_name(desk, name, sizeof name)) { set_error(ERROR_INVALID_HANDLE); return FALSE; }
         HANDLE cur = u32<HANDLE (WINAPI *)(DWORD)>("GetThreadDesktop")(k32<DWORD (WINAPI *)(void)>("GetCurrentThreadId")());
-        if (!desktop_name(cur, mine, sizeof mine) || strcasecmp(tt::U8(name), tt::U8(mine))) return TRUE;   /* no windows on it */
+        if (!desktop_name(cur, mine, sizeof mine) || strcasecmp(tt::U8(name), tt::U8(mine))) other_desk = true;
     }
+    if (!fn) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (other_desk) return TRUE;   /* no windows on it */
     return u32<BOOL (WINAPI *)(wndenum_t, LPARAM)>("EnumWindows")(fn, lp);
 }
 

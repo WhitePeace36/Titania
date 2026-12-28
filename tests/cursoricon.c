@@ -61,7 +61,10 @@ static void test_lookup(void)
     CHECK(LookupIconIdFromDirectoryEx((BYTE *)&dir, TRUE, 64, 64, 0) == 3);
     CHECK(LookupIconIdFromDirectoryEx((BYTE *)&dir, TRUE, 0, 0, 0) == 2);       /* SM_CXICON */
     CHECK(LookupIconIdFromDirectory((BYTE *)&dir, TRUE) == 2);
-    CHECK(LookupIconIdFromDirectoryEx((BYTE *)&dir, FALSE, 32, 32, 0) == 0);    /* an icon directory is not a cursor one */
+    CHECK(LookupIconIdFromDirectoryEx((BYTE *)&dir, FALSE, 32, 32, 0) != 0);    /* Win11 26100 ignores hdr.type (p8r5 mut_ico_dir) */
+    dir.r = 1;
+    CHECK(LookupIconIdFromDirectoryEx((BYTE *)&dir, TRUE, 32, 32, 0) == 0);     /* non-zero reserved is rejected */
+    dir.r = 0;
     CHECK(LookupIconIdFromDirectoryEx(NULL, TRUE, 32, 32, 0) == 0);
 }
 

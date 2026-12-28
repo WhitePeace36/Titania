@@ -985,8 +985,10 @@ static WINAPI BOOL tt_LockWindowUpdate(HWND h)
         HWND was = locked_window;
         __atomic_store_n(&locked_window, nullptr, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&lock_update_lock);
-        if (was) tt_gdi_lock_update_changed(was);
-        if (tt_window *ww = was ? tt_window_get(was) : nullptr; ww && !tt_window_is_unredirected_layered(ww))
+        tt_window *ww = was ? tt_window_get(was) : nullptr;
+        if (!ww) { set_error(87 /* ERROR_INVALID_PARAMETER */); return FALSE; }
+        tt_gdi_lock_update_changed(was);
+        if (!tt_window_is_unredirected_layered(ww))
             u32<BOOL (WINAPI *)(HWND, const RECT *, void *, UINT)>("RedrawWindow")(was, nullptr, nullptr, 0x0001 | 0x0004 | 0x0080 | 0x0400);   /* INVALIDATE|ERASE|ALLCHILDREN|FRAME */
         return TRUE;
     }

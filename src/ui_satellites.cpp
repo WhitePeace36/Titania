@@ -498,6 +498,24 @@ typedef LONG (WINAPI *pfn_propsheetui_t)(PROPSHEETUI_INFO_ *, LPARAM);
 typedef INT_PTR (WINAPI *cpsui_dlgproc_t)(HWND, UINT, WPARAM, LPARAM);
 
 const WCHAR CPSUI_ORIG_DLGPROC_PROP[] = { 'C','P','S','U','I','_','O','r','i','g','D','l','g','P','r','o','c', 0 };
+pthread_mutex_t cpsui_dlg_mu = PTHREAD_MUTEX_INITIALIZER;
+std::map<HWND, ULONG_PTR> cpsui_dlgs;
+uint32_t cpsui_dlgs_live = 0;
+
+void cpsui_dlg_register(HWND h)
+{
+    if (!h) return;
+    tt::ScopedLock g(cpsui_dlg_mu);
+    cpsui_dlgs.emplace(h, 0);
+    __atomic_store_n(&cpsui_dlgs_live, 1u, __ATOMIC_RELEASE);
+}
+void cpsui_dlg_unregister(HWND h)
+{
+    if (!h || !__atomic_load_n(&cpsui_dlgs_live, __ATOMIC_ACQUIRE)) return;
+    tt::ScopedLock g(cpsui_dlg_mu);
+    cpsui_dlgs.erase(h);
+    __atomic_store_n(&cpsui_dlgs_live, cpsui_dlgs.empty() ? 0u : 1u, __ATOMIC_RELEASE);
+}
 
 WINAPI INT_PTR cpsui_page_dlgproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -514,6 +532,7 @@ WINAPI INT_PTR cpsui_page_dlgproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         CpsuiPageTrailer tr = {};
         memcpy(&tr, (const BYTE *)lp + total_sz - sizeof(tr), sizeof(tr));
         if (tr.orig_sz != total_sz - extra) return FALSE;
+        cpsui_dlg_register(hwnd);
         if (!tt_code_callable(tr.orig_dlgproc)) return FALSE;
         if (SetPropW_) SetPropW_(hwnd, CPSUI_ORIG_DLGPROC_PROP, (HANDLE)tr.orig_dlgproc);
         size_t view_sz = (size_t)tr.orig_sz + sizeof(PSPINFO_);
@@ -535,9 +554,13 @@ WINAPI INT_PTR cpsui_page_dlgproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     void *orig = GetPropW_ ? (void *)GetPropW_(hwnd, CPSUI_ORIG_DLGPROC_PROP) : nullptr;
     if (msg == 0x0082 /* WM_NCDESTROY */ && RemovePropW_) RemovePropW_(hwnd, CPSUI_ORIG_DLGPROC_PROP);
-    if (!tt_code_callable(orig)) return FALSE;
-    tt::AppCall app;
-    return ((cpsui_dlgproc_t)orig)(hwnd, msg, wp, lp);
+    INT_PTR ret = FALSE;
+    if (tt_code_callable(orig)) {
+        tt::AppCall app;
+        ret = ((cpsui_dlgproc_t)orig)(hwnd, msg, wp, lp);
+    }
+    if (msg == 0x0082 /* WM_NCDESTROY */) cpsui_dlg_unregister(hwnd);
+    return ret;
 }
 TT_IMAGE_PROCS("user32", dlgproc_cpsui_u32, (void *)cpsui_page_dlgproc)
 TT_IMAGE_PROCS("compstui", dlgproc_cpsui, (void *)cpsui_page_dlgproc)
@@ -902,8 +925,6 @@ LONG common_propsheet_ui_impl(HWND hwnd, void *cb_ptr, LPARAM lparam, DWORD *pRe
     return finish(ps_ret < 0 ? ERR_CPSUI_GETLASTERROR_ : (LONG)ps_ret);
 }
 
-const WCHAR CPSUI_PROP_NAME[] = { 'C','P','S','U','I','_','U','s','e','r','D','a','t','a', 0 };
-
 } /* anonymous namespace */
 
 static WINAPI LONG tt_CommonPropertySheetUIW(HWND hwnd, void *cb, LPARAM lp, DWORD *res)
@@ -916,19 +937,23 @@ static WINAPI LONG tt_CommonPropertySheetUIA(HWND hwnd, void *cb, LPARAM lp, DWO
 }
 static WINAPI ULONG_PTR tt_GetCPSUIUserData(HWND hDlg)
 {
-    if (!hDlg) return 0;
+    if (!hDlg || !__atomic_load_n(&cpsui_dlgs_live, __ATOMIC_ACQUIRE)) return 0;
     UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
-    UI("user32", GetPropW, HANDLE (WINAPI *)(HWND, const WCHAR *));
-    if (!IsWindow_ || !IsWindow_(hDlg) || !GetPropW_) return 0;
-    return (ULONG_PTR)GetPropW_(hDlg, CPSUI_PROP_NAME);
+    if (!IsWindow_ || !IsWindow_(hDlg)) return 0;
+    tt::ScopedLock g(cpsui_dlg_mu);
+    auto it = cpsui_dlgs.find(hDlg);
+    return it != cpsui_dlgs.end() ? it->second : 0;
 }
 static WINAPI BOOL tt_SetCPSUIUserData(HWND hDlg, ULONG_PTR userData)
 {
-    if (!hDlg) return FALSE;
+    if (!hDlg || !__atomic_load_n(&cpsui_dlgs_live, __ATOMIC_ACQUIRE)) return FALSE;
     UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
-    UI("user32", SetPropW, BOOL (WINAPI *)(HWND, const WCHAR *, HANDLE));
-    if (!IsWindow_ || !IsWindow_(hDlg) || !SetPropW_) return FALSE;
-    return SetPropW_(hDlg, CPSUI_PROP_NAME, (HANDLE)userData);
+    if (!IsWindow_ || !IsWindow_(hDlg)) return FALSE;
+    tt::ScopedLock g(cpsui_dlg_mu);
+    auto it = cpsui_dlgs.find(hDlg);
+    if (it == cpsui_dlgs.end()) return FALSE;
+    it->second = userData;
+    return TRUE;
 }
 
 /* ================================================================== magnification (21/21 exports) */
@@ -982,6 +1007,7 @@ uint32_t mag_windows_live = 0;
 
 extern "C" void tt_ui_satellites_window_destroyed(HWND h)
 {
+    cpsui_dlg_unregister(h);
     if (!h || !__atomic_load_n(&mag_windows_live, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock g(mag_mu);
     mag_windows.erase(h);

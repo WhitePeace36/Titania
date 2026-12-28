@@ -466,7 +466,8 @@ int main(void)
 
     /* 5. Group 3: Delegated / Handwriting / Inertia / InputSpace / MIT / Cursor / DManip */
     WCHAR loc_name[16] = { 0 };
-    CHECK(fn_GetInputLocaleInfo(NULL, loc_name) && wcslen(loc_name) == 8,
+    CHECK(!fn_GetInputLocaleInfo(NULL, loc_name), "GetInputLocaleInfo(NULL) fails (Win11 26100 p8r5)");
+    CHECK(fn_GetInputLocaleInfo(GetKeyboardLayout(0), loc_name) && wcslen(loc_name) == 8,
           "GetInputLocaleInfo len=%u", (unsigned)wcslen(loc_name));
 
     CHECK(fn_HandleDelegatedInput((HANDLE)hwnd, 1u), "HandleDelegatedInput(hwnd)");

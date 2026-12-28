@@ -251,7 +251,6 @@ bool parse_template(const void *t, size_t limit, dlg_tpl *d, std::vector<item_tp
         if (d->ex) { if (!c.u32(&it.id)) return false; }
         else { WORD id16; if (!c.u16(&id16)) return false; it.id = (DWORD)(int32_t)(int16_t)id16; }
         if (!c.sz_or_ord(&it.cls, &it.cls_ord)) return false;
-        if (!(d->style & DS_NOFAILCREATE) && !it.cls && !it.cls_ord) return false;
         if (!c.sz_or_ord(&it.title, &it.title_ord)) return false;
         const BYTE *extra_at = c.p;
         WORD extra;
@@ -432,7 +431,9 @@ void focus_control(HWND dlg, HWND ctl)
         dialog *d = dr.get();
         def_id = (d && d->defid) ? d->defid : 0;
     }
+    DWORD saved_err = tt_get_last_error();
     HWND def_btn = def_id ? dlg_item(dlg, (int)def_id) : nullptr;
+    tt_set_last_error(saved_err);
     if (tcode & (DLGC_UNDEFPUSHBUTTON | DLGC_DEFPUSHBUTTON)) {
         if (def_btn && def_btn != ctl && (dlgcode(def_btn, nullptr) & DLGC_DEFPUSHBUTTON))
             send(def_btn, 0x00F4, 0 /* BS_PUSHBUTTON */, TRUE);
@@ -678,6 +679,7 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
     if (t.menu || t.menu_ord) {
         FN("user32", HMENU (WINAPI *)(HINSTANCE, LPCWSTR), LoadMenuW);
         menu = LoadMenuW_(inst, t.menu ? t.menu : (LPCWSTR)(ULONG_PTR)t.menu_ord);
+        if (!menu) { create_undo.end(); delete cu; return nullptr; }
         cu->menu = menu;
     }
     /* For modal dialogs, resolve the owner by walking up while WS_CHILD (stopping at the first
@@ -755,6 +757,12 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
     /* the controls */
     bool made_child = false;
     for (const item_tpl &it : items) {
+        if (!it.cls && !it.cls_ord) {
+            if (t.style & DS_NOFAILCREATE) continue;
+            destroy_window(h);
+            tt_set_last_error(0);
+            return bail();
+        }
         LPCWSTR icls = it.cls ? it.cls : (LPCWSTR)class_from_ordinal(it.cls_ord);
         if (!icls) icls = (LPCWSTR)(ULONG_PTR)it.cls_ord;
         WCHAR ord_title[3] = { 0xFFFF, it.title_ord, 0 };                  /* Windows passes resource titles as {0xFFFF, id} */
@@ -819,6 +827,7 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
     if (d->dead || !is_window(h)) return bail();
     create_undo.end();
     delete cu;
+    tt_set_last_error(0);
     return h;
 }
 

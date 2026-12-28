@@ -157,7 +157,9 @@ static void test_h14p6a_3_desktop_id(void)
 
     HDESK cur = GetThreadDesktop(GetCurrentThreadId());
     ULONG_PTR id = 0;
-    CHECK(pGdid(cur, &id) && id != 0, "H14P6A-3: GetDesktopID(cur) failed id=%lu err=%lu",
+    SetLastError(0);
+    CHECK(!pGdid(cur, &id) && GetLastError() == ERROR_ACCESS_DENIED,
+          "H14P6A-3: GetDesktopID(cur) requires SeTcbPrivilege id=%lu err=%lu",
           (unsigned long)id, GetLastError());
 
     SetLastError(0);

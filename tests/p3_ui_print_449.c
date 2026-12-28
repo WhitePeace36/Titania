@@ -1147,7 +1147,7 @@ static void test_ui_satellites(void)
         CHECK(g_psui_got_pages == 2);
         if (hcc) FreeLibrary(hcc);
         HWND w = CreateWindowW(L"STATIC", L"x", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
-        CHECK(w && pS(w, (ULONG_PTR)0xCAFEBABEu) && pG(w) == (ULONG_PTR)0xCAFEBABEu);
+        CHECK(w && !pS(w, (ULONG_PTR)0xCAFEBABEu) && pG(w) == 0);   /* Win11 26100 (p8r5): non-CPSUI windows rejected */
         if (w) DestroyWindow(w);
         FreeLibrary(hcp);
     }

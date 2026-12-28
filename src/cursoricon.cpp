@@ -662,12 +662,13 @@ static WINAPI int tt_LookupIconIdFromDirectoryEx(const BYTE *dir, BOOL icon, int
     if (!dir || !tt_probe_read_range(dir, sizeof(icondir), &pst)) return 0;
     icondir hdr;
     memcpy(&hdr, dir, sizeof(hdr));
-    /* Windows 26100 takes an unknown type (oracle p13.res.icon.lookup_bad_type: 5 finds an icon); the other kind's is refused */
-    if (hdr.reserved || hdr.type == (icon ? 2 : 1) || !hdr.count) return 0;
+    /* Windows 26100 ignores hdr.type (p13.res.icon.lookup_bad_type: 5; p8r5 mut_ico_dir: type=1 with fIcon=FALSE);
+     * only hdr.reserved != 0 or hdr.count == 0 is refused. */
+    if (hdr.reserved || !hdr.count) return 0;
     if (!cx) cx = metric(icon ? 11 /* SM_CXICON */ : 13 /* SM_CXCURSOR */);   /* 0: the system metric */
     if (!cy) cy = metric(icon ? 12 : 14);
     bool mono = flags & LR_MONOCHROME;
-    if (icon) {
+    if (hdr.type != 2) {
         const grpiconentry *e = (const grpiconentry *)(dir + sizeof(icondir));
         if (!tt_probe_read_range(e, (size_t)hdr.count * sizeof *e, &pst)) return 0;
         int i = pick_entry(e, hdr.count, cx, cy, false, mono);
@@ -684,8 +685,7 @@ namespace { HICON from_ani_data(const BYTE *d, size_t n, bool icon, int cx, int 
 
 static HICON from_resource_bits(const BYTE *bits, DWORD size, BOOL icon, int cx, int cy, UINT flags)
 {
-    if (!bits) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
-    if (size < 12u) return nullptr;   /* bad data: NULL, LastError untouched (Windows 26100, oracle p13.res.icon.truncated) */
+    if (!bits || size < 12u) return nullptr;   /* NULL or truncated: NULL, LastError untouched (Win11 26100 p8r5 icon_from_res_null & p13.res.icon.truncated) */
     if (!tt_mem_readable(bits, size)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return nullptr; }
     /* RIFF ACON (.ani) resources start directly with "RIFF....ACON" with no leading 4-byte cursor hotspot (Wine cursoricon.c). */
     if (!memcmp(bits, "RIFF", 4) && !memcmp(bits + 8, "ACON", 4)) return from_ani_data(bits, size, icon != 0, cx, cy, flags);

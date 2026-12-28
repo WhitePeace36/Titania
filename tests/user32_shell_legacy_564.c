@@ -389,8 +389,15 @@ int main(void)
     CHECK(pRegisterNetworkCapabilities(0x5, noacc) == FALSE && GetLastError() == ERROR_NOACCESS, "RegisterNetworkCapabilities probe");
 
     /* ==== 2. Ghost / Frost / BSDR / WER / Clipboard Security ==== */
-    BOOL allowed = FALSE;
-    CHECK(pCheckProcessForClipboardAccess(GetCurrentProcessId(), &allowed) == TRUE && allowed == TRUE, "CheckProcessForClipboardAccess(self)");
+    BOOL allowed = TRUE;
+    CHECK(pCheckProcessForClipboardAccess(GetCurrentProcessId(), &allowed) == TRUE && allowed == FALSE, "CheckProcessForClipboardAccess(self bg)");
+    ShowWindow(w1, SW_SHOW);
+    SetForegroundWindow(w1);
+    if (GetForegroundWindow() == w1) {
+        allowed = FALSE;
+        CHECK(pCheckProcessForClipboardAccess(GetCurrentProcessId(), &allowed) == TRUE && allowed == TRUE, "CheckProcessForClipboardAccess(self fg)");
+    }
+    ShowWindow(w1, SW_HIDE);
     CHECK(pCheckProcessForClipboardAccess(0, &allowed) == FALSE && allowed == FALSE, "CheckProcessForClipboardAccess(0)");
     CHECK(pCheckProcessForClipboardAccess(GetCurrentProcessId(), (BOOL *)noacc) == FALSE && GetLastError() == ERROR_NOACCESS, "CheckProcessForClipboardAccess probe");
 
