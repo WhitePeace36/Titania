@@ -7,6 +7,7 @@
 #include "com.h"
 #include "util/com_alloc.h"
 #include "util/com_slots.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/guid.h"
 #include "util/ascii.h"
@@ -102,8 +103,11 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
     void **ovt = *(void ***)lpOleObj;
 
     tt::CallRefs refs;
+    auto *short_p = new (std::nothrow) std::u16string();   /* on the heap under refs: the object's calls may raise */
+    if (!short_p) return insert_disabled(u"Object");
+    refs.hold(short_p, [](void *p) { delete static_cast<std::u16string *>(p); });
+    std::u16string &short_type = *short_p;
     WCHAR *alloc_type = nullptr;
-    std::u16string short_type;
     if (lpszShortType) {
         size_t n = 0;
         if (tt_safe_strnlen(lpszShortType, 2, 256, &n)) short_type.assign((const char16_t *)lpszShortType, n);
@@ -143,7 +147,9 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
     void **evt = *(void ***)enum_v;
     struct OLEVERB_ { LONG lVerb; WCHAR *lpszVerbName; DWORD fuFlags; DWORD grfAttribs; };
     struct VerbEntry { LONG id; std::u16string name; DWORD flags; };
-    std::vector<VerbEntry> verbs;
+    tt::BoxVec<VerbEntry> box;   /* lives across the enumerator's Next */
+    if (!box.v) { free_ut(); return insert_disabled(short_type.empty() ? std::u16string(u"Object") : (short_type + u" Object")); }
+    std::vector<VerbEntry> &verbs = *box.v;
     {
         typedef HRESULT (WINAPI *next_t)(void *, ULONG, OLEVERB_ *, ULONG *);
         auto pNext = (next_t)evt[3];

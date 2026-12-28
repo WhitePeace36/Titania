@@ -6690,17 +6690,30 @@ static WINAPI HRESULT tt_UiaGetPropertyValue(void *huianode, int prop_id, VARIAN
         return UIA_E_ELEMENTNOTAVAILABLE_;
     }
 
-    VARIANT res = {};
-    HRESULT hr = get_provider_property(prov, hwnd, prop_id, &res);
+    /* a provider may raise: its references, the variants and the nodes go back (heap-boxed: no stack pointers in CallRefs) */
+    auto var_drop = [](void *v) { auto *x = static_cast<VARIANT *>(v); tt_VariantClear(x); delete x; };
+    tt::CallRefs refs;
+    refs.hold(prov, uia_unwind_release);
+    refs.hold(nc_p, uia_unwind_release);
+    refs.hold(hw_p, uia_unwind_release);
+    VARIANT *res_p = new (std::nothrow) VARIANT{};
+    if (!res_p) return E_OUTOFMEMORY;
+    refs.hold(res_p, var_drop);
+    VARIANT &res = *res_p;
+    HRESULT hr = get_provider_property(prov, hwnd, prop_id, res_p);
     if (hr == S_OK && prop_id == PROP_ProviderDescription) {
-        VARIANT nc_v = {}, hw_v = {};
-        tt_VariantInit(&nc_v);
-        tt_VariantInit(&hw_v);
-        if (nc_p && tt_probe_com_slots(nc_p, {5})) { tt::AppCall app; nc_p->GetPropertyValue(PROP_ProviderDescription, &nc_v); }
-        if (hw_p && tt_probe_com_slots(hw_p, {5})) { tt::AppCall app; hw_p->GetPropertyValue(PROP_ProviderDescription, &hw_v); }
+        VARIANT *nc_vp = new (std::nothrow) VARIANT{};
+        VARIANT *hw_vp = new (std::nothrow) VARIANT{};
+        if (!nc_vp || !hw_vp) { delete nc_vp; delete hw_vp; return E_OUTOFMEMORY; }
+        tt_VariantInit(nc_vp);
+        tt_VariantInit(hw_vp);
+        refs.hold(nc_vp, var_drop);
+        refs.hold(hw_vp, var_drop);
+        if (nc_p && tt_probe_com_slots(nc_p, {5})) { tt::AppCall app; nc_p->GetPropertyValue(PROP_ProviderDescription, nc_vp); }
+        if (hw_p && tt_probe_com_slots(hw_p, {5})) { tt::AppCall app; hw_p->GetPropertyValue(PROP_ProviderDescription, hw_vp); }
         const WCHAR *main_raw = res.vt == VT_BSTR ? res.bstrVal : nullptr;
-        const WCHAR *nc_raw = nc_v.vt == VT_BSTR ? nc_v.bstrVal : nullptr;
-        const WCHAR *hw_raw = hw_v.vt == VT_BSTR ? hw_v.bstrVal : nullptr;
+        const WCHAR *nc_raw = nc_vp->vt == VT_BSTR ? nc_vp->bstrVal : nullptr;
+        const WCHAR *hw_raw = hw_vp->vt == VT_BSTR ? hw_vp->bstrVal : nullptr;
         if (prov_is_hw) {
             if (!hw_raw && main_raw) {
                 size_t mlen = 0;
@@ -6724,17 +6737,16 @@ static WINAPI HRESULT tt_UiaGetPropertyValue(void *huianode, int prop_id, VARIAN
             }
         }
         BSTR formatted = format_provider_description(hwnd, main_raw, nc_raw, hw_raw, nested_main, main_parent_link);
-        tt_VariantClear(&nc_v);
-        tt_VariantClear(&hw_v);
-        tt_VariantClear(&res);
-        tt::com_release_safe(nc_p);
-        tt::com_release_safe(hw_p);
-        if (!formatted) { tt::com_release_safe(prov); return E_OUTOFMEMORY; }
-        res.vt = VT_BSTR;
-        res.bstrVal = formatted;
+        refs.undo(hw_vp);
+        refs.undo(nc_vp);
+        tt_VariantClear(res_p);
+        if (formatted) { res.vt = VT_BSTR; res.bstrVal = formatted; }
+        refs.undo(hw_p);
+        refs.undo(nc_p);
+        if (!formatted) return E_OUTOFMEMORY;
     } else {
-        tt::com_release_safe(nc_p);
-        tt::com_release_safe(hw_p);
+        refs.undo(hw_p);
+        refs.undo(nc_p);
     }
     if (hr == S_OK && res.vt == VT_EMPTY && prop_id == PROP_RuntimeId) {
         SAFEARRAY *sa = nullptr;
@@ -6742,8 +6754,9 @@ static WINAPI HRESULT tt_UiaGetPropertyValue(void *huianode, int prop_id, VARIAN
             IRawElementProviderFragment_ *frag = nullptr;
             HRESULT qhr = uia_qi_local(prov, IID_IRawElementProviderFragment_, &frag);
             if (qhr == S_OK && frag) {
+                refs.hold(frag, uia_unwind_release);
                 if (tt_probe_com_slots(frag, {4})) { tt::AppCall app; frag->GetRuntimeId(&sa); }
-                tt::com_release_safe(frag);
+                refs.undo(frag);
             }
         }
         if (!sa) {
@@ -6752,43 +6765,58 @@ static WINAPI HRESULT tt_UiaGetPropertyValue(void *huianode, int prop_id, VARIAN
         }
         if (sa) { res.vt = (VARTYPE)(VT_ARRAY | VT_I4); res.parray = sa; }
     }
+    void *out_hn = nullptr;
     if (hr == S_OK && is_element_prop(prop_id) && res.vt == VT_UNKNOWN && res.punkVal &&
         tt_probe_com_slots(res.punkVal, {0})) {
         IRawElementProviderSimple_ *sub_prov = nullptr;
         HRESULT qhr = uia_qi_local(res.punkVal, IID_IRawElementProviderSimple_, &sub_prov);
         if (qhr == S_OK && sub_prov) {
+            refs.hold(sub_prov, uia_unwind_release);
             void *child_hn = nullptr;
             HRESULT nhr = tt_UiaNodeFromProvider(sub_prov, &child_hn);
-            tt::com_release_safe(sub_prov);
-            tt_VariantClear(&res);
             if (nhr == S_OK && child_hn) {
-                if (TT_64) { res.vt = VT_I8; res.llVal = (LONGLONG)(intptr_t)child_hn; }
-                else { res.vt = VT_I4; res.lVal = (LONG)(intptr_t)child_hn; }
+                out_hn = child_hn;
+                refs.hold(out_hn, uia_unwind_node_release);
+            }
+            refs.undo(sub_prov);
+            tt_VariantClear(res_p);
+            if (out_hn) {
+                if (TT_64) { res.vt = VT_I8; res.llVal = (LONGLONG)(intptr_t)out_hn; }
+                else { res.vt = VT_I4; res.lVal = (LONG)(intptr_t)out_hn; }
             }
         }
     } else if (hr == S_OK && is_element_array_prop(prop_id) && res.vt == (VT_ARRAY | VT_UNKNOWN) && res.parray) {
         LONG lb = 0, ub = -1;
-        std::vector<void *> hns;
+        auto *hns_p = new (std::nothrow) std::vector<void *>();
+        if (!hns_p) return E_OUTOFMEMORY;
+        refs.hold(hns_p, [](void *v) {
+            auto *nodes = static_cast<std::vector<void *> *>(v);
+            for (void *hn : *nodes) tt_UiaNodeRelease(hn);
+            delete nodes;
+        });
+        std::vector<void *> &hns = *hns_p;
         if (sa_get_lbound(res.parray, 1, &lb) == S_OK && sa_get_ubound(res.parray, 1, &ub) == S_OK && ub >= lb) {
             size_t count = (size_t)((int64_t)ub - (int64_t)lb + 1);
             for (size_t i = 0; i < count; ++i) {
                 LONG idx = lb + (LONG)i;
                 tt::IUnknown *u = nullptr;
                 if (sa_get_elem(res.parray, &idx, &u) == S_OK && u) {
+                    refs.hold(u, uia_unwind_release);
                     if (tt_probe_com_slots(u, {0})) {
                         IRawElementProviderSimple_ *sub_prov = nullptr;
                         HRESULT qhr = uia_qi_local(u, IID_IRawElementProviderSimple_, &sub_prov);
                         if (qhr == S_OK && sub_prov) {
+                            refs.hold(sub_prov, uia_unwind_release);
                             void *child_hn = nullptr;
                             if (tt_UiaNodeFromProvider(sub_prov, &child_hn) == S_OK && child_hn) hns.push_back(child_hn);
-                            tt::com_release_safe(sub_prov);
+                            refs.undo(sub_prov);
                         }
                     }
-                    tt::com_release_safe(u);
+                    refs.undo(u);
                 }
             }
         }
-        tt_VariantClear(&res);
+        tt_VariantClear(res_p);
         SAFEARRAY *nsa = sa_create_vec(VT_UNKNOWN, 0, (ULONG)hns.size());
         if (nsa) {
             bool ok = true;
@@ -6806,16 +6834,14 @@ static WINAPI HRESULT tt_UiaGetPropertyValue(void *huianode, int prop_id, VARIAN
         } else {
             hr = E_OUTOFMEMORY;
         }
-        for (void *hn : hns) tt_UiaNodeRelease(hn);
+        refs.undo(hns_p);
     }
-    tt::com_release_safe(prov);
+    refs.undo(prov);
     if (hr == S_OK) {
-        if (!uia_poke(out_val, res)) {
-            tt_VariantClear(&res);
-            return E_POINTER;
-        }
-    } else {
-        tt_VariantClear(&res);
+        VARIANT out = res;
+        if (!uia_poke(out_val, out)) return E_POINTER;
+        res.vt = VT_EMPTY;
+        if (out_hn) refs.give(out_hn);
     }
     return hr;
 }

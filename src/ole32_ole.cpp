@@ -15,7 +15,9 @@
  */
 #include "sxs_com.h"
 #include "user.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
+#include "util/com_box.h"
 #include "util/guid.h"
 #include "util/com_alloc.h"
 #include "util/k32_alloc.h"
@@ -774,24 +776,22 @@ class StatEnum final : public tt::Com<StatEnum, IEnumSTATDATA_> {
     std::vector<STATDATA_> v_; size_t pos_ = 0;
     explicit StatEnum(std::vector<STATDATA_> v, size_t pos) : v_(std::move(v)), pos_(pos) {}
 public:
+    /* the enumerator owns its copy before any sink is called (a sink that raises leaves no buffer behind; the
+     * enumerator's Release gives back the references taken so far); a sink that is gone is listed as null */
     static StatEnum *create(const std::vector<STATDATA_> &src, size_t pos = 0)
     {
-        std::vector<STATDATA_> v;
-        v.reserve(src.size());
-        tt::CallRefs refs;
-        for (const auto &s : src) {
-            if (s.pAdvSink) {
-                { tt::AppCall app; s.pAdvSink->AddRef(); }
-                refs.hold(s.pAdvSink, [](void *p) { tt::AppCall app; static_cast<IAdviseSink_ *>(p)->Release(); });
-            }
-            v.push_back(s);
-        }
+        std::vector<STATDATA_> v(src);
+        for (auto &s : v) s.pAdvSink = nullptr;
         StatEnum *e = new (std::nothrow) StatEnum(std::move(v), pos);
         if (!e) return nullptr;
-        for (const auto &s : e->v_) if (s.pAdvSink) refs.give(s.pAdvSink);
+        tt::CallRefs refs;
+        refs.hold(e);
+        for (size_t i = 0; i < src.size(); i++)
+            if (tt::com_addref_safe(src[i].pAdvSink)) e->v_[i].pAdvSink = src[i].pAdvSink;
+        refs.give(e);
         return e;
     }
-    ~StatEnum() { for (auto &s : v_) if (s.pAdvSink) { tt::AppCall app; s.pAdvSink->Release(); } }
+    ~StatEnum() { for (auto &s : v_) tt::com_release_safe(s.pAdvSink); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumSTATDATA_ }); }
 struct OleSelfPin {
     tt::IUnknown *self_;
@@ -941,18 +941,19 @@ public:
         if (!out) return E_INVALIDARG_;
         if (!tt_mem_writable(out, sizeof *out)) return E_POINTER_;
         tt_poke(out, (IEnumSTATDATA_ *)nullptr);
-        std::vector<SinkBox *> snap;
+        tt::BoxVec<SinkBox *> snap;   /* both live across the sinks' AddRef */
+        tt::BoxVec<STATDATA_> v;
+        if (!snap.v || !v.v) return E_OUTOFMEMORY_;
         {
             tt::ScopedLock l(lock_);
-            snap = s_;
-            for (auto *b : snap) b->pin();
+            *snap.v = s_;
+            for (auto *b : *snap.v) b->pin();
         }
         tt::CallRefs refs;
-        for (auto *b : snap) refs.hold(b, unpin_sink_box);
-        std::vector<STATDATA_> v;
-        v.reserve(snap.size());
-        for (auto *b : snap) v.push_back(b->sd);
-        StatEnum *e = StatEnum::create(v);
+        for (auto *b : *snap.v) refs.hold(b, unpin_sink_box);
+        v.v->reserve(snap.v->size());
+        for (auto *b : *snap.v) v.v->push_back(b->sd);
+        StatEnum *e = StatEnum::create(*v.v);
         if (!e) return E_OUTOFMEMORY_;
         if (!tt_poke(out, static_cast<IEnumSTATDATA_ *>(e))) { e->Release(); return E_POINTER_; }
         return S_OK;
@@ -960,17 +961,18 @@ public:
     HRESULT WINAPI SendOnDataChange(IDataObject_ *data, DWORD reserved, DWORD advf) override
     {
         (void)reserved; (void)advf;
-        std::vector<SinkBox *> now;
+        tt::BoxVec<SinkBox *> now;   /* lives across the sinks' OnDataChange */
+        if (!now.v) return E_OUTOFMEMORY_;
         {
             tt::ScopedLock l(lock_);
-            now = s_;
-            for (auto *b : now) b->pin();
+            *now.v = s_;
+            for (auto *b : *now.v) b->pin();
         }
         AddRef();
         tt::CallRefs refs;
         refs.hold(static_cast<IDataAdviseHolder_ *>(this));
-        for (auto *b : now) refs.hold(b, unpin_sink_box);
-        for (auto *b : now) {
+        for (auto *b : *now.v) refs.hold(b, unpin_sink_box);
+        for (auto *b : *now.v) {
             notify(data, b->sd);
             if (b->sd.advf & ADVF_ONLYONCE) Unadvise(b->sd.dwConnection);
         }
@@ -983,15 +985,16 @@ class OleAdviseHolder final : public tt::Com<OleAdviseHolder, IOleAdviseHolder_>
     template <class F> void each(F f)
     {
         StatEnum::OleSelfPin pin(this);
-        std::vector<SinkBox *> v;
+        tt::BoxVec<SinkBox *> v;   /* lives across the sinks' OnRename/OnSave/OnClose */
+        if (!v.v) return;
         {
             tt::ScopedLock l(lock_);
-            v = s_;
-            for (auto *b : v) b->pin();
+            *v.v = s_;
+            for (auto *b : *v.v) b->pin();
         }
         tt::CallRefs refs;
-        for (auto *b : v) refs.hold(b, unpin_sink_box);
-        for (auto *b : v) { f(b->sd.pAdvSink); refs.undo(b); }
+        for (auto *b : *v.v) refs.hold(b, unpin_sink_box);
+        for (auto *b : *v.v) { f(b->sd.pAdvSink); refs.undo(b); }
     }
 public:
     ~OleAdviseHolder() { for (auto *b : s_) b->unpin(); pthread_mutex_destroy(&lock_); }

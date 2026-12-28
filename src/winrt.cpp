@@ -4,6 +4,7 @@
  * fail with REGDB_E_CLASSNOTREG, as on a Windows without them.
  */
 #include "winrt.h"
+#include "util/box_vec.h"
 #include "util/unwind_undo.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
@@ -647,7 +648,9 @@ static WINAPI HRESULT tt_RoUnregisterForApartmentShutdown(void *cookie)
  * activation factory registrations go */
 void tt_winrt_apartment_ended(long apt)
 {
-    std::vector<shutdown_reg> run;
+    tt::BoxVec<shutdown_reg> box;   /* lives across OnUninitialize */
+    if (!box.v) return;
+    std::vector<shutdown_reg> &run = *box.v;
     {
         tt::ScopedLock l(reg_lock);
         if (shutdowns)

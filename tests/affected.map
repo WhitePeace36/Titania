@@ -19180,3 +19180,24 @@ src/dshow_classes.cpp                ^test_h22_s5_1440\b
 src/mf_video_classes.cpp             ^test_h22_s5_1440\b
 src/mfsource.cpp                     ^test_h22_s5_1440\b
 tests/test_h22_s5_1440.c             ^test_h22_s5_1440\b
+# test_h22_s4_1440: Bug Hunt 22 Slice 4 COM/OLE/Shell/WinRT fixes
+src/shell32_pidl.cpp                  ^test_h22_s4_1440\b
+src/propsys.cpp                       ^test_h22_s4_1440\b
+src/com_runtime.cpp                   ^test_h22_s4_1440\b
+src/urlmon.cpp                        ^test_h22_s4_1440\b
+src/shlwapi.cpp                       ^test_h22_s4_1440\b
+src/shlwapi_url.cpp                   ^test_h22_s4_1440\b
+src/uiautomation.cpp                  ^test_h22_s4_1440\b
+src/ole32_ole.cpp                     ^test_h22_s4_1440\b
+src/ole32_propset.cpp                 ^test_h22_s4_1440\b
+src/shell32_fs.cpp                    ^test_h22_s4_1440\b
+src/winrt.cpp                         ^test_h22_s4_1440\b
+src/winrt_classes_ext.cpp             ^test_h22_s4_1440\b
+src/oledrag.cpp                       ^test_h22_s4_1440\b
+src/oledlg.cpp                        ^test_h22_s4_1440\b
+src/oleaut32_ext.cpp                  ^test_h22_s4_1440\b
+src/comctl32.cpp                      ^test_h22_s4_1440\b
+src/orpc.cpp                          ^test_h22_s4_1440\b
+src/oleclip.cpp                       ^test_h22_s4_1440\b
+src/util/box_vec.h                    ^test_h22_s4_1440\b
+tests/test_h22_s4_1440.c              ^test_h22_s4_1440\b

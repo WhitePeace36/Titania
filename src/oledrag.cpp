@@ -22,6 +22,7 @@
 #include "user.h"
 #include "com.h"
 #include "istream.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -191,7 +192,9 @@ bool is_input(UINT m) { return (m >= 0x0100 && m <= 0x0109) || (m >= 0x0200 && m
 /* the formats a data object offers in HGLOBALs (EnumFormatEtc, else probing the common ones) */
 std::vector<UINT> formats_of(IDataObject_ *d)
 {
-    std::vector<UINT> out;
+    tt::BoxVec<UINT> box;   /* lives across the data object's calls */
+    if (!box.v) return {};
+    std::vector<UINT> &out = *box.v;
     IEnumFORMATETC_ *en = nullptr;
     HRESULT ehr;
     { tt::AppCall app; ehr = d->EnumFormatEtc(1 /* DATADIR_GET */, &en); }
@@ -235,7 +238,7 @@ std::vector<UINT> formats_of(IDataObject_ *d)
             { tt::AppCall app; qhr = d->QueryGetData(&f); }
             if (qhr == S_OK) out.push_back(c);
         }
-    return out;
+    return std::move(out);
 }
 std::string global_bytes(HANDLE h)
 {
@@ -875,8 +878,11 @@ void on_dnd(void *p)
         }
         if (t) {
             DWORD allowed = e->allowed ? e->allowed : DROPEFFECT_COPY | DROPEFFECT_MOVE;
-            auto fm = tt_clip_formats_of_mimes(e->mimes);
-            std::string mime = fm.empty() ? std::string() : fm[0].second;
+            auto *mime_p = new (std::nothrow) std::string();   /* on the heap under refs: DragEnter may raise */
+            if (!mime_p) { feedback(e->id, 0, std::string()); return; }
+            refs.hold(mime_p, [](void *m) { delete static_cast<std::string *>(m); });
+            std::string &mime = *mime_p;
+            { auto fm = tt_clip_formats_of_mimes(e->mimes); if (!fm.empty()) mime = fm[0].second; }
             bool own = false;
             for (const std::string &m : e->mimes) if (m == tt_wl_drag_marker()) own = true;
             IDataObject_ *src_data = nullptr;
@@ -1305,36 +1311,39 @@ static WINAPI HRESULT tt_DoDragDrop(IDataObject_ *data, IDropSource_ *source, DW
     }
     tt::CallRefs refs;   /* the program's objects may raise an exception */
     refs.hold(&src, source_over);
-    std::vector<std::string> mimes = tt_clip_mimes_of_formats(formats_of(data));
-    drag_image img = {};
+    auto *img = new (std::nothrow) drag_image{};   /* boxed across gone->Release() so the Wayland drag starts only after */
+    if (!img) return E_OUTOFMEMORY;
+    refs.hold(img, [](void *p) { delete static_cast<drag_image *>(p); });
+    tt::BoxVec<std::string> mimes;
+    if (!mimes.v) return E_OUTOFMEMORY;
+    *mimes.v = tt_clip_mimes_of_formats(formats_of(data));
     IDataObject_ *gone = nullptr;
     {
         tt::ScopedLock l(drop_lock);
-        for (size_t i = 0; i < drag_images.size(); i++) if (drag_images[i].data == data) { img = std::move(drag_images[i]); img.data = nullptr; gone = forget_image_locked(i); break; }
+        for (size_t i = 0; i < drag_images.size(); i++) if (drag_images[i].data == data) { *img = std::move(drag_images[i]); img->data = nullptr; gone = forget_image_locked(i); break; }
     }
     if (gone) tt::com_release_safe(gone);
-    tt_drag_icon icon = { img.w, img.h, (int)img.hot.x, (int)img.hot.y, img.px.get() };
-    DWORD drag_btn = key_state() & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON);
-    if (!drag_btn) drag_btn = MK_LBUTTON;
-    if (!mimes.empty()) {
-        bool use_test = false;
+    bool wl = false;
+    if (!mimes.v->empty()) {
+        tt_drag_icon icon = { img->w, img->h, (int)img->hot.x, (int)img->hot.y, img->px.get() };
         {
             tt::ScopedLock l(drop_lock);
             if (test_wl_drag_arm) {
                 test_wl_drag_arm = false;
                 test_wl_drag_active = true;
-                test_wl_drag_mimes = mimes;
-                use_test = true;
+                test_wl_drag_mimes = *mimes.v;
+                wl = true;
             }
         }
-        if (use_test) {
-            src.wayland = true;
-            return wayland_drag(source, ok, effect, drag_btn);
-        }
-        if (tt_wl_drag_start(mimes, actions_of_effect(ok), src_callback, icon.px ? &icon : nullptr)) {
-            src.wayland = true;
-            return wayland_drag(source, ok, effect, drag_btn);
-        }
+        wl = wl || tt_wl_drag_start(*mimes.v, actions_of_effect(ok), src_callback, icon.px ? &icon : nullptr);
+    }
+    refs.undo(img);
+    std::vector<std::string>().swap(*mimes.v);
+    DWORD drag_btn = key_state() & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON);
+    if (!drag_btn) drag_btn = MK_LBUTTON;
+    if (wl) {
+        src.wayland = true;
+        return wayland_drag(source, ok, effect, drag_btn);
     }
     return local_drag(data, source, ok, effect);
 }

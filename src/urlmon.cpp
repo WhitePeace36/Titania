@@ -3383,7 +3383,11 @@ class UriBuilderObj final : public tt::Com<UriBuilderObj, IUriBuilder_> {
 
     static Fields extract_fields(IUri_ *uri)
     {
-        Fields f;
+        /* on the heap under an UnwindUndo: an IUri that raises leaves no strings behind */
+        Fields *fp = new (std::nothrow) Fields();
+        if (!fp) return Fields();
+        tt::UnwindUndo f_u(fp, [](void *p) { delete static_cast<Fields *>(p); });
+        Fields &f = *fp;
         if (uri) {
             f.has_scheme = iuri_get_str(uri, Uri_PROPERTY_SCHEME_NAME_, f.scheme);
             f.has_host = iuri_get_str(uri, Uri_PROPERTY_HOST_, f.host);
@@ -3393,8 +3397,8 @@ class UriBuilderObj final : public tt::Com<UriBuilderObj, IUriBuilder_> {
             f.has_query = iuri_get_str(uri, Uri_PROPERTY_QUERY_, f.query);
             f.has_frag = iuri_get_str(uri, Uri_PROPERTY_FRAGMENT_, f.frag);
             BOOL bport = FALSE;
-            HRESULT hphr;
-            { tt::AppCall app; hphr = uri->HasProperty(Uri_PROPERTY_PORT_, &bport); }
+            HRESULT hphr = E_FAIL_;
+            if (tt_probe_com_slots(uri, { 6, 23, 24 }, true)) { tt::AppCall app; hphr = uri->HasProperty(Uri_PROPERTY_PORT_, &bport); }   /* GetPort, GetScheme below */
             if (SUCCEEDED(hphr) && bport) {
                 DWORD p = 0;
                 HRESULT gphr;
@@ -3422,16 +3426,20 @@ class UriBuilderObj final : public tt::Com<UriBuilderObj, IUriBuilder_> {
             IUriPriv_ *priv = nullptr;
             HRESULT qhr = um_qi_local(uri, IID_IUriPriv_, &priv);
             if (SUCCEEDED(qhr) && priv) {
+                tt::CallRefs refs;
+                refs.hold(priv, um_rel_unk);
                 DWORD cf = 0;
                 if (tt_probe_com_slots(priv, { 34 }, false)) {
                     HRESULT cfhr;
                     { tt::AppCall app; cfhr = priv->GetCreateFlags(&cf); }
                     if (SUCCEEDED(cfhr)) { f.has_orig_flags = true; f.orig_flags = cf; }
                 }
-                if (tt_probe_com_slots(priv, { 2 }, false)) { tt::AppCall app; priv->Release(); }
             }
         }
-        return f;
+        Fields out = std::move(f);
+        f_u.end();
+        delete fp;
+        return out;
     }
 
     void apply_fields_locked(Fields &&f)
@@ -9303,7 +9311,7 @@ public:
         wk->mime = u"text/html";
 
         DWORD scheme = URL_SCHEME_UNKNOWN_;
-        if (tt_probe_com_slots(u, { 26 }, false)) { tt::AppCall app; u->GetScheme(&scheme); }
+        if (tt_probe_com_slots(u, { 24 }, false)) { tt::AppCall app; u->GetScheme(&scheme); }
         if (!iuri_get_str(u, Uri_PROPERTY_ABSOLUTE_URI_, wk->url_str)) iuri_get_str(u, Uri_PROPERTY_DISPLAY_URI_, wk->url_str);
         iuri_get_str(u, Uri_PROPERTY_SCHEME_NAME_, wk->scheme_u16);
         refs.undo(u);
@@ -9711,7 +9719,7 @@ public:
         refs.hold(wk, free_bind_work);
 
         DWORD scheme = URL_SCHEME_UNKNOWN_;
-        if (tt_probe_com_slots(u, { 26 }, false)) { tt::AppCall app; u->GetScheme(&scheme); }
+        if (tt_probe_com_slots(u, { 24 }, false)) { tt::AppCall app; u->GetScheme(&scheme); }
         if (!iuri_get_str(u, Uri_PROPERTY_ABSOLUTE_URI_, wk->url_str)) iuri_get_str(u, Uri_PROPERTY_DISPLAY_URI_, wk->url_str);
 
         IBindStatusCallback_ *bsc = get_bsc_from_bc(pbc);

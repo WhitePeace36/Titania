@@ -1568,8 +1568,9 @@ void exec_call(void *arg)
         *(void **)slot = nullptr;
         if (!present || r.err < 0) continue;
         uint32_t n = eval(p.t->size_is, c);
-        if ((uint64_t)n * p.t->sub->mem > (256u << 20)) { r.err = (HRESULT)0x800706F7; continue; }
-        if (!(*(void **)slot = tt_heap_alloc((size_t)n * p.t->sub->mem + 1, true))) { r.err = E_OUTOFMEMORY; continue; }
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, (size_t)p.t->sub->mem, &bytes) || !tt::checked_add(bytes, (size_t)1, &bytes)) { r.err = E_OUTOFMEMORY; continue; }
+        if (!(*(void **)slot = tt_heap_alloc(bytes, true))) { r.err = E_OUTOFMEMORY; continue; }
         cnt[i] = n;
     }
     /* reference pointers and strings are never null (the client's proxy refuses them): a message that says

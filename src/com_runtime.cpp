@@ -18,6 +18,7 @@
  */
 #include "sxs_com.h"
 #include "titania.h"
+#include "util/box_vec.h"
 #include "util/rwlock.h"
 #include <unordered_map>
 #include "util/filetime.h"
@@ -1501,7 +1502,9 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
     typedef HRESULT (WINAPI *dcun_t)(void);
     auto *cand = new (std::nothrow) std::vector<HMODULE>();
     if (!cand) return;
-    std::vector<HMODULE> ok_unload, unload;
+    tt::BoxVec<HMODULE> ok_unload;   /* lives across DllCanUnloadNow */
+    if (!ok_unload.v) { delete cand; return; }
+    std::vector<HMODULE> unload;
     /* Snapshot all non-probing servers and mark them probing so no concurrent call frees them while we call
      * DllCanUnloadNow unlocked (Win11 26100 RUN27 JG 5: DllCanUnloadNow is asked on every call even for
      * non-matching ThreadingModel/apartment combinations). */
@@ -1528,7 +1531,7 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
         if (can && tt_code_callable((const void *)can)) {
             HRESULT hr = S_FALSE;
             { tt::AppCall app; hr = can(); }
-            if (hr == S_OK) ok_unload.push_back(m);
+            if (hr == S_OK) ok_unload.v->push_back(m);
         }
     }
     uint64_t now_100ns = tt_monotonic_100ns();
@@ -1537,7 +1540,7 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
     pthread_mutex_lock(&servers_lock);
     for (HMODULE m : *cand) {
         bool want = false;
-        for (HMODULE u : ok_unload) if (u == m) { want = true; break; }
+        for (HMODULE u : *ok_unload.v) if (u == m) { want = true; break; }
         for (size_t i = 0; i < servers.size(); i++) {
             if (servers[i].mod != m) continue;
             bool eligible = is_sta ? ((servers[i].models & (SRV_MOD_STA | SRV_MOD_BOTH)) != 0)
@@ -2088,7 +2091,12 @@ HRESULT rot_lookup_obj(IMoniker *name, const std::vector<BYTE> *comp, tt::IUnkno
         rot_unpin({ ck });
         return MK_E_UNAVAILABLE;
     }
-    if (tt_probe_com_iface(obj, 3, true)) { tt::AppCall app; obj->AddRef(); }
+    if (!tt_probe_com_iface(obj, 3, true)) {   /* freed or corrupt: no reference of ours to hand out or release */
+        pin_u.end();
+        rot_unpin({ ck });
+        return MK_E_UNAVAILABLE;
+    }
+    { tt::AppCall app; obj->AddRef(); }
     pin_u.end();
     rot_unpin({ ck });
     long cur_apt = tt_com_apartment();

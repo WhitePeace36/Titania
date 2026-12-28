@@ -2098,16 +2098,18 @@ static std::vector<uint8_t> packed_dib(HANDLE hbm, UINT max_bpp = 0)
     auto ddc = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteDC");
     if (!hbm || !go || !cdc || !gdb || !ddc || go(hbm, (int)sizeof(bm), &bm) <= 0) return {};
     int64_t w = bm.bmWidth, h = bm.bmHeight < 0 ? -(int64_t)bm.bmHeight : bm.bmHeight;
-    if (w <= 0 || w > 16384 || h <= 0 || h > 16384) return {};
+    if (w <= 0 || h <= 0 || w > INT32_MAX || h > INT32_MAX) return {};
     UINT bpp = bm.bmBitsPixel == 1 || bm.bmBitsPixel == 4 || bm.bmBitsPixel == 8 ? bm.bmBitsPixel : 24;
     if (max_bpp && bpp > max_bpp) bpp = max_bpp;
     size_t ncol = bpp <= 8 ? (size_t)1 << bpp : 0;
-    uint64_t img = 0;
-    if (!tt_dib_size((uint64_t)w, (uint64_t)h, bpp, nullptr, &img, 64ull << 20)) return {};
+    uint64_t img = 0;   /* the BMP file's 32-bit size field is the only limit */
+    if (!tt_dib_size((uint64_t)w, (uint64_t)h, bpp, nullptr, &img, UINT32_MAX - 14u - 40u - 4u * 256u) || img > SIZE_MAX) return {};
     struct { uint32_t sz; int32_t w, h; uint16_t pl, bpp; uint32_t comp, isz; int32_t xp, yp; uint32_t cu, ci; uint32_t colors[256]; } bih = {
         40, (int32_t)w, (int32_t)h, 1, (uint16_t)bpp, 0, (uint32_t)img, 0, 0, 0, 0, {}
     };
-    std::vector<uint8_t> out(40 + 4 * ncol + (size_t)img);
+    std::vector<uint8_t> out;
+    if (!tt::try_vec_grow(out, 40 + 4 * ncol + (size_t)img)) return {};
+    out.resize(40 + 4 * ncol + (size_t)img);
     HANDLE dc = cdc(nullptr);
     if (!dc) return {};
     int lines = gdb(dc, hbm, 0, (UINT)h, out.data() + 40 + 4 * ncol, &bih, 0 /* DIB_RGB_COLORS */);
@@ -2254,7 +2256,7 @@ struct OlePictureImpl final : IPicture_ {
                 if (pal_entries > 256) pal_entries = 256;
                 uint64_t hdr_total = 14ull + (uint64_t)biSize + pal_entries * 4ull;
                 if ((biCompression == 0 /* BI_RGB */ || (biCompression == 1 /* BI_RLE8 */ && bpp == 8) || (biCompression == 2 /* BI_RLE4 */ && bpp == 4)) &&
-                    valid_bpp && w > 0 && w <= 16384 && ah > 0 && ah <= 16384 && hdr_total <= (uint64_t)sz) {
+                    valid_bpp && w > 0 && ah > 0 && ah <= INT32_MAX && hdr_total <= (uint64_t)sz) {
                     auto cds = ext_api<HANDLE (WINAPI *)(HANDLE, const void *, UINT, void **, HANDLE, DWORD)>("gdi32", "CreateDIBSection");
                     void *bits = nullptr;
                     HANDLE hbm = nullptr;
@@ -2586,6 +2588,7 @@ struct OlePictureImpl final : IPicture_ {
                     uint16_t bpp;
                     memcpy(&bpp, dib.data() + 14, 2);
                     if (bpp <= 8) off += 4u << bpp;
+                    if (!tt::try_vec_grow(file, 14 + dib.size())) return E_OUTOFMEMORY;
                     file.resize(14 + dib.size());
                     file[0] = 'B'; file[1] = 'M';
                     sz32 = (uint32_t)file.size();
@@ -2613,13 +2616,19 @@ struct OlePictureImpl final : IPicture_ {
                         uint32_t isz = 0;
                         memcpy(image.data() + 8, &h2, 4);
                         memcpy(image.data() + 20, &isz, 4);
+                        size_t comb = 0;
+                        if (!tt::checked_add(image.size(), mask.size() - 48, &comb) || comb > UINT32_MAX - 22u ||
+                            !tt::try_vec_grow(image, comb)) return E_OUTOFMEMORY;
                         image.insert(image.end(), mask.begin() + 48, mask.end());   /* past header + 2 colours */
                     } else {
                         h /= 2;
                     }
+                    size_t fsz = 0;
+                    if (image.size() > UINT32_MAX - 22u || !tt::checked_add((size_t)22, image.size(), &fsz) ||
+                        !tt::try_vec_grow(file, fsz)) return E_OUTOFMEMORY;
                     uint32_t res = (uint32_t)image.size(), off = 22;
                     uint16_t dir[3] = { 0, 1, 1 }, planes = 1;
-                    file.resize(22 + image.size());
+                    file.resize(fsz);
                     uint8_t *f = file.data();
                     memcpy(f, dir, 6);
                     f[6] = (uint8_t)(w < 256 ? w : 0); f[7] = (uint8_t)(h < 256 ? h : 0);
@@ -3019,7 +3028,7 @@ HRESULT WINAPI OlePicPersistTearOff::Save(IStream_ *pStm, BOOL)
     refs.hold(mem, [](void *p) { tt::com_release_safe(static_cast<IStream_ *>(p)); });
     LONG sz = 0;
     hr = o->SaveAsFile(mem, TRUE, &sz);
-    if (hr < 0 || sz < 0 || (uint64_t)sz > (64u << 20)) return hr < 0 ? hr : E_FAIL;
+    if (hr < 0 || sz < 0) return hr < 0 ? hr : E_FAIL;
     uint32_t hdr[2] = { 0x0000746Cu, (uint32_t)sz };
     hr = stream_write_exact(pStm, hdr, 8);
     if (hr >= 0 && sz > 0) {

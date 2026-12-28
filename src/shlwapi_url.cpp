@@ -317,7 +317,7 @@ void escape_into(const WCHAR *url, DWORD flags, wstr &out)
             /* the slashes after "file:": one or three -> "///", two or more -> "//", "//localhost/" -> "///" */
             int n = 0;
             while (is_slash(*p)) { n++; p++; }
-            if (n == 2 && starts_ci(p, "localhost")) { if (is_slash(p[9])) p += 10; n = 3; }
+            if (n == 2 && starts_ci(p, "localhost") && (is_slash(p[9]) || !p[9])) { if (is_slash(p[9])) p += 10; n = 3; }
             if (n == 1 || n == 3) out.append(3, (WCHAR)'/');
             else if (n) out.append(2, (WCHAR)'/');
             if (n) continue;

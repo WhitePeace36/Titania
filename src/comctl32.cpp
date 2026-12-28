@@ -3257,10 +3257,9 @@ static bool il_read_topdown_bits32(HANDLE bmp, int w, int h, il_buf &out)
     auto pCcdc = g32<ccdc_t>("CreateCompatibleDC");
     auto pGdib = g32<gdib_t>("GetDIBits");
     auto pDd = g32<dd_t>("DeleteDC");
-    if (!pCcdc || !pGdib || !pDd || w <= 0 || h <= 0 || w > 32768 || h > 32768) return false;
+    if (!pCcdc || !pGdib || !pDd || w <= 0 || h <= 0) return false;
     size_t npix = 0, nbytes = 0;
-    if (!tt::checked_mul((size_t)w, (size_t)h, &npix) || !tt::checked_mul(npix, sizeof(uint32_t), &nbytes) || nbytes > (64u << 20))
-        return false;
+    if (!tt::checked_mul((size_t)w, (size_t)h, &npix) || !tt::checked_mul(npix, sizeof(uint32_t), &nbytes)) return false;
     free(out.p);
     out.p = (uint32_t *)calloc(npix, sizeof(uint32_t));
     if (!out.p) { out.n = 0; return false; }
@@ -3338,7 +3337,7 @@ static int add_bitmap(imagelist *p, HANDLE bmp, HANDLE mask, COLORREF key)
                             dst_px[(size_t)y * (size_t)b.width + (size_t)x] = il_premul(dst_px[(size_t)y * (size_t)b.width + (size_t)x]);
                 } else {
                     im.has_alpha = false;
-                    if (!gen_mask && b.height > 0 && tt::checked_mul(mask_row_bytes, (size_t)b.height, &mask_total_bytes) && mask_total_bytes <= (8u << 20))
+                    if (!gen_mask && b.height > 0 && tt::checked_mul(mask_row_bytes, (size_t)b.height, &mask_total_bytes))
                         gen_mask = (uint8_t *)calloc(1, mask_total_bytes);
                     if (gen_mask) { need_gen_mask = true; im.key = CLR_NONE_; }
                     for (int y = 0; y < y1; y++)
@@ -3513,9 +3512,9 @@ static void il_rebuild_atlas(imagelist *p)
 {
     if (!p || !p->atlas_dirty || p->cx <= 0 || p->cy <= 0 || p->images.empty()) return;
     il_free_atlas(p);
-    size_t count = p->images.size(), total_h_sz = 0, total_pix = 0;
-    if ((size_t)p->cx > 32768u || !tt::checked_mul(count, (size_t)p->cy, &total_h_sz) || total_h_sz > 32768u ||
-        !tt::checked_mul((size_t)p->cx, total_h_sz, &total_pix) || total_pix > (16u << 20))
+    size_t count = p->images.size(), total_h_sz = 0, total_bytes = 0;
+    if (!tt::checked_mul(count, (size_t)p->cy, &total_h_sz) || total_h_sz > (size_t)INT_MAX ||
+        !tt::checked_mul((size_t)p->cx, total_h_sz, &total_bytes) || !tt::checked_mul(total_bytes, sizeof(uint32_t), &total_bytes))
         return;
     int total_h = (int)total_h_sz;
     bool is_c32 = (p->flags & 0xFEu) == 0x20u /* ILC_COLOR32 */;
@@ -3664,12 +3663,11 @@ static WINAPI BOOL tt_ImageList_SetOverlayImage(void *h, int i, int overlay)
 static bool draw_one_dib32(imagelist *p, const image &im, HDC dc, int x, int y, int cx, int cy, int xbm, int ybm,
                            COLORREF bk, UINT style, DWORD dwRop, DWORD fState, DWORD frame)
 {
-    if (!im.s || !im.s->bmp || cx <= 0 || cy <= 0 || cx > 32768 || cy > 32768) return false;
+    if (!im.s || !im.s->bmp || cx <= 0 || cy <= 0) return false;
     bool need_rop = ((style & 0x40u /* ILD_ROP */) != 0u) && !im.has_alpha;
     if (need_rop) return false;
     size_t npix = 0, nbytes = 0;
-    if (!tt::checked_mul((size_t)cx, (size_t)cy, &npix) || !tt::checked_mul(npix, sizeof(uint32_t), &nbytes) || nbytes > (64u << 20))
-        return false;
+    if (!tt::checked_mul((size_t)cx, (size_t)cy, &npix) || !tt::checked_mul(npix, sizeof(uint32_t), &nbytes)) return false;
     BITMAP_ sb = {};
     if (!bitmap_info(im.s->bmp, &sb) || sb.bpp != 32) return false;
     il_buf spx;
@@ -6280,9 +6278,9 @@ HRESULT il_read_stream(DWORD dwFlags, void *pstm_ptr, void **out_himl)
         int rows = ch / hdr.cy;
         uint64_t cap = 0, flat_w64 = 0, flat_px64 = 0, flat_bytes64 = 0;
         if (cols <= 0 || rows <= 0 || !tt::checked_mul((uint64_t)cols, (uint64_t)rows, &cap) || cap < (uint64_t)hdr.count ||
-            !tt::checked_mul((uint64_t)hdr.count, (uint64_t)hdr.cx, &flat_w64) || flat_w64 > 32768ull ||
+            !tt::checked_mul((uint64_t)hdr.count, (uint64_t)hdr.cx, &flat_w64) || flat_w64 > (uint64_t)INT_MAX ||
             !tt::checked_mul(flat_w64, (uint64_t)hdr.cy, &flat_px64) ||
-            !tt::checked_mul(flat_px64, 4ull, &flat_bytes64) || flat_bytes64 > 64ull * 1024ull * 1024ull) {
+            !tt::checked_mul(flat_px64, 4ull, &flat_bytes64) || flat_bytes64 > SIZE_MAX) {
             tt_ImageList_Destroy(h);
             if (mask_dib) pDo(mask_dib);
             pDo(color_dib);
@@ -7584,7 +7582,7 @@ static HANDLE mirror_bitmap(HANDLE bmp, bool mono)
     struct { LONG type, w, h, wb; WORD planes, bits; void *bits_ptr; } bm = {};
     if (!gob || !gdib || !cdib || !cb || !sdib || !ccdc || !ddc || !gob(bmp, sizeof bm, &bm) || bm.w <= 0 || bm.h <= 0) return nullptr;
     size_t px = 0, row_bytes = 0;
-    if (!tt::checked_mul((size_t)bm.w, (size_t)bm.h, &px) || px > (64u << 20) ||
+    if (!tt::checked_mul((size_t)bm.w, (size_t)bm.h, &px) ||
         !tt::checked_mul(px, sizeof(DWORD), &row_bytes)) return nullptr;
     DWORD *rows = (DWORD *)malloc(row_bytes);
     if (!rows) return nullptr;

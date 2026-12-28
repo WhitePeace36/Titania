@@ -1151,6 +1151,10 @@ public:
         if (out_sz && !out_buf) return cfb::STG_E_INSUFFICIENTMEMORY;
         if (out_sz) memcpy(out_buf, o.b.data(), out_sz);
         tt::UnwindUndo out_u(out_buf, tt_heap_free, false);
+        /* nothing of ours on the heap across the stream's calls: one that raises would leak it */
+        std::vector<Section>().swap(secs);
+        std::vector<uint8_t>().swap(me.raw);
+        std::vector<uint8_t>().swap(o.b);
         HRESULT hr;
         {
             tt::CallOut app;

@@ -6,6 +6,7 @@
 #include "com.h"
 #include "nls.h"
 #include "titania.h"
+#include "util/box_vec.h"
 #include "util/dir_rm.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
@@ -270,7 +271,9 @@ public:
         if (hr < 0) return hr;
         if (got < sizeof(GUID)) return (HRESULT)0x8003001Eu /* STG_E_READFAULT */;
         DWORD cb_extra = (got >= sizeof(hdr)) ? hdr.cb : 0;
-        std::vector<uint8_t> extra;
+        tt::BoxVec<uint8_t> box;   /* lives across the stream's Read */
+        if (!box.v) return E_OUTOFMEMORY;
+        std::vector<uint8_t> &extra = *box.v;
         if (cb_extra > 0) {
             size_t chunk_cap = cb_extra < 65536u ? (size_t)cb_extra : 65536u;
             uint8_t *gchunk = (uint8_t *)tt_heap_alloc(chunk_cap, false);
@@ -312,7 +315,9 @@ public:
         SelfPin pin(this);
         auto *stm = static_cast<IStream_fs *>(pStm);
         GUID cur_clsid{};
-        std::vector<uint8_t> snap;
+        tt::BoxVec<uint8_t> box;   /* lives across the stream's Write */
+        if (!box.v) return E_OUTOFMEMORY;
+        std::vector<uint8_t> &snap = *box.v;
         {
             tt::ScopedLock lk(mu_);
             cur_clsid = clsid_;

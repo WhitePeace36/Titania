@@ -3520,6 +3520,38 @@ static WINAPI HRESULT tt_SHCreateShellItemArrayFromIDLists(UINT cidl, const void
     return hr;
 }
 
+/* CF_HDROP only (Wayland file drops, Win32/Electron drag sources): one item per path of the DROPFILES list */
+static HRESULT items_from_hdrop(IDataObject_s32 *pdo, std::vector<IShellItem_s32 *> &items)
+{
+    FORMATETC_s32 fmt = { 15 /* CF_HDROP */, nullptr, 1 /* DVASPECT_CONTENT */, -1, 1 /* TYMED_HGLOBAL */ };
+    STGMEDIUM_s32 med = {};
+    HRESULT hr;
+    { tt::AppCall app; hr = pdo->GetData(&fmt, &med); }
+    if (hr < 0) return hr;
+    auto rel_med = TT_BUILTIN_FN("ole32", ReleaseStgMedium, void, STGMEDIUM_s32 *);
+    auto query = TT_BUILTIN_FN("shell32", DragQueryFileW, UINT, HANDLE, UINT, WCHAR *, UINT);
+    UINT n = med.tymed == 1 && med.hGlobal && query ? query(med.hGlobal, ~0u, nullptr, 0) : 0;
+    hr = n ? S_OK : E_FAIL;
+    wstr path;
+    for (UINT i = 0; i < n; i++) {
+        UINT len = query(med.hGlobal, i, nullptr, 0);
+        if (!len || !tt::try_str_reserve(path, len)) { hr = len ? E_OUTOFMEMORY : E_FAIL; break; }
+        path.assign(len, 0);
+        query(med.hGlobal, i, path.data(), len + 1);
+        IShellItem_s32 *it = nullptr;
+        hr = tt_SHCreateItemFromParsingName(path.c_str(), nullptr, &IID_IShellItem_s32, (void **)&it);
+        if (hr < 0 || !it) { if (hr >= 0) hr = E_FAIL; break; }
+        if (!sh_vec_grow(items, 1)) { it->Release(); hr = E_OUTOFMEMORY; break; }
+        items.push_back(it);
+    }
+    if (rel_med) rel_med(&med);
+    if (hr < 0) {
+        for (auto *it : items) it->Release();
+        items.clear();
+    }
+    return hr;
+}
+
 static HRESULT items_from_data_object(IDataObject_s32 *pdo, std::vector<IShellItem_s32 *> &items)
 {
     if (!tt_probe_com_iface(pdo, 4, true)) return E_INVALIDARG;
@@ -3527,7 +3559,7 @@ static HRESULT items_from_data_object(IDataObject_s32 *pdo, std::vector<IShellIt
     STGMEDIUM_s32 med = {};
     HRESULT hr;
     { tt::AppCall app; hr = pdo->GetData(&fmt, &med); }
-    if (hr < 0) return hr;
+    if (hr < 0) return items_from_hdrop(pdo, items) >= 0 ? S_OK : hr;
     auto rel_med = TT_BUILTIN_FN("ole32", ReleaseStgMedium, void, STGMEDIUM_s32 *);
     if (med.tymed != 1 || !med.hGlobal) {
         if (rel_med) rel_med(&med);

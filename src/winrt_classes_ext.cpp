@@ -11,6 +11,7 @@
  */
 #include "winrt.h"
 #include "display.h"
+#include "util/box_vec.h"
 #include "util/ascii.h"
 #include "util/base64.h"
 #include "util/call_refs.h"
@@ -3246,10 +3247,13 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GenerateRandom(uint32_t length, IBuffer_ **buffer) override
         {
             if (!tt_probe_out_ptr((void **)buffer)) return E_POINTER;
-            if (length > 64u * 1024u * 1024u) return E_OUTOFMEMORY;
             auto *b = BufferImpl::make(length, nullptr, length);
             if (!b) return E_OUTOFMEMORY;
-            if (length > 0 && RAND_bytes(b->bytes(), (int)length) != 1) { b->Release(); return E_FAIL; }
+            for (uint32_t off = 0; off < length;) {   /* RAND_bytes takes an int */
+                int part = (int)std::min<uint32_t>(length - off, 0x40000000u);
+                if (RAND_bytes(b->bytes() + off, part) != 1) { b->Release(); return E_FAIL; }
+                off += (uint32_t)part;
+            }
             *buffer = b;
             return S_OK;
         }
@@ -3264,7 +3268,6 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
         HRESULT WINAPI CreateFromByteArray(uint32_t valueSize, const uint8_t *value, IBuffer_ **buffer) override
         {
             if (!tt_probe_out_ptr((void **)buffer)) return E_POINTER;
-            if (valueSize > 64u * 1024u * 1024u) return E_OUTOFMEMORY;
             if (valueSize > 0 && (!value || !tt_mem_readable(value, valueSize))) return E_POINTER;
             auto *b = BufferImpl::make(valueSize, value, valueSize);
             if (!b) return E_OUTOFMEMORY;
@@ -10296,7 +10299,9 @@ public:
     /* Must ONLY be called on a TEB-bearing Windows thread. */
     void dispatch_frame_arrived()
     {
-        std::vector<tt::ComBoxNode<tt::IUnknown> *> to_call;
+        tt::BoxVec<tt::ComBoxNode<tt::IUnknown> *> box;   /* lives across Invoke */
+        if (!box.v) return;
+        std::vector<tt::ComBoxNode<tt::IUnknown> *> &to_call = *box.v;
         {
             tt::ScopedLock l(mu_);
             if (closed_) return;
@@ -17439,7 +17444,9 @@ class MemoryBufferReferenceImpl final : public IMemoryBufferReference_ {
             tt::CallRefs refs;
             outer->AddRef();
             refs.hold(outer);
-            std::vector<std::pair<int64_t, tt::IUnknown *>> fire;
+            tt::BoxVec<std::pair<int64_t, tt::IUnknown *>> box;   /* lives across Invoke */
+            if (!box.v) return E_OUTOFMEMORY;
+            std::vector<std::pair<int64_t, tt::IUnknown *>> &fire = *box.v;
             MemoryBufferShared *drop = nullptr;
             {
                 tt::ScopedLock l(outer->mu_);
@@ -17458,7 +17465,7 @@ class MemoryBufferReferenceImpl final : public IMemoryBufferReference_ {
             if (drop) drop->release();
             for (auto &kv : fire) {
                 if (kv.second) {
-                    { tt::AppCall app; reinterpret_cast<ITypedEventHandler_MemRef_ *>(kv.second)->Invoke(outer, nullptr); }
+                    if (tt_probe_com_iface(kv.second, 4, true)) { tt::AppCall app; reinterpret_cast<ITypedEventHandler_MemRef_ *>(kv.second)->Invoke(outer, nullptr); }
                     refs.undo(kv.second);
                 }
             }

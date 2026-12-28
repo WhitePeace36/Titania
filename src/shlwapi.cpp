@@ -673,9 +673,14 @@ static WINAPI LONG tt_SHLoadIndirectString(const WCHAR *src, WCHAR *out, UINT ca
         }
         if (!neg || res_id == 0) return E_FAIL;
         if (mod.find(u'%') != shl::wstr::npos) {
-            WCHAR exp[1024] = {};
             auto ees = SHL_API("kernel32", ExpandEnvironmentStringsW, DWORD, const WCHAR *, WCHAR *, DWORD);
-            if (ees && ees(mod.c_str(), exp, 1024) > 0) mod = exp;
+            DWORD need = ees ? ees(mod.c_str(), nullptr, 0) : 0;
+            shl::wstr exp;
+            if (need && tt::try_str_reserve(exp, need)) {
+                exp.assign(need, 0);
+                DWORD got = ees(mod.c_str(), exp.data(), need);
+                if (got > 0 && got <= need) { exp.resize(got - 1); mod = std::move(exp); }
+            }
         }
         auto lle = SHL_API("kernel32", LoadLibraryExW, HANDLE, const WCHAR *, HANDLE, DWORD);
         auto fl  = SHL_API("kernel32", FreeLibrary, BOOL, HANDLE);

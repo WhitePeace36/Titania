@@ -17,6 +17,7 @@
 #include "user.h"
 #include "com.h"
 #include "istream.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -385,15 +386,6 @@ bool render_one(IDataObject_ *src, const FORMATETC_ &f0)
     free_clip_handle(tymed, h);
     return false;
 }
-template <class T> struct BoxVec {
-    std::vector<T> *v;
-    tt::UnwindUndo u;
-    __attribute__((always_inline)) BoxVec() : v(new (std::nothrow) std::vector<T>()),
-        u(v, [](void *p) { delete static_cast<std::vector<T> *>(p); }, false) {}
-    __attribute__((always_inline)) ~BoxVec() { u.end(); delete v; }
-    BoxVec(const BoxVec &) = delete;
-    BoxVec &operator=(const BoxVec &) = delete;
-};
 void release_src_locked(ClipBox **out) { *out = clip_src; clip_src = nullptr; clip_wnd = nullptr; clip_fmts.clear(); }
 
 LRESULT WINAPI clip_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -410,7 +402,7 @@ LRESULT WINAPI clip_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case 0x0306: {                                   /* WM_RENDERALLFORMATS */
-        BoxVec<FORMATETC_> fmts;
+        tt::BoxVec<FORMATETC_> fmts;
         pthread_mutex_lock(&clip_lock);
         ClipBox *box = (clip_wnd == h) ? clip_src : nullptr;
         if (box) box->pin();
@@ -842,7 +834,7 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
         if (old) old->unpin();
         return closed ? S_OK : CLIPBRD_E_CANT_CLOSE;
     }
-    BoxVec<FORMATETC_> fmts;
+    tt::BoxVec<FORMATETC_> fmts;
     if (!fmts.v) { close_undo.end(); CloseClipboard_(); return E_OUTOFMEMORY; }
     /* Windows' order: "DataObject" (the owner window handle), the offered formats, then "Ole Private Data".
      * Win11 26100 (S146-RP-04): even if EnumFormatEtc fails, the owner data object is still recorded on the
@@ -865,7 +857,7 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
         }
         tt::UnwindUndo enum_undo(e, clip_undo_release_enum, false);
         FORMATETC_ f;
-        BoxVec<UINT> placed_cfs;
+        tt::BoxVec<UINT> placed_cfs;
         if (!placed_cfs.v) { enum_undo.end(); tt::com_release_safe(e); close_undo.end(); CloseClipboard_(); return E_OUTOFMEMORY; }
         for (ULONG got = 0; fmts.v->size() < 4096; ) {
             got = 0;
@@ -920,7 +912,7 @@ static WINAPI HRESULT tt_OleFlushClipboard(void)
     /* Windows: once this thread has an OLE clipboard window, flushing while another window owns the clipboard fails */
     U32(GetClipboardOwner, HWND (WINAPI *)(void));
     if (tls_clip_wnd && GetClipboardOwner_() != tls_clip_wnd) return E_FAIL;
-    BoxVec<FORMATETC_> fmts;
+    tt::BoxVec<FORMATETC_> fmts;
     pthread_mutex_lock(&clip_lock);
     ClipBox *box = clip_wnd ? clip_src : nullptr;
     if (box) box->pin();

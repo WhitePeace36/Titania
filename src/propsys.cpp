@@ -17,6 +17,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
 #include "util/guest_array.h"
@@ -1614,7 +1615,9 @@ public:
     {
         if (!pStm || !tt_probe_com_slots(pStm, { 4 }, true)) return E_INVALIDARG_;
         auto *stm = static_cast<ISeqStream_ps *>(pStm);
-        std::vector<BYTE> data;
+        tt::BoxVec<BYTE> box;   /* lives across the stream's Write */
+        if (!box.v) return E_OUTOFMEMORY_;
+        std::vector<BYTE> &data = *box.v;
         HRESULT hr;
         { tt::ScopedLock lk(lock_); hr = serialize_locked(data); }
         if (hr < 0) return hr;
@@ -7499,7 +7502,7 @@ static WINAPI HRESULT tt_WinRTPropertyValueToPropVariant(tt::IUnknown *punk, PRO
     if (!pv_out || !tt_mem_writable(pv_out, sizeof(*pv_out))) return E_INVALIDARG;
     memset(pv_out, 0, sizeof(*pv_out));
     if (!punk) return S_OK; /* NULL WinRT IInspectable -> VT_EMPTY */
-    if (!tt_probe_com_slots(punk, { 0 }, false)) return E_INVALIDARG;
+    if (!tt_probe_com_slots(punk, { 0, 1 }, false)) return E_INVALIDARG;
 
     IPropertyValue_ps *ipv = nullptr;
     HRESULT hr = E_NOINTERFACE;
@@ -7519,6 +7522,11 @@ static WINAPI HRESULT tt_WinRTPropertyValueToPropVariant(tt::IUnknown *punk, PRO
     int32_t ptype = 0;
     { tt::AppCall app; hr = ipv->get_Type(&ptype); }
     if (hr < 0) return hr;
+
+    /* the IPropertyValue slot of the getter for each type handled below (get_Type is 6) */
+    size_t slot = ptype >= 1 && ptype <= 12 ? (size_t)ptype + 7 : ptype == 14 ? 21 : ptype == 15 ? 22 : ptype == 16 ? 20
+                : ptype >= 1025 && ptype <= 1036 ? (size_t)ptype - 999 : ptype == 1038 ? 40 : ptype == 1040 ? 39 : 0;
+    if (slot && !tt_probe_com_slots(ipv, { slot }, false)) return E_INVALIDARG;
 
     auto pWinGetRaw = (const WCHAR *(WINAPI *)(HSTRING_ps, uint32_t *))tt_builtin_lookup("combase", "WindowsGetStringRawBuffer");
     auto pWinDelStr = (HRESULT (WINAPI *)(HSTRING_ps))tt_builtin_lookup("combase", "WindowsDeleteString");
@@ -7647,7 +7655,7 @@ static WINAPI HRESULT tt_WinRTPropertyValueToPropVariant(tt::IUnknown *punk, PRO
         uint32_t cnt = 0; uint8_t *p = nullptr;
         { tt::AppCall app; hr = ipv->GetBooleanArray(&cnt, &p); }
         if (hr >= 0) {
-            if (cnt && !p) return E_FAIL;
+            if (cnt && (!p || !tt_mem_readable(p, cnt))) return E_FAIL;
             size_t bytes = 0;
             short *dst = nullptr;
             if (cnt) {
@@ -7668,8 +7676,8 @@ static WINAPI HRESULT tt_WinRTPropertyValueToPropVariant(tt::IUnknown *punk, PRO
         uint32_t cnt = 0; HSTRING_ps *p = nullptr;
         { tt::AppCall app; hr = ipv->GetStringArray(&cnt, &p); }
         if (hr >= 0) {
-            if (cnt && !p) return E_FAIL;
             size_t ptr_bytes = 0;
+            if (cnt && (!p || !tt::checked_mul((size_t)cnt, sizeof(*p), &ptr_bytes) || !tt_mem_readable(p, ptr_bytes))) return E_FAIL;
             WCHAR **dst = nullptr;
             if (cnt) {
                 if (!tt::checked_mul((size_t)cnt, sizeof(WCHAR *), &ptr_bytes) ||

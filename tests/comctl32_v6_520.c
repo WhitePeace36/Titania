@@ -760,8 +760,11 @@ static void test_r1_regressions(HMODULE cc)
             LARGE_INTEGER z; z.QuadPart = 0;
             IStream_Seek(stm_oom, z, STREAM_SEEK_SET, NULL);
             void *oom_out = (void *)(INT_PTR)0x1234;
-            CHECK(FAILED(pReadEx(ILP_DOWNLEVEL, stm_oom, &kIID_IImageList, &oom_out)) && oom_out == NULL,
-                  "R1 il_read_stream rejects >64 MiB 32-bpp OOM amplification bomb");
+            /* Hunt 22 S4: no artificial cap, a valid 256 x (32x4096) list loads as on Windows (128 MiB 32-bpp strip) */
+            CHECK(pReadEx(ILP_DOWNLEVEL, stm_oom, &kIID_IImageList, &oom_out) == S_OK && oom_out &&
+                  ImageList_GetImageCount((HIMAGELIST)oom_out) == 256,
+                  "R1 il_read_stream loads a 128 MiB 32-bpp list (no artificial cap)");
+            if (oom_out && oom_out != (void *)(INT_PTR)0x1234) ((Iml2Obj *)oom_out)->lpVtbl->Release((Iml2Obj *)oom_out);
             IStream_Release(stm_oom);
         }
     }
