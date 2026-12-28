@@ -306,6 +306,10 @@ struct reader {
     unsigned pending_cp = 1252;
     std::u16string fontname;     /* \fonttbl: the face being read */
     font_entry *cur_font = nullptr;
+    size_t font_depth = 0;
+    bool fonttbl_need_close = false;
+    bool is_urtf = false;
+    DWORD parse_err = 0;
     std::u16string label;        /* \pntext/\listtext of the paragraph being read */
     std::u16string pntxt_before, pntxt_after;
     PF pn;                       /* \pn properties being read */
@@ -324,6 +328,10 @@ struct reader {
     font_entry *find_font(int num) { for (auto &f : fonts) if (f.num == num) return &f; return nullptr; }
     unsigned cur_cp()
     {
+        if (st.dest == D_FONTTBL && cur_font) {
+            if (cur_font->cpg) return cur_font->cpg;
+            return cur_font->charset == 2 ? ansicpg : charset_cp(cur_font->charset, ansicpg);
+        }
         font_entry *f = find_font(st.font >= 0 ? st.font : deff);
         if (!f) return ansicpg;
         if (f->wingdings) return CP_WINGDINGS_INTERNAL;
@@ -410,11 +418,12 @@ struct reader {
         }
         fontname.clear();
         cur_font = nullptr;
+        font_depth = 0;
     }
     void par(char16_t mark = u'\r')
     {
         flush();
-        if (st.dest != D_TEXT) return;
+        if (st.dest != D_TEXT && st.dest != D_FONTTBL && st.dest != D_COLORTBL) return;
         PF f = st.pf;
         if (have_pn) { /* keep \pn numbering */ }
         else if (!label.empty() && !f.numbering) f.label = intern(label);
@@ -444,7 +453,11 @@ struct reader {
         if (stack.empty()) return;
         dest_t was = st.dest;
         size_t depth = stack.size();
-        if (was == D_FONTTBL && cur_font) end_font();
+        if (was == D_FONTTBL && cur_font) {
+            bool sub_unterm = (depth == font_depth && stack.back().dest == D_FONTTBL);
+            if (depth == font_depth || stack.back().dest != D_FONTTBL) end_font();
+            if (sub_unterm) fonttbl_need_close = true;
+        }
         if (was == D_COLORTBL && (cur_color.set)) { colors.push_back(cur_color); cur_color = {}; }
         st = stack.back();
         stack.pop_back();
@@ -528,9 +541,11 @@ struct reader {
             return;
         }
         if (st.dest == D_FONTTBL) {
-            if (IS("f")) { flush(); if (cur_font) end_font(); fonts.push_back({}); fonts.back().num = arg; cur_font = &fonts.back(); fontname.clear(); cf_dirty = true; }
+            if (IS("f")) { flush(); if (cur_font) end_font(); fonts.push_back({}); fonts.back().num = arg; cur_font = &fonts.back(); font_depth = stack.size(); fontname.clear(); cf_dirty = true; }
             else if (IS("fcharset") && cur_font) { cur_font->charset = arg; cf_dirty = true; }
             else if (IS("cpg") && cur_font) cur_font->cpg = (unsigned)arg;
+            else if (IS("u")) { flush(); d->push((char16_t)(arg < 0 ? arg + 65536 : arg), current_cfi(), 0); skip = st.uc; }
+            else if (IS("par") || IS("sect") || IS("page")) { par(); }
             else control_text(w, has_arg, arg);
             return;
         }
@@ -538,6 +553,7 @@ struct reader {
             if (IS("red")) { cur_color.c = (cur_color.c & 0xFFFF00) | (DWORD)(arg & 0xFF); cur_color.set = true; }
             else if (IS("green")) { cur_color.c = (cur_color.c & 0xFF00FF) | ((DWORD)(arg & 0xFF) << 8); cur_color.set = true; }
             else if (IS("blue")) { cur_color.c = (cur_color.c & 0x00FFFF) | ((DWORD)(arg & 0xFF) << 16); cur_color.set = true; }
+            else if (IS("par") || IS("sect") || IS("page")) { par(); }
             return;
         }
 
@@ -549,7 +565,14 @@ struct reader {
         if (IS("ansicpg")) { if (arg > 0) ansicpg = (unsigned)arg; return; }
         if (IS("deff")) { deff = arg; cf_dirty = true; return; }
         if (IS("uc")) { st.uc = arg < 0 ? 0 : arg; return; }
-        if (IS("u")) { flush(); put((char16_t)(arg < 0 ? arg + 65536 : arg)); skip = st.uc; return; }
+        if (IS("u")) {
+            flush();
+            char16_t uc = (char16_t)(arg < 0 ? arg + 65536 : arg);
+            if (st.dest == D_TEXT) d->push(uc, current_cfi(), 0);
+            else put(uc);
+            skip = st.uc;
+            return;
+        }
 
         /* character formats */
         CF &c = st.cf;
@@ -702,10 +725,23 @@ struct reader {
     {
         while (p < end) {
             unsigned char ch = (unsigned char)*p++;
+            if (fonttbl_need_close && st.dest == D_FONTTBL) {
+                if (ch == '}') {
+                    fonttbl_need_close = false;
+                } else if (ch == '\r' || ch == '\n') {
+                    continue;
+                } else if (ch == ';') {
+                    fonttbl_need_close = false;
+                    continue;
+                } else {
+                    parse_err = (DWORD)-14;
+                    break;
+                }
+            }
             if (ch == '{') { if (skip > 0) skip = 0; group_open(); continue; }
             if (ch == '}') { if (skip > 0) skip = 0; group_close(); if (stack.empty()) break; continue; }
             if (ch == '\\') {
-                if (p >= end) break;
+                if (p >= end) { pending.clear(); break; }
                 unsigned char n = (unsigned char)*p;
                 if (n == '\'') {   /* \'hh */
                     p++;
@@ -716,6 +752,7 @@ struct reader {
                     byte((unsigned char)v);
                     continue;
                 }
+                if (n >= 0x80) continue;   /* Win11: non-ASCII after '\' is text, not a control symbol */
                 if (!ascii_isalpha(n)) {   /* control symbol */
                     p++;
                     if (n == '\\' || n == '{' || n == '}') { if (skip > 0) { skip--; continue; } byte(n); continue; }
@@ -741,7 +778,8 @@ struct reader {
                 bool neg = false, has = false; long v = 0;
                 if (p < end && *p == '-' && p + 1 < end && ascii_isdigit((unsigned char)p[1])) { neg = true; p++; }
                 while (p < end && ascii_isdigit((unsigned char)*p)) { has = true; if (v < 100000000) v = v * 10 + (*p - '0'); p++; }
-                if (p < end && *p == ' ') p++;
+                if (p >= end) break;   /* truncated control word at EOF: abort before executing it */
+                if (*p == ' ') p++;
                 if (neg) v = -v;
                 control(word, has, (int)v);
                 continue;
@@ -753,7 +791,12 @@ struct reader {
                 continue;
             }
             if (st.dest == D_PN) continue;
+            if (ch == 0x0B && st.dest == D_TEXT) { par(); continue; }
             if (ch == 0) { if (st.dest == D_TEXT) byte(' '); continue; }   /* NUL bytes in the stream read as spaces */
+            if (ch >= 0x80 && !is_urtf && cur_cp() == 1252) {
+                if (st.dest != D_SKIP) text((char16_t)ch);
+                continue;
+            }
             byte(ch);
         }
         flush();
@@ -762,9 +805,9 @@ struct reader {
 
 }   // namespace
 
-bool rtf_read(const char *data, size_t n, const CF &base, const PF &base_pf, bool strip_last, doc *out, bool *eof_err, bool allow_bare_brace)
+bool rtf_read(const char *data, size_t n, const CF &base, const PF &base_pf, bool strip_last, doc *out, DWORD *rtf_err, bool allow_bare_brace)
 {
-    if (eof_err) *eof_err = false;
+    if (rtf_err) *rtf_err = 0;
     size_t start = 0;
     bool ok_hdr = is_rtf(data, n);
     if (!ok_hdr && allow_bare_brace && data && n > 0) {
@@ -774,11 +817,14 @@ bool rtf_read(const char *data, size_t n, const CF &base, const PF &base_pf, boo
     }
     if (!ok_hdr) return false;
     reader r(data + start, n - start, base, base_pf, out);
+    r.is_urtf = (n - start >= 6 && !memcmp(data + start, "{\\urtf", 6));
     r.run();
-    if (eof_err) *eof_err = (!r.stack.empty() || r.too_deep > 0);
+    bool unclosed = (!r.stack.empty() || r.too_deep > 0);
+    if (rtf_err) *rtf_err = r.parse_err ? r.parse_err : (unclosed ? 0x80070026u : 0u);
     /* the paragraph of the last characters without a \par keeps the base format; a final \par
-     * of a whole-document load becomes the document's final paragraph mark */
-    if (strip_last && out->size() && (out->text.back() == u'\r' || (allow_bare_brace && out->text.back() == 0x0B))) {
+     * of a whole-document load becomes the document's final paragraph mark (unless truncated/aborted) */
+    if (strip_last && !unclosed && !r.parse_err && out->size() &&
+        (out->text.back() == u'\r' || (allow_bare_brace && out->text.back() == 0x0B))) {
         out->end_pf = out->pf.back();
         out->end_cf = out->cf.back();
         out->text.pop_back(); out->cf.pop_back(); out->pf.pop_back();
@@ -848,8 +894,16 @@ std::string rtf_write(const doc &d, int from, int to)
     for (size_t i = 0; i < fonts.size(); i++) {
         std::u16string face = interned(fonts[i].first);
         if (face.empty()) face = u"System";
-        snprintf(buf, sizeof buf, "{\\f%d\\fnil\\fcharset%d ", (int)i, fonts[i].second == 1 ? 0 : fonts[i].second);
-        o += buf; o += ascii_or_escaped(face); o += ";}";
+        int cs = fonts[i].second == 1 ? 0 : fonts[i].second;
+        snprintf(buf, sizeof buf, "{\\f%d\\fnil\\fcharset%d ", (int)i, cs);
+        o += buf;
+        std::string enc = cp_encode(cs == 2 ? 1252u : charset_cp(cs, 1252), face);
+        for (unsigned char b : enc) {
+            if (b == '\\' || b == '{' || b == '}') { o += '\\'; o += (char)b; }
+            else if (b < 0x20 || b >= 0x80 || b == ';') { snprintf(buf, sizeof buf, "\\'%02x", b); o += buf; }
+            else o += (char)b;
+        }
+        o += ";}";
     }
     o += "}\r\n";
     if (!colors.empty()) {

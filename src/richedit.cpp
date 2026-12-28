@@ -1620,14 +1620,14 @@ static void expand_doc_crlf_v1(doc &nd)
     }
     nd.text = std::move(nt); nd.cf = std::move(nc); nd.pf = std::move(np);
 }
-int load_rtf(re *e, const char *data, size_t n, bool selection, bool keep_undo, bool *eof_err = nullptr, bool allow_bare_brace = false)
+int load_rtf(re *e, const char *data, size_t n, bool selection, bool keep_undo, DWORD *rtf_err = nullptr, bool allow_bare_brace = false)
 {
     doc nd;
     if (selection) {
         int lo = std::min(sel_lo(e), len(e));
         CF base = e->ins_cf;
         PF bpf = e->d.pfs[pf_at(e, lo)];
-        if (!rtf_read(data, n, base, bpf, false, &nd, eof_err, allow_bare_brace)) return -1;
+        if (!rtf_read(data, n, base, bpf, false, &nd, rtf_err, allow_bare_brace)) return -1;
         if (e->version == 1) expand_doc_crlf_v1(nd);
         DeadOleGuard dead;
         int hi = std::min(sel_hi(e), len(e));
@@ -1654,7 +1654,7 @@ int load_rtf(re *e, const char *data, size_t n, bool selection, bool keep_undo, 
         dead.flush();
         return nd.size();
     }
-    if (!rtf_read(data, n, e->def_cf, e->def_pf, true, &nd, eof_err, allow_bare_brace)) return -1;
+    if (!rtf_read(data, n, e->def_cf, e->def_pf, true, &nd, rtf_err, allow_bare_brace)) return -1;
     if (e->version == 1) expand_doc_crlf_v1(nd);
     int count = nd.size();
     set_document(e, nd, keep_undo);
@@ -2121,9 +2121,9 @@ LRESULT stream_in(re *e, WPARAM fmt, EDITSTREAM_ *es)
             else set_document(e, text_doc(e, u""), false);
             return 0;
         }
-        bool eof_err = false;
-        int r = load_rtf(e, raw, data->size(), sel, false, &eof_err, v1_brace);
-        if (eof_err && !stream_err) tt_poke(&es->error, 0x80070026u); /* HRESULT_FROM_WIN32(ERROR_HANDLE_EOF) */
+        DWORD rtf_err = 0;
+        int r = load_rtf(e, raw, data->size(), sel, false, &rtf_err, v1_brace);
+        if (rtf_err && !stream_err) tt_poke(&es->error, rtf_err);
         if (r >= 0) e->modified = true;   /* unlike WM_SETTEXT, a stream marks the text modified (Windows) */
         return r < 0 ? 0 : r;
     }
@@ -5066,7 +5066,8 @@ HRESULT RE_THISCALL ts_TxGetText(re_ITextServices *iface, WCHAR **pbstrText)
     if (!pbstrText || !tt_mem_writable(pbstrText, sizeof(*pbstrText))) return (HRESULT)0x80004003; /* E_POINTER */
     *pbstrText = nullptr;
     text_services *s = ts_from_ts(iface);
-    std::u16string t = range_text(&s->editor, 0, len(&s->editor), false, false);
+    /* Win11 26100: multiline ITextServices::TxGetText includes the final EOP '\r' (0x000D); single-line omits it. */
+    std::u16string t = range_text(&s->editor, 0, len(&s->editor) + 1, false, true);
     WCHAR *b = tt_SysAllocStringLen((const WCHAR *)t.data(), (UINT)t.size());
     if (!b) return (HRESULT)0x8007000E; /* E_OUTOFMEMORY */
     *pbstrText = b;

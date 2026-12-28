@@ -200,7 +200,8 @@ static void test_richedit_dll(const char *dll_name)
             CHECK(ts->lpVtbl->TxSetText(ts, L"Hello Titania") == S_OK, "%s TxSetText", dll_name);
             CHECK(host.view_changes > 0, "%s TxSetText notifies host", dll_name);
             BSTR b = NULL;
-            CHECK(ts->lpVtbl->TxGetText(ts, &b) == S_OK && b && wcscmp(b, L"Hello Titania") == 0, "%s TxGetText mismatch", dll_name);
+            /* Win11 26100 (p8s5 re_tx_drop): multiline ITextServices::TxGetText includes trailing EOP '\r'. */
+            CHECK(ts->lpVtbl->TxGetText(ts, &b) == S_OK && b && wcscmp(b, L"Hello Titania\r") == 0, "%s TxGetText mismatch", dll_name);
             if (b) SysFreeString(b);
             LRESULT lr = 0;
             CHECK(ts->lpVtbl->TxSendMessage(ts, WM_GETTEXTLENGTH, 0, 0, &lr) == S_OK && lr == 13, "%s TxSendMessage WM_GETTEXTLENGTH=%ld", dll_name, (long)lr);
@@ -213,7 +214,7 @@ static void test_richedit_dll(const char *dll_name)
                 struct { DWORD flags; UINT codepage; } st = { 2 /* ST_SELECTION */, 1200 };
                 CHECK(ts->lpVtbl->TxSendMessage(ts, WM_USER + 97 /* EM_SETTEXTEX */, (WPARAM)&st, (LPARAM)L"?", &lr) == S_OK, "%s EM_SETTEXTEX(ST_SELECTION) after (-1,-1)", dll_name);
                 BSTR b2 = NULL;
-                CHECK(ts->lpVtbl->TxGetText(ts, &b2) == S_OK && b2 && wcscmp(b2, L"Hello Titania!?") == 0, "%s H1 text mismatch", dll_name);
+                CHECK(ts->lpVtbl->TxGetText(ts, &b2) == S_OK && b2 && wcscmp(b2, L"Hello Titania!?\r") == 0, "%s H1 text mismatch", dll_name);
                 if (b2) SysFreeString(b2);
             }
             /* M5 regression: single-line windowless respects TXTBIT_MULTILINE == 0 */

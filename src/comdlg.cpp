@@ -3280,6 +3280,7 @@ public:
 };
 class SaveDialog final : public DialogBase<SaveDialog, IFileSaveDialog_> {
     tt::ComBox<comdlg_shell::IPropertyStore_cd> props_;
+    bool collected_ = false;
 public:
     SaveDialog() : DialogBase(true) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi_common(iid, out, IID_IFileSaveDialog); }
@@ -3336,31 +3337,34 @@ public:
         Release();
         return ret;
     }
-    HRESULT WINAPI SetCollectedProperties(void *pList, BOOL) override
+    HRESULT WINAPI SetCollectedProperties(void *pList, BOOL append_default) override
     {
         tt_undo_left();
         if (pList && !tt_probe_com_slots(pList, { 0, 1, 2 }, false)) return E_INVALIDARG;
+        collected_ = (pList != nullptr) || (append_default != FALSE);
+        return S_OK;
+    }
+    HRESULT WINAPI GetProperties(void **ppStore) override
+    {
+        tt_undo_left();
+        /* Win11 26100: requires property collection enabled AND dialog showing/shown; leaves *ppStore untouched on failure. */
+        if (!collected_ || (!showing_ && !shown_ok_)) return E_UNEXPECTED;
+        if (!ppStore || !tt_mem_writable(ppStore, sizeof(*ppStore))) return E_POINTER;
+        *ppStore = nullptr;
         if (!props_) {
             typedef HRESULT (WINAPI *pscmps_t)(const GUID *, void **);
             auto fn = (pscmps_t)tt_builtin_lookup("propsys", "PSCreateMemoryPropertyStore");
             if (!fn) return E_OUTOFMEMORY;
             GUID g = comdlg_shell::IID_IPropertyStore_cd;
             asm volatile("" : "+m"(g));
-            comdlg_shell::IPropertyStore_cd *ps = nullptr;
-            HRESULT hr = fn(&g, (void **)&ps);
-            if (hr < 0 || !ps) return hr < 0 ? hr : E_OUTOFMEMORY;
-            auto box = tt::ComBox<comdlg_shell::IPropertyStore_cd>::adopt(ps);
+            comdlg_shell::IPropertyStore_cd *nps = nullptr;
+            HRESULT hr = fn(&g, (void **)&nps);
+            if (hr < 0 || !nps) return hr < 0 ? hr : E_OUTOFMEMORY;
+            auto box = tt::ComBox<comdlg_shell::IPropertyStore_cd>::adopt(nps);
             if (!box) return E_OUTOFMEMORY;
             props_ = std::move(box);
         }
-        return S_OK;
-    }
-    HRESULT WINAPI GetProperties(void **ppStore) override
-    {
-        tt_undo_left();
         comdlg_shell::IPropertyStore_cd *ps = props_.get();
-        if (!ps) return E_UNEXPECTED; /* Win11 26100 leaves *ppStore untouched */
-        if (!ppStore || !tt_mem_writable(ppStore, sizeof(*ppStore))) return E_POINTER;
         tt::UnwindUndo self_undo(static_cast<IFileSaveDialog_ *>(this), [](void *p) { static_cast<IFileSaveDialog_ *>(p)->Release(); });
         AddRef();
         if (tt_probe_com_slots(ps, { 1 }, false)) { tt::AppCall app; ps->AddRef(); }

@@ -18963,3 +18963,9 @@ src/ntdll_obj.cpp                     ^test_fuzz_r10_1440\b
 src/ntdll_vm.cpp                      ^test_fuzz_r10_1440\b
 src/ntdll_sysadmin_syscalls.cpp       ^test_fuzz_r10_1440\b
 tests/test_fuzz_r10_1440.c            ^test_fuzz_r10_1440\b
+# test_fuzz_f26_1440: Pass-1 Win11 26100 Wave F26 comdlg + richedit parity fixes
+src/comdlg.cpp                        ^test_fuzz_f26_1440\b
+src/richedit.h                        ^test_fuzz_f26_1440\b
+src/richedit.cpp                      ^test_fuzz_f26_1440\b
+src/richedit_rtf.cpp                  ^test_fuzz_f26_1440\b
+tests/test_fuzz_f26_1440.c            ^test_fuzz_f26_1440\b

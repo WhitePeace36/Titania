@@ -1322,13 +1322,14 @@ static void test_comdlg(void)
         CHECK(IFileSaveDialog_GetProperties(fsd, &ps) == E_UNEXPECTED && ps == (IPropertyStore *)(ULONG_PTR)0xdeadbeef,
               "GetProperties before Set -> E_UNEXPECTED");
 
-        /* SetCollectedProperties creates a real IPropertyStore */
+        /* Win11 26100 (p8s5 fsd_getprop_coll): SetCollectedProperties(NULL, FALSE) succeeds
+         * without enabling property collection, so GetProperties stays E_UNEXPECTED and leaves *ppStore untouched. */
         CHECK(IFileSaveDialog_SetCollectedProperties(fsd, NULL, FALSE) == S_OK, "SetCollectedProperties");
-        ps = NULL;
-        CHECK(IFileSaveDialog_GetProperties(fsd, &ps) == S_OK && ps != NULL, "GetProperties after SetCollectedProperties");
-        if (ps) IPropertyStore_Release(ps);
+        ps = (IPropertyStore *)(ULONG_PTR)0xdeadbeef;
+        CHECK(IFileSaveDialog_GetProperties(fsd, &ps) == E_UNEXPECTED && ps == (IPropertyStore *)(ULONG_PTR)0xdeadbeef,
+              "GetProperties after SetCollectedProperties(NULL, FALSE) -> E_UNEXPECTED");
 
-        /* SetProperties stores caller's IPropertyStore and GetProperties returns it */
+        /* SetProperties stores caller's IPropertyStore; before Show() Win11 26100 GetProperties stays E_UNEXPECTED. */
         IPropertyStore *ps_in = NULL;
         HMODULE hps = LoadLibraryA("propsys.dll");
         typedef HRESULT (WINAPI *pscmps_t)(REFIID, void **);
@@ -1343,17 +1344,10 @@ static void test_comdlg(void)
             val.pwszVal = L"Wave4Title";
             CHECK(IPropertyStore_SetValue(ps_in, &pk, &val) == S_OK, "SetValue PKEY_Title");
             CHECK(IFileSaveDialog_SetProperties(fsd, ps_in) == S_OK, "SetProperties");
-            IPropertyStore *ps_out = NULL;
-            CHECK(IFileSaveDialog_GetProperties(fsd, &ps_out) == S_OK && ps_out == ps_in, "GetProperties matches ps_in");
-            if (ps_out) {
-                PROPVARIANT got;
-                PropVariantInit(&got);
-                CHECK(IPropertyStore_GetValue(ps_out, &pk, &got) == S_OK && got.vt == VT_LPWSTR &&
-                      got.pwszVal && wcscmp(got.pwszVal, L"Wave4Title") == 0,
-                      "GetProperties PKEY_Title round-trip vt=%u", got.vt);
-                PropVariantClear(&got);
-                IPropertyStore_Release(ps_out);
-            }
+            IPropertyStore *ps_out = (IPropertyStore *)(ULONG_PTR)0xdeadbeef;
+            CHECK(IFileSaveDialog_GetProperties(fsd, &ps_out) == E_UNEXPECTED &&
+                  ps_out == (IPropertyStore *)(ULONG_PTR)0xdeadbeef,
+                  "GetProperties before Show -> E_UNEXPECTED");
 
             /* ApplyProperties on a real temp file IShellItem */
             WCHAR tdir[MAX_PATH], tfile[MAX_PATH];
