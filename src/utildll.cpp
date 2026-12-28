@@ -189,7 +189,8 @@ static WINAPI USHORT tt_ElapsedTimeString(const ELAPSEDTIME_ *pElapsedTime, BOOL
         snprintf(tmp, sizeof(tmp), "%u:%02u",
                  pElapsedTime->hours, pElapsedTime->minutes);
     }
-    return (USHORT)copy_ascii_to_wbuf(tmp, pBuffer, cchBuffer);
+    copy_ascii_to_wbuf(tmp, pBuffer, cchBuffer);
+    return 0; /* Win11 26100 returns 0 (ERROR_SUCCESS), not string length */
 }
 
 static WINAPI USHORT tt_DateTimeString(const FILETIME_ *pTime, WCHAR *pBuffer, USHORT cchBuffer)
@@ -435,38 +436,39 @@ static WINAPI void tt_CachedGetUserFromSid(const void *pSid, WCHAR *pUserName, U
 {
     if (!pcchUserName || !tt_mem_writable(pcchUserName, sizeof(ULONG))) return;
     std::string key;
-    if (!sid_bytes(pSid, &key)) {
-        *pcchUserName = 0;
-        return;
-    }
     std::u16string user;
-    bool found = false;
-    {
-        tt::ScopedLock lk(g_util_lock);
-        auto it = g_sid_user_cache.find(key);
-        if (it != g_sid_user_cache.end()) {
-            user = it->second.first;
-            g_sid_user_lru.splice(g_sid_user_lru.end(), g_sid_user_lru, it->second.second);
-            found = true;
-        }
-    }
-    if (!found) {
-        if (lookup_user_from_sid_uncached(pSid, &user)) {
+    if (!sid_bytes(pSid, &key)) {
+        /* Win11 26100 writes L"(unknown)" (*pcchUserName = 9) for NULL/invalid SIDs */
+        user = u"(unknown)";
+    } else {
+        bool found = false;
+        {
             tt::ScopedLock lk(g_util_lock);
             auto it = g_sid_user_cache.find(key);
             if (it != g_sid_user_cache.end()) {
-                it->second.first = user;
+                user = it->second.first;
                 g_sid_user_lru.splice(g_sid_user_lru.end(), g_sid_user_lru, it->second.second);
-            } else {
-                if (g_sid_user_cache.size() >= 512 && !g_sid_user_lru.empty()) {
-                    g_sid_user_cache.erase(g_sid_user_lru.front());
-                    g_sid_user_lru.pop_front();
-                }
-                g_sid_user_lru.push_back(key);
-                g_sid_user_cache.emplace(key, std::make_pair(user, std::prev(g_sid_user_lru.end())));
+                found = true;
             }
-        } else {
-            user = u"Unknown";
+        }
+        if (!found) {
+            if (lookup_user_from_sid_uncached(pSid, &user)) {
+                tt::ScopedLock lk(g_util_lock);
+                auto it = g_sid_user_cache.find(key);
+                if (it != g_sid_user_cache.end()) {
+                    it->second.first = user;
+                    g_sid_user_lru.splice(g_sid_user_lru.end(), g_sid_user_lru, it->second.second);
+                } else {
+                    if (g_sid_user_cache.size() >= 512 && !g_sid_user_lru.empty()) {
+                        g_sid_user_cache.erase(g_sid_user_lru.front());
+                        g_sid_user_lru.pop_front();
+                    }
+                    g_sid_user_lru.push_back(key);
+                    g_sid_user_cache.emplace(key, std::make_pair(user, std::prev(g_sid_user_lru.end())));
+                }
+            } else {
+                user = u"(unknown)";
+            }
         }
     }
     ULONG need = (ULONG)(user.size() + 1);

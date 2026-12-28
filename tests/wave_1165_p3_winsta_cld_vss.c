@@ -730,8 +730,8 @@ static void test_utildll(void)
     CHECK(fCmpEl(&e1, &e2, FALSE) == -1 && fCmpEl(&e1, &e2, TRUE) == 0, "CompareElapsedTime");
 
     WCHAR tbuf[64] = {0};
-    CHECK(fElStr(&e1, TRUE, tbuf, 64) > 0 && wcscmp(tbuf, L"1+02:03:04") == 0, "ElapsedTimeString(full)");
-    CHECK(fElStr(&e1, FALSE, tbuf, 64) > 0 && wcscmp(tbuf, L"1+02:03") == 0, "ElapsedTimeString(short)");
+    CHECK(fElStr(&e1, TRUE, tbuf, 64) == 0 && wcscmp(tbuf, L"1+02:03:04") == 0, "ElapsedTimeString(full)");
+    CHECK(fElStr(&e1, FALSE, tbuf, 64) == 0 && wcscmp(tbuf, L"1+02:03") == 0, "ElapsedTimeString(short)");
     CHECK(fCurDT(tbuf, 64) >= 19 && tbuf[4] == L'-' && tbuf[10] == L' ', "CurrentDateTimeString");
     CHECK(fCurDT(NULL, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER, "CurrentDateTimeString(NULL)");
 

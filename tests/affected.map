@@ -19079,3 +19079,7 @@ src/activeds.cpp                     ^test_fuzz_r19_1440\b
 src/resutils.cpp                     ^test_fuzz_r19_1440\b
 src/loadperf.cpp                     ^test_fuzz_r19_1440\b
 tests/test_fuzz_r19_1440.c           ^test_fuzz_r19_1440\b
+# test_fuzz_r20_1440: Pass-2 Win11 26100 Wave R20 (utildll #95 + shlwapi byte-size #96)
+src/utildll.cpp                       ^test_fuzz_r20_1440\b
+src/shlwapi.cpp                       ^test_fuzz_r20_1440\b
+tests/test_fuzz_r20_1440.c            ^test_fuzz_r20_1440\b
