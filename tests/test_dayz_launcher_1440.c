@@ -6,10 +6,14 @@
  *      e.g. WPF GlowWindow / ControlzEx) shown SW_SHOWNOACTIVATE before their owner maps:
  *        - Create-time owner+exstyle, post-create SetWindowLong(GWL_EXSTYLE), post-create
  *          SetWindowLongPtr(GWLP_HWNDPARENT), and WM_CREATE-time owned shadow popup.
- *        - Deferred xdg_popup mapping until owner configures, automatic map on owner show,
- *          pre-map ULW pixel preservation, empty Wayland input region (input_rects == 0),
- *          non-activation, click-through WindowFromPoint, move/resize reposition,
- *          owner hide -> popup unmap -> owner re-show -> popup re-map, and clean owner destroy.
+ *        - Routed as a desync wl_subsurface of the owner's surface (0x4A bits 0x35: is_popup, configured,
+ *          is_subsurface, sub; never an xdg_popup KWin fades or shows apart from the owner), deferred until
+ *          the owner configures, automatic map on owner show, pre-map and live ULW pixels, empty Wayland
+ *          input region (input_rects == 0) also across a dynamic WS_EX_TRANSPARENT toggle (0 -> -1 -> 0),
+ *          negative offsets past the owner (0x55) without touching its xdg_surface geometry (0x56),
+ *          non-activation, click-through WindowFromPoint, move/resize reposition, DWMWA_CLOAK, owner
+ *          hide -> unmap -> owner re-show (incl. replaced surface) -> re-map, live GWLP_HWNDPARENT re-own
+ *          and un-own, DestroyWindow(shadow) under a live owner, and clean owner destroy.
  *        - Exclusion controls: unowned, framed (WS_CAPTION), and WS_EX_APPWINDOW layered
  *          transparent windows stay toplevels (not wl_popup).
  */
@@ -45,13 +49,26 @@ typedef struct {
 typedef BOOL (WINAPI *ulwi_t)(HWND, const ULW_INFO_ *);
 typedef BOOL (WINAPI *compose_t)(HWND, int, int, DWORD *, DWORD *, int *);
 typedef int  (WINAPI *hints_t)(HWND, int);
+typedef HRESULT (WINAPI *dwmset_t)(HWND, DWORD, const void *, DWORD);
+
+/* 0x4A bits: 1 is_popup, 2 xdg_popup, 4 configured, 0x10 is_subsurface, 0x20 wl_subsurface alive */
+#define SUB_MAPPED   0x35
+#define SUB_UNMAPPED 0x11
 
 static ulwi_t    p_ulwi;
+static dwmset_t  p_dwmset;
 static compose_t p_compose;
 static hints_t   p_hints;
 
 static HWND g_wm_create_shadow = NULL;
 static HWND g_wm_create_vis_shadow = NULL;
+
+static void popup_pos(HWND h, int *x, int *y)
+{
+    int packed = p_hints ? p_hints(h, 0x55) : 0;
+    *x = (short)(packed & 0xFFFF);
+    *y = (short)((packed >> 16) & 0xFFFF);
+}
 
 static void pump(void)
 {
@@ -298,7 +315,7 @@ static void test_owned_shadow_popups(HINSTANCE hi, BOOL have_wl)
         CHECK(GetActiveWindow() != shadows[i], "shadow[%d] must not activate", i);
         if (have_wl && p_hints) {
             int bits = p_hints(shadows[i], 0x4A);
-            CHECK((bits & 7) == 1, "shadow[%d] pre-owner-show popup bits=%#x want 1 (is_popup, deferred)", i, bits);
+            CHECK((bits & 0x37) == SUB_UNMAPPED, "shadow[%d] pre-owner-show popup bits=%#x want 0x11 (subsurface, deferred)", i, bits);
         }
         if (have_wl && p_compose) {
             DWORD a = 0, m = 0;
@@ -322,18 +339,61 @@ static void test_owned_shadow_popups(HINSTANCE hi, BOOL have_wl)
     ULW_INFO_ tu = { sizeof(tu), NULL, &tdpt, &tsz, tdc, &tspt, 0, &bf, ULW_ALPHA, &trc };
     CHECK(p_ulwi(s_top, &tu), "ULWI pre-map on s_top");
 
-    /* Now show owner: all 4 deferred shadow popups must automatically map & configure as xdg_popup */
+    /* Now show owner: all 4 deferred shadows must automatically attach as wl_subsurfaces (never xdg_popups) */
     ShowWindow(owner, SW_SHOWNORMAL);
+    int sox = 0, soy = 0;
+    {
+        POINT o = { 0, 0 };
+        ClientToScreen(owner, &o);
+        sox = o.x; soy = o.y;
+    }
     if (have_wl && p_hints) {
         for (int i = 0; i < 4; i++) {
-            CHECK(wait_popup_bits(shadows[i], 7, 7, 2000),
-                  "shadow[%d] did not auto-map as xdg_popup on owner show (bits=%#x)", i, p_hints(shadows[i], 0x4A));
+            CHECK(wait_popup_bits(shadows[i], 0x37, SUB_MAPPED, 2000),
+                  "shadow[%d] did not auto-attach as wl_subsurface on owner show (bits=%#x)", i, p_hints(shadows[i], 0x4A));
         }
-        DWORD px = 0;
+        int px = 0, py = 0;
+        popup_pos(s_left, &px, &py);
+        CHECK(px == 64 - sox && py == 64 - soy && px < 0 && py < 0, "s_left subsurface pos=(%d,%d) want (%d,%d), negative",
+              px, py, 64 - sox, 64 - soy);
+        popup_pos(s_right, &px, &py);
+        CHECK(px == 300 - sox && py == 64 - soy, "s_right subsurface pos=(%d,%d) want (%d,%d)", px, py, 300 - sox, 64 - soy);
+        /* the owner's xdg_surface window geometry stays its own surface: shadows past its edges do not grow it */
+        RECT cr = { 0 };
+        GetClientRect(owner, &cr);
+        int geom = p_hints(owner, 0x56);
+        CHECK((geom & 0xFFFF) == cr.right && ((geom >> 16) & 0xFFFF) == cr.bottom, "owner xdg geometry %dx%d want %ldx%ld",
+              geom & 0xFFFF, (geom >> 16) & 0xFFFF, (long)cr.right, (long)cr.bottom);
+        DWORD px_ = 0;
         int rects = -2;
-        CHECK(wait_compose_px(s_top, 10, 8, shadow_col, 1500, &px, &rects),
-              "s_top pre-map ULW pixel=%#lx want %#lx", (unsigned long)px, (unsigned long)shadow_col);
+        CHECK(wait_compose_px(s_top, 10, 8, shadow_col, 1500, &px_, &rects),
+              "s_top pre-map ULW pixel=%#lx want %#lx", (unsigned long)px_, (unsigned long)shadow_col);
         CHECK(rects == 0, "s_top mapped input_rects=%d want 0", rects);
+        /* live ULWI frame on the attached subsurface */
+        const DWORD live_col = 0x70303030u;
+        fill_rect_px(tbits, 272, 0, 0, 272, 16, live_col);
+        CHECK(p_ulwi(s_top, &tu), "ULWI live on s_top");
+        CHECK(wait_compose_px(s_top, 10, 8, live_col, 1500, &px_, NULL), "s_top live ULW pixel=%#lx want %#lx",
+              (unsigned long)px_, (unsigned long)live_col);
+        /* dynamic WS_EX_TRANSPARENT: clickable while cleared, click-through again once restored */
+        SetWindowLongPtrW(s_top, GWL_EXSTYLE, WS_EX_LAYERED);
+        DWORD a = 0, m = 0;
+        CHECK(p_compose(s_top, 0, 0, &a, &m, &rects) && rects == -1, "s_top without WS_EX_TRANSPARENT input_rects=%d want -1", rects);
+        SetWindowLongPtrW(s_top, GWL_EXSTYLE, WS_EX_LAYERED | WS_EX_TRANSPARENT);
+        CHECK(p_compose(s_top, 0, 0, &a, &m, &rects) && rects == 0, "s_top WS_EX_TRANSPARENT again input_rects=%d want 0", rects);
+        CHECK((p_hints(s_top, 0x4A) & 0x37) == SUB_MAPPED, "s_top stays attached across the toggle (bits=%#x)", p_hints(s_top, 0x4A));
+        /* DWMWA_CLOAK takes the subsurface down and back; moving/resizing while cloaked keeps it detached */
+        if (p_dwmset) {
+            BOOL on = TRUE, off = FALSE;
+            CHECK(p_dwmset(s_right, 13 /* DWMWA_CLOAK */, &on, sizeof on) == S_OK, "cloak s_right");
+            CHECK(wait_popup_bits(s_right, 0x37, SUB_UNMAPPED, 1500), "cloaked s_right detached (bits=%#x)", p_hints(s_right, 0x4A));
+            CHECK(SetWindowPos(s_right, NULL, 304, 68, 36, 212, SWP_NOZORDER | SWP_NOACTIVATE), "SWP cloaked s_right");
+            pump_ms(30);
+            CHECK((p_hints(s_right, 0x4A) & 0x37) == SUB_UNMAPPED, "cloaked s_right stayed detached after SWP (bits=%#x)", p_hints(s_right, 0x4A));
+            CHECK(SetWindowPos(s_right, NULL, 300, 64, 36, 212, SWP_NOZORDER | SWP_NOACTIVATE), "restore s_right rect");
+            CHECK(p_dwmset(s_right, 13 /* DWMWA_CLOAK */, &off, sizeof off) == S_OK, "uncloak s_right");
+            CHECK(wait_popup_bits(s_right, 0x37, SUB_MAPPED, 1500), "uncloaked s_right attached (bits=%#x)", p_hints(s_right, 0x4A));
+        }
     }
 
     /* Click-through & ownership invariants: point in overlapping region (310, 120) hits owner, not s_right */
@@ -361,25 +421,42 @@ static void test_owned_shadow_popups(HINSTANCE hi, BOOL have_wl)
         pump_ms(60);
         for (int i = 0; i < 4; i++) {
             int bits = p_hints(shadows[i], 0x4A);
-            CHECK((bits & 7) == 7, "shadow[%d] still mapped after move/resize (bits=%#x)", i, bits);
+            CHECK((bits & 0x37) == SUB_MAPPED, "shadow[%d] still attached after move/resize (bits=%#x)", i, bits);
+        }
+        POINT o = { 0, 0 };
+        ClientToScreen(owner, &o);
+        int px = 0, py = 0;
+        popup_pos(s_top, &px, &py);
+        CHECK(px == 104 - o.x && py == 84 - o.y, "s_top moved pos=(%d,%d) want (%ld,%ld)", px, py, 104 - o.x, 84 - o.y);
+        popup_pos(s_bot, &px, &py);
+        CHECK(px == 104 - o.x && py == 300 - o.y, "s_bot moved pos=(%d,%d) want (%ld,%ld)", px, py, 104 - o.x, 300 - o.y);
+    }
+
+    /* Owner hide -> shadows cleanly detach; owner re-show -> shadows automatically re-attach (twice: the second
+     * hide may give the owner a new wl_surface, replace_surface) */
+    for (int round = 0; round < 2; round++) {
+        ShowWindow(owner, SW_HIDE);
+        if (have_wl && p_hints) {
+            for (int i = 0; i < 4; i++) {
+                CHECK(wait_popup_bits(shadows[i], 0x37, SUB_UNMAPPED, 1500),
+                      "shadow[%d] did not detach on owner hide (bits=%#x)", i, p_hints(shadows[i], 0x4A));
+            }
+        }
+        ShowWindow(owner, SW_SHOW);
+        if (have_wl && p_hints) {
+            for (int i = 0; i < 4; i++) {
+                CHECK(wait_popup_bits(shadows[i], 0x37, SUB_MAPPED, 2000),
+                      "shadow[%d] did not re-attach on owner re-show (bits=%#x)", i, p_hints(shadows[i], 0x4A));
+            }
         }
     }
 
-    /* Owner hide -> child popups cleanly unmap; owner re-show -> child popups automatically re-map */
-    ShowWindow(owner, SW_HIDE);
-    if (have_wl && p_hints) {
-        for (int i = 0; i < 4; i++) {
-            CHECK(wait_popup_bits(shadows[i], 3, 1, 1500),
-                  "shadow[%d] did not unmap on owner hide (bits=%#x)", i, p_hints(shadows[i], 0x4A));
-        }
-    }
-    ShowWindow(owner, SW_SHOW);
-    if (have_wl && p_hints) {
-        for (int i = 0; i < 4; i++) {
-            CHECK(wait_popup_bits(shadows[i], 7, 7, 2000),
-                  "shadow[%d] did not re-map on owner re-show (bits=%#x)", i, p_hints(shadows[i], 0x4A));
-        }
-    }
+    /* DestroyWindow(shadow) while its owner stays: the others stay attached */
+    DestroyWindow(s_right);
+    pump_ms(have_wl ? 40 : 5);
+    CHECK(!IsWindow(s_right) && IsWindowVisible(owner), "s_right destroyed, owner stays");
+    if (have_wl && p_hints)
+        CHECK((p_hints(s_top, 0x4A) & 0x37) == SUB_MAPPED, "s_top attached after s_right destroy (bits=%#x)", p_hints(s_top, 0x4A));
 
     /* Owner destroy must cleanly destroy all owned shadows without crash/UAF */
     DestroyWindow(owner);
@@ -399,9 +476,9 @@ static void test_owned_shadow_popups(HINSTANCE hi, BOOL have_wl)
     ShowWindow(g_wm_create_shadow, SW_SHOWNOACTIVATE);
     ShowWindow(owner2, SW_SHOWNORMAL);
     if (have_wl && p_hints) {
-        CHECK(wait_popup_bits(g_wm_create_shadow, 7, 7, 2000),
+        CHECK(wait_popup_bits(g_wm_create_shadow, 0x37, SUB_MAPPED, 2000),
               "WM_CREATE hidden shadow auto-mapped (bits=%#x)", p_hints(g_wm_create_shadow, 0x4A));
-        CHECK(wait_popup_bits(g_wm_create_vis_shadow, 7, 7, 2000),
+        CHECK(wait_popup_bits(g_wm_create_vis_shadow, 0x37, SUB_MAPPED, 2000),
               "WM_CREATE WS_VISIBLE shadow auto-mapped (bits=%#x)", p_hints(g_wm_create_vis_shadow, 0x4A));
         if (p_compose) {
             DWORD a = 0, m = 0;
@@ -423,21 +500,34 @@ static void test_owned_shadow_popups(HINSTANCE hi, BOOL have_wl)
         50, 34, 200, 16, owner2, NULL, hi, NULL);
     ShowWindow(s_reown, SW_SHOWNOACTIVATE);
     if (have_wl && p_hints) {
-        CHECK(wait_popup_bits(s_reown, 7, 7, 2000), "s_reown mapped under owner2 (bits=%#x)", p_hints(s_reown, 0x4A));
+        CHECK(wait_popup_bits(s_reown, 0x37, SUB_MAPPED, 2000), "s_reown mapped under owner2 (bits=%#x)", p_hints(s_reown, 0x4A));
     }
-    /* Re-own while visible to owner3, then hide + re-show -> must map under owner3, NOT owner2 */
+    /* Live re-own while visible to owner3: it moves onto owner3's surface at once, without a hide */
     SetWindowLongPtrW(s_reown, GWLP_HWNDPARENT, (LONG_PTR)owner3);
+    if (have_wl && p_hints) {
+        CHECK(wait_popup_bits(s_reown, 0x37, SUB_MAPPED, 2000), "s_reown attached to owner3 after live re-own (bits=%#x)", p_hints(s_reown, 0x4A));
+        POINT o = { 0, 0 };
+        ClientToScreen(owner3, &o);
+        int px = 0, py = 0;
+        popup_pos(s_reown, &px, &py);
+        CHECK(px == 50 - o.x && py == 34 - o.y, "s_reown pos on owner3=(%d,%d) want (%ld,%ld)", px, py, 50 - o.x, 34 - o.y);
+    }
     ShowWindow(s_reown, SW_HIDE);
     ShowWindow(s_reown, SW_SHOWNOACTIVATE);
     if (have_wl && p_hints) {
-        CHECK(wait_popup_bits(s_reown, 7, 7, 2000), "s_reown re-mapped after re-own (bits=%#x)", p_hints(s_reown, 0x4A));
+        CHECK(wait_popup_bits(s_reown, 0x37, SUB_MAPPED, 2000), "s_reown re-mapped after re-own (bits=%#x)", p_hints(s_reown, 0x4A));
         /* Hiding owner2 must NOT unmap s_reown because it is now owned by owner3 */
         ShowWindow(owner2, SW_HIDE);
         pump_ms(60);
-        CHECK((p_hints(s_reown, 0x4A) & 7) == 7, "s_reown stays mapped when old owner2 hides (bits=%#x)", p_hints(s_reown, 0x4A));
+        CHECK((p_hints(s_reown, 0x4A) & 0x37) == SUB_MAPPED, "s_reown stays mapped when old owner2 hides (bits=%#x)", p_hints(s_reown, 0x4A));
+        /* Live un-own while visible: no owner surface to be part of */
+        SetWindowLongPtrW(s_reown, GWLP_HWNDPARENT, 0);
+        CHECK(wait_popup_bits(s_reown, 0x37, SUB_UNMAPPED, 1500), "s_reown detached on live un-own (bits=%#x)", p_hints(s_reown, 0x4A));
+        SetWindowLongPtrW(s_reown, GWLP_HWNDPARENT, (LONG_PTR)owner3);
+        CHECK(wait_popup_bits(s_reown, 0x37, SUB_MAPPED, 2000), "s_reown re-attached on live re-own (bits=%#x)", p_hints(s_reown, 0x4A));
         /* Hiding owner3 MUST unmap s_reown */
         ShowWindow(owner3, SW_HIDE);
-        CHECK(wait_popup_bits(s_reown, 3, 1, 1500), "s_reown unmaps when new owner3 hides (bits=%#x)", p_hints(s_reown, 0x4A));
+        CHECK(wait_popup_bits(s_reown, 0x37, SUB_UNMAPPED, 1500), "s_reown unmaps when new owner3 hides (bits=%#x)", p_hints(s_reown, 0x4A));
         /* Clearing owner while hidden (GWLP_HWNDPARENT = 0): re-showing owner3 must NOT re-map s_reown */
         ShowWindow(s_reown, SW_HIDE);
         SetWindowLongPtrW(s_reown, GWLP_HWNDPARENT, 0);
@@ -466,9 +556,9 @@ static void test_owned_shadow_popups(HINSTANCE hi, BOOL have_wl)
     ShowWindow(appwin, SW_SHOWNOACTIVATE);
     pump_ms(have_wl ? 60 : 5);
     if (have_wl && p_hints) {
-        CHECK((p_hints(unowned, 0x4A) & 1) == 0, "unowned layered transparent stays non-popup (bits=%#x)", p_hints(unowned, 0x4A));
-        CHECK((p_hints(framed, 0x4A) & 1) == 0, "framed owned layered transparent stays non-popup (bits=%#x)", p_hints(framed, 0x4A));
-        CHECK((p_hints(appwin, 0x4A) & 1) == 0, "WS_EX_APPWINDOW owned layered transparent stays non-popup (bits=%#x)", p_hints(appwin, 0x4A));
+        CHECK((p_hints(unowned, 0x4A) & 0x11) == 0, "unowned layered transparent stays non-popup (bits=%#x)", p_hints(unowned, 0x4A));
+        CHECK((p_hints(framed, 0x4A) & 0x11) == 0, "framed owned layered transparent stays non-popup (bits=%#x)", p_hints(framed, 0x4A));
+        CHECK((p_hints(appwin, 0x4A) & 0x11) == 0, "WS_EX_APPWINDOW owned layered transparent stays non-popup (bits=%#x)", p_hints(appwin, 0x4A));
     }
     DestroyWindow(unowned);
     DestroyWindow(owner2);
@@ -482,6 +572,7 @@ int main(void)
     p_ulwi    = (ulwi_t)GetProcAddress(u32, "UpdateLayeredWindowIndirect");
     p_compose = (compose_t)GetProcAddress(u32, "TitaniaWlTestCompose");
     p_hints   = (hints_t)GetProcAddress(u32, "TitaniaWlTestHints");
+    p_dwmset  = (dwmset_t)GetProcAddress(LoadLibraryW(L"dwmapi.dll"), "DwmSetWindowAttribute");
     CHECK(p_ulwi != NULL, "UpdateLayeredWindowIndirect export");
     CHECK((p_compose && p_hints) || !test_hooks_on(), "test hooks present when TITANIA_TEST_HOOKS=1");
 

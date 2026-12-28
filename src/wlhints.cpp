@@ -353,6 +353,7 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     case 0x53: return tt_wl_test_suspended(w->wl, 1);
     case 0x54: return tt_wl_test_suspended(w->wl, 2);
     case 0x55: return tt_wl_test_layer(w->wl, 9);
+    case 0x56: return tt_wl_test_layer(w->wl, 10);
     }
     if (what >= 0x100) return tt_wl_test_icon(w->wl, what);
     return -1;

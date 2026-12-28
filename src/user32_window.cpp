@@ -624,10 +624,13 @@ static bool xdg_popup_allowed(void)
     return xp == 2;
 }
 /* Owned borderless click-through layered popup (e.g. WPF GlowWindow / Win32 drop-shadow):
- * positioned relative to its owner as a non-grabbing xdg_popup instead of an independent toplevel. */
+ * a subsurface of its owner's surface instead of an independent toplevel (minimized and previewed with it). */
 static bool is_owned_shadow_popup(const tt_window *w)
 {
     if (!w || !w->owner || tt_is_child(w) || w->message_only) return false;
+    if (w->cls && (!wcscmp_ci(w->cls->name, (const WCHAR *)u"#32768") ||
+                   !wcscmp_ci(w->cls->name, (const WCHAR *)u"tooltips_class32")))
+        return false;
     return (w->style & WS_POPUP) &&
            !(w->style & (WS_CAPTION | WS_THICKFRAME)) &&
            (w->exstyle & (0x80000u /* WS_EX_LAYERED */ | 0x20u /* WS_EX_TRANSPARENT */)) == (0x80000u | 0x20u) &&
@@ -1042,7 +1045,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     bool is_flyout = !is_shadow && is_owned_borderless_popup(w);
     if (!tt_is_child(w) && !w->message_only && (is_menu || is_tip || is_shadow || is_flyout)) {
         /* a menu, tooltip, owned click-through shadow popup, or owned borderless flyout/dropdown:
-         * an xdg_popup of its owner's surface (menus grab the input), else drawn into the owner's
+         * an xdg_popup of its owner's surface (menus grab the input; shadows: a subsurface), else drawn into the owner's
          * surface for menus/tooltips (TITANIA_XDG_POPUP=0 forces that). Menus and flyouts require
          * a visible owner so hidden-owner tray menus keep the layer-shell/toplevel fallback;
          * tooltips and shadow popups may be created or shown before their owner maps, or inside its WM_CREATE. */
@@ -1053,7 +1056,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
             ((is_tip || is_shadow) ? (owl || (o->in_create && !o->message_only && tt_wl_available())) : (o->visible && owl))) {
             w->wl_popup = true;
             if (owl) {
-                struct tt_wl_window *pwl = tt_wl_create_popup(w, owl, is_menu, is_tip);
+                struct tt_wl_window *pwl = tt_wl_create_popup(w, owl, is_menu, is_tip, is_shadow);
                 __atomic_store_n(&w->wl, pwl, __ATOMIC_RELEASE);
                 if (pwl) tt_layered_compose(w);
             }
@@ -1086,7 +1089,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
                 if (!c || c->destroyed || !c->wl_popup || __atomic_load_n(&c->wl, __ATOMIC_ACQUIRE) || c->wl_parked) continue;
                 bool cm = c->cls && !wcscmp_ci(c->cls->name, (const WCHAR *)u"#32768");
                 bool ct = c->cls && !wcscmp_ci(c->cls->name, (const WCHAR *)u"tooltips_class32");
-                struct tt_wl_window *pwl = tt_wl_create_popup(c, wl, cm, ct);
+                struct tt_wl_window *pwl = tt_wl_create_popup(c, wl, cm, ct, is_owned_shadow_popup(c));
                 __atomic_store_n(&c->wl, pwl, __ATOMIC_RELEASE);
                 if (pwl) {
                     tt_layered_compose(c);
@@ -2460,7 +2463,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
             bool is_menu = w->cls && !wcscmp_ci(w->cls->name, (const WCHAR *)u"#32768");
             bool is_tip  = w->cls && !wcscmp_ci(w->cls->name, (const WCHAR *)u"tooltips_class32");
             if (o && o != w && owl) {
-                struct tt_wl_window *pwl = tt_wl_create_popup(w, owl, is_menu, is_tip);
+                struct tt_wl_window *pwl = tt_wl_create_popup(w, owl, is_menu, is_tip, is_owned_shadow_popup(w));
                 __atomic_store_n(&w->wl, pwl, __ATOMIC_RELEASE);
                 if (pwl) tt_layered_compose(w);
             } else if (!w->owner) {
@@ -2475,7 +2478,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
             if (shadow || flyout) {
                 tt_window *o = tt_window_get(w->owner) ? tt_window_get(tt_GetAncestor(w->owner, 2 /* GA_ROOT */)) : NULL;
                 struct tt_wl_window *owl = (o && o != w) ? __atomic_load_n(&o->wl, __ATOMIC_ACQUIRE) : NULL;
-                if (owl && (shadow || o->visible) && tt_wl_promote_popup(w->wl, owl)) w->wl_popup = true;
+                if (owl && (shadow || o->visible) && tt_wl_promote_popup(w->wl, owl, shadow)) w->wl_popup = true;
             }
         }
         if (w->wl && !w->wl_parked) {

@@ -20,6 +20,8 @@ static std::vector<struct tt_wl_window *> all_popups;      /* all live popup tt_
 int tt_wl::ngrab;
 bool tt_wl::keyboard_grabbed_away;   /* the toplevel lost the keyboard to our own grabbing popup */
 static void popup_unmap(struct tt_wl_window *ww, bool dismiss_grabs = false);
+static void subsurface_map(struct tt_wl_window *ww, bool commit_parent);
+static void subsurface_unmap(struct tt_wl_window *ww, bool dismiss_grabs, bool commit_parent);
 static void grab_remove(struct tt_wl_window *ww)
 {
     auto it = std::find(grab_stack.begin(), grab_stack.end(), ww);
@@ -47,20 +49,37 @@ static void unmap_popups_above(struct tt_wl_window *ww, bool dismiss_grabs = fal
         popup_unmap(grab_stack[ngrab - 1], dismiss_grabs);
     }
 }
-/* under the lock: unmap all live child popups (grabbing or non-grabbing) descended from parent, top-down */
-bool tt_wl::unmap_child_popups(struct tt_wl_window *parent, bool dismiss_grabs)
+/* under the lock: unmap all live child popups (grabbing or non-grabbing) descended from parent, top-down.
+ * keep_subsurfaces (the parent is minimized or suspended): shadow subsurfaces stay, as part of the parent's
+ * window, but xdg_popups hanging off them go */
+bool tt_wl::unmap_child_popups(struct tt_wl_window *parent, bool dismiss_grabs, bool keep_subsurfaces)
 {
     bool any = false;
     for (;;) {
         struct tt_wl_window *child = NULL;
         for (int i = (int)mapped_popups.size() - 1; i >= 0; i--) {
-            if (mapped_popups[i] != parent && mapped_popups[i]->parent == parent) { child = mapped_popups[i]; break; }
+            struct tt_wl_window *p = mapped_popups[i];
+            if (p != parent && p->parent == parent && !(keep_subsurfaces && p->is_subsurface)) { child = p; break; }
         }
         if (!child) break;
         any = true;
-        popup_unmap(child, dismiss_grabs);
+        if (child->is_subsurface) subsurface_unmap(child, dismiss_grabs, false);
+        else popup_unmap(child, dismiss_grabs);
+    }
+    if (keep_subsurfaces) {
+        std::vector<struct tt_wl_window *> kept;
+        for (struct tt_wl_window *p : mapped_popups) if (p != parent && p->parent == parent) kept.push_back(p);
+        for (struct tt_wl_window *p : kept) any |= unmap_child_popups(p, dismiss_grabs, true);
     }
     return any;
+}
+/* the window whose surface ww is placed on: its parent, but for an xdg_popup the nearest ancestor that is no
+ * subsurface (only xdg and layer surfaces parent an xdg_popup) */
+static struct tt_wl_window *place_parent(struct tt_wl_window *ww)
+{
+    struct tt_wl_window *p = ww->parent;
+    for (int d = 0; !ww->is_subsurface && p && p->is_subsurface && d < 16; d++) p = p->parent;
+    return p;
 }
 /* under the lock: scale factor and letterbox offset inherited from a scaled non-popup ancestor (walking nested popups).
  * invert=false: surface units per app pixel (for popup_positioner); invert=true: app pixels per surface unit (for popup_configure). */
@@ -69,6 +88,7 @@ static void popup_layer_scale(struct tt_wl_window *ww, bool invert, double *sx_o
     double sx = 1.0, sy = 1.0;
     int ox = 0, oy = 0;
     int depth = 0;
+    struct tt_wl_window *pp = place_parent(ww);
     for (struct tt_wl_window *a = ww->parent; a && depth < 16; a = a->is_popup ? a->parent : NULL, depth++) {
         if (!a->is_popup) {
             RECT ar = {};
@@ -80,7 +100,7 @@ static void popup_layer_scale(struct tt_wl_window *ww, bool invert, double *sx_o
             int vh = (scaled && a->vk_w > 0 && a->vk_h > 0) ? a->vk_h : a->surf_h;
             if (vw > 0 && aw > 0) sx = invert ? ((double)aw / (double)vw) : ((double)vw / (double)aw);
             if (vh > 0 && ah > 0) sy = invert ? ((double)ah / (double)vh) : ((double)vh / (double)ah);
-            if (ww->parent == a && scaled && a->vk_w > 0 && a->vk_h > 0) { ox = a->vk_x; oy = a->vk_y; }
+            if (pp == a && scaled && a->vk_w > 0 && a->vk_h > 0) { ox = a->vk_x; oy = a->vk_y; }
             break;
         }
     }
@@ -98,9 +118,10 @@ static void popup_configure(void *d, struct xdg_popup *p, int32_t x, int32_t y, 
     /* a configure for an older placement than the last one asked for is stale; tooltips (no input)
      * keep the place the application gave them: a quickly moved tooltip (tracking) could otherwise
      * take an earlier configure's position */
-    if (ww->popup == p && ww->win && ww->parent && ww->parent->win && ww->repositioned_token == ww->reposition_token && ww->grab) {
+    struct tt_wl_window *pp = ww->popup == p ? place_parent(ww) : NULL;
+    if (pp && pp->win && ww->win && ww->parent && ww->parent->win && ww->repositioned_token == ww->reposition_token && ww->grab) {
         if (w > 0 && h > 0) { ww->surf_w = w; ww->surf_h = h; }
-        RECT pr; tt_window_surface_rect(ww->parent->win, &pr);
+        RECT pr; tt_window_surface_rect(pp->win, &pr);
         double inv_x = 1.0, inv_y = 1.0;
         int off_x = 0, off_y = 0;
         popup_layer_scale(ww, true, &inv_x, &inv_y, &off_x, &off_y);
@@ -152,19 +173,29 @@ static void popup_xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
 }
 static const struct xdg_surface_listener popup_surface_listener = { popup_xdg_configure };
 
-static struct xdg_positioner *popup_positioner(struct tt_wl_window *ww, int *sw_out = NULL, int *sh_out = NULL)
+/* under the lock: ww's place and size in its place parent's surface units. Scaled, both edges are rounded,
+ * so adjoining popups (a shadow's four sides) leave no seam between them */
+static void popup_rel_geom(struct tt_wl_window *ww, int *x, int *y, int *sw, int *sh)
 {
     RECT me, pr;
     tt_window_surface_rect(ww->win, &me);
-    tt_window_surface_rect(ww->parent->win, &pr);
-    int pw = ww->parent->surf_w > 0 ? ww->parent->surf_w : 1, ph = ww->parent->surf_h > 0 ? ww->parent->surf_h : 1;
+    tt_window_surface_rect(place_parent(ww)->win, &pr);
     double sx = 1.0, sy = 1.0;
     int off_x = 0, off_y = 0;
     popup_layer_scale(ww, false, &sx, &sy, &off_x, &off_y);
-    int x = off_x + (int)lround((me.left - pr.left) * sx), y = off_y + (int)lround((me.top - pr.top) * sy);
+    int aw = ww->app_w > 0 ? ww->app_w : 1, ah = ww->app_h > 0 ? ww->app_h : 1;
+    *x = off_x + (int)lround((me.left - pr.left) * sx);
+    *y = off_y + (int)lround((me.top - pr.top) * sy);
+    *sw = sx != 1.0 ? std::max(1, off_x + (int)lround((me.left - pr.left + aw) * sx) - *x) : aw;
+    *sh = sy != 1.0 ? std::max(1, off_y + (int)lround((me.top - pr.top + ah) * sy) - *y) : ah;
+}
+static struct xdg_positioner *popup_positioner(struct tt_wl_window *ww, int *sw_out = NULL, int *sh_out = NULL)
+{
+    struct tt_wl_window *pp = place_parent(ww);
+    int pw = pp->surf_w > 0 ? pp->surf_w : 1, ph = pp->surf_h > 0 ? pp->surf_h : 1;
+    int x, y, sw, sh;
+    popup_rel_geom(ww, &x, &y, &sw, &sh);
     ww->popup_x = x; ww->popup_y = y;
-    int sw = std::max(1, (int)lround((ww->app_w > 0 ? ww->app_w : 1) * sx));
-    int sh = std::max(1, (int)lround((ww->app_h > 0 ? ww->app_h : 1) * sy));
     if (sw_out) *sw_out = sw;
     if (sh_out) *sh_out = sh;
     /* the anchor point must lie on the parent; past its edges the offset carries the rest */
@@ -177,6 +208,11 @@ static struct xdg_positioner *popup_positioner(struct tt_wl_window *ww, int *sw_
      * Local owners only: GetWindowRect on a foreign HWND runs blocking hbroker IPC under tt_wl_lock(). */
     if (ww->grab && ww->win->owner) {
         if (tt_window *ow = tt_window_get(ww->win->owner)) {
+            RECT pr;
+            tt_window_surface_rect(pp->win, &pr);
+            double sx = 1.0, sy = 1.0;
+            int off_x = 0, off_y = 0;
+            popup_layer_scale(ww, false, &sx, &sy, &off_x, &off_y);
             RECT o = ow->rect;
             if (tt_window *p = tt_window_get(ow->parent)) {
                 LONG cx = 0, cy = 0;
@@ -219,11 +255,12 @@ static bool popup_parent_cycles(struct tt_wl_window *ww, struct tt_wl_window *pa
         if (a == ww) return true;
     return false;
 }
-struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *parent, bool grab, bool no_input)
+struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *parent, bool grab, bool no_input, bool subsurface)
 {
     struct tt_wl_window *ww = tt_wl_create_toplevel(w);
     if (!ww) return NULL;   /* no surface (out of memory, no compositor): the callers take w->wl == NULL */
     ww->is_popup = true;
+    ww->is_subsurface = subsurface;
     ww->grab = grab;
     ww->popup_no_input = no_input;
     ww->decorated = false;
@@ -233,16 +270,18 @@ struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *paren
     tt_wl_unlock();
     return ww;
 }
-bool tt_wl_promote_popup(struct tt_wl_window *ww, struct tt_wl_window *parent)
+bool tt_wl_promote_popup(struct tt_wl_window *ww, struct tt_wl_window *parent, bool subsurface)
 {
     if (!ww || !parent || parent == ww) return false;
     tt_wl_lock();
-    if (!ww->win || !parent->win || ww->is_popup || ww->shown || ww->xdg || ww->top || ww->layer_surf ||
+    /* surf_role: a surface that had a role keeps it (a subsurface or xdg_popup role on it is a protocol error) */
+    if (!ww->win || !parent->win || ww->is_popup || ww->shown || ww->xdg || ww->top || ww->layer_surf || ww->surf_role != 0 ||
         popup_parent_cycles(ww, parent)) {
         tt_wl_unlock();
         return false;
     }
     ww->is_popup = true;
+    ww->is_subsurface = subsurface;
     ww->grab = false;
     ww->popup_no_input = false;
     ww->decorated = false;
@@ -257,11 +296,22 @@ void tt_wl_set_popup_parent(struct tt_wl_window *ww, struct tt_wl_window *parent
 {
     if (!ww || parent == ww) return;
     tt_wl_lock();
+    bool sent = false;
     if (ww->is_popup && !ww->shown) {
         if (!parent) ww->parent = NULL;
         else if (parent->win && !popup_parent_cycles(ww, parent)) ww->parent = parent;
+    } else if (ww->sub && parent != ww->parent && (!parent || (parent->win && !popup_parent_cycles(ww, parent)))) {
+        subsurface_unmap(ww, false, true);
+        ww->parent = parent;
+        sent = true;
+    }
+    /* a shown shadow re-owned (GWLP_HWNDPARENT) goes onto the new owner's surface at once */
+    if (ww->is_subsurface && ww->want_show && !ww->shown && ww->win && !__atomic_load_n(&ww->win->dwm_cloaked, __ATOMIC_ACQUIRE)) {
+        subsurface_map(ww, true);
+        sent |= ww->shown;
     }
     tt_wl_unlock();
+    if (sent) flush();
 }
 static bool window_rect_empty(const tt_window *w)
 {
@@ -278,9 +328,10 @@ static bool should_defer_empty(const struct tt_wl_window *ww)
 static void apply_popup_input_region(struct tt_wl_window *ww)
 {
     if (!ww->surface) return;
-    if (ww->popup_no_input) {
-        if (struct wl_region *none = wl_compositor_create_region(wl.compositor)) {
+    if (ww->popup_no_input || (!ww->in_on && ww->is_subsurface && ww->win && tt_window_is_click_through(ww->win))) {
+        if (struct wl_region *none = wl.compositor ? wl_compositor_create_region(wl.compositor) : NULL) {
             wl_surface_set_input_region(ww->surface, none);
+            if (ww->vk_surface) wl_surface_set_input_region(ww->vk_surface, none);
             wl_region_destroy(none);
             ww->input_rects = 0;
         }
@@ -310,19 +361,132 @@ static bool popup_ancestor_hidden(const struct tt_wl_window *ww)
     }
     return false;
 }
+/* ------------------------------------------------------------------ owned click-through shadows: subsurfaces
+ * A WPF/ControlzEx GlowWindow (is_owned_shadow_popup) is drawn as part of its owner: as an xdg_popup it was a
+ * window of its own to the compositor, which faded it out separately on minimize and showed it on the desktop
+ * while the minimized owner was previewed (the toplevel's suspended state dropped for the task bar thumbnail).
+ * Placed like the xdg_popups (popup_rel_geom), above the owner's content subsurfaces; a subsurface's place and
+ * existence are state of the parent surface, committed with it. */
+static bool subsurface_ancestor_minimized(const struct tt_wl_window *ww)
+{
+    int depth = 0;
+    for (const struct tt_wl_window *a = ww->parent; a && depth < 16; a = a->is_popup ? a->parent : NULL, depth++)
+        if (a->minimized || (a->win && __atomic_load_n(&a->win->minimized, __ATOMIC_ACQUIRE))) return true;
+    return false;
+}
+/* under the lock: the parent's topmost content subsurface (OpenGL children above Vulkan surfaces), NULL none */
+static struct wl_surface *top_parent_content(struct tt_wl_window *parent)
+{
+    struct wl_surface *top = NULL;
+    uint32_t z = 0;
+    if (parent->vk_sub) { top = parent->vk_surface; z = parent->vk_z; }
+    for (auto *x = parent->vk_extras; x; x = x->next) if (x->sub && (!top || x->z > z)) { z = x->z; top = x->s; }
+    struct wl_surface *gl = NULL;
+    uint32_t gl_z = 0;
+    for (auto *c = parent->gl_children; c; c = c->next) if (c->sub && (!gl || c->z >= gl_z)) { gl_z = c->z; gl = c->s; }
+    return gl ? gl : top;
+}
+/* under the lock: a content subsurface of parent was raised; its shadows go back above it (owned windows are above
+ * their owner). The caller commits parent */
+static void restack_child_subsurfaces_locked(struct tt_wl_window *parent)
+{
+    struct wl_surface *top = top_parent_content(parent);
+    if (!top) return;
+    for (struct tt_wl_window *p : mapped_popups)
+        if (p->sub && p->parent == parent && p->sub_parent_surface == parent->surface) { wl_subsurface_place_above(p->sub, top); top = p->surface; }
+}
+/* under the lock (may let go of it: prepare_background_locked); commit_parent false: the caller commits the parent */
+static void subsurface_map(struct tt_wl_window *ww, bool commit_parent)
+{
+    auto ready = [ww] {
+        struct tt_wl_window *p = ww->parent;
+        return ww->win && ww->want_show && !ww->shown && !ww->sub && wl.subcompositor &&
+               !__atomic_load_n(&ww->win->dwm_cloaked, __ATOMIC_ACQUIRE) &&
+               p && p != ww && p->win && p->shown && p->configured && p->surface &&
+               !window_rect_empty(ww->win) && !subsurface_ancestor_minimized(ww) && (ww->surf_role == 0 || ww->surf_role == 3);
+    };
+    if (!ready() || !ensure_popup_surface(ww)) return;
+    prepare_background_locked(ww);
+    if (!ready() || !ww->surface) return;
+    struct tt_wl_window *parent = ww->parent;
+    int x, y, sw, sh;
+    popup_rel_geom(ww, &x, &y, &sw, &sh);
+    ww->sub = wl_subcompositor_get_subsurface(wl.subcompositor, ww->surface, parent->surface);
+    if (!ww->sub) return;
+    ww->surf_role = 3;
+    ww->sub_parent_surface = parent->surface;
+    wl_subsurface_set_desync(ww->sub);   /* its frames show at once, without a commit of the owner */
+    wl_subsurface_set_position(ww->sub, x, y);   /* (a new subsurface is on top of its siblings) */
+    ww->popup_x = x; ww->popup_y = y;
+    ww->surf_w = sw; ww->surf_h = sh;
+    apply_popup_input_region(ww);
+    ww->shown = ww->configured = true;
+    mapped_popup_add(ww);
+    update_vk_viewport(ww);
+    attach_background(ww);
+    sync_gl_children(ww, false);
+    wl_surface_commit(ww->surface);
+    if (commit_parent) wl_surface_commit(parent->surface);
+    map_child_popups(ww);
+}
+/* under the lock: tear down the subsurface role; commit_parent true commits the parent so it repaints at once */
+static void subsurface_unmap(struct tt_wl_window *ww, bool dismiss_grabs, bool commit_parent)
+{
+    unmap_child_popups(ww, dismiss_grabs);
+    struct tt_wl_window *parent = ww->parent;
+    struct wl_surface *ps = ww->sub_parent_surface;
+    bool had = ww->shown || ww->sub;
+    ww->shown = ww->configured = false;
+    mapped_popup_remove(ww);
+    pres_defer_remove(ww);
+    bool lost_ptr = (wl.pointer_focus == ww);
+    if (lost_ptr) { wl.pointer_focus = NULL; wl.pointer_serial = 0; }
+    if (ww->sub) { wl_subsurface_destroy(ww->sub); ww->sub = NULL; }
+    ww->sub_parent_surface = NULL;
+    if (had && ww->surface) { wl_surface_attach(ww->surface, NULL, 0, 0); __atomic_store_n(&ww->attached_buf, (struct wl_buffer *)NULL, __ATOMIC_RELEASE); wl_surface_commit(ww->surface); }
+    if (commit_parent && parent && ps && parent->surface == ps && parent->configured && parent->shown) wl_surface_commit(parent->surface);
+    if (had || lost_ptr) update_constraint();
+}
+/* under the lock: true if anything changed */
+static bool subsurface_reposition_locked(struct tt_wl_window *ww, bool commit_parent)
+{
+    struct tt_wl_window *parent = ww->parent;
+    if (!ww->sub || !ww->shown || !ww->win || !parent || !parent->win || parent->surface != ww->sub_parent_surface) return false;
+    int x, y, sw, sh;
+    popup_rel_geom(ww, &x, &y, &sw, &sh);
+    /* the minimized owner's rect is at (-32000, -32000): the shadow keeps its place until the restore */
+    bool moved = (x != ww->popup_x || y != ww->popup_y) && !subsurface_ancestor_minimized(ww);
+    bool sized = sw != ww->surf_w || sh != ww->surf_h;
+    if (moved) {
+        wl_subsurface_set_position(ww->sub, x, y);
+        ww->popup_x = x; ww->popup_y = y;
+        if (commit_parent && parent->configured && parent->shown) wl_surface_commit(parent->surface);
+    }
+    if (sized) {
+        ww->surf_w = sw; ww->surf_h = sh;
+        apply_popup_input_region(ww);
+        update_vk_viewport(ww);
+        attach_background(ww);
+        wl_surface_commit(ww->surface);
+    }
+    return moved || sized;
+}
 static void popup_map(struct tt_wl_window *ww)
 {
+    if (ww && ww->is_subsurface) { subsurface_map(ww, true); return; }
     if (!ww || !ww->win || !wl.compositor || !wl.wm_base || ww->popup || ww->xdg) return;
     if (window_rect_empty(ww->win)) return;
     if (ww->grab && ngrab && grab_stack[ngrab - 1] != ww) ww->parent = grab_stack[ngrab - 1];   /* nested menus */
     if (!ww->parent || ww->parent == ww || !ww->parent->win || !ww->parent->shown || !ww->parent->configured) return;
     if (popup_ancestor_hidden(ww)) return;
-    bool parent_layer = ww->parent->is_layer && ww->parent->layer_surf != NULL;
-    if (!parent_layer && !ww->parent->xdg) return;
+    struct tt_wl_window *xp = place_parent(ww);   /* past a shadow subsurface parent */
+    if (!xp || !xp->win || !xp->shown || !xp->configured) return;
+    bool parent_layer = xp->is_layer && xp->layer_surf != NULL;
+    if (!parent_layer && !xp->xdg) return;
     /* xdg-shell requires the parent xdg_surface to be mapped (configured + buffer attached) before get_popup;
      * Weston 15 segfaults if get_popup references an unmapped toplevel (Wine user32:menu test_mbs_help). */
-    if (!parent_layer && !ww->parent->attached_buf && !ww->parent->vk_surface && !ww->parent->vk_extras) return;
-    if (ww->parent->is_popup && !ww->parent->popup) return;
+    if (!parent_layer && !xp->attached_buf && !xp->vk_surface && !xp->vk_extras) return;
+    if (xp->is_popup && !xp->popup) return;
     if (!ensure_popup_surface(ww)) return;
     ww->geom_w = ww->geom_h = 0;
     ww->xdg = xdg_wm_base_get_xdg_surface(wl.wm_base, ww->surface);
@@ -336,9 +500,9 @@ static void popup_map(struct tt_wl_window *ww)
     ww->repositioned_token = ww->reposition_token;   /* a new popup: its first configure is current */
     if (parent_layer) {
         ww->popup = xdg_surface_get_popup(ww->xdg, NULL, pos);
-        if (ww->popup) zwlr_layer_surface_v1_get_popup(ww->parent->layer_surf, ww->popup);
+        if (ww->popup) zwlr_layer_surface_v1_get_popup(xp->layer_surf, ww->popup);
     } else {
-        ww->popup = xdg_surface_get_popup(ww->xdg, ww->parent->xdg, pos);
+        ww->popup = xdg_surface_get_popup(ww->xdg, xp->xdg, pos);
     }
     xdg_positioner_destroy(pos);
     if (!ww->popup) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; return; }
@@ -356,6 +520,7 @@ static void popup_map(struct tt_wl_window *ww)
 static void popup_unmap(struct tt_wl_window *ww, bool dismiss_grabs)
 {
     if (!ww) return;
+    if (ww->is_subsurface) { subsurface_unmap(ww, dismiss_grabs, true); return; }
     if (dismiss_grabs && ww->grab) ww->want_show = false;
     unmap_popups_above(ww, dismiss_grabs);
     unmap_child_popups(ww, dismiss_grabs);
@@ -391,31 +556,46 @@ static bool popup_reposition_locked(struct tt_wl_window *ww)
     }   /* old compositors: remap non-grabbing popups; grabbing popups keep scaled surf_w/surf_h */
     return false;
 }
-void tt_wl::map_child_popups(struct tt_wl_window *parent)
+bool tt_wl::map_child_popups(struct tt_wl_window *parent)
 {
-    if (!parent || parent->minimized || parent->cfg_suspended ||
-        (parent->win && __atomic_load_n(&parent->win->minimized, __ATOMIC_ACQUIRE)) ||
-        popup_ancestor_hidden(parent))
-        return;
-    for (size_t i = 0; i < all_popups.size(); i++) {
-        struct tt_wl_window *p = all_popups[i];
-        if (p && p != parent && p->parent == parent && p->want_show && !p->shown && p->win &&
-            !__atomic_load_n(&p->win->dwm_cloaked, __ATOMIC_ACQUIRE))
-            popup_map(p);
+    if (!parent || parent->minimized || (parent->win && __atomic_load_n(&parent->win->minimized, __ATOMIC_ACQUIRE)))
+        return false;
+    /* xdg_popups wait out a compositor-suspended (minimized) ancestor too; shadow subsurfaces go with the parent */
+    bool xdg_ok = !parent->cfg_suspended && !popup_ancestor_hidden(parent), sub_ok = !subsurface_ancestor_minimized(parent);
+    std::vector<struct tt_wl_window *> kids;
+    for (struct tt_wl_window *p : all_popups)
+        if (p && p != parent && p->parent == parent && (p->is_subsurface ? sub_ok : xdg_ok)) kids.push_back(p);
+    bool any = false, subs = false;
+    for (struct tt_wl_window *p : kids) {
+        /* (again: subsurface_map may have let go of the lock) */
+        if (p->parent != parent || !p->win) continue;
+        if (p->shown) {
+            if (p->is_subsurface) any |= map_child_popups(p);
+            continue;
+        }
+        if (!p->want_show || __atomic_load_n(&p->win->dwm_cloaked, __ATOMIC_ACQUIRE)) continue;
+        if (p->is_subsurface) subsurface_map(p, false);
+        else popup_map(p);
+        (p->is_subsurface ? subs : any) |= p->shown;
     }
+    if (subs && parent->surface && parent->shown && parent->configured) wl_surface_commit(parent->surface);   /* all of them at once */
+    return any || subs;
 }
-bool tt_wl::reposition_child_popups_locked(struct tt_wl_window *parent)
+bool tt_wl::reposition_child_popups_locked(struct tt_wl_window *parent, bool commit_parent)
 {
     if (!parent || mapped_popups.empty()) return false;
     std::vector<struct tt_wl_window *> kids;
     for (struct tt_wl_window *p : mapped_popups)
-        if (p && p != parent && p->parent == parent && p->shown && p->popup)
+        if (p && p != parent && p->parent == parent && p->shown && (p->popup || p->sub))
             kids.push_back(p);
-    bool sent = false;
-    for (struct tt_wl_window *p : kids)
-        if (p->parent == parent && p->shown && p->popup)
-            sent |= popup_reposition_locked(p);
-    return sent;
+    bool sent = false, subs = false;
+    for (struct tt_wl_window *p : kids) {
+        if (p->parent != parent || !p->shown) continue;
+        if (p->sub) subs |= subsurface_reposition_locked(p, false);
+        else if (p->popup) sent |= popup_reposition_locked(p);
+    }
+    if (subs && commit_parent && parent->surface && parent->shown && parent->configured) wl_surface_commit(parent->surface);
+    return sent || subs;
 }
 void tt_wl_popup_reposition_children(struct tt_wl_window *parent)
 {
@@ -439,9 +619,11 @@ void tt_wl_popup_update(struct tt_wl_window *ww)
         popup_unmap(ww);
         ww->surf_w = ww->app_w; ww->surf_h = ww->app_h;
         sent = true;
+    } else if (ww->shown && ww->sub) {
+        sent = subsurface_reposition_locked(ww, true);
     } else if (ww->shown && ww->popup && ww->parent && ww->parent->win) {
         sent = popup_reposition_locked(ww);
-    } else if (!ww->shown && ww->want_show && !empty) {
+    } else if (!ww->shown && ww->want_show && !empty && !__atomic_load_n(&ww->win->dwm_cloaked, __ATOMIC_ACQUIRE)) {
         ww->surf_w = ww->app_w; ww->surf_h = ww->app_h;
         popup_map(ww);
         sent = ww->shown;
@@ -498,6 +680,7 @@ static bool sync_listen(const struct wl_callback_listener *l, void *d)
 static void content_type_swapchain(struct tt_wl_window *ww);
 static int replace_surface(struct tt_wl_window *ww, bool with_xdg_roles = true)
 {
+    unmap_child_popups(ww);   /* shadow subsurfaces are on the old surface (the callers took them down already) */
     struct wl_surface *old = ww->surface;
     embeds_detach(old);   /* embedded children of other processes: their subsurfaces go with it (placed anew on the new one) */
     int lost = (wl.pointer_focus == ww ? 1 : 0) | (wl.keyboard_focus == ww ? 2 : 0);
@@ -890,8 +1073,10 @@ int tt_wl_test_layer(struct tt_wl_window *ww, int what)
     if (what == 0) r = ww->is_layer && ww->layer_surf ? 1 : 0;
     else if (what == 2) r = (int)((unsigned)(ww->layer_x & 0xFFFF) | ((unsigned)(ww->layer_y & 0xFFFF) << 16));
     else if (what == 3) r = (int)((unsigned)(ww->layer_w & 0xFFFF) | ((unsigned)(ww->layer_h & 0xFFFF) << 16));
-    else if (what == 4) r = (ww->is_popup ? 1 : 0) | (ww->popup ? 2 : 0) | (ww->configured ? 4 : 0) | (ww->parent && ww->parent->is_layer ? 8 : 0);
+    else if (what == 4) r = (ww->is_popup ? 1 : 0) | (ww->popup ? 2 : 0) | (ww->configured ? 4 : 0) | (ww->parent && ww->parent->is_layer ? 8 : 0) |
+                            (ww->is_subsurface ? 0x10 : 0) | (ww->sub ? 0x20 : 0);
     else if (what == 9) r = (int)((unsigned)(ww->popup_x & 0xFFFF) | ((unsigned)(ww->popup_y & 0xFFFF) << 16));
+    else if (what == 10) r = (int)((unsigned)(ww->geom_w & 0xFFFF) | ((unsigned)(ww->geom_h & 0xFFFF) << 16));
     tt_wl_unlock();
     return r;
 }
@@ -1093,6 +1278,16 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     unmap_popups_above(ww);
     unmap_child_popups(ww);
     mapped_popup_remove(ww);
+    if (ww->sub) {
+        struct tt_wl_window *parent = ww->parent;
+        struct wl_surface *ps = ww->sub_parent_surface;
+        wl_subsurface_destroy(ww->sub);
+        ww->sub = NULL;
+        ww->sub_parent_surface = NULL;
+        if (parent && ps && parent->surface == ps && parent->configured && parent->shown) wl_surface_commit(parent->surface);
+    } else {
+        ww->sub_parent_surface = NULL;
+    }
     for (struct tt_wl_window *p : all_popups) if (p->parent == ww) p->parent = NULL;
     all_popups.erase(std::remove(all_popups.begin(), all_popups.end(), ww), all_popups.end());
     /* a confinement, idle inhibitor or pointer lock made for its surfaces ends with them: kept, it
@@ -1252,8 +1447,8 @@ void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
             update_vk_viewport(ww);
             attach_background(ww);
             update_constraint(ww);   /* clip region in surface units follows the new floating size; committed right below */
+            reposition_child_popups_locked(ww, false);
             wl_surface_commit(ww->surface);
-            reposition_child_popups_locked(ww);
         }
     } else if (limits_changed && ww->shown && ww->surface) {
         wl_surface_commit(ww->surface);
@@ -1674,7 +1869,7 @@ void tt_wl::send_minimized_locked(struct tt_wl_window *ww)
 {
     if (!ww || !ww->top) return;
     ww->minimized = true;
-    unmap_child_popups(ww, true);
+    unmap_child_popups(ww, true, true);
     xdg_toplevel_set_minimized(ww->top);
     if (!wl.ok) return;
     wl_state_guard &g = state_guard(ww);
@@ -1710,14 +1905,14 @@ void tt_wl_set_minimized(struct tt_wl_window *ww, bool minimized)
     ww->minimized = minimized;
     bool sent = false;
     if (minimized) {
-        sent = unmap_child_popups(ww, true);
+        sent = unmap_child_popups(ww, true, true);   /* a shadow that stays shown minimizes with its owner */
         if (ww->top) { send_minimized_locked(ww); sent = true; }
         else if (wl.ok) { wl_state_guard &g = state_guard(ww); g.min_wait = true; g.min_req = 0; g.min_req_ns = mono_ns(); }
     } else {
         if (wl_state_guard *g = state_guard_find(ww)) { g->min_wait = false; g->min_req = 0; }
-        if (ww->shown && ww->configured && !ww->cfg_suspended) {
-            map_child_popups(ww);
-            sent = true;
+        if (ww->shown && ww->configured) {
+            sent = reposition_child_popups_locked(ww);   /* shadows kept their place while the owner was at (-32000, -32000) */
+            sent |= map_child_popups(ww);
         }
     }
     tt_wl_unlock();
@@ -1816,6 +2011,9 @@ void tt_wl::ensure_vk_surface(struct tt_wl_window *ww)
         wl_subsurface_set_position(ww->vk_sub, 0, 0);
         wl_subsurface_set_desync(ww->vk_sub);
         for (auto *c = ww->gl_children; c; c = c->next) if (c->sub) wl_subsurface_place_above(c->sub, top_content(ww));
+        restack_child_subsurfaces_locked(ww);
+        if (ww->is_popup) apply_popup_input_region(ww);   /* empty region (click-through / tooltip) goes onto vs too */
+        else if (ww->in_on) send_input_region(ww);
         update_vk_viewport(ww);
         if (ww->configured && ww->shown) wl_surface_commit(ww->surface);
         pres_request(ww, true);
@@ -1949,6 +2147,7 @@ static struct wl_surface *create_extra(struct tt_wl_window *ww, bool wsi)
         wl_subsurface_set_position(x->sub, ww->vk_x, ww->vk_y);
         if (below) wl_subsurface_place_above(x->sub, below);   /* under frames of other processes' child windows */
         for (auto *c = ww->gl_children; c; c = c->next) if (c->sub) wl_subsurface_place_above(c->sub, x->s);
+        restack_child_subsurfaces_locked(ww);
     }
     update_vk_viewport(ww);
     ww->fb_content = NULL;   /* x is on top: the vblank feedback goes with it (see tt_wl_vulkan_presented) */
@@ -2096,6 +2295,7 @@ void tt_wl_vulkan_presented(struct tt_wl_window *ww, void *wls)
         if (sub) {
             if (top) wl_subsurface_place_above(sub, top);
             for (auto *c = ww->gl_children; c; c = c->next) if (c->sub) wl_subsurface_place_above(c->sub, (struct wl_surface *)wls);
+            restack_child_subsurfaces_locked(ww);
             /* the vblank feedback follows the presenter: one pending on the surface below never fires (fb_finish ignores it) */
             if (ww->fb_content && ww->fb_content->s != wls) ww->fb_content = NULL;
             pres_request(ww, true);
@@ -2338,6 +2538,7 @@ static bool sync_gl_child_locked(struct tt_wl_window *ww, struct tt_wl_child *c,
         for (auto *o = ww->gl_children; o; o = o->next)
             if (o != c && o->sub && o->z < c->z && o->z >= max_z) { max_z = o->z; above = o->s; }
         wl_subsurface_place_above(c->sub, above);
+        restack_child_subsurfaces_locked(ww);
         c->px = c->py = INT_MIN;
         parent_dirty = true;
     }

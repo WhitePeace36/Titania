@@ -1185,6 +1185,17 @@ void tt_wl::send_input_region(struct tt_wl_window *ww)
         wl_region_destroy(r);
     }
     ww->input_rects = ww->in_on ? n : -1;
+    /* none at all (click-through): the content subsurface over the window takes none either (a shadow's DXVK swapchain) */
+    if (ww->vk_surface) {
+        if (ww->in_on && n == 0) {
+            if (struct wl_region *none = wl.compositor ? wl_compositor_create_region(wl.compositor) : NULL) {
+                wl_surface_set_input_region(ww->vk_surface, none);   /* (not committed: its presenter's next frame takes it) */
+                wl_region_destroy(none);
+            }
+        } else {
+            wl_surface_set_input_region(ww->vk_surface, NULL);
+        }
+    }
 }
 void tt_wl_set_input_region(struct tt_wl_window *ww, const pixman_region32_t *rgn)
 {
@@ -2459,14 +2470,14 @@ double tt_wl::dpi_scale_locked(struct tt_wl_window *ww)
     return ww->scale > 0.0 ? (ww->scale > 1.0 ? ww->scale : 1.0) : mon_scale;
 }
 
+/* under the lock: true if child popups changed. Shadow subsurfaces stay: the compositor minimizes (and previews)
+ * them with the window; a window minimized in Win32 keeps its xdg_popups down when the compositor un-suspends it */
 static bool apply_suspended_locked(struct tt_wl_window *ww, bool suspended)
 {
     bool was = ww->cfg_suspended;
     ww->cfg_suspended = suspended;
     if (suspended == was) return false;
-    if (suspended) unmap_child_popups(ww, true);
-    else map_child_popups(ww);
-    return true;
+    return suspended ? unmap_child_popups(ww, true, true) : map_child_popups(ww);
 }
 int tt_wl_test_suspended(struct tt_wl_window *ww, int op)
 {
@@ -2563,20 +2574,21 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     pres_request(ww, false);
     if ((ww->vk_surface || ww->vk_extras) && !ww->fb_content && !ww->pres_next_ns) pres_request(ww, true);
     update_constraint(ww);   /* clip region in surface units follows the new size/scale; committed right below */
-    wl_surface_commit(ww->surface);
     bool mapped_now = !ww->configured;
+    bool activated_now = false, suspended_changed = false;
+    if (!mapped_now && (ww->surf_w != prev_surf_w || ww->surf_h != prev_surf_h))
+        suspended_changed = reposition_child_popups_locked(ww, false);
+    wl_surface_commit(ww->surface);
     ww->configured = true;
     if (ww->deco_answer) ww->deco_wait = ww->deco_answer = false;
     deco_send(ww);   /* a title bar mode wanted since the last one was asked for */
     state_on_configure(ww, ww->pending_fs, ww->pending_max, settled != 0, m_settled);
-    bool activated_now = false, suspended_changed = false;
     if (mapped_now) {
         ww->cfg_suspended = ww->pending_suspended;
         owner_mapped(ww);
         activated_now = activate_mapped(ww);
     } else {
-        suspended_changed = apply_suspended_locked(ww, ww->pending_suspended);
-        if (!suspended_changed && (ww->surf_w != prev_surf_w || ww->surf_h != prev_surf_h)) reposition_child_popups_locked(ww);
+        suspended_changed |= apply_suspended_locked(ww, ww->pending_suspended);
     }
     tt_window *w = ww->win;
     bool fs = ww->cfg_fullscreen, mx = ww->cfg_maximized, act = ww->activated;
@@ -2620,6 +2632,7 @@ bool resize_for_scale_locked(struct tt_wl_window *ww, double ds)
             update_vk_viewport(ww);
             attach_background(ww);
             update_constraint(ww);
+            reposition_child_popups_locked(ww, false);   /* the scale changed: so did the children's place in surface units */
             wl_surface_commit(ww->surface);
             return true;
         }

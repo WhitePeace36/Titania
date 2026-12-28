@@ -12,9 +12,14 @@
  *          ->SW_RESTORE, SC_MINIMIZE->SC_RESTORE) restores owner rect from (-32000,-32000) and
  *          re-maps child popups at exact owner-relative xdg_positioner coordinates.
  *        - Active owned popup on owner SW_MINIMIZE activates the next top-level window.
- *   2. Compositor-initiated minimize/unminimize (xdg_wm_base v6 XDG_TOPLEVEL_STATE_SUSPENDED):
- *        - Unmaps child popups without faking Win32 IsIconic/IsWindowVisible; updates while
- *          suspended stay unmapped; un-suspend re-maps all child popups cleanly.
+ *        - The click-through shadows are wl_subsurfaces of the owner (0x4A bits 0x35) at negative offsets
+ *          (0x55) that leave the owner's xdg_surface geometry (0x56) alone; a shown one (s_swallow) stays
+ *          attached across SW_MINIMIZE with its place frozen against the owner's (-32000,-32000) rect.
+ *   2. Compositor-initiated minimize/unminimize (xdg_wm_base v6 XDG_TOPLEVEL_STATE_SUSPENDED), also
+ *      dropped and re-sent for KWin's task bar preview of a minimized window:
+ *        - xdg_popups (tooltip) unmap and remap; shadow subsurfaces stay attached at their place (no
+ *          separate fade, never shown on the desktop) without faking Win32 IsIconic/IsWindowVisible.
+ *        - While the owner is minimized in Win32, an un-suspend maps nothing.
  *   3. Clickable owned borderless WPF <Popup>/<ContextMenu>/<ComboBox> dropdown ("Play without mods"):
  *        - Routed to non-grabbing clickable xdg_popup (created while owner visible, pre-created at
  *          0x0 and promoted via SetWindowPos(SWP_SHOWWINDOW|SWP_NOACTIVATE), and nested submenu)
@@ -57,6 +62,11 @@ typedef struct {
 typedef BOOL (WINAPI *ulwi_t)(HWND, const ULW_INFO_ *);
 typedef BOOL (WINAPI *compose_t)(HWND, int, int, DWORD *, DWORD *, int *);
 typedef int  (WINAPI *hints_t)(HWND, int);
+
+/* 0x4A bits: 1 is_popup, 2 xdg_popup, 4 configured, 0x10 is_subsurface, 0x20 wl_subsurface alive */
+#define SUB_MAPPED   0x35
+#define SUB_UNMAPPED 0x11
+#define XDG_MAPPED   0x07
 
 static ulwi_t    p_ulwi;
 static compose_t p_compose;
@@ -250,16 +260,19 @@ static void test_minimize_restore_and_suspend(HINSTANCE hi, BOOL have_wl)
     SetWindowLongPtrW(s_swallow, GWLP_USERDATA, (LONG_PTR)&swal_log);
     ShowWindow(s_swallow, SW_SHOWNOACTIVATE);
 
+    int geom0 = have_wl && p_hints ? p_hints(owner, 0x56) : 0;
     if (have_wl && p_hints) {
         for (int i = 0; i < 4; i++) {
-            CHECK(wait_popup_bits(shadows[i], 7, 7, 2000), "shadow[%d] mapped initially (bits=%#x)", i, p_hints(shadows[i], 0x4A));
+            CHECK(wait_popup_bits(shadows[i], 0x37, SUB_MAPPED, 2000), "shadow[%d] attached initially (bits=%#x)", i, p_hints(shadows[i], 0x4A));
             int px = 0, py = 0;
             get_popup_pos(shadows[i], &px, &py);
             CHECK(px == s_rel[i][0] - ncx && py == s_rel[i][1] - ncy, "shadow[%d] init pos=(%d,%d) want (%d,%d)",
                   i, px, py, s_rel[i][0] - ncx, s_rel[i][1] - ncy);
         }
-        CHECK(wait_popup_bits(tip, 7, 7, 2000), "tip mapped initially (bits=%#x)", p_hints(tip, 0x4A));
-        CHECK(wait_popup_bits(s_swallow, 7, 7, 2000), "s_swallow mapped initially (bits=%#x)", p_hints(s_swallow, 0x4A));
+        CHECK(wait_popup_bits(tip, 0x37, XDG_MAPPED, 2000), "tip mapped initially as xdg_popup (bits=%#x)", p_hints(tip, 0x4A));
+        CHECK(wait_popup_bits(s_swallow, 0x37, SUB_MAPPED, 2000), "s_swallow attached initially (bits=%#x)", p_hints(s_swallow, 0x4A));
+        int geom = p_hints(owner, 0x56);
+        CHECK(geom0 > 0 && geom == geom0, "owner xdg geometry %#x unchanged by shadows past its edges (before %#x)", geom, geom0);
     }
 
     /* Reset counters before SW_MINIMIZE */
@@ -278,7 +291,7 @@ static void test_minimize_restore_and_suspend(HINSTANCE hi, BOOL have_wl)
         CHECK(slogs[i].hide_parent == 1 && slogs[i].hide_zero == 0,
               "shadow[%d] WM_SHOWWINDOW hide_parent=%d hide_zero=%d want 1/0", i, slogs[i].hide_parent, slogs[i].hide_zero);
         if (have_wl && p_hints)
-            CHECK(wait_popup_bits(shadows[i], 3, 1, 1500), "shadow[%d] unmapped on SW_MINIMIZE (bits=%#x)", i, p_hints(shadows[i], 0x4A));
+            CHECK(wait_popup_bits(shadows[i], 0x37, SUB_UNMAPPED, 1500), "shadow[%d] detached on SW_MINIMIZE (bits=%#x)", i, p_hints(shadows[i], 0x4A));
     }
     CHECK(!IsWindowVisible(owned_dlg) && dlg_log.hide_parent == 1 && dlg_log.hide_zero == 0,
           "owned_dlg hidden once by SW_PARENTCLOSING (%d/%d)", dlg_log.hide_parent, dlg_log.hide_zero);
@@ -286,11 +299,11 @@ static void test_minimize_restore_and_suspend(HINSTANCE hi, BOOL have_wl)
     CHECK(!IsWindowVisible(already_hid) && hid_log.hide_parent == 0, "already_hid untouched on minimize");
     CHECK(!IsWindowVisible(ctl_owned) && ctl_pop_log.hide_parent == 1 && ctl_pop_log.hide_zero == 0,
           "child-control-owned popup hidden via GA_ROOT (%d/%d)", ctl_pop_log.hide_parent, ctl_pop_log.hide_zero);
-    /* Custom WndProc swallowing WM_SHOWWINDOW stays Win32 visible, yet Wayland MUST unmap its xdg_popup */
+    /* Custom WndProc swallowing WM_SHOWWINDOW stays Win32 visible: its subsurface stays part of the minimized owner */
     CHECK(IsWindowVisible(s_swallow) && swal_log.hide_parent == 1, "s_swallow stayed Win32 visible");
     if (have_wl && p_hints) {
         CHECK(wait_popup_bits(tip, 3, 1, 1500), "tip unmapped on SW_MINIMIZE (bits=%#x)", p_hints(tip, 0x4A));
-        CHECK(wait_popup_bits(s_swallow, 3, 1, 1500), "s_swallow unmapped on SW_MINIMIZE despite swallowed WM_SHOWWINDOW (bits=%#x)", p_hints(s_swallow, 0x4A));
+        CHECK((p_hints(s_swallow, 0x4A) & 0x37) == SUB_MAPPED, "s_swallow stays attached to the minimized owner (bits=%#x)", p_hints(s_swallow, 0x4A));
     }
 
     /* 1b. Updates while owner is minimized (ULWI, SetWindowPos, explicit ShowWindow(SW_SHOWNA)) must NOT re-map */
@@ -309,8 +322,22 @@ static void test_minimize_restore_and_suspend(HINSTANCE hi, BOOL have_wl)
     pump_ms(have_wl ? 50 : 5);
     CHECK(IsWindowVisible(shadows[0]), "shadows[0] explicitly shown while owner minimized");
     if (have_wl && p_hints) {
-        CHECK((p_hints(s_swallow, 0x4A) & 3) == 1, "s_swallow stays unmapped after ULWI+SWP while minimized (bits=%#x)", p_hints(s_swallow, 0x4A));
-        CHECK((p_hints(shadows[0], 0x4A) & 3) == 1, "shadows[0] stays unmapped after SW_SHOWNA while minimized (bits=%#x)", p_hints(shadows[0], 0x4A));
+        int sx = 0, sy = 0;
+        get_popup_pos(s_swallow, &sx, &sy);
+        CHECK((p_hints(s_swallow, 0x4A) & 0x37) == SUB_MAPPED && sx == 8 - ncx && sy == -12 - ncy,
+              "s_swallow keeps its place after ULWI+SWP while the owner is at -32000 (bits=%#x pos=(%d,%d) want (%d,%d))",
+              p_hints(s_swallow, 0x4A), sx, sy, 8 - ncx, -12 - ncy);
+        CHECK((p_hints(shadows[0], 0x4A) & 0x37) == SUB_UNMAPPED, "shadows[0] stays detached after SW_SHOWNA while minimized (bits=%#x)", p_hints(shadows[0], 0x4A));
+        /* KWin's task bar preview of the minimized owner drops and re-sends SUSPENDED: nothing maps while IsIconic */
+        CHECK(p_hints(owner, 0x53) == 1 && p_hints(owner, 0x54) == 0, "SUSPENDED toggle while iconic");
+        pump_ms(40);
+        CHECK(IsIconic(owner), "still iconic after the SUSPENDED toggle");
+        for (int i = 0; i < 4; i++)
+            CHECK((p_hints(shadows[i], 0x4A) & 0x37) == SUB_UNMAPPED, "shadow[%d] stays detached on un-suspend while iconic (bits=%#x)", i, p_hints(shadows[i], 0x4A));
+        CHECK((p_hints(tip, 0x4A) & 3) == 1, "tip stays unmapped on un-suspend while iconic (bits=%#x)", p_hints(tip, 0x4A));
+        get_popup_pos(s_swallow, &sx, &sy);
+        CHECK((p_hints(s_swallow, 0x4A) & 0x37) == SUB_MAPPED && sx == 8 - ncx && sy == -12 - ncy,
+              "s_swallow stays attached in place across the toggle (bits=%#x pos=(%d,%d))", p_hints(s_swallow, 0x4A), sx, sy);
     }
 
     /* 1c. SW_RESTORE restores owner rect from (-32000,-32000) and re-maps ALL popups at exact owner-relative coords */
@@ -332,7 +359,7 @@ static void test_minimize_restore_and_suspend(HINSTANCE hi, BOOL have_wl)
     CHECK(IsWindowVisible(ctl_owned) && ctl_pop_log.show_parent == 1, "ctl_owned restored visible");
     if (have_wl && p_hints) {
         for (int i = 0; i < 4; i++) {
-            CHECK(wait_popup_bits(shadows[i], 7, 7, 2000), "shadow[%d] remapped on SW_RESTORE (bits=%#x)", i, p_hints(shadows[i], 0x4A));
+            CHECK(wait_popup_bits(shadows[i], 0x37, SUB_MAPPED, 2000), "shadow[%d] re-attached on SW_RESTORE (bits=%#x)", i, p_hints(shadows[i], 0x4A));
             int px = 0, py = 0;
             get_popup_pos(shadows[i], &px, &py);
             CHECK(px == s_rel[i][0] - ncx && py == s_rel[i][1] - ncy, "shadow[%d] restored pos=(%d,%d) want (%d,%d)",
@@ -342,8 +369,8 @@ static void test_minimize_restore_and_suspend(HINSTANCE hi, BOOL have_wl)
                 CHECK(p_compose(shadows[i], 0, 0, &a, &m, &r) && r == 0, "shadow[%d] input_rects=%d want 0", i, r);
             }
         }
-        CHECK(wait_popup_bits(tip, 7, 7, 2000), "tip remapped on SW_RESTORE (bits=%#x)", p_hints(tip, 0x4A));
-        CHECK(wait_popup_bits(s_swallow, 7, 7, 2000), "s_swallow remapped on SW_RESTORE (bits=%#x)", p_hints(s_swallow, 0x4A));
+        CHECK(wait_popup_bits(tip, 0x37, XDG_MAPPED, 2000), "tip remapped on SW_RESTORE (bits=%#x)", p_hints(tip, 0x4A));
+        CHECK(wait_popup_bits(s_swallow, 0x37, SUB_MAPPED, 2000), "s_swallow attached on SW_RESTORE (bits=%#x)", p_hints(s_swallow, 0x4A));
         int sx = 0, sy = 0;
         get_popup_pos(s_swallow, &sx, &sy);
         CHECK(sx == 8 - ncx && sy == -12 - ncy, "s_swallow restored pos=(%d,%d) want (%d,%d)", sx, sy, 8 - ncx, -12 - ncy);
@@ -356,7 +383,7 @@ static void test_minimize_restore_and_suspend(HINSTANCE hi, BOOL have_wl)
     ShowWindow(owner, SW_SHOWNORMAL);
     CHECK(!IsIconic(owner) && IsWindowVisible(shadows[1]), "restored via SW_SHOWNORMAL");
     if (have_wl && p_hints)
-        CHECK(wait_popup_bits(shadows[1], 7, 7, 2000), "shadow remapped on SW_SHOWNORMAL");
+        CHECK(wait_popup_bits(shadows[1], 0x37, SUB_MAPPED, 2000), "shadow remapped on SW_SHOWNORMAL");
 
     ShowWindow(owner, SW_MINIMIZE);
     if (have_wl && p_hints)
@@ -364,12 +391,12 @@ static void test_minimize_restore_and_suspend(HINSTANCE hi, BOOL have_wl)
     ShowWindow(owner, SW_SHOWMAXIMIZED);
     CHECK(!IsIconic(owner) && IsZoomed(owner) && IsWindowVisible(shadows[1]), "restored directly to SW_SHOWMAXIMIZED");
     if (have_wl && p_hints)
-        CHECK(wait_popup_bits(shadows[1], 7, 7, 2000), "shadow remapped on SW_SHOWMAXIMIZED (bits=%#x)", p_hints(shadows[1], 0x4A));
+        CHECK(wait_popup_bits(shadows[1], 0x37, SUB_MAPPED, 2000), "shadow remapped on SW_SHOWMAXIMIZED (bits=%#x)", p_hints(shadows[1], 0x4A));
     ShowWindow(owner, SW_RESTORE);
     pump_ms(have_wl ? 60 : 5);
     CHECK(!IsZoomed(owner) && !IsIconic(owner) && IsWindowVisible(shadows[1]), "SW_RESTORE from maximized");
     if (have_wl && p_hints)
-        CHECK(wait_popup_bits(shadows[1], 7, 7, 2000), "shadow still mapped after SW_RESTORE from max");
+        CHECK(wait_popup_bits(shadows[1], 0x37, SUB_MAPPED, 2000), "shadow still mapped after SW_RESTORE from max");
 
     SendMessageW(owner, WM_SYSCOMMAND, SC_MINIMIZE, 0);
     CHECK(IsIconic(owner) && !IsWindowVisible(shadows[1]), "SC_MINIMIZE hid shadow");
@@ -378,32 +405,55 @@ static void test_minimize_restore_and_suspend(HINSTANCE hi, BOOL have_wl)
     SendMessageW(owner, WM_SYSCOMMAND, SC_RESTORE, 0);
     CHECK(!IsIconic(owner) && IsWindowVisible(shadows[1]), "SC_RESTORE restored shadow");
     if (have_wl && p_hints)
-        CHECK(wait_popup_bits(shadows[1], 7, 7, 2000), "shadow remapped on SC_RESTORE");
+        CHECK(wait_popup_bits(shadows[1], 0x37, SUB_MAPPED, 2000), "shadow remapped on SC_RESTORE");
 
-    /* 2. Compositor-initiated minimize/unminimize (XDG_TOPLEVEL_STATE_SUSPENDED via test hook) */
+    /* 2. Compositor-initiated minimize/unminimize (XDG_TOPLEVEL_STATE_SUSPENDED via test hook), twice: KWin's
+     *    task bar preview drops SUSPENDED while hovered and re-sends it after.
+     *    Also pin: (a) a layered click-through tooltips_class32 stays xdg_popup (never a subsurface), and
+     *    (b) an xdg_popup owned by a kept shadow subsurface unmaps on SUSPENDED and remaps on un-suspend. */
     if (have_wl && p_hints) {
-        CHECK(p_hints(owner, 0x52) == 0, "owner initially unsuspended");
-        CHECK(p_hints(owner, 0x53) == 1, "simulate compositor SUSPENDED=true");
-        CHECK(!IsIconic(owner), "compositor SUSPENDED must NOT fake Win32 IsIconic");
-        for (int i = 0; i < 4; i++) {
-            CHECK(IsWindowVisible(shadows[i]), "compositor SUSPENDED must NOT fake Win32 !IsWindowVisible");
-            CHECK(wait_popup_bits(shadows[i], 3, 1, 1500), "shadow[%d] unmapped on SUSPENDED (bits=%#x)", i, p_hints(shadows[i], 0x4A));
-        }
-        CHECK(wait_popup_bits(s_swallow, 3, 1, 1500), "s_swallow unmapped on SUSPENDED");
-        /* ULW while suspended must NOT re-map */
-        CHECK(p_ulwi(s_swallow, &u), "ULWI while suspended");
-        pump_ms(40);
-        CHECK((p_hints(s_swallow, 0x4A) & 3) == 1, "s_swallow stays unmapped after ULWI while suspended");
+        HWND layered_tip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            L"tooltips_class32", L"LayeredTip", WS_POPUP, ox0 + 16, oy0 + 16, 90, 24, owner, NULL, hi, NULL);
+        HWND tip_on_shadow = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            L"tooltips_class32", L"ShadowTip", WS_POPUP, ox0 + 24, oy0 + 24, 90, 24, shadows[0], NULL, hi, NULL);
+        CHECK(layered_tip && tip_on_shadow, "layered_tip + tip_on_shadow created");
+        ShowWindow(layered_tip, SW_SHOWNOACTIVATE);
+        ShowWindow(tip_on_shadow, SW_SHOWNOACTIVATE);
+        CHECK(wait_popup_bits(layered_tip, 0x37, XDG_MAPPED, 2000), "layered click-through tooltip stays xdg_popup (bits=%#x)", p_hints(layered_tip, 0x4A));
+        CHECK(wait_popup_bits(tip_on_shadow, 0x37, XDG_MAPPED, 2000), "tooltip owned by shadow subsurface maps as xdg_popup (bits=%#x)", p_hints(tip_on_shadow, 0x4A));
 
-        CHECK(p_hints(owner, 0x54) == 0, "simulate compositor SUSPENDED=false");
-        for (int i = 0; i < 4; i++) {
-            CHECK(wait_popup_bits(shadows[i], 7, 7, 2000), "shadow[%d] remapped on un-suspend (bits=%#x)", i, p_hints(shadows[i], 0x4A));
-            int px = 0, py = 0;
-            get_popup_pos(shadows[i], &px, &py);
-            CHECK(px == s_rel[i][0] - ncx && py == s_rel[i][1] - ncy, "shadow[%d] un-suspend pos=(%d,%d) want (%d,%d)",
-                  i, px, py, s_rel[i][0] - ncx, s_rel[i][1] - ncy);
+        CHECK(p_hints(owner, 0x52) == 0, "owner initially unsuspended");
+        for (int round = 0; round < 2; round++) {
+            CHECK(p_hints(owner, 0x53) == 1, "simulate compositor SUSPENDED=true");
+            CHECK(!IsIconic(owner), "compositor SUSPENDED must NOT fake Win32 IsIconic");
+            CHECK(wait_popup_bits(tip, 3, 1, 1500), "tip unmapped on SUSPENDED (bits=%#x)", p_hints(tip, 0x4A));
+            CHECK(wait_popup_bits(layered_tip, 3, 1, 1500), "layered_tip unmapped on SUSPENDED (bits=%#x)", p_hints(layered_tip, 0x4A));
+            CHECK(wait_popup_bits(tip_on_shadow, 3, 1, 1500), "tip_on_shadow unmapped on SUSPENDED (bits=%#x)", p_hints(tip_on_shadow, 0x4A));
+            for (int i = 0; i < 4; i++) {
+                CHECK(IsWindowVisible(shadows[i]), "compositor SUSPENDED must NOT fake Win32 !IsWindowVisible");
+                CHECK((p_hints(shadows[i], 0x4A) & 0x37) == SUB_MAPPED, "shadow[%d] stays attached on SUSPENDED (bits=%#x)", i, p_hints(shadows[i], 0x4A));
+            }
+            CHECK((p_hints(s_swallow, 0x4A) & 0x37) == SUB_MAPPED, "s_swallow stays attached on SUSPENDED");
+            /* ULW while suspended keeps it attached */
+            CHECK(p_ulwi(s_swallow, &u), "ULWI while suspended");
+            pump_ms(40);
+            CHECK((p_hints(s_swallow, 0x4A) & 0x37) == SUB_MAPPED, "s_swallow stays attached after ULWI while suspended");
+
+            CHECK(p_hints(owner, 0x54) == 0, "simulate compositor SUSPENDED=false");
+            CHECK(wait_popup_bits(tip, 0x37, XDG_MAPPED, 2000), "tip remapped on un-suspend (bits=%#x)", p_hints(tip, 0x4A));
+            CHECK(wait_popup_bits(layered_tip, 0x37, XDG_MAPPED, 2000), "layered_tip remapped on un-suspend (bits=%#x)", p_hints(layered_tip, 0x4A));
+            CHECK(wait_popup_bits(tip_on_shadow, 0x37, XDG_MAPPED, 2000), "tip_on_shadow remapped on un-suspend (bits=%#x)", p_hints(tip_on_shadow, 0x4A));
+            for (int i = 0; i < 4; i++) {
+                CHECK((p_hints(shadows[i], 0x4A) & 0x37) == SUB_MAPPED, "shadow[%d] attached on un-suspend (bits=%#x)", i, p_hints(shadows[i], 0x4A));
+                int px = 0, py = 0;
+                get_popup_pos(shadows[i], &px, &py);
+                CHECK(px == s_rel[i][0] - ncx && py == s_rel[i][1] - ncy, "shadow[%d] un-suspend pos=(%d,%d) want (%d,%d)",
+                      i, px, py, s_rel[i][0] - ncx, s_rel[i][1] - ncy);
+            }
+            CHECK((p_hints(s_swallow, 0x4A) & 0x37) == SUB_MAPPED, "s_swallow attached on un-suspend");
         }
-        CHECK(wait_popup_bits(s_swallow, 7, 7, 2000), "s_swallow remapped on un-suspend");
+        DestroyWindow(tip_on_shadow);
+        DestroyWindow(layered_tip);
     }
 
     DestroyWindow(owner);
@@ -420,18 +470,22 @@ static void test_minimize_restore_and_suspend(HINSTANCE hi, BOOL have_wl)
     pump_ms(have_wl ? 80 : 10);
     CHECK(IsIconic(min_owner), "min_owner starts iconic");
     if (have_wl && p_hints) {
-        CHECK((p_hints(g_min_create_shadow, 0x4A) & 3) == 1,
-              "WS_MINIMIZE owner shadow stays unmapped (bits=%#x)", p_hints(g_min_create_shadow, 0x4A));
+        CHECK((p_hints(g_min_create_shadow, 0x4A) & 0x37) == SUB_UNMAPPED,
+              "WS_MINIMIZE owner shadow stays detached (bits=%#x)", p_hints(g_min_create_shadow, 0x4A));
     }
     ShowWindow(min_owner, SW_RESTORE);
     pump_ms(have_wl ? 80 : 5);
     CHECK(!IsIconic(min_owner) && IsWindowVisible(g_min_create_shadow), "min_owner + shadow restored");
     if (have_wl && p_hints) {
-        CHECK(wait_popup_bits(g_min_create_shadow, 7, 7, 2000),
-              "min_owner shadow maps after SW_RESTORE (bits=%#x)", p_hints(g_min_create_shadow, 0x4A));
+        CHECK(wait_popup_bits(g_min_create_shadow, 0x37, SUB_MAPPED, 2000),
+              "min_owner shadow attaches after SW_RESTORE (bits=%#x)", p_hints(g_min_create_shadow, 0x4A));
+        RECT sr = { 0 };
+        GetWindowRect(g_min_create_shadow, &sr);
+        POINT o = { 0, 0 };
+        ClientToScreen(min_owner, &o);
         int px = 0, py = 0;
         get_popup_pos(g_min_create_shadow, &px, &py);
-        CHECK(px > -1000 && py > -1000, "min_owner shadow pos valid (%d,%d)", px, py);
+        CHECK(px == sr.left - o.x && py == sr.top - o.y, "min_owner shadow pos (%d,%d) want (%ld,%ld)", px, py, sr.left - o.x, sr.top - o.y);
     }
     DestroyWindow(min_owner);
     pump_ms(have_wl ? 40 : 5);
@@ -492,13 +546,13 @@ static void test_wpf_dropdown_popup_contract(HINSTANCE hi, BOOL have_wl)
     ShowWindow(sub, SW_SHOWNOACTIVATE);
 
     if (have_wl && p_hints) {
-        CHECK(wait_popup_bits(drop, 7, 7, 2000), "WPF dropdown routed to mapped xdg_popup (bits=%#x)", p_hints(drop, 0x4A));
+        CHECK(wait_popup_bits(drop, 0x37, XDG_MAPPED, 2000), "WPF dropdown routed to mapped xdg_popup (bits=%#x)", p_hints(drop, 0x4A));
         CHECK(p_hints(drop, 0x44) == 0, "WPF dropdown is NOT layer_surface");
         int px = 0, py = 0;
         get_popup_pos(drop, &px, &py);
         CHECK(px == DX - ncx && py == DY - ncy, "WPF dropdown xdg_positioner pos=(%d,%d) want (%d,%d)", px, py, DX - ncx, DY - ncy);
 
-        CHECK(wait_popup_bits(sub, 7, 7, 2000), "nested submenu routed to mapped xdg_popup (bits=%#x)", p_hints(sub, 0x4A));
+        CHECK(wait_popup_bits(sub, 0x37, XDG_MAPPED, 2000), "nested submenu routed to mapped xdg_popup (bits=%#x)", p_hints(sub, 0x4A));
         int spx = 0, spy = 0;
         get_popup_pos(sub, &spx, &spy);
         CHECK(spx == SUB_DX && spy == SUB_DY, "nested submenu pos=(%d,%d) want (%d,%d)", spx, spy, SUB_DX, SUB_DY);
@@ -572,7 +626,7 @@ static void test_wpf_dropdown_popup_contract(HINSTANCE hi, BOOL have_wl)
     CHECK(SetWindowPos(pre_drop, NULL, o2r.left + 18, o2r.top + 140, 150, 40,
                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW), "SWP show pre_drop");
     if (have_wl && p_hints) {
-        CHECK(wait_popup_bits(pre_drop, 7, 7, 2000), "pre_drop promoted to mapped xdg_popup (bits=%#x)", p_hints(pre_drop, 0x4A));
+        CHECK(wait_popup_bits(pre_drop, 0x37, XDG_MAPPED, 2000), "pre_drop promoted to mapped xdg_popup (bits=%#x)", p_hints(pre_drop, 0x4A));
         int px = 0, py = 0;
         get_popup_pos(pre_drop, &px, &py);
         CHECK(px == 18 - (so2x - o2r.left) && py == 140 - (so2y - o2r.top),
@@ -612,7 +666,7 @@ static void test_wpf_dropdown_popup_contract(HINSTANCE hi, BOOL have_wl)
     if (have_wl && p_hints) {
         for (int i = 0; i < (int)(sizeof(negs) / sizeof(negs[0])); i++) {
             int bits = p_hints(negs[i], 0x4A);
-            CHECK((bits & 1) == 0, "neg[%s] must NOT become wl_popup (bits=%#x)", neg_names[i], bits);
+            CHECK((bits & 0x11) == 0, "neg[%s] must NOT become wl_popup (bits=%#x)", neg_names[i], bits);
         }
     }
 
@@ -627,7 +681,7 @@ static void test_wpf_dropdown_popup_contract(HINSTANCE hi, BOOL have_wl)
           (void *)GetActiveWindow(), (void *)act_tool);
     if (have_wl && p_hints) {
         int bits = p_hints(act_tool, 0x4A);
-        CHECK((bits & 1) == 0, "activatable WS_EX_TOOLWINDOW must NOT become wl_popup (bits=%#x)", bits);
+        CHECK((bits & 0x11) == 0, "activatable WS_EX_TOOLWINDOW must NOT become wl_popup (bits=%#x)", bits);
     }
     DestroyWindow(act_tool);
 

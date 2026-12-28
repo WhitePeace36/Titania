@@ -173,6 +173,11 @@ struct tt_wl_window {
     struct xdg_popup *popup;
     struct tt_wl_window *parent;
     bool is_popup, grab, popup_no_input, mapped_parent_fallback;
+    /* an owned click-through shadow (is_subsurface) is a desync wl_subsurface of its owner's surface instead:
+     * part of the owner's window to the compositor (minimized, previewed, faded with it), not a window of its own */
+    bool is_subsurface;
+    struct wl_subsurface *sub;              /* while mapped */
+    struct wl_surface *sub_parent_surface;  /* the surface sub was made on */
     int popup_x, popup_y;
     uint32_t reposition_token, repositioned_token;   /* the last reposition asked for, and the last one the compositor applied */
     /* zwlr_layer_surface_v1: unowned tray popup menus positioned at screen coordinates */
@@ -182,7 +187,7 @@ struct tt_wl_window {
     bool layer_note;           /* is_layer for such a window: no keyboard, no menu (a click elsewhere leaves it) */
     bool note_keys;            /* it was activated since: it may have the keyboard */
     int64_t passive_ns;        /* when it was shown */
-    uint8_t surf_role;         /* 0 none, 1 xdg, 2 layer (a wl_surface's role is permanent in Wayland) */
+    uint8_t surf_role;         /* 0 none, 1 xdg, 2 layer, 3 subsurface (a wl_surface's role is permanent in Wayland) */
     int layer_x, layer_y, layer_w, layer_h;
     int layer_mon;
     struct wp_content_type_v1 *ctype, *vk_ctype;   /* content-type-v1: "game" on toplevel and content subsurface */
@@ -454,9 +459,9 @@ void ksi_active(void *d, struct zwp_keyboard_shortcuts_inhibitor_v1 *i);
 void ksi_focus_lost(struct tt_wl_window *ww);
 extern int ngrab;
 void owner_gone(struct tt_wl_window *ww);
-void map_child_popups(struct tt_wl_window *parent);
-bool unmap_child_popups(struct tt_wl_window *parent, bool dismiss_grabs = false);
-bool reposition_child_popups_locked(struct tt_wl_window *parent);
+bool map_child_popups(struct tt_wl_window *parent);
+bool unmap_child_popups(struct tt_wl_window *parent, bool dismiss_grabs = false, bool keep_subsurfaces = false);
+bool reposition_child_popups_locked(struct tt_wl_window *parent, bool commit_parent = true);
 void send_input_region(struct tt_wl_window *ww);
 void own_tearing(struct tt_wl_window *ww, bool mine);
 void pace_attach(struct tt_wl_window *ww);

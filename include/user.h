@@ -355,8 +355,8 @@ void  tt_wl_set_input_region(struct tt_wl_window *ww, const pixman_region32_t *r
 bool  tt_wl_test_compose(struct tt_wl_window *ww, int x, int y, uint32_t *argb, uint32_t *mult, int *input_rects);
 bool  tt_wl_test_hold(struct tt_wl_window *ww, bool hold);           /* test hooks: the compositor holds every GDI buffer */
 uint32_t tt_wl_test_frame_pixel(struct tt_wl_window *ww, int x, int y);   /* a pixel of the frame committed last */
-struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *parent, bool grab, bool no_input = false);   /* menus (grab), tooltips (no_input), owned click-through layered popups */
-bool  tt_wl_promote_popup(struct tt_wl_window *ww, struct tt_wl_window *parent);
+struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *parent, bool grab, bool no_input = false, bool subsurface = false);   /* menus (grab), tooltips (no_input), owned click-through layered popups (subsurface) */
+bool  tt_wl_promote_popup(struct tt_wl_window *ww, struct tt_wl_window *parent, bool subsurface = false);
 void  tt_wl_set_popup_parent(struct tt_wl_window *ww, struct tt_wl_window *parent);
 void  tt_user_bind_popup_parent(HWND h, HWND tool_hwnd);
 bool  tt_wl_begin_grab(struct tt_wl_window *ww, int edges);   /* xdg_toplevel.move (0) / .resize (edges) with the held button's serial */
