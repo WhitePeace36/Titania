@@ -20,6 +20,7 @@
  *       NtPrivilegedServiceAuditAlarm
  */
 #include "security_internal.h"
+#include "util/guest_copy.h"
 #include "util/handle_rights.h"
 #include "util/try_alloc.h"
 #include <algorithm>
@@ -429,11 +430,11 @@ static WINAPI NTSTATUS_S tt_NtSetCachedSigningLevel2(ULONG flags, BYTE level, co
     (void)flags;
     NTSTATUS pst = 0;
     if (level > 0x0Fu /* SE_SIGNING_LEVEL_CUSTOM_6 */) return ST_INVALID_PARAMETER;
-    if (count > 64 || (count && !sources)) return ST_INVALID_PARAMETER;
-    HANDLE src[64] = {};
+    if (count && !sources) return ST_INVALID_PARAMETER;
     if (count) {
-        if (!tt_probe_read_range(sources, (size_t)count * sizeof(HANDLE), &pst)) return (NTSTATUS_S)pst;
-        memcpy(src, sources, (size_t)count * sizeof(HANDLE));
+        size_t total_bytes = 0;
+        if (!tt::checked_mul((size_t)count, sizeof(HANDLE), &total_bytes)) return ST_ACCESS_VIOLATION;
+        if (!tt_probe_read_range(sources, total_bytes, &pst)) return (NTSTATUS_S)pst;
     }
     if (cache_info) {
         SE_SET_FILE_CACHE_INFORMATION_ ci = {};
@@ -447,8 +448,14 @@ static WINAPI NTSTATUS_S tt_NtSetCachedSigningLevel2(ULONG flags, BYTE level, co
             !tt_probe_read_range(ci.OriginClaimInfo.Claim, ci.OriginClaimInfo.Size, &pst))
             return (NTSTATUS_S)pst;
     }
-    for (ULONG i = 0; i < count; i++) {
-        if (NTSTATUS_S st = signing_file_check(src[i])) return st;
+    for (ULONG off = 0; off < count; ) {
+        ULONG chunk = std::min<ULONG>(count - off, 64u);
+        HANDLE src[64];
+        if (!tt_peek_copy(src, sources + off, (size_t)chunk * sizeof(HANDLE))) return ST_ACCESS_VIOLATION;
+        for (ULONG i = 0; i < chunk; i++) {
+            if (NTSTATUS_S st = signing_file_check(src[i])) return st;
+        }
+        off += chunk;
     }
     if (target) {
         if (NTSTATUS_S st = signing_file_check(target)) return st;

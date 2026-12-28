@@ -8724,6 +8724,7 @@ run "test_swbf2_session1_1440 (SWBF2/EA App Session-0 -> Session-1: CLSID_ShellW
 '
 run "test_h27_wsi_gfx_ui_1440 (Bug Hunt 27 WSI/GFX/D3D/GDI/UI: GdipCreateBitmapFromGdiDib copy-not-alias, D3DKMT alloc_driver_data UAF + poke rollback, CtlRef/UI SEH unwinds, ftsWordBreak overflow & uncapped xlate/imm/mag/DlgDirSelect)" "TEST_H27_WSI_GFX_UI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h27_wsi_gfx_ui_1440.exe
 run "test_h27_net_sec_1440 (Bug Hunt 27 Net/Sec/RPC/WMI/SetupAPI/Registry/NetAPI/HTTP: ScopedLock+tt_cond_wait_look, NsBindSink pin+SEH, wldap32 EOF, rpcrt4 10 probes, setupapi SEH unwind, WMI probes, removed caps)" "TEST_H27_NET_SEC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h27_net_sec_1440.exe
+run "test_h27_loader_vm_1440 (Bug Hunt 27 Loader / PE / SEH / VM / Sync / Fiber H27-CORE-01..09: LdrRegisterDllNotification unwind, locked guest peek, suspend waits, DeleteFiber/FLS unwind & park wake, i386 NtContinue DR-only, MEM_RESET_UNDO, LdrResolveDelayLoadsFromDll bounds, RtlpWaitForCriticalSection ExitProcess, removed caps)" "TEST_H27_LOADER_VM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h27_loader_vm_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -135,14 +135,21 @@ static_assert(sizeof(RTL_STACK_CONTEXT_ENTRY_) == (TT_64 ? 16 : 8), "RTL_STACK_C
     ULONG max_frames = 0;
     if (!tt_probe_read_val(&ctx->NumberOfFrames, &max_frames, &pst)) return 0;
     if (max_frames == 0) return 0;
-    if (max_frames > 64) max_frames = 64;
     size_t entries_bytes = 0, total_bytes = 0;
     if (__builtin_mul_overflow((size_t)max_frames, sizeof(RTL_STACK_CONTEXT_ENTRY_), &entries_bytes) ||
         __builtin_add_overflow(offsetof(RTL_STACK_CONTEXT_, Entry), entries_bytes, &total_bytes)) return 0;
     if (!tt_probe_write_range(ctx, total_bytes, &pst)) return 0;
 
-    void *bt[64] = {};
-    USHORT captured = capture_pe_caller_bt(__builtin_frame_address(0), max_frames, bt);
+    /* tt_backtrace_from returns USHORT (max 65535 frames). */
+    ULONG cap = max_frames > 0xFFFFu ? 0xFFFFu : max_frames;
+    void *sbuf[64] = {};
+    tt::Malloc<void *> hbuf(cap > 64 ? (void **)calloc(cap, sizeof(void *)) : nullptr);
+    void **bt = sbuf;
+    if (cap > 64) {
+        if (!hbuf) return 0;
+        bt = hbuf.get();
+    }
+    USHORT captured = capture_pe_caller_bt(__builtin_frame_address(0), cap, bt);
     for (USHORT i = 0; i < captured; i++) {
         ctx->Entry[i].Address = (ULONG_PTR)bt[i];
         ctx->Entry[i].Data = 0;

@@ -2062,7 +2062,14 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
     if (pages && !tt::checked_mul((size_t)pages, sizeof(FILE_SEG_ELEM_), &seg_bytes)) return ST_ACCESS_VIOLATION;
     if (pages && !probe_rd(segs, seg_bytes, &st)) return st;   /* STATUS_GUARD_PAGE_VIOLATION stays */
 
-    std::vector<struct iovec> iov(pages ? pages : 1);
+    struct iovec sbuf[64];
+    std::vector<struct iovec> hbuf;
+    struct iovec *iov = sbuf;
+    if (pages > 64) {
+        if (!tt::try_vec_grow(hbuf, pages)) return ST_NO_MEMORY;
+        hbuf.resize(pages);
+        iov = hbuf.data();
+    }
     for (ULONG i = 0; i < pages; i++) {
         FILE_SEG_ELEM_ el{};
         memcpy(&el, segs + i, sizeof el);

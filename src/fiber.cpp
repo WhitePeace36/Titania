@@ -13,6 +13,8 @@
 #include "nt_hook_call.h"
 #include "stack_room.h"
 #include "util/stack_sizes.h"
+#include "util/plain_lock.h"
+#include "util/unwind_undo.h"
 #include <unordered_set>
 #include <vector>
 
@@ -34,6 +36,7 @@ struct tt_conv_stack {
     tt_fiber_park *park;          /* non-NULL if creator thread exited off-stack and waits for release */
     void *dealloc, *stack_base;
     size_t alloc_size;            /* non-0 if adopted from a CreateFiber stack via ConvertFiberToThread */
+    tt_conv_stack *retire_next;   /* intrusive retire list for at_end=true TerminateThread cleanup */
 };
 
 struct tt_fiber {
@@ -63,6 +66,7 @@ struct tt_fiber {
     void *actctx;                 /* its stack of activation contexts (actctx.cpp); a converted thread's: set while not running */
     tt_thread *runner;            /* the thread that runs it, NULL while not running (not what the TEB names: the program can write that) */
     tt_conv_stack *conv;          /* for alloc_size == 0: owning/borrowed pthread stack record (conv_fiber_lock) */
+    tt_fiber *retire_next;        /* intrusive retire list for at_end=true TerminateThread cleanup */
     uint32_t magic;
     alignas(16) uint8_t fx[512];  /* FXSAVE area for FIBER_FLAG_FLOAT_SWITCH */
 };
@@ -91,6 +95,10 @@ constexpr uint32_t FIBER_MAGIC = 0x52424946;   /* "FIBR" */
 static pthread_mutex_t conv_fiber_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<tt_conv_stack *> conv_stacks;
 static uint32_t conv_fiber_count = 0;
+static tt_fiber *retired_fibers = nullptr;          /* conv_fiber_lock */
+static tt_conv_stack *retired_conv_stacks = nullptr; /* conv_fiber_lock */
+static tt_fiber_park *retired_parks = nullptr;      /* conv_fiber_lock */
+static uint32_t retired_pending = 0;
 #ifndef __x86_64__
 extern "C" {
 uintptr_t tt_syscall_stack_lower(uintptr_t below, uintptr_t *lowered_out);
@@ -657,8 +665,10 @@ static WINAPI BOOL tt_IsThreadAFiber(void)
     return (BOOL)((__atomic_load_n((const volatile uint16_t *)(tt_teb() + TEB_SameTebFlags), __ATOMIC_ACQUIRE) >> 2) & 1u);
 }
 
+static void fiber_drain_retired(void);
 static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags, void (WINAPI *proc)(void *), void *param)
 {
+    if (__builtin_expect(__atomic_load_n(&retired_pending, __ATOMIC_ACQUIRE) != 0, 0)) fiber_drain_retired();
     if (flags & ~1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* FIBER_FLAG_FLOAT_SWITCH only */
     /* (bug, EHR-1: the commit size was taken for the reserve, and the program's own reserve was never looked at) */
     size_t size = reserve, first = commit;
@@ -844,8 +854,96 @@ static WINAPI __attribute__((no_stack_protector)) void tt_SwitchToFiber(void *ta
  * stack, where the walk ends (the frame it finds may be on the stack the thread leaves) */
 extern "C" bool tt_fiber_switch_fn(uintptr_t fn) { return fn == (uintptr_t)tt_SwitchToFiber || fn == (uintptr_t)tt_ConvertFiberToThread; }
 extern "C" void tt_pe_stack_gone(const void *lo, const void *hi);
+/* at_end=true unwind/termination cleanup: strictly PlainLock + atomics + intrusive retire (zero free/munmap/ScopedLock). */
+static void fiber_retire_at_end(void *p)
+{
+    tt_fiber *f = (tt_fiber *)p;
+    if (!f) return;
+    tt::PlainLock pl(conv_fiber_lock);
+    if (!f->alloc_size) {
+        tt_conv_stack *e = f->conv;
+        f->conv = nullptr;
+        if (e) {
+            if (e->alloc_size) { f->mem = (uint8_t *)e->dealloc; f->alloc_size = e->alloc_size; }
+            for (size_t i = 0; i < conv_stacks.size(); i++) {
+                if (conv_stacks[i] == e) { conv_stack_erase_locked(i); break; }
+            }
+            if (tt_fiber_park *park = e->park) {
+                e->park = nullptr;
+                __atomic_store_n(&park->done, 1, __ATOMIC_RELEASE);
+                tt_futex_wake(&park->done, 1);
+                park->next = retired_parks;
+                retired_parks = park;
+            }
+            e->retire_next = retired_conv_stacks;
+            retired_conv_stacks = e;
+        }
+    }
+    f->retire_next = retired_fibers;
+    retired_fibers = f;
+    __atomic_store_n(&retired_pending, 1u, __ATOMIC_RELEASE);
+}
+static void fiber_drain_retired(void)
+{
+    tt_fiber *flist = nullptr;
+    tt_conv_stack *clist = nullptr;
+    tt_fiber_park *plist = nullptr;
+    {
+        tt::ScopedLock l(conv_fiber_lock);
+        flist = retired_fibers; retired_fibers = nullptr;
+        clist = retired_conv_stacks; retired_conv_stacks = nullptr;
+        plist = retired_parks; retired_parks = nullptr;
+        __atomic_store_n(&retired_pending, 0u, __ATOMIC_RELEASE);
+    }
+    while (flist) {
+        tt_fiber *f = flist;
+        flist = f->retire_next;
+        if (f->alloc_size) tt_pe_stack_gone(f->mem, f->mem + f->alloc_size);
+        else tt_pe_stack_gone(f->stack_limit, f->stack_base);
+        if (f->alloc_size) tt_vm_stack_free(f->mem);
+        fiber_free(f);
+    }
+    while (clist) {
+        tt_conv_stack *e = clist;
+        clist = e->retire_next;
+        free(e);
+    }
+    while (plist) {
+        tt_fiber_park *p = plist;
+        plist = p->next;
+        tt_fiber_park_release(p);
+    }
+}
+static void fiber_drain_retired_undo(void *) { fiber_drain_retired(); }
+static void fiber_finish_delete(tt_fiber *f)
+{
+    tt_fiber_park *park = nullptr;
+    void *unmap_addr = f->alloc_size ? f->mem : nullptr;   /* (bug: f->dealloc, what the TEB named last) */
+    size_t unmap_size = f->alloc_size;
+    if (!f->alloc_size) {
+        pthread_mutex_lock(&conv_fiber_lock);
+        tt_conv_stack *e = f->conv;
+        f->conv = nullptr;
+        if (e) {
+            park = e->park;
+            if (e->alloc_size) { unmap_addr = e->dealloc; unmap_size = e->alloc_size; }
+            for (size_t i = 0; i < conv_stacks.size(); i++) {
+                if (conv_stacks[i] == e) { conv_stack_erase_locked(i); break; }
+            }
+            free(e);
+        }
+        pthread_mutex_unlock(&conv_fiber_lock);
+    }
+    /* SetThreadContexts pending on its stack (process.cpp) */
+    if (unmap_size) tt_pe_stack_gone(unmap_addr, (uint8_t *)unmap_addr + unmap_size);
+    else tt_pe_stack_gone(f->stack_limit, f->stack_base);
+    if (unmap_size) tt_vm_stack_free(unmap_addr);
+    fiber_free(f);
+    if (park) fiber_park_wake(park);
+}
 static WINAPI void tt_DeleteFiber(void *fiber)
 {
+    if (__builtin_expect(__atomic_load_n(&retired_pending, __ATOMIC_ACQUIRE) != 0, 0)) fiber_drain_retired();
     tt_fiber *f = (tt_fiber *)fiber;
     if (!f || !live_fiber(f, false)) return;
     if (f == current()) {   /* the running fiber deletes itself: its thread exits */
@@ -855,9 +953,7 @@ static WINAPI void tt_DeleteFiber(void *fiber)
     }
     if (!live_fiber(f, true)) return;   /* a concurrent DeleteFiber won */
     tt::kill_magic(f->magic);
-    void **fls = f->fls;
-    f->fls = nullptr;
-    if (fls) tt_fls_destroy(fls);   /* FLS callbacks run for the deleted fiber's values */
+    /* Release host-only park counts and saved EH/actctx states before running guest FLS callbacks. */
     if (f->parked_sys_owner) {
         uint64_t owner = f->parked_sys_owner;
         f->parked_sys_owner = 0;
@@ -903,32 +999,21 @@ static WINAPI void tt_DeleteFiber(void *fiber)
     }
     if (__builtin_expect(fiber_park_pending(), 0))
         tt_fiber_reclaim_parked(tt_current());
-    tt_fiber_park *park = nullptr;
-    void *unmap_addr = f->alloc_size ? f->mem : nullptr;   /* (bug: f->dealloc, what the TEB named last) */
-    size_t unmap_size = f->alloc_size;
-    if (!f->alloc_size) {
-        pthread_mutex_lock(&conv_fiber_lock);
-        tt_conv_stack *e = f->conv;
-        f->conv = nullptr;
-        if (e) {
-            park = e->park;
-            if (e->alloc_size) { unmap_addr = e->dealloc; unmap_size = e->alloc_size; }
-            for (size_t i = 0; i < conv_stacks.size(); i++) {
-                if (conv_stacks[i] == e) { conv_stack_erase_locked(i); break; }
-            }
-            free(e);
-        }
-        pthread_mutex_unlock(&conv_fiber_lock);
+    if (f->seh_state) { tt_seh_fiber_free(f->seh_state); f->seh_state = nullptr; }
+    if (f->cxx_eh_state) { tt_cxx_eh_fiber_free(f->cxx_eh_state); f->cxx_eh_state = nullptr; }
+    if (f->actctx) { tt_actctx_fiber_free(f->actctx); f->actctx = nullptr; }
+    void **fls = f->fls;
+    f->fls = nullptr;
+    if (fls) {
+        /* Inner at_end=true wakes any parked creator thread & retires f without alloc/munmap on TerminateThread;
+         * outer at_end=false drains retired stacks/fibers immediately on normal SEH/longjmp unwind. */
+        tt::UnwindUndo u_seh(nullptr, fiber_drain_retired_undo, /*at_end=*/false);
+        tt::UnwindUndo u_end(f, fiber_retire_at_end, /*at_end=*/true);
+        tt_fls_destroy(fls);   /* FLS callbacks run for the deleted fiber's values */
+        u_end.end();
+        u_seh.end();
     }
-    if (f->seh_state) tt_seh_fiber_free(f->seh_state);
-    if (f->cxx_eh_state) tt_cxx_eh_fiber_free(f->cxx_eh_state);
-    if (f->actctx) tt_actctx_fiber_free(f->actctx);
-    /* SetThreadContexts pending on its stack (process.cpp) */
-    if (unmap_size) tt_pe_stack_gone(unmap_addr, (uint8_t *)unmap_addr + unmap_size);
-    else tt_pe_stack_gone(f->stack_limit, f->stack_base);
-    if (unmap_size) tt_vm_stack_free(unmap_addr);
-    fiber_free(f);
-    if (park) fiber_park_wake(park);
+    fiber_finish_delete(f);
 }
 
 TT_EXPORTS("kernel32", fibers,

@@ -223,6 +223,7 @@ static bool vm_busy_overlaps_locked(uintptr_t lo, uintptr_t hi)
     }
     return false;
 }
+extern bool tt_stop_due(void);   /* process_suspend.cpp */
 /* Wait until no in-flight VM syscall overlaps [lo, hi). Returns true if mem_lock was dropped (caller must re-lookup). */
 static bool vm_busy_wait_locked(uintptr_t lo, uintptr_t hi)
 {
@@ -230,11 +231,23 @@ static bool vm_busy_wait_locked(uintptr_t lo, uintptr_t hi)
     bool waited = false;
     while (vm_busy_overlaps_locked(lo, hi)) {
         waited = true;
+        if (!tt_in_fault_handler && __builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+            mem_lock_leave(false);
+            mem_lock_enter();
+            continue;
+        }
         uint32_t s = __atomic_load_n(&vm_busy_seq, __ATOMIC_RELAXED);
         vm_busy_waiters++;
         tt_nosuspend_enter();
-        mem_lock_leave();
-        syscall(SYS_futex, &vm_busy_seq, FUTEX_WAIT_PRIVATE, s, NULL, NULL, 0);
+        mem_lock_leave(false);
+        if (!tt_in_fault_handler) {
+            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (!(__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()))
+                syscall(SYS_futex, &vm_busy_seq, FUTEX_WAIT_PRIVATE, s, NULL, NULL, 0);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        } else {
+            syscall(SYS_futex, &vm_busy_seq, FUTEX_WAIT_PRIVATE, s, NULL, NULL, 0);
+        }
         mem_lock_enter();
         tt_nosuspend_leave();
         vm_busy_waiters--;

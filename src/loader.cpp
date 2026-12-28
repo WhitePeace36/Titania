@@ -27,6 +27,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <memory>
 #include <new>
@@ -6713,6 +6714,7 @@ static void builtin_ref(tt_module *m, bool dependency)
     module_ref(m);
     ldr_sync_refs(m);
     if (!again) return;
+    tt::UnwindUndo ru_undo(nullptr, [](void *) { __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST); });
     /* released by its last user before: a new load, with its own reason (LoadTime: builtin_listed) */
     if (m->ldr) m->ldr->LoadReason = (ULONG)(dependency ? LoadReasonStaticDependency : LoadReasonDynamicLoad);
     builtin_listed(m, true);
@@ -6721,6 +6723,7 @@ static void builtin_ref(tt_module *m, bool dependency)
     base_name_lower(m->name, lname, sizeof lname, true);
     if (m != __atomic_load_n(&comctl32_v6_mod, __ATOMIC_ACQUIRE)) builtin_load_deps(m, lname);
     builtin_richedit_attach(lname);
+    ru_undo.end();
     __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
 }
 /* The DLLs that Windows loads with the builtin m (builtin_deps), in that order; m holds one reference to each until its own
@@ -7880,6 +7883,8 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         if (m) { refs_settle(); return m; }
     }
     pthread_mutex_lock(&tt_loader_lock);
+    tt::UnwindUndo ldr_undo(&tt_loader_lock, [](void *p) { tt_mutex_unlock_unwind((pthread_mutex_t *)p); });
+    tt::UnwindUndo ru_undo(nullptr, [](void *p) { if (p) __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST); });
     if (keep_locked) *keep_locked = true;
     DWORD eff_lf = load_flags & 0x1f00;
     if (!eff_lf && !(load_flags & 8)) eff_lf = tt_default_dll_dirs() & 0x1e00;
@@ -7893,6 +7898,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     };
     auto take = [&](tt_module *m) {
         add_ref(m);
+        ldr_undo.end();
         if (!keep_locked || m->builtin) pthread_mutex_unlock(&tt_loader_lock);
         return m;
     };
@@ -7900,6 +7906,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     if (m && m->refcount > 0) return take(m);
     DllOverride ovr = (builtin_only_dll && known) ? OVR_NONE : dll_override_mode(lname);
     if (ovr == OVR_DISABLED) {
+        ldr_undo.end();
         pthread_mutex_unlock(&tt_loader_lock);
         *err = ERROR_MOD_NOT_FOUND;
         return NULL;
@@ -7941,7 +7948,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     /* API-set redirects and bare KnownDLLs (e.g. ucrtbase.dll, clbcatq.dll) resolve from system32/builtin only. */
     bool sys_only_disk = from_apiset || (known && !by_path && ovr == OVR_NONE);
 
-    if (!lp.ensure()) { pthread_mutex_unlock(&tt_loader_lock); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    if (!lp.ensure()) { ldr_undo.end(); pthread_mutex_unlock(&tt_loader_lock); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     char (&path)[4096] = lp.p->path;
     bool have_file = false, new_builtin = false;
     struct ScanOwner { bool on = false; ~ScanOwner() { if (on) scan_clear(); } } scan_owner;   /* this load's scan */
@@ -8211,6 +8218,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
                 if (m->ldr) ddag_unlink_and_free(m->ldr->DdagNode);
                 tt_heap_free(m->ldr);
                 drop_image(m);
+                ldr_undo.end();
                 pthread_mutex_unlock(&tt_loader_lock); *err = ierr; return NULL;
             }
             /* Initialize MSVC /GS SecurityCookie from IMAGE_LOAD_CONFIG_DIRECTORY before sections become read-only. */
@@ -8248,11 +8256,16 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         if ((m = builtin_by_lname(blname))) add_ref(m);   /* by path: loaded already */
         else {
             __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* until new_builtin's DLLs are complete, below */
+            ru_undo.held((void *)1);
             m = builtin_module(blname, ags_file, dependency);
+            bool had_ags = ags_file != nullptr;
+            free(ags_file);
+            ags_file = nullptr;
             new_builtin = true;
             if (m) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
             if (m) builtin_load_deps(m, blname);
             if (m) builtin_richedit_attach(blname);
+            if (had_ags) comctl32_v6 = true;   /* sys_file = false below */
         }
     } else {
         *err = ERROR_MOD_NOT_FOUND;
@@ -8279,7 +8292,8 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
          * ~0.8 ms (x64), ~0.65 ms (x86) at start (rev-829) */
         else if (!strcmp(lname, "gdi32")) ensure_fwd_target("win32u");
     }
-    if (new_builtin) __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+    if (new_builtin) { ru_undo.end(); __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST); }
+    ldr_undo.end();
     if (!(keep_locked && m && !m->builtin)) pthread_mutex_unlock(&tt_loader_lock);
     /* dcomp.dll loaded by a running program: composition swapchains are ours from now on (Godot makes its swapchain
      * before its DComp device: review 107 R-L7). For a load-time import (before processes_attached), defer until
@@ -8324,7 +8338,7 @@ struct FwdAttachGuard {
         std::vector<FwdEntry> local;
         local.swap(targets);
         bool ok = true;
-        pthread_mutex_lock(&tt_loader_lock);
+        tt::UnwindLock l(tt_loader_lock);
         loader_mirror_enter();
         for (const FwdEntry &e : local) {
             if (!init_module(e.target) || e.target->init_failed) ok = false;
@@ -8343,7 +8357,6 @@ struct FwdAttachGuard {
             }
             release_and_collect(e.target);   /* a DllMain may have dropped the last outside ref on a cycle */
         }
-        pthread_mutex_unlock(&tt_loader_lock);
         return ok;
     }
 };
@@ -8370,7 +8383,7 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
     }
     tt_module *t;
     {
-        tt::ScopedLock l(tt_loader_lock);
+        tt::UnwindLock l(tt_loader_lock);
         t = find_live_module_by_name_locked(dll, from_apiset);
         bool have = t == m || t == owner;
         for (int i = 0; t && !have && i < owner->nfwd_deps; i++) have = owner->fwd_deps[i] == t;
@@ -10697,13 +10710,14 @@ static uint8_t *tls_alloc_block(tt_module *m)
     size_t align = dyn_tls_align[m->tls_index];
     /* Re-validate live IMAGE_TLS_DIRECTORY bounds in case an in-place unpacker overwrote the packed
      * directory; fall back to the load-time snapshot if the live fields are unreadable or out of bounds. */
-    if (tls && tt_mem_readable(tls, sizeof *tls)) {
-        uintptr_t ls = (uintptr_t)tls->StartAddressOfRawData, le = (uintptr_t)tls->EndAddressOfRawData;
+    IMAGE_TLS_DIRECTORY_N tdir = {};
+    if (tls && tt_peek_copy(&tdir, tls, sizeof tdir)) {
+        uintptr_t ls = (uintptr_t)tdir.StartAddressOfRawData, le = (uintptr_t)tdir.EndAddressOfRawData;
         if (le >= ls && ((!ls && !le) || (ls >= lo && le <= hi))) {
             start = ls;
             end = le;
-            zero_fill = tls->SizeOfZeroFill;
-            align = tls_align(tls->Characteristics);
+            zero_fill = tdir.SizeOfZeroFill;
+            align = tls_align(tdir.Characteristics);
         }
     }
     size_t data = (end >= start && start >= lo && end <= hi) ? (size_t)(end - start) : 0;
@@ -10714,7 +10728,7 @@ static uint8_t *tls_alloc_block(tt_module *m)
     uint8_t *b = (uint8_t *)(((uintptr_t)raw + align) & ~(uintptr_t)(align - 1));   /* (a heap block is aligned to 16, on i386 to 8 at least: two words are in front) */
     ((void **)b)[-1] = raw;
     ((void **)b)[-2] = (void *)tls_mark(b, raw);
-    if (data && tt_mem_readable((const void *)start, data)) memcpy(b, (const void *)start, data);
+    if (data) tt_peek_copy(b, (const void *)start, data);
     return b;
 }
 static bool tls_grow_modules_locked(int need)
@@ -10733,12 +10747,15 @@ static bool tls_grow_modules_locked(int need)
 bool tt_loader::tls_register(tt_module *m)
 {
     const IMAGE_DATA_DIRECTORY *td = pe_dir(m->base, DIR_TLS);
-    if (!td->Size) return true;
+    if (!td || !td->Size) return true;
+    if (td->VirtualAddress > m->size || m->size - td->VirtualAddress < sizeof(IMAGE_TLS_DIRECTORY_N)) return false;
     IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)rva(m, td->VirtualAddress));
+    IMAGE_TLS_DIRECTORY_N tdir = {};
+    if (!tt_peek_copy(&tdir, tls, sizeof tdir)) return false;
     m->tls_dir = tls;
-    m->tls_raw_start = (uintptr_t)tls->StartAddressOfRawData;
-    m->tls_raw_end = (uintptr_t)tls->EndAddressOfRawData;
-    m->tls_zero_fill = tls->SizeOfZeroFill;
+    m->tls_raw_start = (uintptr_t)tdir.StartAddressOfRawData;
+    m->tls_raw_end = (uintptr_t)tdir.EndAddressOfRawData;
+    m->tls_zero_fill = tdir.SizeOfZeroFill;
     bool exe = !(nt_headers(m->base)->FileHeader.Characteristics & 0x2000 /* IMAGE_FILE_DLL */);
     pthread_mutex_lock(&tls_lock);
     if (!tls_module_count) tls_module_count = 1;   /* slot 0 is the executable's */
@@ -10756,10 +10773,10 @@ bool tt_loader::tls_register(tt_module *m)
     }
     if (slot >= tls_module_count) tls_module_count = slot + 1;
     m->tls_index = slot;
-    dyn_tls_align[slot] = (uint16_t)tls_align(tls->Characteristics);
+    dyn_tls_align[slot] = (uint16_t)tls_align(tdir.Characteristics);
     dyn_tls_modules[m->tls_index] = m;
-    if (m->ldr) __atomic_store_n(&m->ldr->TlsIndex, (USHORT)0xFFFFu, __ATOMIC_RELEASE);
-    if (tls->AddressOfIndex) *(DWORD *)(uintptr_t)tls->AddressOfIndex = (DWORD)m->tls_index;
+    if (m->ldr) { USHORT ti = 0xFFFFu; tt_poke_copy(&m->ldr->TlsIndex, &ti, sizeof ti); }
+    if (tdir.AddressOfIndex) tt_poke((DWORD *)(uintptr_t)tdir.AddressOfIndex, (DWORD)m->tls_index);
     /* Existing threads need a block for this module too. Never call tt_heap_alloc/tt_heap_free/STL alloc
      * while holding tt_threads_lock: LFH slab rehash can call munmap(), whose debug guard touches tt_threads_lock. */
     int nmods = tls_module_count;

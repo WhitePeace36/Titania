@@ -6214,6 +6214,8 @@ static WINAPI NTSTATUS tt_RtlpWaitForCriticalSection(CRITICAL_SECTION *cs)
             }
             continue;
         }
+        if (__builtin_expect(__atomic_load_n(&tt_process::shutdown_in_progress, __ATOMIC_RELAXED), 0))
+            tt_process_orphaned_cs_exit();
         ms_futex_wait(&s->count, 0, NULL);
     }
 }
@@ -7469,8 +7471,38 @@ static TT_AI unsigned fls_chunk_of(DWORD idx, unsigned *in_c)
 }
 static TT_AI TEB_FLS_DATA_ *fls_cur_get(void) { return TEB_FIELD(TEB_FLS_DATA_ *, TEB_FlsSlots_off); }
 static inline void fls_cur_set(TEB_FLS_DATA_ *d) { TEB_FIELD(TEB_FLS_DATA_ *, TEB_FlsSlots_off) = d; }
+static FLS_LIST_ENTRY_ *fls_retired_head = nullptr;   /* fls_list_lock */
+static uint32_t fls_retired_pending = 0;
+static void fls_free_chunks_and_block(TEB_FLS_DATA_ *d)
+{
+    for (unsigned c = 0; c < FLS_CHUNKS; c++) {
+        if (d->fls_data_chunks[c]) {
+            tt_heap_free(d->fls_data_chunks[c]);
+            d->fls_data_chunks[c] = NULL;
+        }
+    }
+    tt_heap_free(d);
+}
+static void fls_drain_retired(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&fls_retired_pending, __ATOMIC_ACQUIRE), 1)) return;
+    FLS_LIST_ENTRY_ *list = nullptr;
+    {
+        tt::ScopedLock l(fls_list_lock);
+        list = fls_retired_head;
+        fls_retired_head = nullptr;
+        __atomic_store_n(&fls_retired_pending, 0u, __ATOMIC_RELEASE);
+    }
+    while (list) {
+        TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)list;
+        list = list->Flink;
+        fls_free_chunks_and_block(d);
+    }
+}
+static void fls_drain_retired_undo(void *) { fls_drain_retired(); }
 static WINAPI __attribute__((noinline, cold)) TEB_FLS_DATA_ *ms_fls_block_new(void)
 {
+    fls_drain_retired();
     TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)tt_heap_alloc(sizeof *d, true);
     if (!d) return NULL;
     pthread_mutex_lock(&fls_list_lock);
@@ -7833,16 +7865,38 @@ static void fls_run_callbacks(TEB_FLS_DATA_ *d)
     pthread_mutex_unlock(&fls_list_lock);
     pthread_mutex_unlock(&tls_lock);
 }
+/* at_end=true cleanup: strictly PlainLock + intrusive retire (zero tt_heap_free/ScopedLock). */
+static void fls_retire_at_end(void *p)
+{
+    TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)p;
+    if (!d) return;
+    tt::PlainLock tl(tls_lock);
+    tt::PlainLock ll(fls_list_lock);
+    fls_unlink_locked(d);
+    for (fls_run &r : fls_runs)
+        if (r.data == d) r.data = NULL;
+    d->fls_list_entry.Flink = fls_retired_head;
+    fls_retired_head = &d->fls_list_entry;
+    __atomic_store_n(&fls_retired_pending, 1u, __ATOMIC_RELEASE);
+}
 /* RtlProcessFlsData(teb_fls_data, flags): bit 0 = run FLS callbacks and unlink from global list
  * (preserving entry Flink/Blink); bit 1 = unlink (if still linked) and free data chunks and TEB_FLS_DATA. */
 static WINAPI void tt_RtlProcessFlsData(void *teb_fls_data, ULONG flags)
 {
+    fls_drain_retired();
     TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)teb_fls_data;
     if (!d) return;
     if (flags & 1) {
+        /* When flags & 2 is also set, guarantee unlink + retire on TerminateThread (inner at_end=true)
+         * and immediate free on SEH/longjmp unwind (outer at_end=false). */
+        tt::UnwindUndo u_seh(nullptr, (flags & 2) ? fls_drain_retired_undo : [](void *) {}, /*at_end=*/false);
+        tt::UnwindUndo u_end((flags & 2) ? d : nullptr, fls_retire_at_end, /*at_end=*/true);
         /* an exception or a jump out of a callback: that one is over (at a thread's end none leaves it: tt_fls_thread_callbacks) */
         tt::UnwindUndo left(nullptr, [](void *) { tt::ScopedLock l(tls_lock); fls_run_end(tt_current()->serial, false); });
         fls_run_callbacks(d);
+        left.end();
+        u_end.end();
+        u_seh.end();
     }
     if (flags & 2) {
         pthread_mutex_lock(&tls_lock);
@@ -7852,13 +7906,7 @@ static WINAPI void tt_RtlProcessFlsData(void *teb_fls_data, ULONG flags)
         for (fls_run &r : fls_runs)
             if (r.data == d) r.data = NULL;
         pthread_mutex_unlock(&tls_lock);
-        for (unsigned c = 0; c < FLS_CHUNKS; c++) {
-            if (d->fls_data_chunks[c]) {
-                tt_heap_free(d->fls_data_chunks[c]);
-                d->fls_data_chunks[c] = NULL;
-            }
-        }
-        tt_heap_free(d);
+        fls_free_chunks_and_block(d);
     }
 }
 void tt_fls_destroy(void **values) { tt_RtlProcessFlsData(values, 3); }

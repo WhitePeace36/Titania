@@ -2515,20 +2515,25 @@ static WINAPI NTSTATUS tt_LdrResolveDelayLoadsFromDll(HMODULE parent_base, const
 {
     KeepLastError keep;
     if (!parent_base || flags) return ST_INVALID_PARAMETER;
+    size_t slen = 0;
     if (target_dll) {
-        size_t slen = 0;
         if (!tt_safe_cstrnlen(target_dll, 4096, &slen)) return ST_ACCESS_VIOLATION;
     }
     SIZE_T sz = 0;
     if (!pe_get_image_info(parent_base, &sz, nullptr, nullptr)) return ST_INVALID_IMAGE_FORMAT;
     const uint8_t *base = (const uint8_t *)parent_base;
     uint32_t lfanew = 0;
-    if (!tt_peek_u32(base + 0x3C, &lfanew) || lfanew >= sz || sz - lfanew <= 24u) return ST_INVALID_IMAGE_FORMAT;
-    uint16_t magic = 0;
-    if (!tt_peek_u16(base + lfanew + 24u, &magic) || magic != (TT_64 ? 0x20Bu : 0x10Bu)) return ST_INVALID_IMAGE_FORMAT;
-    size_t dd_off = (size_t)lfanew + 24u + (TT_64 ? 112u : 96u) + 13u * 8u; /* IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT */
+    if (!tt_peek_u32(base + 0x3C, &lfanew) || lfanew >= sz || sz - lfanew <= 26u) return ST_INVALID_IMAGE_FORMAT;
+    uint16_t opt_sz = 0, magic = 0;
+    if (!tt_peek_u16(base + lfanew + 20u, &opt_sz) || !tt_peek_u16(base + lfanew + 24u, &magic) ||
+        magic != (TT_64 ? 0x20Bu : 0x10Bu)) return ST_INVALID_IMAGE_FORMAT;
+    constexpr size_t dd_hdr = TT_64 ? 112u : 96u;
+    if (opt_sz < dd_hdr + 14u * 8u) return ST_SUCCESS;
+    size_t nrva_off = (size_t)lfanew + 24u + (dd_hdr - 4u);
+    size_t dd_off = (size_t)lfanew + 24u + dd_hdr + 13u * 8u; /* IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT */
     if (dd_off > sz || sz - dd_off < 8u) return ST_SUCCESS;
-    uint32_t dir_rva = 0, dir_sz = 0;
+    uint32_t nrva = 0, dir_rva = 0, dir_sz = 0;
+    if (!tt_peek_u32(base + nrva_off, &nrva) || nrva <= 13u) return ST_SUCCESS;
     if (!tt_peek_u32(base + dd_off, &dir_rva) || !tt_peek_u32(base + dd_off + 4u, &dir_sz)) return ST_SUCCESS;
     if (!dir_rva || dir_sz < 32u || dir_rva >= sz || sz - dir_rva < 32u) return ST_SUCCESS;
     struct delay_desc_ { DWORD attrs, dll_name, module_handle, iat, int_, bound_iat, unload_iat, timestamp; };
@@ -2542,9 +2547,10 @@ static WINAPI NTSTATUS tt_LdrResolveDelayLoadsFromDll(HMODULE parent_base, const
         if (!d.dll_name || !d.iat || !d.int_) break;
         if (d.dll_name >= sz || d.iat >= sz || d.int_ >= sz) continue;
         const char *dname = (const char *)(base + d.dll_name);
+        size_t dmax = std::min<size_t>(4096, sz - d.dll_name);
         size_t dlen = 0;
-        if (!tt_safe_cstrnlen(dname, 4096, &dlen)) continue;
-        if (target_dll && strcasecmp(dname, target_dll) != 0) continue;
+        if (!tt_safe_cstrnlen(dname, dmax, &dlen)) continue;
+        if (target_dll && (dlen != slen || strncasecmp(dname, target_dll, dlen) != 0)) continue;
         for (size_t k = 0; ; k++) {
             size_t int_pos = (size_t)d.int_ + k * sizeof(ULONG_PTR);
             size_t iat_pos = (size_t)d.iat + k * sizeof(void *);

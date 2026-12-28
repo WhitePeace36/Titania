@@ -2157,8 +2157,18 @@ void hive_lock(int hive, bool exclusive)
             reg_unlock();
             tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
             while ((exclusive && h.compacting) || h.flock_busy ||
-                   (h.ex_owner_valid && !pthread_equal(h.ex_owner, self)))
+                   (h.ex_owner_valid && !pthread_equal(h.ex_owner, self))) {
+                if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_nosuspend == 2) {
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+                    pthread_mutex_unlock(&h.compact_mu);
+                    bool drained = tt_stop_due();
+                    if (drained) { tt_nosuspend_leave(); tt_nosuspend_enter(); }
+                    pthread_mutex_lock(&h.compact_mu);
+                    tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    if (drained) continue;
+                }
                 pthread_cond_wait(&h.compact_cv, &h.compact_mu);
+            }
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
             pthread_mutex_unlock(&h.compact_mu);
             tt_nosuspend_leave();
@@ -4308,7 +4318,18 @@ void ensure_loaded()
         pthread_mutex_lock(&reg.init_mu);
         reg_unlock();
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        while (reg.init_busy) pthread_cond_wait(&reg.init_cv, &reg.init_mu);
+        while (reg.init_busy) {
+            if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_nosuspend == 2) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+                pthread_mutex_unlock(&reg.init_mu);
+                bool drained = tt_stop_due();
+                if (drained) { tt_nosuspend_leave(); tt_nosuspend_enter(); }
+                pthread_mutex_lock(&reg.init_mu);
+                tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (drained) continue;
+            }
+            pthread_cond_wait(&reg.init_cv, &reg.init_mu);
+        }
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
         pthread_mutex_unlock(&reg.init_mu);
         tt_nosuspend_leave();

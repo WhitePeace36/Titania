@@ -20028,3 +20028,18 @@ src/msi_product.cpp                   ^test_h27_net_sec_1440\b
 src/netapi32.cpp                      ^test_h27_net_sec_1440\b
 src/httpapi.cpp                       ^test_h27_net_sec_1440\b
 tests/test_h27_net_sec_1440.c         ^test_h27_net_sec_1440\b
+# test_h27_loader_vm_1440: Bug Hunt 27 Loader / PE / SEH / VM / Sync / Fiber H27-CORE-01..09
+src/loader.cpp                        ^test_h27_loader_vm_1440\b
+src/loader_api.cpp                    ^test_h27_loader_vm_1440\b
+src/loader_image.cpp                  ^test_h27_loader_vm_1440\b
+src/registry.cpp                      ^test_h27_loader_vm_1440\b
+src/kernel32_vm.cpp                   ^test_h27_loader_vm_1440\b
+src/fiber.cpp                         ^test_h27_loader_vm_1440\b
+src/sync.cpp                          ^test_h27_loader_vm_1440\b
+src/seh32.cpp                         ^test_h27_loader_vm_1440\b
+src/ntdll_vm.cpp                      ^test_h27_loader_vm_1440\b
+src/ntdll_ldr.cpp                     ^test_h27_loader_vm_1440\b
+src/ntdll_sec_syscalls.cpp            ^test_h27_loader_vm_1440\b
+src/ntdll_trace_ext.cpp               ^test_h27_loader_vm_1440\b
+src/ntdll_syscalls_ext.cpp            ^test_h27_loader_vm_1440\b
+tests/test_h27_loader_vm_1440.c       ^test_h27_loader_vm_1440\b

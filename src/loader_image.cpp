@@ -7,6 +7,7 @@
 #include "util/fnv1a.h"
 #include "util/pe_view.h"
 #include "util/pe_image.h"
+#include "util/try_alloc.h"
 #include <memory>
 #include <new>
 
@@ -612,7 +613,12 @@ static bool apply_relocations(uint8_t *base, size_t size, const IMAGE_DATA_DIREC
          * cannot rewrite unchecked entries mid-pass. */
         USHORT sbuf[256];
         std::vector<USHORT> vbuf;
-        USHORT *e = count <= 256 ? sbuf : (vbuf.resize(count), vbuf.data());
+        USHORT *e = sbuf;
+        if (count > 256) {
+            if (!tt::try_vec_grow(vbuf, count)) return false;
+            vbuf.resize(count);
+            e = vbuf.data();
+        }
         if (count) memcpy(e, p + 8, (size_t)count * sizeof(USHORT));
         bool near_end = size - page < 0x1000 + 8;
         bool near_hdr = page < hdr_end || (page < sec_end && (uint64_t)page + 0x1008 > lfanew);

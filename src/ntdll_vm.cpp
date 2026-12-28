@@ -1484,7 +1484,7 @@ static NTSTATUS nt_allocate_virtual_memory_ex_impl(HANDLE process, void **base, 
     memcpy(&local_size, size, sizeof local_size);
     pid_t pid;
     if (NTSTATUS st = alloc_target(process, &pid)) return st;
-    if (!(type & (MEM_COMMIT_ | MEM_RESERVE_ | 0x80000 /* MEM_RESET */))) return ST_INVALID_PARAMETER;
+    if (!(type & (MEM_COMMIT_ | MEM_RESERVE_ | 0x80000 /* MEM_RESET */ | 0x1000000 /* MEM_RESET_UNDO */))) return ST_INVALID_PARAMETER;
     if ((type & (MEM_COMMIT_ | MEM_RESERVE_ | 0x80000)) && !tt_valid_alloc_prot(prot)) return ST_INVALID_PAGE_PROTECTION;
     ADDR_REQ req;
     if (NTSTATUS st = ext_params(params, count, &req)) return st;
