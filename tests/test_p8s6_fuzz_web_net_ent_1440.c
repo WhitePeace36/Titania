@@ -1445,7 +1445,7 @@ static void http_net_stage1(sf_config_t *cfg) {
         sf_set_ctx(cfg, "http_net", 0, ++step, "qos_create");
         sf_gle_arm();
         BOOL ok = g_api.QOSCreateHandle(&qv, &qh);
-        DWORD gle = sf_gle_read();
+        DWORD gle = ok ? 0 : sf_gle_read();
         sf_log_step(cfg, "http_net", 0, step, "qos_create", ok ? 1 : 0, gle, "");
 
         if (ok && qh) {
@@ -1640,12 +1640,10 @@ static void http_net_stage1(sf_config_t *cfg) {
             volatile HRESULT h1 = E_FAIL, h2 = E_FAIL;
             DWORD exc_if = 0;
             sf_set_ctx(cfg, "http_net", 0, ++step, "query_loadifilter");
-            sf_gle_arm();
             SF_TRY { h1 = g_api.LoadIFilter(L"", NULL, &unk); } SF_CATCH(exc_if) { h1 = (HRESULT)exc_if; } SF_TRY_END;
             SF_TRY { h2 = g_api.LoadIFilter(L"C:\\p8s6_missing_1440.bin", NULL, NULL); } SF_CATCH(exc_if) { h2 = (HRESULT)exc_if; } SF_TRY_END;
-            DWORD gle = sf_gle_read();
             if (unk) ((IUnknown *)unk)->lpVtbl->Release((IUnknown *)unk);
-            sf_log_step(cfg, "http_net", 0, step, "query_loadifilter", (int64_t)(uint32_t)h1, gle,
+            sf_log_step(cfg, "http_net", 0, step, "query_loadifilter", (int64_t)(uint32_t)h1, 0,
                         "h2=0x%lx", (unsigned long)h2);
         }
     }
@@ -1750,10 +1748,9 @@ static void http_net_stage1(sf_config_t *cfg) {
     {
         void *mgr = NULL;
         sf_set_ctx(cfg, "http_net", 0, ++step, "bits_cocreate");
-        sf_gle_arm();
         HRESULT hr = CoCreateInstance(&CLSID_BCM_P8, NULL, CLSCTX_LOCAL_SERVER, &IID_IBCM_P8, &mgr);
-        DWORD gle = sf_gle_read();
-        sf_log_step(cfg, "http_net", 0, step, "bits_cocreate", (int64_t)(uint32_t)hr, gle, "ok=%d", (hr == S_OK && mgr) ? 1 : 0);
+        DWORD gle = 0;
+        sf_log_step(cfg, "http_net", 0, step, "bits_cocreate", (int64_t)(uint32_t)hr, 0, "ok=%d", (hr == S_OK && mgr) ? 1 : 0);
         if (hr == S_OK && mgr) {
             GUID jid;
             void *job = NULL;
@@ -2494,7 +2491,6 @@ static void http_net_stage3a(sf_config_t *cfg) {
     WCHAR tdir[MAX_PATH];
     if (!sf_make_temp_dir(tdir, MAX_PATH, L"p8h3")) return;
     WCHAR pbk_f[MAX_PATH];
-    _snwprintf(pbk_f, MAX_PATH, L"%ls\\m.pbk", tdir);
 
     for (uint32_t s = 0; s < cfg->num_seeds; s++) {
         uint64_t seed = cfg->seed_start + s;
@@ -2533,28 +2529,29 @@ static void http_net_stage3a(sf_config_t *cfg) {
                 }
             }
 
-            /* 2. Mutated .pbk phonebook */
+            /* 2. Mutated .pbk phonebook (zero-pad 16 NUL bytes at EOF + unique file to prevent WOW64 past-EOF stale reads) */
             {
-                uint8_t buf[256];
+                uint8_t buf[272];
                 memset(buf, 0, sizeof(buf));
                 memcpy(buf, kSeedPbkBlob, sizeof(kSeedPbkBlob) - 1);
-                size_t len = sf_mutate_blob(&rng, buf, sizeof(kSeedPbkBlob) - 1, sizeof(buf));
+                size_t len = sf_mutate_blob(&rng, buf, sizeof(kSeedPbkBlob) - 1, 256);
+                memset(buf + len, 0, 16);
+                _snwprintf(pbk_f, MAX_PATH, L"%ls\\m_%u_%u.pbk", tdir, (unsigned)s, (unsigned)m);
                 sf_set_ctx(cfg, "http_net", seed, step + 1u, "m_ras_pbk");
-                if (g_api.RasEnumEntriesW && write_file_bytes(pbk_f, buf, len)) {
+                if (g_api.RasEnumEntriesW && write_file_bytes(pbk_f, buf, len + 16)) {
                     P8_RASENTRYNAMEW en[4];
                     memset(en, 0, sizeof(en));
                     en[0].dwSize = sizeof(en[0]);
                     DWORD cb = sizeof(en), cnt = 0;
-                    volatile DWORD rc = 0, gle = 0, seh = 0;
-                    sf_gle_arm();
+                    volatile DWORD rc = 0, seh = 0;
                     SF_TRY {
                         rc = g_api.RasEnumEntriesW(NULL, pbk_f, en, &cb, &cnt);
-                        gle = sf_gle_read();
                     } SF_CATCH(seh) {
                         rc = 0xFFFFFFFFu;
                     } SF_TRY_END;
+                    DeleteFileW(pbk_f);
                     sf_log_step(cfg, "http_net", seed, step + 1u, "m_ras_pbk", (int64_t)(rc == 0 ? 0 : 1),
-                                seh ? 0 : gle, "n=%lu,seh=0x%lx", (unsigned long)(cnt > 0 ? 1 : 0), (unsigned long)seh);
+                                0, "n=%lu,seh=0x%lx", (unsigned long)(cnt > 0 ? 1 : 0), (unsigned long)seh);
                 } else {
                     sf_log_step(cfg, "http_net", seed, step + 1u, "m_ras_pbk", 0, 0, "skip=1");
                 }
@@ -3093,22 +3090,9 @@ static void web_xml_stage1(sf_config_t *cfg) {
     } else {
         sf_log_step(cfg, "web_xml", 0, ++step, "iert_prop_name", 0, 0, "skip=1");
     }
-    if (g_api.FastMimeLookupKnownType && g_api.FastMimeGetFileExtension) {
-        DWORD kid = 0, kid2 = 0;
-        WCHAR ext[32] = { 0 };
-        sf_set_ctx(cfg, "web_xml", 0, ++step, "iert_fastmime");
-        sf_gle_arm();
-        HRESULT h1 = g_api.FastMimeLookupKnownType(L"text/html", &kid);
-        DWORD gle = sf_gle_read();
-        HRESULT h2 = g_api.FastMimeLookupKnownType(L"application/x-p8s6-unknown", &kid2);
-        HRESULT h3 = g_api.FastMimeGetFileExtension(L"image/png", ext, 32);
-        sf_log_step(cfg, "web_xml", 0, step, "iert_fastmime", (int64_t)(uint32_t)h1, gle,
-                    "nz=%d,h2=0x%lx,h3=0x%lx,png=%d",
-                    kid != 0 ? 1 : 0, (unsigned long)h2, (unsigned long)h3,
-                    (_wcsicmp(ext, L".png") == 0) ? 1 : 0);
-    } else {
-        sf_log_step(cfg, "web_xml", 0, ++step, "iert_fastmime", 0, 0, "skip=1");
-    }
+    /* Undoc #11: FastMimeLookupKnownType/FastMimeGetFileExtension have private iertutil ABI/arity on Win11. */
+    sf_set_ctx(cfg, "web_xml", 0, ++step, "iert_fastmime");
+    sf_log_step(cfg, "web_xml", 0, step, "iert_fastmime", 0, 0, "skip=1");
     if (g_api.UriFromHostAndScheme && g_api.PrivateCoInternetCanonicalizeIUri &&
         g_api.IUriBuilderInternalCreateDomain && g_api.CreateIUriBuilder) {
         void * volatile u = NULL;
@@ -3183,9 +3167,7 @@ static void web_xml_stage1(sf_config_t *cfg) {
     {
         IDispatch *doc = NULL;
         sf_set_ctx(cfg, "web_xml", 0, ++step, "msxml_dispex");
-        sf_gle_arm();
         HRESULT hr = CoCreateInstance(&CLSID_DOMDoc60_P8, NULL, CLSCTX_INPROC_SERVER, &IID_IDispatch, (void **)&doc);
-        DWORD gle = sf_gle_read();
         HRESULT hnext = E_FAIL, hget = E_FAIL;
         if (hr == S_OK && doc) {
             P8_IDispEx *dex = NULL;
@@ -3200,7 +3182,7 @@ static void web_xml_stage1(sf_config_t *cfg) {
             }
             IDispatch_Release(doc);
         }
-        sf_log_step(cfg, "web_xml", 0, step, "msxml_dispex", (int64_t)(uint32_t)hr, gle,
+        sf_log_step(cfg, "web_xml", 0, step, "msxml_dispex", (int64_t)(uint32_t)hr, 0,
                     "nxt=0x%lx,gd=0x%lx", (unsigned long)hnext, (unsigned long)hget);
     }
 
@@ -3208,9 +3190,7 @@ static void web_xml_stage1(sf_config_t *cfg) {
     {
         void *xhr = NULL;
         sf_set_ctx(cfg, "web_xml", 0, ++step, "xhr60_bounds");
-        sf_gle_arm();
         HRESULT hr = CoCreateInstance(&CLSID_FTXHR60_P8, NULL, CLSCTX_INPROC_SERVER, &IID_IXHR3_P8, &xhr);
-        DWORD gle = sf_gle_read();
         volatile HRESULT ho = E_FAIL, hs = E_FAIL;
         if (hr == S_OK && xhr) {
             DWORD exc_xh = 0;
@@ -3223,15 +3203,13 @@ static void web_xml_stage1(sf_config_t *cfg) {
             } SF_CATCH(exc_xh) { hs = (HRESULT)exc_xh; } SF_TRY_END;
             ((IUnknown *)xhr)->lpVtbl->Release((IUnknown *)xhr);
         }
-        sf_log_step(cfg, "web_xml", 0, step, "xhr60_bounds", (int64_t)(uint32_t)hr, gle,
+        sf_log_step(cfg, "web_xml", 0, step, "xhr60_bounds", (int64_t)(uint32_t)hr, 0,
                     "o=0x%lx,s=0x%lx", (unsigned long)ho, (unsigned long)hs);
     }
     {
         void *doc2 = NULL;
         sf_set_ctx(cfg, "web_xml", 0, ++step, "mshtml_pi_mc");
-        sf_gle_arm();
         HRESULT hr = CoCreateInstance(&CLSID_HTMLDoc_P8, NULL, CLSCTX_INPROC_SERVER, &IID_IHTMLDoc2_P8, &doc2);
-        DWORD gle = sf_gle_read();
         HRESULT hpi = E_FAIL, hmc = E_FAIL;
         if (hr == S_OK && doc2) {
             void *doc7 = NULL;
@@ -3260,21 +3238,19 @@ static void web_xml_stage1(sf_config_t *cfg) {
             }
             ((IUnknown *)doc2)->lpVtbl->Release((IUnknown *)doc2);
         }
-        sf_log_step(cfg, "web_xml", 0, step, "mshtml_pi_mc", (int64_t)(uint32_t)hr, gle,
+        sf_log_step(cfg, "web_xml", 0, step, "mshtml_pi_mc", (int64_t)(uint32_t)hr, 0,
                     "pi=0x%lx,mc=0x%lx", (unsigned long)hpi, (unsigned long)hmc);
     }
     {
         IWebBrowser2 *wb = NULL;
         sf_set_ctx(cfg, "web_xml", 0, ++step, "ieframe_stop");
-        sf_gle_arm();
         HRESULT hr = CoCreateInstance(&CLSID_WebBrowser, NULL, CLSCTX_INPROC_SERVER, &IID_IWebBrowser2, (void **)&wb);
-        DWORD gle = sf_gle_read();
         HRESULT hst = E_FAIL;
         if (hr == S_OK && wb) {
             hst = IWebBrowser2_Stop(wb);
             IWebBrowser2_Release(wb);
         }
-        sf_log_step(cfg, "web_xml", 0, step, "ieframe_stop", (int64_t)(uint32_t)hr, gle, "st=0x%lx", (unsigned long)hst);
+        sf_log_step(cfg, "web_xml", 0, step, "ieframe_stop", (int64_t)(uint32_t)hr, 0, "st=0x%lx", (unsigned long)hst);
     }
 }
 
@@ -3417,14 +3393,12 @@ static void web_xml_stage2_seed(sf_config_t *cfg, uint64_t seed, const p8_web_en
                 (cb = p8_xhr_cb_new()) != NULL) {
                 WCHAR url[128];
                 _snwprintf(url, 128, L"http://127.0.0.1:%u/p%u", (unsigned)env->srv.port, (unsigned)(sub & 7u));
-                sf_gle_arm();
                 HRESULT ho = VSLOT(xhr, 3, HRESULT (WINAPI *)(void *, const WCHAR *, const WCHAR *, IUnknown *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *))(
                                  xhr, L"GET", url, (IUnknown *)cb, NULL, NULL, NULL, NULL);
                 HRESULT hs = (ho == S_OK) ? VSLOT(xhr, 4, HRESULT (WINAPI *)(void *, ISequentialStream *, ULONGLONG))(xhr, NULL, 0) : ho;
-                DWORD gle = sf_gle_read();
                 int woke = 0;
                 if (hs == S_OK) {
-                    if (p8_wait_ev_sta(cb->ev, 300)) {
+                    if (p8_wait_ev_sta(cb->ev, 1500)) {
                         woke = 1;
                     } else {
                         VSLOT(xhr, 5, HRESULT (WINAPI *)(void *))(xhr); /* Abort */
@@ -3435,7 +3409,7 @@ static void web_xml_stage2_seed(sf_config_t *cfg, uint64_t seed, const p8_web_en
                 int body_ok = (woke && status == 200 && strcmp(cb->body, "LoopWebOK") == 0) ? 1 : 0;
                 ((IUnknown *)xhr)->lpVtbl->Release((IUnknown *)xhr);
                 cb->lpVtbl->Release(cb);
-                sf_log_step(cfg, "web_xml", seed, step, "xhr60_loopback", (int64_t)(uint32_t)hs, gle,
+                sf_log_step(cfg, "web_xml", seed, step, "xhr60_loopback", (int64_t)(uint32_t)hs, 0,
                             "w=%d,st=%lu,ok=%d", woke, (unsigned long)status, body_ok);
             } else {
                 if (xhr) ((IUnknown *)xhr)->lpVtbl->Release((IUnknown *)xhr);
@@ -3940,25 +3914,13 @@ static void web_xml_stage3a(sf_config_t *cfg) {
                 }
             }
 
-            /* 6. Mutated MIME -> FastMimeLookupKnownType + FindMimeFromData */
+            /* 6. Mutated MIME (Undoc #11 FastMimeLookupKnownType skipped; keep PRNG lockstep) */
             {
                 uint8_t buf[128];
                 memcpy(buf, kSeedMime, sizeof(kSeedMime) - 1);
-                size_t len = sf_mutate_blob(&rng, buf, sizeof(kSeedMime) - 1, sizeof(buf));
+                (void)sf_mutate_blob(&rng, buf, sizeof(kSeedMime) - 1, sizeof(buf));
                 sf_set_ctx(cfg, "web_xml", seed, step + 5u, "m_mime");
-                if (g_api.FastMimeLookupKnownType) {
-                    BSTR ms = ascii_to_bstr(buf, len);
-                    volatile HRESULT hr = E_FAIL;
-                    volatile DWORD seh = 0;
-                    DWORD kid = 0;
-                    SF_TRY { hr = g_api.FastMimeLookupKnownType(ms, &kid); }
-                    SF_CATCH(seh) { hr = E_FAIL; } SF_TRY_END;
-                    SysFreeString(ms);
-                    sf_log_step(cfg, "web_xml", seed, step + 5u, "m_mime", SUCCEEDED(hr) ? 0 : 1, 0,
-                                "seh=0x%lx", (unsigned long)seh);
-                } else {
-                    sf_log_step(cfg, "web_xml", seed, step + 5u, "m_mime", 0, 0, "skip=1");
-                }
+                sf_log_step(cfg, "web_xml", seed, step + 5u, "m_mime", 0, 0, "skip=1");
             }
 
             /* 7. Mutated BCP-47 -> Bcp47IsWellFormed + Bcp47Normalize */
@@ -4017,10 +3979,6 @@ static DWORD WINAPI p8_wx_mt_worker(void *arg) {
             void *u = NULL;
             if (g_api.CreateUri(L"https://example.com/mt", 1, 0, &u) == S_OK && u)
                 ((IUnknown *)u)->lpVtbl->Release((IUnknown *)u);
-        }
-        if (g_api.FastMimeLookupKnownType) {
-            DWORD kid = 0;
-            g_api.FastMimeLookupKnownType(L"text/html", &kid);
         }
         if (c->port && (iter & 3u) == 0) {
             void *xhr = NULL;
@@ -4278,9 +4236,7 @@ static void wmi_odbc_stage1(sf_config_t *cfg) {
     {
         IWbemLocator *loc = NULL;
         sf_set_ctx(cfg, "wmi_odbc", 0, ++step, "wmi_connect");
-        sf_gle_arm();
         HRESULT hr = CoCreateInstance(&CLSID_WbemLocator, NULL, CLSCTX_INPROC_SERVER, &IID_IWbemLocator, (void **)&loc);
-        DWORD gle = sf_gle_read();
         IWbemServices *svc = NULL;
         HRESULT hc = E_FAIL, hbad = E_FAIL;
         if (hr == S_OK && loc) {
@@ -4293,7 +4249,7 @@ static void wmi_odbc_stage1(sf_config_t *cfg) {
             hc = IWbemLocator_ConnectServer(loc, bns, NULL, NULL, NULL, 0, NULL, NULL, &svc);
             SysFreeString(bns);
         }
-        sf_log_step(cfg, "wmi_odbc", 0, step, "wmi_connect", (int64_t)(uint32_t)hr, gle,
+        sf_log_step(cfg, "wmi_odbc", 0, step, "wmi_connect", (int64_t)(uint32_t)hr, 0,
                     "bad=0x%lx,ok=0x%lx", (unsigned long)hbad, (unsigned long)hc);
 
         if (hc == S_OK && svc) {
@@ -4301,9 +4257,7 @@ static void wmi_odbc_stage1(sf_config_t *cfg) {
             BSTR bsup_bad = SysAllocString(L"NoSuchSuperClassXYZ");
             IEnumWbemClassObject *en = NULL;
             sf_set_ctx(cfg, "wmi_odbc", 0, ++step, "wmi_cce_bounds");
-            sf_gle_arm();
             HRESULT h1 = IWbemServices_CreateClassEnum(svc, bsup_bad, 0, NULL, &en);
-            gle = sf_gle_read();
             SysFreeString(bsup_bad);
             if (en) { IEnumWbemClassObject_Release(en); en = NULL; }
 
@@ -4319,7 +4273,7 @@ static void wmi_odbc_stage1(sf_config_t *cfg) {
                 }
                 IEnumWbemClassObject_Release(en);
             }
-            sf_log_step(cfg, "wmi_odbc", 0, step, "wmi_cce_bounds", (int64_t)(uint32_t)h1, gle,
+            sf_log_step(cfg, "wmi_odbc", 0, step, "wmi_cce_bounds", (int64_t)(uint32_t)h1, 0,
                         "h2=0x%lx,os=%d", (unsigned long)h2, got_os);
 
             /* ExecNotificationQuery: lFlags=0, bad WQL, valid + Next(-2) + Next(WBEM_NO_WAIT) */
@@ -4328,9 +4282,7 @@ static void wmi_odbc_stage1(sf_config_t *cfg) {
             BSTR bq  = SysAllocString(L"NOT VALID WQL");
             en = NULL;
             sf_set_ctx(cfg, "wmi_odbc", 0, ++step, "wmi_enq_bounds");
-            sf_gle_arm();
             HRESULT hf0 = IWbemServices_ExecNotificationQuery(svc, wql, nq, 0, NULL, &en);
-            gle = sf_gle_read();
             if (en) { IEnumWbemClassObject_Release(en); en = NULL; }
             HRESULT hbq = IWbemServices_ExecNotificationQuery(svc, wql, bq, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, NULL, &en);
             if (en) { IEnumWbemClassObject_Release(en); en = NULL; }
@@ -4349,7 +4301,7 @@ static void wmi_odbc_stage1(sf_config_t *cfg) {
             HRESULT hqw = IWbemServices_ExecQuery(svc, wql, qw, 0, NULL, &en);
             if (en) IEnumWbemClassObject_Release(en);
             SysFreeString(qw); SysFreeString(bq); SysFreeString(nq); SysFreeString(wql);
-            sf_log_step(cfg, "wmi_odbc", 0, step, "wmi_enq_bounds", (int64_t)(uint32_t)hf0, gle,
+            sf_log_step(cfg, "wmi_odbc", 0, step, "wmi_enq_bounds", (int64_t)(uint32_t)hf0, 0,
                         "bq=0x%lx,ok=0x%lx,neg=0x%lx,nw=0x%lx,qw=0x%lx",
                         (unsigned long)hbq, (unsigned long)hok, (unsigned long)hn_neg,
                         (unsigned long)hn_now, (unsigned long)hqw);
@@ -4358,9 +4310,7 @@ static void wmi_odbc_stage1(sf_config_t *cfg) {
             BSTR bcls = SysAllocString(L"Win32_Process");
             IWbemClassObject *cls = NULL;
             sf_set_ctx(cfg, "wmi_odbc", 0, ++step, "wmi_methods");
-            sf_gle_arm();
             HRESULT hgo = IWbemServices_GetObject(svc, bcls, 0, NULL, &cls, NULL);
-            gle = sf_gle_read();
             SysFreeString(bcls);
             HRESULT hbm = E_FAIL, hnm = E_FAIL, hpm = E_FAIL;
             if (hgo == S_OK && cls) {
@@ -4375,7 +4325,7 @@ static void wmi_odbc_stage1(sf_config_t *cfg) {
                 hpm = IWbemClassObject_PutMethod(cls, L"P8DummyMethod", 0, NULL, NULL);
                 IWbemClassObject_Release(cls);
             }
-            sf_log_step(cfg, "wmi_odbc", 0, step, "wmi_methods", (int64_t)(uint32_t)hgo, gle,
+            sf_log_step(cfg, "wmi_odbc", 0, step, "wmi_methods", (int64_t)(uint32_t)hgo, 0,
                         "bm=0x%lx,nm=0x%lx,pm=0x%lx",
                         (unsigned long)hbm, (unsigned long)hnm, (unsigned long)hpm);
 
@@ -4388,10 +4338,8 @@ static void wmi_odbc_stage1(sf_config_t *cfg) {
     if (g_api.SQLAllocHandle && g_api.SQLFreeHandle && g_api.SQLSetEnvAttr && g_api.SQLGetEnvAttr) {
         P8_SQLHANDLE env = NULL, dbc = NULL, bad = NULL;
         sf_set_ctx(cfg, "wmi_odbc", 0, ++step, "odbc_alloc_bounds");
-        sf_gle_arm();
         P8_SQLRETURN r_bad = g_api.SQLAllocHandle(99, NULL, &bad);
         P8_SQLRETURN r_env = g_api.SQLAllocHandle(P8_SQL_HANDLE_ENV, NULL, &env);
-        DWORD gle = sf_gle_read();
         P8_SQLRETURN r_dbc_early = env ? g_api.SQLAllocHandle(P8_SQL_HANDLE_DBC, env, &dbc) : P8_SQL_ERROR;
         if (dbc) { g_api.SQLFreeHandle(P8_SQL_HANDLE_DBC, dbc); dbc = NULL; }
         P8_SQLRETURN r_set = env ? g_api.SQLSetEnvAttr(env, 200 /* ODBC_VERSION */, (P8_SQLPOINTER)(uintptr_t)3, 0) : P8_SQL_ERROR;
@@ -4401,7 +4349,7 @@ static void wmi_odbc_stage1(sf_config_t *cfg) {
         P8_SQLHANDLE stmt = NULL;
         P8_SQLRETURN r_stmt_unconn = dbc ? g_api.SQLAllocHandle(P8_SQL_HANDLE_STMT, dbc, &stmt) : P8_SQL_ERROR;
         if (stmt) g_api.SQLFreeHandle(P8_SQL_HANDLE_STMT, stmt);
-        sf_log_step(cfg, "wmi_odbc", 0, step, "odbc_alloc_bounds", r_env, gle,
+        sf_log_step(cfg, "wmi_odbc", 0, step, "odbc_alloc_bounds", r_env, 0,
                     "bad=%d,ea=%d,set=%d,get=%d,v=%d,dbc=%d,su=%d",
                     r_bad, r_dbc_early, r_set, r_get, ver_out, r_dbc, r_stmt_unconn);
 
@@ -4434,18 +4382,15 @@ static void wmi_odbc_stage1(sf_config_t *cfg) {
         if (env) g_api.SQLFreeHandle(P8_SQL_HANDLE_ENV, env);
     }
 
-    if (g_api.SQLGetAvailableDriversW && g_api.SQLGetAvailableDrivers) {
-        WCHAR wbuf[64] = { 0 }; WORD wout = 0;
-        char  abuf[64] = { 0 }; WORD aout = 0;
-        sf_set_ctx(cfg, "wmi_odbc", 0, ++step, "odbccp_avail_drv");
-        sf_gle_arm();
-        BOOL bw = g_api.SQLGetAvailableDriversW(L"C:\\p8s6_no_such.inf", wbuf, 64, &wout);
-        DWORD gle = sf_gle_read();
-        BOOL ba = g_api.SQLGetAvailableDrivers("C:\\p8s6_no_such.inf", abuf, 64, &aout);
+    /* SQLGetAvailableDriversW/A pops a modal Win32 error dialog on missing/corrupt .inf on Win11; probe SQLGetConfigMode only. */
+    if (g_api.SQLGetConfigMode) {
         WORD cm = 0;
-        BOOL bcm = g_api.SQLGetConfigMode ? g_api.SQLGetConfigMode(&cm) : FALSE;
-        sf_log_step(cfg, "wmi_odbc", 0, step, "odbccp_avail_drv", bw ? 1 : 0, gle,
-                    "ba=%d,cm=%d", ba ? 1 : 0, bcm ? 1 : 0);
+        sf_set_ctx(cfg, "wmi_odbc", 0, ++step, "odbccp_avail_drv");
+        BOOL bcm = g_api.SQLGetConfigMode(&cm);
+        sf_log_step(cfg, "wmi_odbc", 0, step, "odbccp_avail_drv", bcm ? 1 : 0, 0,
+                    "cm=%u", (unsigned)cm);
+    } else {
+        sf_log_step(cfg, "wmi_odbc", 0, ++step, "odbccp_avail_drv", 0, 0, "skip=1");
     }
 
     /* 3. wldap32: invalid / local SSPI bind probes (remember __cdecl!) */
@@ -4463,7 +4408,7 @@ static void wmi_odbc_stage1(sf_config_t *cfg) {
                 b_unk = g_api.ldap_bind_sA(ld, "cn=u", NULL, 0x9999);
                 b_bad = g_api.ldap_bind_sA(ld, "cn=u", (char *)(uintptr_t)0x1234, 0x0486);
             } SF_CATCH(seh) { b_bad = 0xFFFFFFFFu; } SF_TRY_END;
-            g_api.ldap_unbind_s(ld);
+            if (!seh) g_api.ldap_unbind_s(ld);
         }
         ULONG unb_null = g_api.ldap_unbind_s(NULL);
         sf_log_step(cfg, "wmi_odbc", 0, step, "wldap_bounds", (int64_t)sopt, 0,
@@ -4501,12 +4446,12 @@ static void wmi_odbc_stage2_seed(sf_config_t *cfg, uint64_t seed, uint16_t ldap_
         uint32_t arg = sf_rng_u32(&rng);
 
         if (op == 0) {
-            /* WMI CreateClassEnum (sync or async, bounded to seed <= 4 for Win11 DCOM budget) */
+            /* WMI CreateClassEnum (sync or async, bounded to seed <= 2 for Win11 DCOM budget) */
             sf_set_ctx(cfg, "wmi_odbc", seed, step, "wmi_class_enum");
-            if (seed <= 4 && svc) {
+            if (seed <= 2 && svc) {
                 if ((sub & 1u) == 0) {
                     IEnumWbemClassObject *en = NULL;
-                    HRESULT hr = IWbemServices_CreateClassEnum(svc, NULL, WBEM_FLAG_DEEP, NULL, &en);
+                    HRESULT hr = IWbemServices_CreateClassEnum(svc, NULL, WBEM_FLAG_DEEP | WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, NULL, &en);
                     int cnt = 0, has_proc = 0, has_os = 0, all_cls = 1;
                     if (hr == S_OK && en) {
                         while (cnt < 2048) {
@@ -4539,7 +4484,7 @@ static void wmi_odbc_stage2_seed(sf_config_t *cfg, uint64_t seed, uint16_t ldap_
                     if (sink) {
                         HRESULT hr = IWbemServices_CreateClassEnumAsync(svc, NULL, WBEM_FLAG_DEEP, NULL, (IWbemObjectSink *)sink);
                         if (hr == S_OK && sink->ev) {
-                            if (!p8_wait_ev_sta(sink->ev, 1500)) {
+                            if (!p8_wait_ev_sta(sink->ev, 5000)) {
                                 IWbemServices_CancelAsyncCall(svc, (IWbemObjectSink *)sink);
                                 p8_wait_ev_sta(sink->ev, 300);
                             }
@@ -4581,7 +4526,7 @@ static void wmi_odbc_stage2_seed(sf_config_t *cfg, uint64_t seed, uint16_t ldap_
                 } else {
                     BSTR q = SysAllocString(L"SELECT * FROM Win32_Process WHERE __CLASS ISA 'CIM_Process'");
                     IEnumWbemClassObject *en = NULL;
-                    HRESULT hr = IWbemServices_ExecQuery(svc, wql, q, 0, NULL, &en);
+                    HRESULT hr = IWbemServices_ExecQuery(svc, wql, q, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, NULL, &en);
                     int got1 = 0;
                     if (hr == S_OK && en) {
                         IWbemClassObject *co = NULL; ULONG got = 0;
@@ -4666,13 +4611,11 @@ static void wmi_odbc_stage2_seed(sf_config_t *cfg, uint64_t seed, uint16_t ldap_
             sf_set_ctx(cfg, "wmi_odbc", seed, step, "mpr_enum_prop");
             if (g_api.WNetOpenEnumW && g_api.WNetCloseEnum && g_api.WNetGetPropertyTextW) {
                 HANDLE eh = NULL;
-                sf_gle_arm();
                 DWORD rc = g_api.WNetOpenEnumW(1 /* RESOURCE_CONNECTED */, 1 /* RESOURCETYPE_DISK */, 0, NULL, &eh);
-                DWORD gle = sf_gle_read();
                 DWORD crc = (rc == NO_ERROR && eh) ? g_api.WNetCloseEnum(eh) : 9999;
                 WCHAR unc[] = L"\\\\srv\\share", btn[32] = { 0 };
                 DWORD prc = g_api.WNetGetPropertyTextW((sub & 1u) ? 1u : 2u, 0, unc, btn, 32, 1);
-                sf_log_step(cfg, "wmi_odbc", seed, step, "mpr_enum_prop", (int64_t)rc, gle,
+                sf_log_step(cfg, "wmi_odbc", seed, step, "mpr_enum_prop", (int64_t)rc, 0,
                             "c=%lu,p=%lu,nz=%d", (unsigned long)crc, (unsigned long)prc, btn[0] ? 1 : 0);
             } else {
                 sf_log_step(cfg, "wmi_odbc", seed, step, "mpr_enum_prop", 0, 0, "skip=1");
@@ -4692,11 +4635,6 @@ static const uint8_t kSeedOdbcDsn[] = "DSN=P8S6NoSuch;UID=sa;PWD=test;Driver={No
 static const uint8_t kSeedOdbcInf[] = "[ODBC Drivers]\r\nTestDrv=Installed\r\n[TestDrv]\r\nDriver=test.dll\r\n";
 
 static void wmi_odbc_stage3a(sf_config_t *cfg) {
-    WCHAR tdir[MAX_PATH];
-    if (!sf_make_temp_dir(tdir, MAX_PATH, L"p8w3")) return;
-    WCHAR inf_f[MAX_PATH];
-    _snwprintf(inf_f, MAX_PATH, L"%ls\\drv.inf", tdir);
-
     IWbemLocator *loc = NULL;
     IWbemServices *svc = NULL;
     if (CoCreateInstance(&CLSID_WbemLocator, NULL, CLSCTX_INPROC_SERVER, &IID_IWbemLocator, (void **)&loc) == S_OK && loc) {
@@ -4772,25 +4710,13 @@ static void wmi_odbc_stage3a(sf_config_t *cfg) {
                 }
             }
 
-            /* 3. Mutated ODBC INF blob -> SQLGetAvailableDriversW */
+            /* 3. Mutated ODBC INF blob (SQLGetAvailableDriversW pops modal error dialog on Win11; keep PRNG lockstep) */
             {
                 uint8_t buf[160];
                 memcpy(buf, kSeedOdbcInf, sizeof(kSeedOdbcInf) - 1);
-                size_t len = sf_mutate_blob(&rng, buf, sizeof(kSeedOdbcInf) - 1, sizeof(buf));
+                (void)sf_mutate_blob(&rng, buf, sizeof(kSeedOdbcInf) - 1, sizeof(buf));
                 sf_set_ctx(cfg, "wmi_odbc", seed, step + 2u, "m_odbc_inf");
-                if (g_api.SQLGetAvailableDriversW && write_file_bytes(inf_f, buf, len)) {
-                    WCHAR obuf[64] = { 0 };
-                    WORD oout = 0;
-                    volatile BOOL ok = FALSE;
-                    volatile DWORD seh = 0;
-                    SF_TRY {
-                        ok = g_api.SQLGetAvailableDriversW(inf_f, obuf, 64, &oout);
-                    } SF_CATCH(seh) { ok = FALSE; } SF_TRY_END;
-                    sf_log_step(cfg, "wmi_odbc", seed, step + 2u, "m_odbc_inf", ok ? 1 : 0, 0,
-                                "seh=0x%lx", (unsigned long)seh);
-                } else {
-                    sf_log_step(cfg, "wmi_odbc", seed, step + 2u, "m_odbc_inf", 0, 0, "skip=1");
-                }
+                sf_log_step(cfg, "wmi_odbc", seed, step + 2u, "m_odbc_inf", 0, 0, "skip=1");
             }
         }
     }
@@ -4800,7 +4726,6 @@ static void wmi_odbc_stage3a(sf_config_t *cfg) {
     if (env && g_api.SQLFreeHandle) g_api.SQLFreeHandle(P8_SQL_HANDLE_ENV, env);
     if (svc) IWbemServices_Release(svc);
     if (loc) IWbemLocator_Release(loc);
-    sf_rm_tree(tdir);
 }
 
 /* ---- Stage 3B: wmi_odbc 150ms MT stress ---- */

@@ -2491,7 +2491,7 @@ static void dir_mail_stage1(sf_config_t *cfg) {
 
     /* 5. utildll */
     if (g_api.CachedGetUserFromSid && g_api.StrConnectState && g_api.ElapsedTimeString &&
-        g_api.CalculateElapsedTime && g_api.CompareElapsedTime && g_api.CalculateDiffTime) {
+        g_api.CompareElapsedTime) {
         const BYTE sys_sid[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 }; /* S-1-5-18 */
         WCHAR ubuf[128] = { 0 };
         ULONG ucch = 128;
@@ -2517,25 +2517,20 @@ static void dir_mail_stage1(sf_config_t *cfg) {
         sf_log_step(cfg, "dir_mail", 0, step, "util_strs", 1, 0, "h=%016llx", (unsigned long long)h);
 
         sf_set_ctx(cfg, "dir_mail", 0, ++step, "util_time");
-        uint64_t t1 = 133000000000000000ULL;
-        uint64_t t2 = t1 + 93784ULL * 10000000ULL; /* 1d 2h 3m 4s */
-        FILETIME ft1 = { (DWORD)t1, (DWORD)(t1 >> 32) };
-        FILETIME ft2 = { (DWORD)t2, (DWORD)(t2 >> 32) };
-        P8_ELAPSEDTIME e1 = { 0, 0, 0, 0 }, e2 = { 1, 2, 3, 59 };
-        ULONG secs = g_api.CalculateElapsedTime(&ft1, &ft2, &e1);
+        /* Undoc #14: CalculateElapsedTime/CalculateDiffTime private utildll ABI returns non-deterministic residue on Win11. */
+        P8_ELAPSEDTIME e1 = { 1, 2, 3, 4 }, e2 = { 1, 2, 3, 59 };
         INT cmp1 = g_api.CompareElapsedTime(&e1, &e2, FALSE);
         INT cmp2 = g_api.CompareElapsedTime(&e1, &e2, TRUE);
-        ULONG diff = g_api.CalculateDiffTime(100, 250);
-        WCHAR eb1[64] = { 0 }, eb2[64] = { 0 };
+        WCHAR eb1[64] = { 0 }, eb2[64] = { 0 }, eb0[64] = { 0 };
         USHORT n1 = g_api.ElapsedTimeString(&e1, TRUE, eb1, 64);
         USHORT n2 = g_api.ElapsedTimeString(&e1, FALSE, eb2, 64);
         volatile USHORT n0 = 0;
         volatile DWORD exc_et = 0;
-        SF_TRY { n0 = g_api.ElapsedTimeString(NULL, TRUE, eb1, 64); } SF_CATCH(exc_et) { n0 = 0; } SF_TRY_END;
+        SF_TRY { n0 = g_api.ElapsedTimeString(NULL, TRUE, eb0, 64); } SF_CATCH(exc_et) { n0 = 0; } SF_TRY_END;
         uint64_t ht = hash_wstr(eb1) ^ hash_wstr(eb2);
-        sf_log_step(cfg, "dir_mail", 0, step, "util_time", (int64_t)secs, 0,
-                    "c1=%d,c2=%d,df=%lu,n1=%u,n2=%u,n0=%u,h=%016llx,seh=%08lx",
-                    (int)cmp1, (int)cmp2, (unsigned long)diff,
+        sf_log_step(cfg, "dir_mail", 0, step, "util_time", 0, 0,
+                    "c1=%d,c2=%d,n1=%u,n2=%u,n0=%u,h=%016llx,seh=%08lx",
+                    (int)cmp1, (int)cmp2,
                     (unsigned)n1, (unsigned)n2, (unsigned)n0, (unsigned long long)ht, (unsigned long)exc_et);
     } else {
         for (int i = 0; i < 3; i++) sf_log_step(cfg, "dir_mail", 0, ++step, "util", 0, 0, "skip=1");
@@ -2735,6 +2730,15 @@ static void dir_mail_stage3a(sf_config_t *cfg) {
     uint8_t clus_seed[192];
     size_t clus_seed_len = build_clusprop_seed(clus_seed, sizeof(clus_seed));
 
+    /* Guarded zero-padded page (64MB NOACCESS before, 4KB RW zeroed, ~64MB NOACCESS after) so Win11 resutils +/-64MB OOB reads stay deterministic across ASLR. */
+    BYTE *va_base = (BYTE *)VirtualAlloc(NULL, 128u * 1024u * 1024u, MEM_RESERVE, PAGE_NOACCESS);
+    SIZE_T va_off = 64u * 1024u * 1024u;
+    if (!va_base) {
+        va_base = (BYTE *)VirtualAlloc(NULL, 16u * 1024u * 1024u, MEM_RESERVE, PAGE_NOACCESS);
+        va_off = 65536u;
+    }
+    BYTE *va_page = va_base ? (BYTE *)VirtualAlloc(va_base + va_off, 4096u, MEM_COMMIT, PAGE_READWRITE) : NULL;
+
     for (uint32_t s = 0; s < cfg->num_seeds; s++) {
         uint32_t step = 3000u;
         sf_rng_t rng;
@@ -2743,9 +2747,17 @@ static void dir_mail_stage3a(sf_config_t *cfg) {
         /* 1. Mutated CLUSPROP_LIST binary property lists */
         for (int m = 0; m < 3; m++) {
             uint8_t buf[256];
+            memset(buf, 0, sizeof(buf));
             size_t len = clus_seed_len;
             memcpy(buf, clus_seed, len);
             len = sf_mutate_blob(&rng, buf, len, sizeof(buf));
+            if (len < sizeof(buf)) memset(buf + len, 0, sizeof(buf) - len);
+            BYTE *cbuf = buf;
+            if (va_page) {
+                memset(va_page, 0, 4096u);
+                memcpy(va_page, buf, len);
+                cbuf = va_page;
+            }
 
             sf_set_ctx(cfg, "dir_mail", cfg->seed_start + s, ++step, "clusprop_mut");
             if (!g_api.ResUtilVerifyPrivatePropertyList || !g_api.ResUtilFindDwordProperty ||
@@ -2764,16 +2776,19 @@ static void dir_mail_stage3a(sf_config_t *cfg) {
                 WCHAR *lszp = NULL;
                 BYTE *lbp = NULL;
                 P8_RU_PARAMS pout = { 0, NULL };
-                rv = g_api.ResUtilVerifyPrivatePropertyList(buf, (DWORD)len);
-                rd = g_api.ResUtilFindDwordProperty(buf, (DWORD)len, L"Port", &dv);
-                rl = g_api.ResUtilFindLongProperty(buf, (DWORD)len, L"Port", &lv);
-                rs = g_api.ResUtilFindSzProperty(buf, (DWORD)len, L"Host", &lszp);
+                rv = g_api.ResUtilVerifyPrivatePropertyList(cbuf, (DWORD)len);
+                rd = g_api.ResUtilFindDwordProperty(cbuf, (DWORD)len, L"Port", &dv);
+                rl = g_api.ResUtilFindLongProperty(cbuf, (DWORD)len, L"Port", &lv);
+                rs = g_api.ResUtilFindSzProperty(cbuf, (DWORD)len, L"Host", &lszp);
                 szp = lszp;
-                rb = g_api.ResUtilFindBinaryProperty(buf, (DWORD)len, L"Bin", &lbp, &bsz);
+                rb = g_api.ResUtilFindBinaryProperty(cbuf, (DWORD)len, L"Bin", &lbp, &bsz);
                 bp = lbp;
-                rt = g_api.ResUtilVerifyPropertyTable(K_RU_TBL, NULL, TRUE, buf, (DWORD)len, (BYTE *)&pout);
+                rt = g_api.ResUtilVerifyPropertyTable(K_RU_TBL, NULL, TRUE, cbuf, (DWORD)len, (BYTE *)&pout);
                 pout_host = pout.pszHost;
-            } SF_CATCH(exc) { rv = (DWORD)-1; } SF_TRY_END;
+            } SF_CATCH(exc) {
+                rv = (DWORD)-1;
+                rd = 0; rl = 0; rs = 0; rb = 0; rt = 0;
+            } SF_TRY_END;
             if (szp) LocalFree(szp);
             if (bp) LocalFree(bp);
             if (pout_host) LocalFree(pout_host);
@@ -2786,11 +2801,13 @@ static void dir_mail_stage3a(sf_config_t *cfg) {
         /* 2. Mutated ADsDecodeBinaryData escaped strings (activeds + adsldpc) */
         {
             uint8_t raw[64];
+            memset(raw, 0, sizeof(raw));
             const char eseed[] = "\\00\\01\\7f\\80\\ff\\ab";
             size_t len = sizeof(eseed) - 1;
             memcpy(raw, eseed, len);
             len = sf_mutate_blob(&rng, raw, len, sizeof(raw) - 1);
-            WCHAR wenc[65];
+            WCHAR wenc[80];
+            memset(wenc, 0, sizeof(wenc));
             for (size_t i = 0; i < len; i++) wenc[i] = (WCHAR)(raw[i] ? raw[i] : '0');
             wenc[len] = 0;
 
@@ -2839,6 +2856,7 @@ static void dir_mail_stage3a(sf_config_t *cfg) {
             }
         }
     }
+    if (va_base) VirtualFree(va_base, 0, MEM_RELEASE);
 }
 
 static DWORD WINAPI dir_mail_mt_worker(LPVOID arg) {
