@@ -474,6 +474,25 @@ const std_svc builtins[] = {
     { "Winmgmt", "Windows Management Instrumentation", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
     { "RpcSs", "Remote Procedure Call (RPC)", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k rpcss -p", nullptr, nullptr,
       0xC0 /* POWEREVENT | SESSIONCHANGE (Win11 26100) */ },
+    { "RpcEptMapper", "RPC Endpoint Mapper", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k rpcss -p", nullptr, nullptr, 0 },
+    { "DcomLaunch", "DCOM Server Process Launcher", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k DcomLaunch -p", nullptr, nullptr, 0 },
+    { "LSM", "Local Session Manager", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k DcomLaunch -p", nullptr, nullptr, 0 },
+    { "SamSs", "Security Accounts Manager", 0x20, 2, true, "C:\\windows\\system32\\lsass.exe", nullptr, nullptr, 0 },
+    { "VaultSvc", "Credential Manager", 0x20, 3, false, "C:\\windows\\system32\\lsass.exe" },
+    { "msiserver", "Windows Installer", 0x10, 3, false, "C:\\windows\\system32\\msiexec.exe /V", nullptr, nullptr, 5 /* STOP | SHUTDOWN */,
+      "Adds, modifies, and removes applications provided as a Windows Installer (*.msi, *.msp) package. If this service is disabled, any services that explicitly depend on it will fail to start." },
+    { "TrustedInstaller", "Windows Modules Installer", 0x10, 3, false, "C:\\windows\\servicing\\TrustedInstaller.exe", nullptr, nullptr, 5 /* STOP | SHUTDOWN */ },
+    { "AudioEndpointBuilder", "Windows Audio Endpoint Builder", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k LocalSystemNetworkRestricted -p" },
+    { "BFE", "Base Filtering Engine", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k LocalServiceNoNetworkFirewall -p" },
+    { "mpssvc", "Windows Defender Firewall", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k LocalServiceNoNetworkFirewall -p" },
+    { "NlaSvc", "Network Location Awareness", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k NetworkService -p" },
+    { "netprofm", "Network List Service", 0x20, 3, true, "C:\\windows\\system32\\svchost.exe -k LocalService -p" },
+    { "LanmanServer", "Server", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
+    { "WinHttpAutoProxySvc", "WinHTTP Web Proxy Auto-Discovery Service", 0x20, 3, false, "C:\\windows\\system32\\svchost.exe -k LocalServiceNetworkRestricted -p" },
+    { "FontCache", "Windows Font Cache Service", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k LocalService -p" },
+    { "SENS", "System Event Notification Service", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
+    { "hidserv", "Human Interface Device Service", 0x20, 3, false, "C:\\windows\\system32\\svchost.exe -k LocalSystemNetworkRestricted -p" },
+    { "WlanSvc", "WLAN AutoConfig", 0x20, 3, false, "C:\\windows\\system32\\svchost.exe -k LocalSystemNetworkRestricted -p" },
     { "EventLog", "Windows Event Log", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k LocalServiceNetworkRestricted -p", nullptr, "Event Log", 5 /* STOP | SHUTDOWN */,
       "This service manages events and event logs. It supports logging events, querying events, subscribing to events, archiving event logs, and managing event metadata. It can display events in both XML and plain text format. Stopping this service may compromise security and reliability of the system." },
     { "Spooler", "Print Spooler", 0x10, 3, false, "C:\\windows\\system32\\spoolsv.exe" },
@@ -1238,14 +1257,21 @@ bool view_of(const svc_handle &h, view &v)
         static_cast<config &>(v) = builtin_config(h.builtin);
         v.st = status{};
         v.st.type = b.type;
-        bool run = b.running || __atomic_load_n(&builtin_started[h.builtin], __ATOMIC_ACQUIRE);
+        bool run = b.running;
+        DWORD run_pid = 0;
+        if (!run && !b.host) {
+            status rs = read_status(b.name);
+            if (rs.state == SVC_RUNNING) { run = true; run_pid = rs.pid; }
+            else if (__atomic_load_n(&builtin_started[h.builtin], __ATOMIC_ACQUIRE)) run = true;
+        }
         v.st.state = run ? SVC_RUNNING : SVC_STOPPED; v.st.controls = run ? b.controls : 0;
         v.shared = run && (b.type & 0x20u) != 0;
+        if (run && !v.shared && !is_driver_type(b.type) && !b.host) v.st.pid = run_pid ? run_pid : host_pid(-1, true);
         if (b.host) { status real = read_status(b.name); if (real.state != SVC_STOPPED) { v.st = real; v.st.type = b.type; v.shared = false; } }
         /* svchost split (Windows 10 1703+): a running shared service has its own svchost and reports
          * OWN | SHARE (Windows 26100 EventLog: 0x30, oracle p13.scm.evlog_status); the rpcss and DcomLaunch
          * groups are never split (RpcSs reports 0x20) */
-        if (v.st.state != SVC_STOPPED && v.st.type == 0x20 && !strstr(b.binary, "-k rpcss") && !strstr(b.binary, "-k DcomLaunch"))
+        if (v.st.state != SVC_STOPPED && v.st.type == 0x20 && !strstr(b.binary, "-k rpcss") && !strstr(b.binary, "-k DcomLaunch") && !strstr(b.binary, "lsass.exe"))
             v.st.type = 0x30;
         return true;
     }
@@ -1878,7 +1904,25 @@ static BOOL change_config(HANDLE h, DWORD type, DWORD start, DWORD error, const 
     svc_handle s;
     if (!service_of(h, s)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!service_has(s, 2 /* SERVICE_CHANGE_CONFIG */)) return FALSE;
-    if (s.builtin >= 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (s.builtin >= 0) {
+        const config b = builtin_config(s.builtin);
+        DWORD new_type = type != 0xFFFFFFFF ? type : b.type;
+        DWORD new_start = start != 0xFFFFFFFF ? start : b.start;
+        DWORD new_error = error != 0xFFFFFFFF ? error : b.error;
+        if (!valid_service_type(new_type) || !valid_start_type(new_type, new_start) || !valid_error_control(new_error)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        bool noop = new_type == b.type && new_start == b.start && new_error == b.error &&
+                    (!binary || binary->empty() || !strcasecmp(binary->c_str(), b.binary.c_str())) &&
+                    (!group || !strcasecmp(group->c_str(), b.group.c_str())) &&
+                    (!deps || deps->empty()) &&
+                    (!account || account->empty() || !strcasecmp(account->c_str(), b.account.c_str())) &&
+                    (!display || display->empty() || !strcasecmp(display->c_str(), b.display.c_str()));
+        if (noop) return TRUE;
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
     db_lock lk;
     if (!lk.ok) return FALSE;
     config c;
@@ -2260,6 +2304,13 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
  * Host -1 is services.exe (services.lock, services.pid), the hosts' parent as on Windows and Proton, started before
  * them; its own parent is System (Windows: wininit.exe, which Titania has not). Bug: every svchost.exe listed with
  * ParentProcessId 0 and no services.exe in any process list (AION 2 NCGuard's Win32_Process sweep). */
+/* Map lsass.exe builtins onto netsvcs so no bogus lsass host is spawned while keeping exact Win11 ImagePath/ObjectName. */
+static const char *shared_host_cmd(const char *binary)
+{
+    if (strstr(binary, "lsass.exe"))
+        return "C:\\windows\\system32\\svchost.exe -k netsvcs -p";
+    return binary;
+}
 struct host_groups { const char *cmd[NBUILTIN]; bool autostart[NBUILTIN]; int n; };
 static const host_groups &shared_hosts()
 {
@@ -2267,9 +2318,10 @@ static const host_groups &shared_hosts()
         host_groups r = {};
         for (const std_svc &b : builtins) {
             if (b.type != 0x20) continue;
+            const char *hc = shared_host_cmd(b.binary);
             int i = 0;
-            while (i < r.n && strcmp(r.cmd[i], b.binary)) i++;
-            if (i == r.n) { r.cmd[r.n] = b.binary; r.autostart[r.n] = b.running; r.n++; }
+            while (i < r.n && strcmp(r.cmd[i], hc)) i++;
+            if (i == r.n) { r.cmd[r.n] = hc; r.autostart[r.n] = b.running; r.n++; }
             else if (b.running) r.autostart[i] = true;
         }
         return r;
@@ -2506,9 +2558,10 @@ static DWORD host_pid(int g, bool wait)
 }
 static DWORD shared_host_pid(const char *group_cmd, bool wait)
 {
+    const char *hc = shared_host_cmd(group_cmd);
     const host_groups &hs = shared_hosts();
     int g = 0;
-    while (g < hs.n && strcasecmp(hs.cmd[g], group_cmd)) g++;
+    while (g < hs.n && strcasecmp(hs.cmd[g], hc)) g++;
     return g < hs.n ? host_pid(g, wait) : 0;
 }
 /* proclist.cpp: the parent a service host names itself (no CreateProcess made it): services.exe's, System for services.exe */
@@ -3224,7 +3277,26 @@ static BOOL start_service(HANDLE h, const char *args_data, size_t args_len)
         return FALSE;
     }
     if (v.st.state != SVC_STOPPED) { tt_set_last_error(ERROR_SERVICE_ALREADY_RUNNING); return FALSE; }
-    if (s.builtin >= 0) { __atomic_store_n(&builtin_started[s.builtin], true, __ATOMIC_RELEASE); kick_watches(); return TRUE; }
+    if (s.builtin >= 0) {
+        const std_svc &b = builtins[s.builtin];
+        DWORD saved_err = tt_get_last_error();
+        DWORD spid = host_pid(-1, true);
+        {
+            db_lock lk;
+            if (read_status(b.name).state == SVC_RUNNING || __atomic_load_n(&builtin_started[s.builtin], __ATOMIC_ACQUIRE)) {
+                tt_set_last_error(ERROR_SERVICE_ALREADY_RUNNING);
+                return FALSE;
+            }
+            status st; st.type = b.type; st.state = SVC_RUNNING; st.controls = b.controls; st.pid = spid;
+            if (!spid || write_status(b.name, st))
+                __atomic_store_n(&builtin_started[s.builtin], true, __ATOMIC_RELEASE);
+            else
+                __atomic_store_n(&builtin_started[s.builtin], false, __ATOMIC_RELEASE);
+        }
+        tt_set_last_error(saved_err);
+        kick_watches();
+        return TRUE;
+    }
     if (v.start == 4 /* SERVICE_DISABLED */) { tt_set_last_error(ERROR_SERVICE_DISABLED); return FALSE; }
     const std::string pre_conf_binary = v.binary;
     {
@@ -3472,11 +3544,24 @@ static BOOL control(HANDLE h, DWORD code, DWORD *out, bool *filled = nullptr, bo
     if (!service_has(s, need)) return FALSE;
     if (s.builtin >= 0) {
         if (code == 1 /* SERVICE_CONTROL_STOP */ && !builtins[s.builtin].running && (builtins[s.builtin].controls & 1)) {
-            if (v.st.state == SVC_STOPPED) { emit(v.st); tt_set_last_error(ERROR_SERVICE_NOT_ACTIVE); return FALSE; }
-            __atomic_store_n(&builtin_started[s.builtin], false, __ATOMIC_RELEASE);
+            const std_svc &b = builtins[s.builtin];
+            DWORD saved_err = tt_get_last_error();
+            {
+                db_lock lk;
+                if (read_status(b.name).state != SVC_RUNNING && !__atomic_load_n(&builtin_started[s.builtin], __ATOMIC_ACQUIRE)) {
+                    v.st.state = SVC_STOPPED; v.st.controls = 0; v.st.pid = 0; v.shared = false;
+                    emit(v.st); tt_set_last_error(ERROR_SERVICE_NOT_ACTIVE); return FALSE;
+                }
+                __atomic_store_n(&builtin_started[s.builtin], false, __ATOMIC_RELEASE);
+                status stopped; stopped.type = b.type; stopped.state = SVC_STOPPED;
+                (void)write_status(b.name, stopped);
+            }
+            tt_set_last_error(saved_err);
             kick_watches();
             v.st.state = SVC_STOPPED;
             v.st.controls = 0;
+            v.st.pid = 0;
+            v.shared = false;
             emit(v.st);
             return TRUE;
         }
@@ -4753,7 +4838,7 @@ bool tt_is_builtin_running_driver(const std::string &service_name)
 {
     int b = find_builtin(service_name);
     if (b < 0 || !is_driver_type(builtins[b].type)) return false;
-    return builtins[b].running || __atomic_load_n(&builtin_started[b], __ATOMIC_ACQUIRE);
+    return builtins[b].running || read_status(builtins[b].name).state == SVC_RUNNING || __atomic_load_n(&builtin_started[b], __ATOMIC_ACQUIRE);
 }
 
 void tt_log_unsupported_driver(const std::string &image_path, const std::string &service_name)

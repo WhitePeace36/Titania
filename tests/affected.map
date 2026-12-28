@@ -19865,3 +19865,8 @@ src/cryptui.cpp                       ^test_h26_recent_1440\b
 src/hlink.cpp                         ^test_h26_recent_1440\b
 src/wnf.cpp                           ^test_h26_recent_1440\b
 tests/test_h26_recent_1440.c          ^test_h26_recent_1440\b
+# test_ea_msiserver_1440: EA App Installer msiserver + builtin SCM cross-process state + msiexec /V
+src/services.cpp                      ^test_ea_msiserver_1440\b
+src/msi_product.cpp                   ^test_ea_msiserver_1440\b
+gen/skeleton.txt                      ^test_ea_msiserver_1440\b
+tests/test_ea_msiserver_1440.c        ^test_ea_msiserver_1440\b

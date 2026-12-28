@@ -27,6 +27,7 @@
 #include "util/reg_list.h"
 #include "util/copy_over.h"
 #include "util/host_clock.h"
+#include "util/io_threads.h"
 #include "util/time64.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -5830,6 +5831,59 @@ static ustr package_arg(const ustr &a)
     return a;
 }
 
+extern bool tt_process_is_terminating(void);
+
+/* Minimal SCM handler for `msiexec.exe /V` (the official Windows Installer service ImagePath). */
+namespace {
+void *g_msiserver_sh = nullptr;
+pthread_mutex_t g_msiserver_mu = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t g_msiserver_cv = PTHREAD_COND_INITIALIZER;
+bool g_msiserver_stop = false;
+
+void msiserver_set_status(void *sh, DWORD state, DWORD controls)
+{
+    if (!sh) return;
+    DWORD st[7] = { 0x10 /* SERVICE_WIN32_OWN_PROCESS */, state, controls, 0, 0, 0, 0 };
+    api<BOOL (WINAPI *)(void *, const DWORD *)>("advapi32", "SetServiceStatus")(sh, st);
+}
+
+WINAPI DWORD msiserver_ctrl(DWORD code, DWORD, void *, void *)
+{
+    if (code == 1 /* SERVICE_CONTROL_STOP */ || code == 5 /* SERVICE_CONTROL_SHUTDOWN */) {
+        void *sh;
+        {
+            tt::ScopedLock lk(g_msiserver_mu);
+            g_msiserver_stop = true;
+            sh = g_msiserver_sh;
+            pthread_cond_broadcast(&g_msiserver_cv);
+        }
+        msiserver_set_status(sh, 3 /* SERVICE_STOP_PENDING */, 0);
+        return 0;
+    }
+    return code == 4 /* SERVICE_CONTROL_INTERROGATE */ ? 0 : 120 /* ERROR_CALL_NOT_IMPLEMENTED */;
+}
+
+WINAPI void msiserver_service_main(DWORD, WCHAR **)
+{
+    { tt::ScopedLock lk(g_msiserver_mu); g_msiserver_stop = false; g_msiserver_sh = nullptr; }
+    void *sh = api<void *(WINAPI *)(const WCHAR *, void *, void *)>("advapi32", "RegisterServiceCtrlHandlerExW")(
+        (const WCHAR *)u"msiserver", (void *)msiserver_ctrl, nullptr);
+    if (!sh) return;
+    bool stopped;
+    {
+        tt::ScopedLock lk(g_msiserver_mu);
+        g_msiserver_sh = sh;
+        stopped = g_msiserver_stop;
+    }
+    if (!stopped) msiserver_set_status(sh, 4 /* SERVICE_RUNNING */, 5 /* SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN */);
+    {
+        tt::ScopedLock lk(g_msiserver_mu);
+        while (!g_msiserver_stop && !tt_process_is_terminating()) tt_cond_wait_look(&g_msiserver_cv, &g_msiserver_mu);
+    }
+    msiserver_set_status(sh, 1 /* SERVICE_STOPPED */, 0);
+}
+}
+
 int tt_msiexec_main(void)
 {
     /* Windows' Installer service runs per-machine installs and deferred custom actions as SYSTEM: custom
@@ -5886,6 +5940,11 @@ int tt_msiexec_main(void)
                 return (int)E_INVALID_COMMAND_LINE;
             }
             else if (o == u"REGSERVER" || o == u"UNREGISTER" || o == u"UNREGSERVER") return 0;
+            else if (o == u"V") {
+                struct { const WCHAR *name; void *proc; } tbl[2] = { { (const WCHAR *)u"msiserver", (void *)msiserver_service_main }, { nullptr, nullptr } };
+                BOOL ok = api<BOOL (WINAPI *)(void *)>("advapi32", "StartServiceCtrlDispatcherW")(tbl);
+                return ok ? 0 : (int)tt_get_last_error();
+            }
             else { msiexec_usage(); return (int)E_INVALID_COMMAND_LINE; }
             continue;
         }

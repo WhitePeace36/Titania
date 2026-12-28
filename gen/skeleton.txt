@@ -674,12 +674,24 @@ key HKLM\SYSTEM\CurrentControlSet\Services\Winmgmt\Parameters
 value HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters | Hostname | sz | * @seed
 # Services: the standard services Titania's service control manager reports (src/services.cpp builtins; keep the two
 # in step): their keys as a fresh Windows has them, for programs that read Start/ImagePath instead of asking the SCM
+value HKLM\SYSTEM\CurrentControlSet\Services\AudioEndpointBuilder | DisplayName | sz | Windows Audio Endpoint Builder
+value HKLM\SYSTEM\CurrentControlSet\Services\AudioEndpointBuilder | ImagePath | expand | %SystemRoot%\System32\svchost.exe -k LocalSystemNetworkRestricted -p
+value HKLM\SYSTEM\CurrentControlSet\Services\AudioEndpointBuilder | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\AudioEndpointBuilder | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\AudioEndpointBuilder | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\AudioEndpointBuilder | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\Audiosrv | DisplayName | sz | Windows Audio
 value HKLM\SYSTEM\CurrentControlSet\Services\Audiosrv | ImagePath | expand | %SystemRoot%\System32\svchost.exe -k LocalServiceNetworkRestricted -p
 value HKLM\SYSTEM\CurrentControlSet\Services\Audiosrv | ObjectName | sz | NT AUTHORITY\LocalService
 value HKLM\SYSTEM\CurrentControlSet\Services\Audiosrv | Start | dword | 2
 value HKLM\SYSTEM\CurrentControlSet\Services\Audiosrv | Type | dword | 32
 value HKLM\SYSTEM\CurrentControlSet\Services\Audiosrv | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\BFE | DisplayName | sz | Base Filtering Engine
+value HKLM\SYSTEM\CurrentControlSet\Services\BFE | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k LocalServiceNoNetworkFirewall -p
+value HKLM\SYSTEM\CurrentControlSet\Services\BFE | ObjectName | sz | NT AUTHORITY\LocalService
+value HKLM\SYSTEM\CurrentControlSet\Services\BFE | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\BFE | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\BFE | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\BITS | DisplayName | sz | Background Intelligent Transfer Service
 value HKLM\SYSTEM\CurrentControlSet\Services\BITS | ImagePath | expand | %SystemRoot%\System32\svchost.exe -k netsvcs -p
 value HKLM\SYSTEM\CurrentControlSet\Services\BITS | ObjectName | sz | LocalSystem
@@ -692,6 +704,12 @@ value HKLM\SYSTEM\CurrentControlSet\Services\CryptSvc | ObjectName | sz | NT AUT
 value HKLM\SYSTEM\CurrentControlSet\Services\CryptSvc | Start | dword | 2
 value HKLM\SYSTEM\CurrentControlSet\Services\CryptSvc | Type | dword | 32
 value HKLM\SYSTEM\CurrentControlSet\Services\CryptSvc | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\DcomLaunch | DisplayName | sz | DCOM Server Process Launcher
+value HKLM\SYSTEM\CurrentControlSet\Services\DcomLaunch | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k DcomLaunch -p
+value HKLM\SYSTEM\CurrentControlSet\Services\DcomLaunch | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\DcomLaunch | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\DcomLaunch | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\DcomLaunch | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\Dhcp | DisplayName | sz | DHCP Client
 value HKLM\SYSTEM\CurrentControlSet\Services\Dhcp | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k LocalServiceNetworkRestricted -p
 value HKLM\SYSTEM\CurrentControlSet\Services\Dhcp | ObjectName | sz | NT AUTHORITY\LocalService
@@ -710,12 +728,60 @@ value HKLM\SYSTEM\CurrentControlSet\Services\EventLog | ObjectName | sz | NT AUT
 value HKLM\SYSTEM\CurrentControlSet\Services\EventLog | Start | dword | 2
 value HKLM\SYSTEM\CurrentControlSet\Services\EventLog | Type | dword | 32
 value HKLM\SYSTEM\CurrentControlSet\Services\EventLog | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\FontCache | DisplayName | sz | Windows Font Cache Service
+value HKLM\SYSTEM\CurrentControlSet\Services\FontCache | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k LocalService -p
+value HKLM\SYSTEM\CurrentControlSet\Services\FontCache | ObjectName | sz | NT AUTHORITY\LocalService
+value HKLM\SYSTEM\CurrentControlSet\Services\FontCache | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\FontCache | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\FontCache | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\hidserv | DisplayName | sz | Human Interface Device Service
+value HKLM\SYSTEM\CurrentControlSet\Services\hidserv | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k LocalSystemNetworkRestricted -p
+value HKLM\SYSTEM\CurrentControlSet\Services\hidserv | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\hidserv | Start | dword | 3
+value HKLM\SYSTEM\CurrentControlSet\Services\hidserv | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\hidserv | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer | DisplayName | sz | Server
+value HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k netsvcs -p
+value HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation | DisplayName | sz | Workstation
 value HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation | ImagePath | expand | %SystemRoot%\System32\svchost.exe -k NetworkService -p
 value HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation | ObjectName | sz | NT AUTHORITY\NetworkService
 value HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation | Start | dword | 2
 value HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation | Type | dword | 32
 value HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\LSM | DisplayName | sz | Local Session Manager
+value HKLM\SYSTEM\CurrentControlSet\Services\LSM | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k DcomLaunch -p
+value HKLM\SYSTEM\CurrentControlSet\Services\LSM | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\LSM | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\LSM | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\LSM | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\mpssvc | DisplayName | sz | Windows Defender Firewall
+value HKLM\SYSTEM\CurrentControlSet\Services\mpssvc | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k LocalServiceNoNetworkFirewall -p
+value HKLM\SYSTEM\CurrentControlSet\Services\mpssvc | ObjectName | sz | NT AUTHORITY\LocalService
+value HKLM\SYSTEM\CurrentControlSet\Services\mpssvc | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\mpssvc | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\mpssvc | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\msiserver | DisplayName | sz | Windows Installer
+value HKLM\SYSTEM\CurrentControlSet\Services\msiserver | ImagePath | expand | %SystemRoot%\system32\msiexec.exe /V
+value HKLM\SYSTEM\CurrentControlSet\Services\msiserver | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\msiserver | Start | dword | 3
+value HKLM\SYSTEM\CurrentControlSet\Services\msiserver | Type | dword | 16
+value HKLM\SYSTEM\CurrentControlSet\Services\msiserver | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\netprofm | DisplayName | sz | Network List Service
+value HKLM\SYSTEM\CurrentControlSet\Services\netprofm | ImagePath | expand | %SystemRoot%\System32\svchost.exe -k LocalService -p
+value HKLM\SYSTEM\CurrentControlSet\Services\netprofm | ObjectName | sz | NT AUTHORITY\LocalService
+value HKLM\SYSTEM\CurrentControlSet\Services\netprofm | Start | dword | 3
+value HKLM\SYSTEM\CurrentControlSet\Services\netprofm | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\netprofm | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\NlaSvc | DisplayName | sz | Network Location Awareness
+value HKLM\SYSTEM\CurrentControlSet\Services\NlaSvc | ImagePath | expand | %SystemRoot%\System32\svchost.exe -k NetworkService -p
+value HKLM\SYSTEM\CurrentControlSet\Services\NlaSvc | ObjectName | sz | NT AUTHORITY\NetworkService
+value HKLM\SYSTEM\CurrentControlSet\Services\NlaSvc | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\NlaSvc | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\NlaSvc | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\nsi | DisplayName | sz | Network Store Interface Service
 value HKLM\SYSTEM\CurrentControlSet\Services\nsi | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k LocalService -p
 value HKLM\SYSTEM\CurrentControlSet\Services\nsi | ObjectName | sz | NT AUTHORITY\LocalService
@@ -740,12 +806,24 @@ value HKLM\SYSTEM\CurrentControlSet\Services\ProfSvc | ObjectName | sz | LocalSy
 value HKLM\SYSTEM\CurrentControlSet\Services\ProfSvc | Start | dword | 2
 value HKLM\SYSTEM\CurrentControlSet\Services\ProfSvc | Type | dword | 32
 value HKLM\SYSTEM\CurrentControlSet\Services\ProfSvc | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\RpcEptMapper | DisplayName | sz | RPC Endpoint Mapper
+value HKLM\SYSTEM\CurrentControlSet\Services\RpcEptMapper | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k rpcss -p
+value HKLM\SYSTEM\CurrentControlSet\Services\RpcEptMapper | ObjectName | sz | NT AUTHORITY\NetworkService
+value HKLM\SYSTEM\CurrentControlSet\Services\RpcEptMapper | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\RpcEptMapper | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\RpcEptMapper | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\RpcSs | DisplayName | sz | Remote Procedure Call (RPC)
 value HKLM\SYSTEM\CurrentControlSet\Services\RpcSs | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k rpcss -p
 value HKLM\SYSTEM\CurrentControlSet\Services\RpcSs | ObjectName | sz | NT AUTHORITY\NetworkService
 value HKLM\SYSTEM\CurrentControlSet\Services\RpcSs | Start | dword | 2
 value HKLM\SYSTEM\CurrentControlSet\Services\RpcSs | Type | dword | 32
 value HKLM\SYSTEM\CurrentControlSet\Services\RpcSs | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\SamSs | DisplayName | sz | Security Accounts Manager
+value HKLM\SYSTEM\CurrentControlSet\Services\SamSs | ImagePath | expand | %SystemRoot%\system32\lsass.exe
+value HKLM\SYSTEM\CurrentControlSet\Services\SamSs | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\SamSs | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\SamSs | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\SamSs | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\Schedule | DisplayName | sz | Task Scheduler
 value HKLM\SYSTEM\CurrentControlSet\Services\Schedule | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k netsvcs -p
 value HKLM\SYSTEM\CurrentControlSet\Services\Schedule | ObjectName | sz | LocalSystem
@@ -758,30 +836,66 @@ value HKLM\SYSTEM\CurrentControlSet\Services\seclogon | ObjectName | sz | LocalS
 value HKLM\SYSTEM\CurrentControlSet\Services\seclogon | Start | dword | 3
 value HKLM\SYSTEM\CurrentControlSet\Services\seclogon | Type | dword | 32
 value HKLM\SYSTEM\CurrentControlSet\Services\seclogon | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\SENS | DisplayName | sz | System Event Notification Service
+value HKLM\SYSTEM\CurrentControlSet\Services\SENS | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k netsvcs -p
+value HKLM\SYSTEM\CurrentControlSet\Services\SENS | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\SENS | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\SENS | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\SENS | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\Spooler | DisplayName | sz | Print Spooler
 value HKLM\SYSTEM\CurrentControlSet\Services\Spooler | ImagePath | expand | %SystemRoot%\System32\spoolsv.exe
 value HKLM\SYSTEM\CurrentControlSet\Services\Spooler | ObjectName | sz | LocalSystem
 value HKLM\SYSTEM\CurrentControlSet\Services\Spooler | Start | dword | 3
 value HKLM\SYSTEM\CurrentControlSet\Services\Spooler | Type | dword | 16
 value HKLM\SYSTEM\CurrentControlSet\Services\Spooler | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\stisvc | DisplayName | sz | Windows Image Acquisition (WIA)
+value HKLM\SYSTEM\CurrentControlSet\Services\stisvc | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k imgsvc
+value HKLM\SYSTEM\CurrentControlSet\Services\stisvc | ObjectName | sz | NT AUTHORITY\LocalService
+value HKLM\SYSTEM\CurrentControlSet\Services\stisvc | Start | dword | 3
+value HKLM\SYSTEM\CurrentControlSet\Services\stisvc | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\stisvc | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\Themes | DisplayName | sz | Themes
 value HKLM\SYSTEM\CurrentControlSet\Services\Themes | ImagePath | expand | %SystemRoot%\System32\svchost.exe -k netsvcs -p
 value HKLM\SYSTEM\CurrentControlSet\Services\Themes | ObjectName | sz | LocalSystem
 value HKLM\SYSTEM\CurrentControlSet\Services\Themes | Start | dword | 2
 value HKLM\SYSTEM\CurrentControlSet\Services\Themes | Type | dword | 32
 value HKLM\SYSTEM\CurrentControlSet\Services\Themes | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\TrustedInstaller | DisplayName | sz | Windows Modules Installer
+value HKLM\SYSTEM\CurrentControlSet\Services\TrustedInstaller | ImagePath | expand | %SystemRoot%\servicing\TrustedInstaller.exe
+value HKLM\SYSTEM\CurrentControlSet\Services\TrustedInstaller | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\TrustedInstaller | Start | dword | 3
+value HKLM\SYSTEM\CurrentControlSet\Services\TrustedInstaller | Type | dword | 16
+value HKLM\SYSTEM\CurrentControlSet\Services\TrustedInstaller | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\VaultSvc | DisplayName | sz | Credential Manager
+value HKLM\SYSTEM\CurrentControlSet\Services\VaultSvc | ImagePath | expand | %SystemRoot%\system32\lsass.exe
+value HKLM\SYSTEM\CurrentControlSet\Services\VaultSvc | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\VaultSvc | Start | dword | 3
+value HKLM\SYSTEM\CurrentControlSet\Services\VaultSvc | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\VaultSvc | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\W32Time | DisplayName | sz | Windows Time
 value HKLM\SYSTEM\CurrentControlSet\Services\W32Time | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k LocalService
 value HKLM\SYSTEM\CurrentControlSet\Services\W32Time | ObjectName | sz | NT AUTHORITY\LocalService
 value HKLM\SYSTEM\CurrentControlSet\Services\W32Time | Start | dword | 3
 value HKLM\SYSTEM\CurrentControlSet\Services\W32Time | Type | dword | 32
 value HKLM\SYSTEM\CurrentControlSet\Services\W32Time | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\WinHttpAutoProxySvc | DisplayName | sz | WinHTTP Web Proxy Auto-Discovery Service
+value HKLM\SYSTEM\CurrentControlSet\Services\WinHttpAutoProxySvc | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k LocalServiceNetworkRestricted -p
+value HKLM\SYSTEM\CurrentControlSet\Services\WinHttpAutoProxySvc | ObjectName | sz | NT AUTHORITY\LocalService
+value HKLM\SYSTEM\CurrentControlSet\Services\WinHttpAutoProxySvc | Start | dword | 3
+value HKLM\SYSTEM\CurrentControlSet\Services\WinHttpAutoProxySvc | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\WinHttpAutoProxySvc | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\Winmgmt | DisplayName | sz | Windows Management Instrumentation
 value HKLM\SYSTEM\CurrentControlSet\Services\Winmgmt | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k netsvcs -p
 value HKLM\SYSTEM\CurrentControlSet\Services\Winmgmt | ObjectName | sz | LocalSystem
 value HKLM\SYSTEM\CurrentControlSet\Services\Winmgmt | Start | dword | 2
 value HKLM\SYSTEM\CurrentControlSet\Services\Winmgmt | Type | dword | 32
 value HKLM\SYSTEM\CurrentControlSet\Services\Winmgmt | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\WlanSvc | DisplayName | sz | WLAN AutoConfig
+value HKLM\SYSTEM\CurrentControlSet\Services\WlanSvc | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k LocalSystemNetworkRestricted -p
+value HKLM\SYSTEM\CurrentControlSet\Services\WlanSvc | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\WlanSvc | Start | dword | 3
+value HKLM\SYSTEM\CurrentControlSet\Services\WlanSvc | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\WlanSvc | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\WSearch | DisplayName | sz | Windows Search
 value HKLM\SYSTEM\CurrentControlSet\Services\WSearch | ImagePath | expand | %SystemRoot%\system32\SearchIndexer.exe /Embedding
 value HKLM\SYSTEM\CurrentControlSet\Services\WSearch | ObjectName | sz | LocalSystem

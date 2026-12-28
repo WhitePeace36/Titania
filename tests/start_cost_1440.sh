@@ -44,8 +44,8 @@ early) max=6500000; [ $all = 1 ] && max=5400000   # (now 5.6 and 4.9 million, be
 cost)
     # a start that finds one of the services not there yet starts it itself (2.5 million instructions): a program stays, and all are up
     "$R" $P hold >/dev/null 2>&1 &
-    i=0; until up=0; for f in "$T"/p/services/*.lock; do flock -n "$f" true || up=$((up+1)); done; [ $up = 10 ]; do
-        i=$((i+1)); [ $i -lt 60 ] || { echo "FAIL: $up of the 10 services' locks are held"; exit 1; }; sleep 0.05
+    i=0; until up=0; for f in "$T"/p/services/*.lock; do flock -n "$f" true || up=$((up+1)); done; [ $up = 12 ]; do
+        i=$((i+1)); [ $i -lt 60 ] || { echo "FAIL: $up of the 12 services' locks are held"; exit 1; }; sleep 0.05
     done
     sleep 0.12; "$R" $P >/dev/null 2>&1   # (the comparison of the system32 files is over: start_files_1440.sh)
     export COUNT_NO_CHILDREN=1

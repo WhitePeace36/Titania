@@ -104,8 +104,11 @@ static void test_enum_config(SC_HANDLE svc)
     CHECK(!EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, buf, part, &need, &count, &resume, NULL) && GetLastError() == ERROR_MORE_DATA);
     DWORD got = count;
     CHECK(count >= 1 && count < all && resume == count && need > 0);
-    CHECK(EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, buf, total * 2 > part ? total : part, &need, &count, &resume, NULL) || GetLastError() == ERROR_MORE_DATA);
+    DWORD rem = need;
+    BYTE *rest = malloc(rem);
+    CHECK(rest && EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, rest, rem, &need, &count, &resume, NULL));
     CHECK(got + count == all && resume == 0 && need == 0);
+    free(rest);
     /* the group filter: "" is the services without one */
     CHECK(!EnumServicesStatusExA(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, NULL, 0, &need, &count, NULL, "") && GetLastError() == ERROR_MORE_DATA && need > 0);
     free(buf);
