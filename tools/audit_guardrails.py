@@ -6043,7 +6043,7 @@ SHARED_LAYOUTS: Tuple[str, ...] = (
     'display modes | src/user32_display.cpp | "disp" | disp_shm_table | 91255f35324f',
     'input state | src/user32_input.cpp | "u32input5" | shm_input_state | d9ab419886e0',
     'clipboard | src/clipboard.cpp | CLIP_SHM_NAME="clipboard2" | ShmClipHdr ShmClipItem SHM_* CLIP_SHM_F_* CLIP_SHM_MAGIC | 64f4a100aee0',
-    'cursors | src/cursoricon.cpp | SHM_CUR_MAGIC=0x54544352u | shm_cursor_table | d257a1351885',
+    'cursors | src/cursoricon.cpp | SHM_CUR_MAGIC=0x54544332u | shm_cursor_table shm_cursor_slot shm_proc_slot shm_cursor_blob_hdr | 4219ce6db2d9',
     'WNF | src/wnf.cpp | MAGIC=0x326e7754u | page | cd02952e1f79',
     'console block | src/console_session.h | TT_CONSOLE_SHM_MAGIC=0x434F4E54u | tt_console_shm TT_TTY_* | f86fe13cc17d',
     'process list page | src/proclist.cpp | PAGE_MAGIC=0x32545054 | tt_proc_page | 896d45b6e9de',

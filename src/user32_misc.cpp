@@ -3994,44 +3994,25 @@ struct attach_edge { DWORD a, b, count; };
 static pthread_mutex_t attach_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<attach_edge> attach_edges;
 static uint32_t attach_count;
-bool tt_user32::same_input_queue(DWORD a, DWORD b)
+static size_t attached_queue_bfs_locked(DWORD tid, DWORD *sbo, size_t cap,
+                                        std::vector<DWORD> *overflow, DWORD target = 0,
+                                        bool *found = nullptr)
 {
-    if (!a || !b) return false;
-    if (a == b) return true;
-    if (__atomic_load_n(&attach_count, __ATOMIC_ACQUIRE) == 0) return false;
-    pthread_mutex_lock(&attach_lock);
-    bool found = false;
-    if (!attach_edges.empty()) {
-        DWORD q[64];
-        size_t head = 0, tail = 0;
-        q[tail++] = a;
-        while (head < tail && !found) {
-            DWORD cur = q[head++];
-            for (const attach_edge &e : attach_edges) {
-                DWORD nxt = e.a == cur ? e.b : (e.b == cur ? e.a : 0);
-                if (!nxt) continue;
-                if (nxt == b) { found = true; break; }
-                bool seen = false;
-                for (size_t i = 0; i < tail; i++) if (q[i] == nxt) { seen = true; break; }
-                if (!seen && tail < 64) q[tail++] = nxt;
-            }
-        }
-    }
-    pthread_mutex_unlock(&attach_lock);
-    return found;
-}
-namespace tt_user32 {
-size_t attached_queue_tids_sbo(DWORD tid, DWORD *sbo, size_t cap, std::vector<DWORD> *overflow)
-{
+    if (found) *found = false;
     if (!tid) return 0;
     size_t n = 0;
-    auto push = [&](DWORD x) {
-        if (n < cap) { sbo[n++] = x; return; }
-        if (overflow) {
-            if (overflow->empty()) overflow->assign(sbo, sbo + n);
-            overflow->push_back(x);
+    auto push = [&](DWORD x) -> bool {
+        if (n < cap) { sbo[n++] = x; return true; }
+        if (!overflow) return false;
+        if (overflow->empty()) {
+            if (!tt::try_vec_grow(*overflow, n + 1)) return false;
+            overflow->assign(sbo, sbo + n);
+        } else if (overflow->size() == overflow->capacity()) {
+            if (!tt::try_vec_grow(*overflow, overflow->size() + 1)) return false;
         }
+        overflow->push_back(x);
         n++;
+        return true;
     };
     auto contains = [&](DWORD x) -> bool {
         if (overflow && !overflow->empty()) {
@@ -4044,53 +4025,63 @@ size_t attached_queue_tids_sbo(DWORD tid, DWORD *sbo, size_t cap, std::vector<DW
     auto at = [&](size_t idx) -> DWORD {
         return (overflow && !overflow->empty()) ? (*overflow)[idx] : sbo[idx];
     };
-    push(tid);
-    if (__atomic_load_n(&attach_count, __ATOMIC_ACQUIRE) == 0) return n;
-    pthread_mutex_lock(&attach_lock);
-    if (!attach_edges.empty()) {
-        size_t head = 0;
-        while (head < n && n < 64) {
-            DWORD cur = at(head++);
-            for (const attach_edge &e : attach_edges) {
-                DWORD nxt = e.a == cur ? e.b : (e.b == cur ? e.a : 0);
-                if (!nxt) continue;
-                if (!contains(nxt) && n < 64) push(nxt);
-            }
-        }
-    }
-    pthread_mutex_unlock(&attach_lock);
-    return n;
-}
-}
-static size_t attached_queue_tids_locked(DWORD tid, DWORD *buf, size_t cap)
-{
-    if (!tid || !cap) return 0;
-    size_t n = 0;
-    buf[n++] = tid;
+    if (!push(tid)) return 0;
     if (attach_edges.empty()) return n;
     size_t head = 0;
-    while (head < n && n < cap) {
-        DWORD cur = buf[head++];
+    while (head < n) {
+        DWORD cur = at(head++);
         for (const attach_edge &e : attach_edges) {
             DWORD nxt = e.a == cur ? e.b : (e.b == cur ? e.a : 0);
             if (!nxt) continue;
-            bool seen = false;
-            for (size_t i = 0; i < n; i++) if (buf[i] == nxt) { seen = true; break; }
-            if (!seen && n < cap) buf[n++] = nxt;
+            if (target && nxt == target) { if (found) *found = true; return n; }
+            if (!contains(nxt)) {
+                if (!push(nxt)) return n;
+            }
         }
     }
     return n;
+}
+bool tt_user32::same_input_queue(DWORD a, DWORD b)
+{
+    if (!a || !b) return false;
+    if (a == b) return true;
+    if (__atomic_load_n(&attach_count, __ATOMIC_ACQUIRE) == 0) return false;
+    DWORD sbo[64];
+    std::vector<DWORD> ov;
+    bool found = false;
+    pthread_mutex_lock(&attach_lock);
+    attached_queue_bfs_locked(a, sbo, 64, &ov, b, &found);
+    pthread_mutex_unlock(&attach_lock);
+    return found;
+}
+namespace tt_user32 {
+size_t attached_queue_tids_sbo(DWORD tid, DWORD *sbo, size_t cap, std::vector<DWORD> *overflow)
+{
+    if (!tid) return 0;
+    if (__atomic_load_n(&attach_count, __ATOMIC_ACQUIRE) == 0) {
+        if (cap > 0) { sbo[0] = tid; return 1; }
+        if (overflow && tt::try_vec_grow(*overflow, 1)) { overflow->push_back(tid); return 1; }
+        return 0;
+    }
+    pthread_mutex_lock(&attach_lock);
+    size_t n = attached_queue_bfs_locked(tid, sbo, cap, overflow);
+    pthread_mutex_unlock(&attach_lock);
+    return n;
+}
 }
 void tt_user32::attached_queue_tids(DWORD tid, std::vector<DWORD> &out)
 {
     out.clear();
     if (!tid) return;
-    if (__atomic_load_n(&attach_count, __ATOMIC_ACQUIRE) == 0) { out.push_back(tid); return; }
-    DWORD buf[64];
+    if (__atomic_load_n(&attach_count, __ATOMIC_ACQUIRE) == 0) {
+        if (tt::try_vec_grow(out, 1)) out.push_back(tid);
+        return;
+    }
+    DWORD sbo[64];
     pthread_mutex_lock(&attach_lock);
-    size_t n = attached_queue_tids_locked(tid, buf, 64);
+    size_t n = attached_queue_bfs_locked(tid, sbo, 64, &out);
     pthread_mutex_unlock(&attach_lock);
-    out.assign(buf, buf + n);
+    if (out.empty() && n > 0 && tt::try_vec_grow(out, n)) out.assign(sbo, sbo + n);
 }
 extern "C" void tt_user32_focus_thread_exit(DWORD tid);
 void tt_user32::attach_thread_exit(DWORD tid)
@@ -4144,9 +4135,12 @@ static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach)
         return FALSE;
     }
     if (attach) {
-        DWORD from_tids[64], to_tids[64];
-        size_t n_from = attached_queue_tids_locked(from, from_tids, 64);
-        size_t n_to = attached_queue_tids_locked(to, to_tids, 64);
+        DWORD from_sbo[64], to_sbo[64];
+        std::vector<DWORD> from_ov, to_ov;
+        size_t n_from = attached_queue_bfs_locked(from, from_sbo, 64, &from_ov);
+        size_t n_to = attached_queue_bfs_locked(to, to_sbo, 64, &to_ov);
+        const DWORD *from_tids = from_ov.empty() ? from_sbo : from_ov.data();
+        const DWORD *to_tids = to_ov.empty() ? to_sbo : to_ov.data();
         bool already = false;
         for (size_t i = 0; i < n_to; i++) if (to_tids[i] == from) { already = true; break; }
         bool inc = false;
@@ -4168,13 +4162,15 @@ static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach)
     }
     for (size_t i = 0; i < attach_edges.size(); i++) {
         if (attach_edges[i].a == lo && attach_edges[i].b == hi) {
-            DWORD comp_tids[64];
+            DWORD comp_sbo[64];
+            std::vector<DWORD> comp_ov;
             size_t n_comp = 0;
             bool dropped = (--attach_edges[i].count == 0);
             if (dropped) {
-                n_comp = attached_queue_tids_locked(from, comp_tids, 64);
+                n_comp = attached_queue_bfs_locked(from, comp_sbo, 64, &comp_ov);
                 attach_edges.erase(attach_edges.begin() + (ptrdiff_t)i);
             }
+            const DWORD *comp_tids = comp_ov.empty() ? comp_sbo : comp_ov.data();
             __atomic_sub_fetch(&attach_count, 1, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&attach_lock);
             if (dropped) tt_user32::cursor_on_detach();

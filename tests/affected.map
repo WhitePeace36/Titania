@@ -19702,3 +19702,15 @@ src/winscard.cpp                      ^test_h25_net_1440\b
 src/winbio.cpp                        ^test_h25_net_1440\b
 src/security_aclapi.cpp               ^test_h25_net_1440\b
 tests/test_h25_net_1440.c             ^test_h25_net_1440\b
+# test_h25_ui_rem_1440: Bug Hunt 25 remaining User32/Win32u/Clipboard/CursorIcon P1 & P2 (#8-#15)
+src/user32_window.cpp                 ^test_h25_ui_rem_1440\b
+src/user32_geom.cpp                   ^test_h25_ui_rem_1440\b
+src/user32_display.cpp                ^test_h25_ui_rem_1440\b
+src/user32_xproc.cpp                  ^test_h25_ui_rem_1440\b
+src/clipboard.cpp                     ^test_h25_ui_rem_1440\b
+src/user32_ui_ext.cpp                 ^test_h25_ui_rem_1440\b
+src/cursoricon.cpp                    ^test_h25_ui_rem_1440\b
+src/user32_misc.cpp                   ^test_h25_ui_rem_1440\b
+src/user32_input.cpp                  ^test_h25_ui_rem_1440\b
+src/win32u_ext.cpp                    ^test_h25_ui_rem_1440\b
+tests/test_h25_ui_rem_1440.c          ^test_h25_ui_rem_1440\b

@@ -2502,30 +2502,35 @@ void draw_clipboard(HWND viewer, HWND owner)
 extern "C" bool tt_xproc_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp, bool notify);
 void notify_listeners(bool local_on, bool remote_on)
 {
-    std::vector<HWND> l; HWND viewer = nullptr, owner = nullptr;
-    { tt::ScopedLock lk(clip_lock); l = clip_listeners; viewer = clip_viewer; owner = clip_owner; }
-    ShmClipHdr shdr{};
-    if (shm_read_hdr(&shdr)) {
-        if (!viewer && shdr.viewer_hwnd) viewer = hwnd_from32(shdr.viewer_hwnd);
-    }
-    std::vector<uint32_t> slst;
-    if (shm_read_listeners(slst)) {
-        for (uint32_t h32 : slst) {
-            HWND lh = hwnd_from32(h32);
-            if (!lh) continue;
-            bool dup = false;
-            for (HWND x : l) if (x == lh) { dup = true; break; }
-            if (!dup) l.push_back(lh);
+    HWND viewer = nullptr, owner = nullptr;
+    {
+        std::vector<HWND> l;
+        { tt::ScopedLock lk(clip_lock); l = clip_listeners; viewer = clip_viewer; owner = clip_owner; }
+        ShmClipHdr shdr{};
+        if (shm_read_hdr(&shdr)) {
+            if (!viewer && shdr.viewer_hwnd) viewer = hwnd_from32(shdr.viewer_hwnd);
         }
-    }
-    for (HWND h : l) {
-        if (tt_window_get(h)) {
-            if (local_on) tt_post_native(h, 0x031D /* WM_CLIPBOARDUPDATE */, 0, 0);
-        } else if (remote_on && tt_xwin_owner(h, nullptr)) {
-            if (tt_thread_has_teb())
-                u32<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("PostMessageW")(h, 0x031D /* WM_CLIPBOARDUPDATE */, 0, 0);
-            else
-                tt_xproc_post_native(h, 0x031D /* WM_CLIPBOARDUPDATE */, 0, 0, false);
+        {
+            std::vector<uint32_t> slst;
+            if (shm_read_listeners(slst)) {
+                for (uint32_t h32 : slst) {
+                    HWND lh = hwnd_from32(h32);
+                    if (!lh) continue;
+                    bool dup = false;
+                    for (HWND x : l) if (x == lh) { dup = true; break; }
+                    if (!dup) l.push_back(lh);
+                }
+            }
+        }
+        for (HWND h : l) {
+            if (tt_window_get(h)) {
+                if (local_on) tt_post_native(h, 0x031D /* WM_CLIPBOARDUPDATE */, 0, 0);
+            } else if (remote_on && tt_xwin_owner(h, nullptr)) {
+                if (tt_thread_has_teb())
+                    u32<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("PostMessageW")(h, 0x031D /* WM_CLIPBOARDUPDATE */, 0, 0);
+                else
+                    tt_xproc_post_native(h, 0x031D /* WM_CLIPBOARDUPDATE */, 0, 0, false);
+            }
         }
     }
     if (!viewer) return;

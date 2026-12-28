@@ -1,5 +1,6 @@
 /* user32_input.cpp: key state, keyboard layouts, the cursor, LoadImage and bitmaps (split from user32.cpp) */
 #include "user32_internal.h"
+#include "util/guest_array.h"
 #include "util/rwlock.h"
 #include "util/byte_lock.h"
 #include "util/try_alloc.h"
@@ -590,12 +591,33 @@ static WINAPI BOOL tt_TitaniaTestSetKeymap(LPCSTR layout)
     buf[len] = 0;
     return tt_kbd_test_set_keymap(buf) ? TRUE : FALSE;
 }
+static int kbd_list_raw_all(HANDLE *sbo, size_t sbo_cap, std::vector<HANDLE> &ov, HANDLE **out_ptr)
+{
+    int cap = tt_kbd_list(0, nullptr);
+    if (cap <= 0) { *out_ptr = sbo; return 0; }
+    for (;;) {
+        HANDLE *dst = sbo;
+        if ((size_t)cap > sbo_cap) {
+            if (!tt::try_vec_grow(ov, (size_t)cap)) { *out_ptr = nullptr; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return -1; }
+            ov.resize((size_t)cap);
+            dst = ov.data();
+        }
+        int got = tt_kbd_list(cap, dst);
+        if (got < cap) { *out_ptr = dst; return got; }
+        int latest = tt_kbd_list(0, nullptr);
+        if (latest <= cap) { *out_ptr = dst; return got; }
+        cap = latest;
+    }
+}
 static int kbd_list_effective(int n, HANDLE *out, bool probe_guest = true)
 {
-    HANDLE raw[32];
-    int raw_n = tt_kbd_list(32, raw);
-    if (raw_n > 32) raw_n = 32;
-    HANDLE eff[32];
+    HANDLE raw_sbo[32];
+    std::vector<HANDLE> raw_ov;
+    HANDLE *raw = nullptr;
+    int raw_n = kbd_list_raw_all(raw_sbo, 32, raw_ov, &raw);
+    if (raw_n < 0) return 0;
+    tt::guest_array<HANDLE, 32> eff((size_t)raw_n);
+    if (raw_n > 0 && !eff.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     int eff_n = 0;
     {
         tt::ScopedLock g(thread_hkl_lock);
@@ -605,8 +627,8 @@ static int kbd_list_effective(int n, HANDLE *out, bool probe_guest = true)
                 if (p.first == h) { h = p.second; break; }
             }
             bool dup = false;
-            for (int j = 0; j < eff_n; j++) if (eff[j] == h) { dup = true; break; }
-            if (!dup && eff_n < 32) eff[eff_n++] = h;
+            for (int j = 0; j < eff_n; j++) if (eff.p[j] == h) { dup = true; break; }
+            if (!dup) eff.p[eff_n++] = h;
         }
     }
     if (n == 0 || !out) return eff_n;
@@ -620,7 +642,7 @@ static int kbd_list_effective(int n, HANDLE *out, bool probe_guest = true)
                 return 0;
             }
         }
-        memcpy(out, eff, (size_t)copy_n * sizeof(HANDLE));
+        memcpy(out, eff.p, (size_t)copy_n * sizeof(HANDLE));
     }
     return copy_n;
 }
@@ -684,8 +706,26 @@ static WINAPI HANDLE tt_LoadKeyboardLayoutW(LPCWSTR n, UINT f)
 HANDLE tt_user32::load_keyboard_layout_ex_impl(HANDLE hkl, LPCWSTR klid, UINT flags)
 {
     if (!hkl) return NULL;   /* Win11: NULL hkl to replace fails immediately (input.c:6556) */
-    HANDLE cur_list[32];
-    int cur_n = kbd_list_effective(32, cur_list, false);
+    int cur_cap = kbd_list_effective(0, nullptr, false);
+    if (cur_cap <= 0) return NULL;
+    HANDLE cur_sbo[32];
+    std::vector<HANDLE> cur_ov;
+    HANDLE *cur_list = cur_sbo;
+    int cur_n = 0;
+    for (;;) {
+        if (cur_cap > 32) {
+            if (!tt::try_vec_grow(cur_ov, (size_t)cur_cap)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+            cur_ov.resize((size_t)cur_cap);
+            cur_list = cur_ov.data();
+        } else {
+            cur_list = cur_sbo;
+        }
+        cur_n = kbd_list_effective(cur_cap, cur_list, false);
+        if (cur_n < cur_cap) break;
+        int latest = kbd_list_effective(0, nullptr, false);
+        if (latest <= cur_cap) break;
+        cur_cap = latest;
+    }
     int slot = -1;
     for (int i = 0; i < cur_n; i++) if (cur_list[i] == hkl) { slot = i; break; }
     if (slot < 0) return NULL;
@@ -696,9 +736,10 @@ HANDLE tt_user32::load_keyboard_layout_ex_impl(HANDLE hkl, LPCWSTR klid, UINT fl
         tt_kbd_unload(hkl);
         /* Only record an in-place replacement in kbd_replaced when hkl stays in tt_kbd_list
          * (e.g. compositor-owned layouts that cannot be unloaded); dynamic layouts are gone. */
-        HANDLE raw[32];
-        int raw_n = tt_kbd_list(32, raw);
-        if (raw_n > 32) raw_n = 32;
+        HANDLE raw_sbo[32];
+        std::vector<HANDLE> raw_ov;
+        HANDLE *raw = nullptr;
+        int raw_n = kbd_list_raw_all(raw_sbo, 32, raw_ov, &raw);
         bool still_present = false;
         for (int i = 0; i < raw_n; i++) if (raw[i] == hkl) { still_present = true; break; }
         tt::ScopedLock g(thread_hkl_lock);

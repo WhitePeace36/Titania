@@ -2111,7 +2111,7 @@ static WINAPI NTSTATUS tt_NtUserBuildNameList(HANDLE winsta, ULONG size, W32_NAM
 {
     constexpr ULONG hdr = (ULONG)offsetof(W32_NAME_LIST, strings[1]);
     if (!ret_size || !w32_probe_w(ret_size, sizeof(ULONG))) return W32_ST_INVALID_PARAM;
-    if (!buffer || size <= hdr || !w32_probe_w(buffer, size)) return W32_ST_INVALID_HANDLE;
+    if (size > 0 && (!buffer || !w32_probe_w(buffer, size))) return W32_ST_ACCESS_VIOLATION;
     std::vector<std::u16string> names;
     if (!winsta) {
         W32_FN(BOOL, "user32", EnumWindowStationsW, BOOL (WINAPI *)(WCHAR *, LPARAM), LPARAM);
@@ -2120,19 +2120,24 @@ static WINAPI NTSTATUS tt_NtUserBuildNameList(HANDLE winsta, ULONG size, W32_NAM
         W32_FN(BOOL, "user32", EnumDesktopsW, HANDLE, BOOL (WINAPI *)(WCHAR *, LPARAM), LPARAM);
         DWORD err = tt_get_last_error();
         tt_set_last_error(0);
-        if (!fn || (!fn(winsta, w32_collect_name_cb, (LPARAM)&names) && tt_get_last_error()))   /* FALSE without an error: no desktops */
+        if (!fn || (!fn(winsta, w32_collect_name_cb, (LPARAM)&names) && tt_get_last_error())) {   /* FALSE without an error: no desktops */
+            tt_set_last_error(err);
             return W32_ST_INVALID_HANDLE;
+        }
         tt_set_last_error(err);
     }
     size_t total_chars = 0;
     for (const auto &s : names) total_chars += s.size() + 1;
-    ULONG total_bytes = (ULONG)(total_chars * sizeof(WCHAR));
-    *ret_size = hdr + total_bytes;
-    ULONG avail_bytes = size - hdr;
-    if (total_bytes > avail_bytes) {
-        buffer->size = hdr;
-        buffer->count = (ULONG)names.size();
-        buffer->strings[0] = 0;
+    size_t total_bytes_sz = total_chars * sizeof(WCHAR);
+    if (total_bytes_sz > (size_t)UINT32_MAX - hdr) return W32_ST_BUFFER_TOO_SMALL;
+    ULONG need = hdr + (ULONG)total_bytes_sz;
+    *ret_size = need;
+    if (!buffer || size < need) {
+        if (buffer && size >= hdr) {
+            buffer->size = hdr;
+            buffer->count = (ULONG)names.size();
+            buffer->strings[0] = 0;
+        }
         return W32_ST_BUFFER_TOO_SMALL;
     }
     WCHAR *p = buffer->strings;
@@ -2142,7 +2147,7 @@ static WINAPI NTSTATUS tt_NtUserBuildNameList(HANDLE winsta, ULONG size, W32_NAM
         p += s.size() + 1;
     }
     *p = 0;
-    buffer->size = hdr + total_bytes;
+    buffer->size = need;
     buffer->count = (ULONG)names.size();
     return W32_ST_SUCCESS;
 }

@@ -571,6 +571,16 @@ static WINAPI BOOL tt_DeregisterShellHookWindow(HWND hwnd)
 /* ---- DlgDirList* and DlgDirSelect* ---- */
 
 namespace {
+struct DlgBoxU16 {
+    std::u16string *s;
+    tt::UnwindUndo u;
+    __attribute__((always_inline)) DlgBoxU16() : s(new (std::nothrow) std::u16string()),
+        u(s, [](void *p) { delete static_cast<std::u16string *>(p); }) {}
+    __attribute__((always_inline)) ~DlgBoxU16() { u.end(); delete s; }
+    DlgBoxU16(const DlgBoxU16 &) = delete;
+    DlgBoxU16 &operator=(const DlgBoxU16 &) = delete;
+};
+
 int dlg_dir_list_impl(HWND hDlg, std::u16string &spec, int nIDList, int nIDStatic, UINT uFileType, bool combo)
 {
     typedef BOOL (WINAPI *scd_t)(LPCWSTR);
@@ -588,7 +598,10 @@ int dlg_dir_list_impl(HWND hDlg, std::u16string &spec, int nIDList, int nIDStati
     auto pSdit = u_fn<sdit_t>(&s9, "user32", "SetDlgItemTextW");
     if (!tt_window_get(hDlg) || !pGdi || !pSm) return 0;
 
-    std::u16string wild = u"*";
+    DlgBoxU16 wild_box;
+    if (!wild_box.s) return 0;
+    std::u16string &wild = *wild_box.s;
+    wild = u"*";
     if (!spec.empty()) {
         /* Uppercase path spec as Windows DlgDirList does */
         for (char16_t &ch : spec) if (ch >= u'a' && ch <= u'z') ch = (char16_t)(ch - 32);
@@ -661,12 +674,22 @@ BOOL dlg_dir_select_impl(HWND hDlg, std::u16string &out, int idCtl, bool combo)
     HWND ctl = pGdi(hDlg, idCtl);
     if (!ctl) return FALSE;
     UINT msg_sel = combo ? 0x0147 /* CB_GETCURSEL */ : 0x0188 /* LB_GETCURSEL */;
+    UINT msg_len = combo ? 0x0149 /* CB_GETLBTEXTLEN */ : 0x018A /* LB_GETTEXTLEN */;
     UINT msg_txt = combo ? 0x0148 /* CB_GETLBTEXT */ : 0x0189 /* LB_GETTEXT */;
     LRESULT idx = pSm(ctl, msg_sel, 0, 0);
     if (idx < 0) return FALSE;
-    tt::ItemText t([&](UINT m, WPARAM w, LPARAM l) { return pSm(ctl, m, w, l); }, msg_txt, (WPARAM)idx, true, 4096);
-    if (!t.data) return FALSE;
-    std::u16string s((const char16_t *)t.data);
+    LRESULT len = pSm(ctl, msg_len, (WPARAM)idx, 0);
+    if (len < 0 || len > 4096) return FALSE;
+    size_t need = ((size_t)len + 1u) * sizeof(WCHAR);
+    size_t alloc_sz = need < tt::ItemText::SMALL ? tt::ItemText::SMALL : need;
+    void *gbuf = tt_heap_alloc(alloc_sz, true);
+    if (!gbuf) return FALSE;
+    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free);
+    if (pSm(ctl, msg_txt, (WPARAM)idx, (LPARAM)gbuf) < 0) { gbuf_undo.end(); tt_heap_free(gbuf); return FALSE; }
+    ((WCHAR *)gbuf)[(size_t)len] = 0;
+    std::u16string s((const char16_t *)gbuf);
+    gbuf_undo.end();
+    tt_heap_free(gbuf);
     if (s.size() >= 2 && s.front() == u'[' && s.back() == u']') {
         std::u16string inner = s.substr(1, s.size() - 2);
         if (inner.size() == 3 && inner[0] == u'-' && inner[2] == u'-') {
@@ -684,7 +707,9 @@ BOOL dlg_dir_select_impl(HWND hDlg, std::u16string &out, int idCtl, bool combo)
 static WINAPI int tt_DlgDirListW(HWND hDlg, LPWSTR lpPathSpec, int nIDListBox, int nIDStaticPath, UINT uFileType)
 {
     if (!tt_window_get(hDlg)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    std::u16string sp;
+    DlgBoxU16 sp_box;
+    if (!sp_box.s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    std::u16string &sp = *sp_box.s;
     if (lpPathSpec && !tt_read_guest_wstr(lpPathSpec, sp)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     size_t orig_len = sp.size();
     int r = dlg_dir_list_impl(hDlg, sp, nIDListBox, nIDStaticPath, uFileType, false);
@@ -697,10 +722,16 @@ static WINAPI int tt_DlgDirListW(HWND hDlg, LPWSTR lpPathSpec, int nIDListBox, i
 static WINAPI int tt_DlgDirListA(HWND hDlg, LPSTR lpPathSpec, int nIDListBox, int nIDStaticPath, UINT uFileType)
 {
     if (!tt_window_get(hDlg)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    std::string raw;
-    if (lpPathSpec && !tt_read_guest_astr(lpPathSpec, raw)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    size_t orig_len = raw.size();
-    std::u16string sp = raw.empty() ? u"" : acp_to_u16(raw.c_str());
+    DlgBoxU16 sp_box;
+    if (!sp_box.s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    std::u16string &sp = *sp_box.s;
+    size_t orig_len = 0;
+    if (lpPathSpec) {
+        std::string raw;
+        if (!tt_read_guest_astr(lpPathSpec, raw)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        orig_len = raw.size();
+        if (!raw.empty()) sp = acp_to_u16(raw.c_str());
+    }
     int r = dlg_dir_list_impl(hDlg, sp, nIDListBox, nIDStaticPath, uFileType, false);
     if (r && lpPathSpec) {
         std::string a = u16_to_acp(sp);
@@ -712,7 +743,9 @@ static WINAPI int tt_DlgDirListA(HWND hDlg, LPSTR lpPathSpec, int nIDListBox, in
 static WINAPI int tt_DlgDirListComboBoxW(HWND hDlg, LPWSTR lpPathSpec, int nIDComboBox, int nIDStaticPath, UINT uFileType)
 {
     if (!tt_window_get(hDlg)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    std::u16string sp;
+    DlgBoxU16 sp_box;
+    if (!sp_box.s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    std::u16string &sp = *sp_box.s;
     if (lpPathSpec && !tt_read_guest_wstr(lpPathSpec, sp)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     size_t orig_len = sp.size();
     int r = dlg_dir_list_impl(hDlg, sp, nIDComboBox, nIDStaticPath, uFileType, true);
@@ -725,10 +758,16 @@ static WINAPI int tt_DlgDirListComboBoxW(HWND hDlg, LPWSTR lpPathSpec, int nIDCo
 static WINAPI int tt_DlgDirListComboBoxA(HWND hDlg, LPSTR lpPathSpec, int nIDComboBox, int nIDStaticPath, UINT uFileType)
 {
     if (!tt_window_get(hDlg)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    std::string raw;
-    if (lpPathSpec && !tt_read_guest_astr(lpPathSpec, raw)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    size_t orig_len = raw.size();
-    std::u16string sp = raw.empty() ? u"" : acp_to_u16(raw.c_str());
+    DlgBoxU16 sp_box;
+    if (!sp_box.s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    std::u16string &sp = *sp_box.s;
+    size_t orig_len = 0;
+    if (lpPathSpec) {
+        std::string raw;
+        if (!tt_read_guest_astr(lpPathSpec, raw)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        orig_len = raw.size();
+        if (!raw.empty()) sp = acp_to_u16(raw.c_str());
+    }
     int r = dlg_dir_list_impl(hDlg, sp, nIDComboBox, nIDStaticPath, uFileType, true);
     if (r && lpPathSpec) {
         std::string a = u16_to_acp(sp);

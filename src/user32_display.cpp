@@ -1,6 +1,7 @@
 /* user32_display.cpp: monitors and display modes, QueryDisplayConfig, DPI and metrics (split from user32.cpp) */
 #include "user32_internal.h"
 #include "monitor_list.h"
+#include "util/box_vec.h"
 #include "util/display_guid.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -1695,13 +1696,14 @@ UINT tt_user32::system_dpi_pub(void) { return system_dpi(); }
  * effective DPI changes across monitors or Wayland fractional-scale updates. */
 static void notify_children_dpi_msg(tt_window *parent, UINT msg)
 {
-    std::vector<HWND> kids;
+    tt::BoxVec<HWND> kids;
+    if (!kids.v) return;
     {
         tt::ScopedLock l(win_lock);
         for (tt_window *c = parent->first_child; c; c = c->next_sib)
-            if (!c->destroyed) kids.push_back(c->hwnd);
+            if (!c->destroyed) kids.v->push_back(c->hwnd);
     }
-    for (HWND ch : kids) {
+    for (HWND ch : *kids.v) {
         tt_window *cw = tt_window_get(ch);
         if (!cw || cw->destroyed) continue;
         if (!cw->thread || cw->thread == tt_ensure_thread()) call_wndproc(cw, msg, 0, 0);

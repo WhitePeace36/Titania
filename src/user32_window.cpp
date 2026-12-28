@@ -1866,12 +1866,14 @@ static void send_destroy(tt_window *w)
     tt_clip_owner_destroying(h);   /* the clipboard owner renders its delayed formats (WM_RENDERALLFORMATS) */
     if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, WM_DESTROY, 0, 0);
     else send_message(h, WM_DESTROY, 0, 0);
-    std::vector<HWND> kids;        /* (the walk does not survive program code) */
-    pthread_mutex_lock(&win_lock);
-    for (tt_window *c = w->first_child; c; c = c->next_sib)
-        if (!c->destroyed && c->parent == h) kids.push_back(c->hwnd);
-    pthread_mutex_unlock(&win_lock);
-    for (HWND k : kids) if (tt_window *c = tt_window_get(k); c && c->parent == h) send_destroy(c);
+    tt::BoxVec<HWND> kids;        /* (the walk does not survive program code) */
+    if (kids.v) {
+        pthread_mutex_lock(&win_lock);
+        for (tt_window *c = w->first_child; c; c = c->next_sib)
+            if (!c->destroyed && c->parent == h) kids.v->push_back(c->hwnd);
+        pthread_mutex_unlock(&win_lock);
+        for (HWND k : *kids.v) if (tt_window *c = tt_window_get(k); c && c->parent == h) send_destroy(c);
+    }
 }
 /* Destroys h's children (unless owned_only) and owned windows. The walk runs without the lock while each destroy runs program
  * code, and a window may be created meanwhile (another thread, a WM_DESTROY handler) behind a node the walk
@@ -1882,47 +1884,52 @@ static void destroy_children(HWND h, bool owned_only, bool destroy_owned = true,
 {
     tt_thread *me = tt_ensure_thread();
     HWND desk = tt_GetDesktopWindow();
-    std::unordered_set<HWND> cross_queued;
-    std::vector<HWND> todo;
-    for (bool again = true; again; ) {
-        again = false;
-        todo.clear();
-        pthread_mutex_lock(&win_lock);
-        if (!owned_only) {
-            tt_window *pw = tt_window_get(h);
-            tt_window *first = pw ? pw->first_child : nullptr;
-            if (!first) {
-                auto fit = foreign_zlists.find(h);
-                if (fit != foreign_zlists.end()) first = fit->second.first;
-            }
-            for (tt_window *c = first; c; c = c->next_sib)
-                if (!c->destroyed && !c->destroying && c->parent == h && !cross_queued.count(c->hwnd))
-                    todo.push_back(c->hwnd);
-        }
-        if (destroy_owned) {
-            /* an owned window that has a parent of its own now (SetParent) outlives its owner (user32:win:360) */
-            for (tt_window *list : { top_zlist.first, msg_zlist.first }) {
-                for (tt_window *c = list; c; c = c->next_sib)
-                    if (!c->destroyed && !c->destroying && c->owner == h && (!c->parent || c->parent == desk) &&
-                        !cross_queued.count(c->hwnd))
-                        todo.push_back(c->hwnd);
-            }
-        }
-        pthread_mutex_unlock(&win_lock);
-        for (HWND ch : todo) {
-            tt_window *c = tt_window_get(ch);
-            if (!c || c->destroyed || c->destroying) continue;
-            if (c->thread && c->thread != me) {
-                if (cross_queued.insert(ch).second) {
-                    if (deferred_cross) deferred_cross->push_back({ c->thread, ch });
-                    else destroy_on_thread(c->thread, ch);
+    auto *cross_queued = new (std::nothrow) std::unordered_set<HWND>();
+    tt::UnwindUndo cross_q_undo(cross_queued, [](void *p) { delete static_cast<std::unordered_set<HWND> *>(p); });
+    tt::BoxVec<HWND> todo;
+    if (cross_queued && todo.v) {
+        for (bool again = true; again; ) {
+            again = false;
+            todo.v->clear();
+            pthread_mutex_lock(&win_lock);
+            if (!owned_only) {
+                tt_window *pw = tt_window_get(h);
+                tt_window *first = pw ? pw->first_child : nullptr;
+                if (!first) {
+                    auto fit = foreign_zlists.find(h);
+                    if (fit != foreign_zlists.end()) first = fit->second.first;
                 }
-                continue;
+                for (tt_window *c = first; c; c = c->next_sib)
+                    if (!c->destroyed && !c->destroying && c->parent == h && !cross_queued->count(c->hwnd))
+                        todo.v->push_back(c->hwnd);
             }
-            tt_DestroyWindow(ch);
-            if (!tt_window_get(ch) || c->destroyed) again = true;
+            if (destroy_owned) {
+                /* an owned window that has a parent of its own now (SetParent) outlives its owner (user32:win:360) */
+                for (tt_window *list : { top_zlist.first, msg_zlist.first }) {
+                    for (tt_window *c = list; c; c = c->next_sib)
+                        if (!c->destroyed && !c->destroying && c->owner == h && (!c->parent || c->parent == desk) &&
+                            !cross_queued->count(c->hwnd))
+                            todo.v->push_back(c->hwnd);
+                }
+            }
+            pthread_mutex_unlock(&win_lock);
+            for (HWND ch : *todo.v) {
+                tt_window *c = tt_window_get(ch);
+                if (!c || c->destroyed || c->destroying) continue;
+                if (c->thread && c->thread != me) {
+                    if (cross_queued->insert(ch).second) {
+                        if (deferred_cross) deferred_cross->push_back({ c->thread, ch });
+                        else destroy_on_thread(c->thread, ch);
+                    }
+                    continue;
+                }
+                tt_DestroyWindow(ch);
+                if (!tt_window_get(ch) || c->destroyed) again = true;
+            }
         }
     }
+    cross_q_undo.end();
+    delete cross_queued;
 }
 /* A thread takes its windows with it when it ends, as on Windows: no message, no hook (none of its code runs any
  * more). Children and owned windows on other threads are destroyed by those. */

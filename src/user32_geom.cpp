@@ -1,10 +1,12 @@
 /* user32_geom.cpp: window text, the geometry APIs (split from user32.cpp) */
 #include "user32_internal.h"
 #include "controls_ref.h"
+#include "util/box_vec.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/rwlock.h"
 #include "util/traced.h"
+#include "util/try_alloc.h"
 #include "util/win_id.h"
 #include <unordered_map>
 
@@ -668,7 +670,6 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
     }
     RECT old = tt_rect_load(&w->rect);
     const UINT orig_flags = skip_changing ? pre_orig_flags : flags;
-    std::vector<HWND> owned_notified;
     bool z_changed = pre_z_done ? pre_z_changed : false;
     auto notify_owned_changing = [&](const std::vector<HWND> &list) {
         for (HWND oh : list) {
@@ -687,11 +688,14 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
     if (!skip_changing && !(flags & SWP_NOZORDER) && !(flags & 0x0200 /* SWP_NOOWNERZORDER */) &&
         !w->parent && !tt_is_child(w) && !w->message_only &&
         !(after == (HWND)(LONG_PTR)-2 && !(w->exstyle & 0x8u))) {
-        collect_owned_windows(w, owned_notified);
-        if (!owned_notified.empty()) {
-            pre_notified_owned = true;
-            notify_owned_changing(owned_notified);
-            if (!tt_window_get(h) || w->destroyed) return TRUE;
+        tt::BoxVec<HWND> owned_notified;
+        if (owned_notified.v) {
+            collect_owned_windows(w, *owned_notified.v);
+            if (!owned_notified.v->empty()) {
+                pre_notified_owned = true;
+                notify_owned_changing(*owned_notified.v);
+                if (!tt_window_get(h) || w->destroyed) return TRUE;
+            }
         }
     }
     if (!skip_changing) {
@@ -731,10 +735,10 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
             if (tt_window *a = tt_window_get(eff_after); a && ((w->exstyle & 0x8u) != (a->exstyle & 0x8u)))
                 eff_after = (HWND)0 /* HWND_TOP */;
         }
-        std::vector<HWND> late_owned;
-        z_changed = set_zorder(w, eff_after, no_own, (no_own || pre_notified_owned) ? nullptr : &late_owned);
-        if (!late_owned.empty()) {
-            notify_owned_changing(late_owned);
+        tt::BoxVec<HWND> late_owned;
+        z_changed = set_zorder(w, eff_after, no_own, (no_own || pre_notified_owned || !late_owned.v) ? nullptr : late_owned.v);
+        if (late_owned.v && !late_owned.v->empty()) {
+            notify_owned_changing(*late_owned.v);
             if (!tt_window_get(h) || w->destroyed) return TRUE;
         }
     }
@@ -842,7 +846,7 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
         foreground(w, false);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
     }
-    std::vector<HWND> promoted_changed;
+    tt::BoxVec<HWND> promoted_changed;
     if (!(flags & SWP_NOZORDER) && !(flags & 0x0200 /* SWP_NOOWNERZORDER */) && wp.hwndInsertAfter == (HWND)(LONG_PTR)-1 &&
         !w->parent && !tt_is_child(w) && !w->message_only && w->owner) {
         HWND prev_h = h;
@@ -866,7 +870,7 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
             if (!tt_window_get(h) || w->destroyed) return TRUE;
             tt_window *pw = tt_window_get(prev_h);
             if ((ow = tt_window_get(oh)) && !ow->destroyed && pw && !pw->destroyed) {
-                if (promote_topmost_owner(ow, pw)) promoted_changed.push_back(oh);
+                if (promote_topmost_owner(ow, pw) && promoted_changed.v) promoted_changed.v->push_back(oh);
             }
             prev_h = oh;
             cur_own = next_own;
@@ -906,7 +910,11 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
                 erased_now = true;
                 if (!tt_window_get(h) || w->destroyed) return TRUE;
             } else if (was_visible && !tt_is_child(w) && (w->style & 0x02000000u /* WS_CLIPCHILDREN */) && (flags & SWP_SHOWWINDOW) && resized) {
-                for (tt_window *c : visible_children(w)) update_now(c, RDW_ERASENOW_ | RDW_NOCHILDREN_);
+                tt::BoxVec<tt_window *> vc;
+                if (vc.v) {
+                    *vc.v = visible_children(w);
+                    for (tt_window *c : *vc.v) update_now(c, RDW_ERASENOW_ | RDW_NOCHILDREN_);
+                }
                 if (!tt_window_get(h) || w->destroyed) return TRUE;
             }
         }
@@ -928,10 +936,12 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
             if (!tt_window_get(h) || w->destroyed) return TRUE;
         }
     }
-    for (HWND oh : promoted_changed) {
-        if (tt_window *ow = tt_window_get(oh); ow && !ow->destroyed)
-            tt_user32_send_windowposchanged(ow, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | 0x1800);
-        if (!tt_window_get(h) || w->destroyed) return TRUE;
+    if (promoted_changed.v) {
+        for (HWND oh : *promoted_changed.v) {
+            if (tt_window *ow = tt_window_get(oh); ow && !ow->destroyed)
+                tt_user32_send_windowposchanged(ow, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | 0x1800);
+            if (!tt_window_get(h) || w->destroyed) return TRUE;
+        }
     }
     RECT fin_r = tt_rect_load(&w->rect), fin_c = tt_rect_load(&w->client);
     if (!w->maximized && !w->minimized &&
@@ -1025,7 +1035,13 @@ BOOL tt_user32::end_defer_window_pos_batch(dwp_entry *entries, size_t count)
         bool z_changed = false;
         UINT orig_flags = 0;
     };
-    std::vector<dwp_state> st(count);
+    tt::BoxVec<dwp_state> st_box;
+    if (!st_box.v || !tt::try_vec_grow(*st_box.v, count)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    st_box.v->resize(count);
+    auto &st = *st_box.v;
     BOOL ok = TRUE;
     /* Pass 1: validate and send WM_WINDOWPOSCHANGING to every window in the batch before mutating z-order or geometry. */
     for (size_t i = 0; i < count; i++) {
@@ -1077,14 +1093,16 @@ BOOL tt_user32::end_defer_window_pos_batch(dwp_entry *entries, size_t count)
         if (!(flags & SWP_NOZORDER) && !(flags & 0x0200u /* SWP_NOOWNERZORDER */) &&
             !w->parent && !tt_is_child(w) && !w->message_only &&
             !(after == (HWND)(LONG_PTR)-2 && !(w->exstyle & 0x8u))) {
-            std::vector<HWND> owned;
-            collect_owned_windows(w, owned);
-            for (HWND oh : owned) {
-                if (tt_window *ow = tt_window_get(oh); ow && !ow->destroyed) {
-                    WINDOWPOS owp = { oh, NULL, ow->rect.left, ow->rect.top, ow->rect.right - ow->rect.left, ow->rect.bottom - ow->rect.top,
-                                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE };
-                    if (!ow->thread || ow->thread == tt_ensure_thread()) call_wndproc(ow, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
-                    else send_message(oh, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+            tt::BoxVec<HWND> owned;
+            if (owned.v) {
+                collect_owned_windows(w, *owned.v);
+                for (HWND oh : *owned.v) {
+                    if (tt_window *ow = tt_window_get(oh); ow && !ow->destroyed) {
+                        WINDOWPOS owp = { oh, NULL, ow->rect.left, ow->rect.top, ow->rect.right - ow->rect.left, ow->rect.bottom - ow->rect.top,
+                                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE };
+                        if (!ow->thread || ow->thread == tt_ensure_thread()) call_wndproc(ow, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+                        else send_message(oh, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+                    }
                 }
             }
             if (!(w = tt_window_get(h)) || w->destroyed) { st[i].skip = true; continue; }
@@ -1114,39 +1132,43 @@ BOOL tt_user32::end_defer_window_pos_batch(dwp_entry *entries, size_t count)
         st[i].changing_done = true;
     }
     /* Pass 2a: apply batch z-order changes and emit a single EVENT_OBJECT_REORDER per affected parent. */
-    std::vector<HWND> reorder_parents;
-    for (size_t i = 0; i < count; i++) {
-        if (st[i].skip || !st[i].changing_done) continue;
-        dwp_entry &e = entries[i];
-        tt_window *w = tt_window_get(e.h);
-        if (!w || w->destroyed) { st[i].skip = true; continue; }
-        UINT flags = e.flags;
-        if (!(flags & SWP_NOZORDER)) {
-            bool no_own = (flags & 0x0200u /* SWP_NOOWNERZORDER */) != 0;
-            HWND eff_after = e.after;
-            bool skip_z = (eff_after == e.h) ||
-                          ((eff_after == (HWND)(LONG_PTR)-1 || eff_after == (HWND)(LONG_PTR)-2) && (w->parent || w->message_only));
-            if (!skip_z) {
-                if (!(flags & (SWP_NOACTIVATE | SWP_HIDEWINDOW)) && !w->parent && !tt_is_child(w) && !w->message_only &&
-                    tt_can_activate_window(w) && (w->visible || (flags & SWP_SHOWWINDOW)) &&
-                    __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != e.h &&
-                    eff_after != (HWND)0 && eff_after != (HWND)1 && eff_after != (HWND)(LONG_PTR)-1 && eff_after != (HWND)(LONG_PTR)-2) {
-                    if (tt_window *a = tt_window_get(eff_after); a && ((w->exstyle & 0x8u) != (a->exstyle & 0x8u)))
-                        eff_after = (HWND)0 /* HWND_TOP */;
-                }
-                st[i].z_changed = set_zorder(w, eff_after, no_own, nullptr);
-                if (st[i].z_changed && tt_is_child(w) && w->parent) {
-                    bool seen = false;
-                    for (HWND p : reorder_parents) if (p == w->parent) { seen = true; break; }
-                    if (!seen) reorder_parents.push_back(w->parent);
+    {
+        tt::BoxVec<HWND> reorder_parents;
+        for (size_t i = 0; i < count; i++) {
+            if (st[i].skip || !st[i].changing_done) continue;
+            dwp_entry &e = entries[i];
+            tt_window *w = tt_window_get(e.h);
+            if (!w || w->destroyed) { st[i].skip = true; continue; }
+            UINT flags = e.flags;
+            if (!(flags & SWP_NOZORDER)) {
+                bool no_own = (flags & 0x0200u /* SWP_NOOWNERZORDER */) != 0;
+                HWND eff_after = e.after;
+                bool skip_z = (eff_after == e.h) ||
+                              ((eff_after == (HWND)(LONG_PTR)-1 || eff_after == (HWND)(LONG_PTR)-2) && (w->parent || w->message_only));
+                if (!skip_z) {
+                    if (!(flags & (SWP_NOACTIVATE | SWP_HIDEWINDOW)) && !w->parent && !tt_is_child(w) && !w->message_only &&
+                        tt_can_activate_window(w) && (w->visible || (flags & SWP_SHOWWINDOW)) &&
+                        __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != e.h &&
+                        eff_after != (HWND)0 && eff_after != (HWND)1 && eff_after != (HWND)(LONG_PTR)-1 && eff_after != (HWND)(LONG_PTR)-2) {
+                        if (tt_window *a = tt_window_get(eff_after); a && ((w->exstyle & 0x8u) != (a->exstyle & 0x8u)))
+                            eff_after = (HWND)0 /* HWND_TOP */;
+                    }
+                    st[i].z_changed = set_zorder(w, eff_after, no_own, nullptr);
+                    if (st[i].z_changed && tt_is_child(w) && w->parent && reorder_parents.v) {
+                        bool seen = false;
+                        for (HWND p : *reorder_parents.v) if (p == w->parent) { seen = true; break; }
+                        if (!seen) reorder_parents.v->push_back(w->parent);
+                    }
                 }
             }
+            st[i].pre_z_done = true;
         }
-        st[i].pre_z_done = true;
-    }
-    for (HWND rp : reorder_parents) {
-        if (tt_window *pw = tt_window_get(rp); pw && !pw->destroyed)
-            client_event(0x8004 /* EVENT_OBJECT_REORDER */, pw);
+        if (reorder_parents.v) {
+            for (HWND rp : *reorder_parents.v) {
+                if (tt_window *pw = tt_window_get(rp); pw && !pw->destroyed)
+                    client_event(0x8004 /* EVENT_OBJECT_REORDER */, pw);
+            }
+        }
     }
     /* Pass 2b: apply geometry, visibility, activation, and WM_WINDOWPOSCHANGED per entry. */
     for (size_t i = 0; i < count; i++) {

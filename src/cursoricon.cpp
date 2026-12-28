@@ -16,6 +16,7 @@
  * it is asked for.
  */
 #include "titania.h"
+#include "util/byte_lock.h"
 #include "util/rwlock.h"
 #include "util/dib.h"
 #include "util/fd_io.h"
@@ -25,6 +26,9 @@
 #include <png.h>
 #include <algorithm>
 #include <atomic>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <memory>
 #include <time.h>
@@ -34,6 +38,7 @@
 #include <vector>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <new>
 
@@ -50,6 +55,11 @@ bool tt_wl_try_set_cached_cursor(uintptr_t handle, uint64_t gen, int w, int h, i
 void tt_wl_set_cursor_image_keyed(uintptr_t handle, uint64_t gen, const uint32_t *premul, int w, int h, int hx, int hy);   /* wayland_input.cpp */
 void tt_wl_invalidate_cursor_cache(uintptr_t handle, uint64_t gen);   /* wayland_input.cpp */
 extern "C" { void tt_win32u_icon_destroyed(HICON h); }   /* win32u_ext.cpp */
+extern uint64_t tt_proc_start(pid_t pid);
+extern bool tt_proc_alive(pid_t pid, uint64_t start);
+extern bool tt_pid_alive(pid_t pid);
+extern const char *tt_rt_dir(void);
+extern uint64_t tt_pidns_id(void);
 
 namespace {
 constexpr DWORD ERROR_INVALID_CURSOR_HANDLE_ = 1402, ERROR_INVALID_ICON_HANDLE_ = 1414, ERROR_RESOURCE_NAME_NOT_FOUND_ = 1814,
@@ -152,53 +162,306 @@ std::vector<uint32_t> icon_free_slots;        /* O(1) free-list under icons_lock
 uint64_t icon_next_gen = 0;                   /* under icons_lock: monotonic generation across slot reuse */
 std::atomic<uint64_t> icon_epoch{ 1 };        /* bumped on add/destroy so SetCursor skips locking when unchanged */
 constexpr uintptr_t ICON_BASE = 0x00E00000;
-constexpr uintptr_t ICON_STRIDE = 0x8000;     /* 8192 concurrent icons/cursors per process across 63 process slots */
+constexpr uintptr_t ICON_STRIDE = 0x8000;     /* 8192 concurrent icons/cursors per process */
+constexpr uintptr_t ICON_MAX_END = 0x40000000u; /* >32k simultaneous live processes in 32-bit handle space */
 
-/* Session-shared cursor snapshot table for cross-process GetIconInfo / DestroyCursor (ERROR_DESTROY_OBJECT_OF_OTHER_THREAD). */
-constexpr uint32_t SHM_CUR_MAGIC = 0x54544352u;   /* "TTCR" */
+/* Session-shared cursor snapshot table for cross-process GetIconInfo / DestroyCursor (ERROR_DESTROY_OBJECT_OF_OTHER_THREAD).
+ * Inline slots handle <=64x64 fast path; larger HiDPI icons and >64 concurrent icons spill to per-handle blobs in tt_rt_dir(). */
+constexpr uint32_t SHM_CUR_MAGIC = 0x54544332u;      /* "TTC2" */
+constexpr uint32_t SHM_CUR_BLOB_MAGIC = 0x54544342u; /* "TTCB" */
 constexpr size_t SHM_CUR_SLOTS = 64;
 constexpr int SHM_CUR_MAX_DIM = 64;
+constexpr size_t SHM_PROC_INIT = 256;
+constexpr int SHM_SLOT_BLOB = -2;
+struct shm_proc_slot {
+    uint32_t pid;
+    uint32_t pad;
+    uint64_t start_time;
+};
+static_assert(sizeof(shm_proc_slot) == 16 && offsetof(shm_proc_slot, start_time) == 8, "fixed 32/64-bit shm_proc_slot layout");
 struct shm_cursor_slot {
     uint32_t seq;
     uint32_t owner_pid;
+    uint64_t owner_start;
     uint32_t handle;
     int32_t w, h, hx, hy, mask_h;
     uint8_t is_icon, has_color, alpha, pad;
+    uint32_t pad2;
     uint32_t argb[SHM_CUR_MAX_DIM * SHM_CUR_MAX_DIM];
     uint8_t and_mask[SHM_CUR_MAX_DIM * SHM_CUR_MAX_DIM];
     uint8_t xor_mono[SHM_CUR_MAX_DIM * SHM_CUR_MAX_DIM];
 };
+static_assert(sizeof(shm_cursor_slot) == 24624 && offsetof(shm_cursor_slot, owner_start) == 8 && offsetof(shm_cursor_slot, argb) == 48,
+              "fixed 32/64-bit shm_cursor_slot layout");
 struct shm_cursor_table {
     uint32_t magic;
-    uint32_t next_proc;
+    uint32_t proc_cap;
     shm_cursor_slot slots[SHM_CUR_SLOTS];
+};
+static_assert(sizeof(shm_cursor_table) == 8 + SHM_CUR_SLOTS * sizeof(shm_cursor_slot) && offsetof(shm_cursor_table, slots) == 8,
+              "fixed 32/64-bit shm_cursor_table layout");
+struct shm_cursor_blob_hdr {
+    uint32_t magic;
+    uint32_t owner_pid;
+    uint64_t owner_start;
+    uint32_t handle;
+    int32_t w, h, hx, hy, mask_h;
+    uint8_t is_icon, has_color, alpha, pad;
+    uint32_t argb_bytes;
+    uint32_t and_bytes;
+    uint32_t xor_bytes;
+};
+static_assert(sizeof(shm_cursor_blob_hdr) == 56 && offsetof(shm_cursor_blob_hdr, owner_start) == 8 && offsetof(shm_cursor_blob_hdr, xor_bytes) == 52,
+              "fixed 32/64-bit shm_cursor_blob_hdr layout");
+struct shm_foreign_icon {
+    int32_t w = 0, h = 0, hx = 0, hy = 0, mask_h = 0;
+    bool is_icon = false, has_color = false, alpha = false;
+    px_buf<uint32_t> argb;
+    px_buf<uint8_t> and_mask;
+    px_buf<uint8_t> xor_mono;
 };
 static pthread_once_t shm_cur_once = PTHREAD_ONCE_INIT;
 static shm_cursor_table *shm_cur = nullptr;
+static size_t shm_cur_map_sz = 0;
 static int shm_cur_fd = -1;
+static uint32_t my_proc_slot = 0;
+static uint32_t my_cur_pid = 0;
+static uint64_t my_cur_start = 0;
 static uintptr_t my_icon_base = ICON_BASE;
 
+static inline bool cur_owner_dead(uint32_t pid, uint64_t start)
+{
+    if (!pid) return true;
+    if (start) return !tt_proc_alive((pid_t)pid, start);
+    return !tt_pid_alive((pid_t)pid);
+}
+static int cur_open_blob_dir(bool create)
+{
+    const char *rt = tt_rt_dir();
+    if (!rt || !*rt) return -1;
+    char dir[192];
+    int n = snprintf(dir, sizeof dir, "%s/cur-%016llx-%llx", rt,
+                     (unsigned long long)tt_prefix_hash(), (unsigned long long)tt_pidns_id());
+    if (n <= 0 || (size_t)n >= sizeof dir) return -1;
+    if (create && mkdir(dir, 0700) != 0 && errno != EEXIST) return -1;
+    int fd;
+    do { fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); }
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) return -1;
+    struct stat st = {};
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 077) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+static bool cur_write_all(int fd, const void *buf, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    while (len > 0) {
+        ssize_t r = write(fd, p, len);
+        if (r < 0) { if (errno == EINTR) continue; return false; }
+        if (r == 0) return false;
+        p += (size_t)r;
+        len -= (size_t)r;
+    }
+    return true;
+}
+static bool cur_read_all(int fd, void *buf, size_t len)
+{
+    uint8_t *p = (uint8_t *)buf;
+    while (len > 0) {
+        ssize_t r = read(fd, p, len);
+        if (r < 0) { if (errno == EINTR) continue; return false; }
+        if (r == 0) return false;
+        p += (size_t)r;
+        len -= (size_t)r;
+    }
+    return true;
+}
+static void cur_sweep_stale_blobs_locked(void)
+{
+    int dfd = cur_open_blob_dir(false);
+    if (dfd < 0) return;
+    DIR *d = fdopendir(dfd);
+    if (!d) { close(dfd); return; }
+    int dir_fd = dirfd(d);
+    while (struct dirent *e = readdir(d)) {
+        const char *nm = e->d_name;
+        if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
+        if (const char *dot = strstr(nm, ".t")) {
+            char *end = nullptr;
+            unsigned long tpid = strtoul(dot + 2, &end, 10);
+            if (tpid > 0 && end && (*end == '.' || *end == '\0') && !tt_pid_alive((pid_t)tpid))
+                unlinkat(dir_fd, nm, 0);
+            continue;
+        }
+        if (strlen(nm) == 8 && strspn(nm, "0123456789abcdef") == 8) {
+            int bfd;
+            do { bfd = openat(dir_fd, nm, O_RDONLY | O_NOFOLLOW | O_CLOEXEC); }
+            while (bfd < 0 && errno == EINTR);
+            if (bfd >= 0) {
+                shm_cursor_blob_hdr hdr = {};
+                bool dead = !cur_read_all(bfd, &hdr, sizeof hdr) ||
+                            hdr.magic != SHM_CUR_BLOB_MAGIC ||
+                            cur_owner_dead(hdr.owner_pid, hdr.owner_start);
+                close(bfd);
+                if (dead) unlinkat(dir_fd, nm, 0);
+            }
+        }
+    }
+    closedir(d);
+}
+static void shm_cur_atexit(void)
+{
+    shm_cursor_table *t = shm_cur;
+    uint32_t me = my_cur_pid;
+    uint64_t my_start = my_cur_start;
+    uintptr_t base = __atomic_load_n(&my_icon_base, __ATOMIC_ACQUIRE);
+    uint32_t ps = my_proc_slot;
+    if (!t || !me || !ps) return;
+    /* Unlink this process's remaining spill blobs & temps before releasing our proc slot so nobody can reuse base. */
+    int dfd = cur_open_blob_dir(false);
+    if (dfd >= 0) {
+        DIR *d = fdopendir(dfd);
+        if (!d) {
+            close(dfd);
+        } else {
+            int dir_fd = dirfd(d);
+            char tmp_tag[24];
+            snprintf(tmp_tag, sizeof tmp_tag, ".t%u.", (unsigned)me);
+            while (struct dirent *e = readdir(d)) {
+                const char *nm = e->d_name;
+                if (strstr(nm, tmp_tag)) {
+                    unlinkat(dir_fd, nm, 0);
+                    continue;
+                }
+                if (strlen(nm) == 8 && strspn(nm, "0123456789abcdef") == 8) {
+                    uintptr_t hv = (uintptr_t)strtoul(nm, nullptr, 16);
+                    if (hv >= base && hv < base + ICON_STRIDE) unlinkat(dir_fd, nm, 0);
+                }
+            }
+            closedir(d);
+        }
+    }
+    for (size_t i = 0; i < SHM_CUR_SLOTS; i++) {
+        shm_cursor_slot &s = t->slots[i];
+        if (__atomic_load_n(&s.owner_pid, __ATOMIC_ACQUIRE) == me &&
+            __atomic_load_n(&s.owner_start, __ATOMIC_RELAXED) == my_start) {
+            uint32_t seq = __atomic_load_n(&s.seq, __ATOMIC_RELAXED);
+            __atomic_store_n(&s.seq, (seq & ~1u) + 1u, __ATOMIC_RELEASE);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            __atomic_store_n(&s.handle, 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&s.owner_start, 0ull, __ATOMIC_RELAXED);
+            __atomic_store_n(&s.owner_pid, 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&s.seq, (seq & ~1u) + 2u, __ATOMIC_RELEASE);
+        }
+    }
+    size_t idx = (size_t)(ps - 1u);
+    if (shm_cur_map_sz >= sizeof(shm_cursor_table) + (idx + 1u) * sizeof(shm_proc_slot)) {
+        auto *procs = (shm_proc_slot *)((char *)t + sizeof(shm_cursor_table));
+        if (__atomic_load_n(&procs[idx].pid, __ATOMIC_ACQUIRE) == me &&
+            __atomic_load_n(&procs[idx].start_time, __ATOMIC_RELAXED) == my_start) {
+            __atomic_store_n(&procs[idx].start_time, 0ull, __ATOMIC_RELEASE);
+            __atomic_store_n(&procs[idx].pid, 0u, __ATOMIC_RELEASE);
+        }
+    }
+}
 static void shm_cur_init_once(void)
 {
     char name[96];
     uint64_t cookie = 0;
-    int fd = tt_session_shm_name(name, sizeof name, "cursors", &cookie) ? tt_session_shm_open(name) : -1;
+    int fd = tt_session_shm_name(name, sizeof name, "cursors2", &cookie) ? tt_session_shm_open(name) : -1;
     if (fd < 0) return;
-    if (!tt_fd_fill(fd, sizeof(shm_cursor_table))) { close(fd); return; }
-    void *p = mmap(nullptr, sizeof(shm_cursor_table), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (p == MAP_FAILED) { close(fd); return; }
-    shm_cursor_table *t = (shm_cursor_table *)p;
-    uint32_t expected = 0;
-    if (__atomic_compare_exchange_n(&t->magic, &expected, SHM_CUR_MAGIC, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ||
-        expected == SHM_CUR_MAGIC) {
+    bool ok_init = false;
+    {
+        tt_nosuspend_enter();
+        if (!tt_byte_lock_wait(fd, 0, F_WRLCK)) {
+            tt_nosuspend_leave();
+            close(fd);
+            return;
+        }
+        struct WrGuard {
+            int fd;
+            bool keep = false;
+            ~WrGuard() {
+                tt_byte_lock(fd, 0, F_UNLCK);
+                tt_nosuspend_leave();
+                if (!keep) close(fd);
+            }
+        } wr_guard{ fd };
+        struct stat st = {};
+        if (fstat(fd, &st) != 0) return;
+        constexpr size_t base_sz = sizeof(shm_cursor_table) + SHM_PROC_INIT * sizeof(shm_proc_slot);
+        size_t map_sz = (st.st_size > 0 && (size_t)st.st_size > base_sz) ? (size_t)st.st_size : base_sz;
+        if ((size_t)st.st_size < map_sz && !tt_fd_fill(fd, map_sz)) return;
+        void *p = mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (p == MAP_FAILED) return;
+        shm_cursor_table *t = (shm_cursor_table *)p;
+        uint32_t expected = 0;
+        bool ok = __atomic_compare_exchange_n(&t->magic, &expected, SHM_CUR_MAGIC, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ||
+                  expected == SHM_CUR_MAGIC;
+        if (!ok) {
+            munmap(p, map_sz);
+            return;
+        }
+        /* Sweep dead-owner spill blobs & stale .t* temps under F_WRLCK before any dead proc slot can be reused. */
+        cur_sweep_stale_blobs_locked();
+        size_t cap = (map_sz - sizeof(shm_cursor_table)) / sizeof(shm_proc_slot);
+        auto *procs = (shm_proc_slot *)((char *)p + sizeof(shm_cursor_table));
+        uint32_t me = tt_self_pid();
+        uint64_t my_start = tt_proc_start((pid_t)me);
+        uint32_t ps = 0;
+        for (size_t i = 0; i < cap; i++) {
+            uint32_t op = __atomic_load_n(&procs[i].pid, __ATOMIC_ACQUIRE);
+            uint64_t os = __atomic_load_n(&procs[i].start_time, __ATOMIC_ACQUIRE);
+            if (op == 0 || cur_owner_dead(op, os)) {
+                __atomic_store_n(&procs[i].start_time, my_start, __ATOMIC_RELEASE);
+                __atomic_store_n(&procs[i].pid, me, __ATOMIC_RELEASE);
+                ps = (uint32_t)(i + 1u);
+                break;
+            }
+        }
+        if (!ps) {
+            constexpr size_t max_ps = (ICON_MAX_END - ICON_BASE) / ICON_STRIDE - 1u;
+            size_t new_cap = cap < max_ps / 2u ? cap * 2u : max_ps;
+            if (new_cap > cap) {
+                size_t new_sz = sizeof(shm_cursor_table) + new_cap * sizeof(shm_proc_slot);
+                munmap(p, map_sz);
+                if (tt_fd_fill(fd, new_sz)) {
+                    p = mmap(nullptr, new_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                    if (p != MAP_FAILED) {
+                        map_sz = new_sz;
+                        t = (shm_cursor_table *)p;
+                        procs = (shm_proc_slot *)((char *)p + sizeof(shm_cursor_table));
+                        __atomic_store_n(&procs[cap].start_time, my_start, __ATOMIC_RELEASE);
+                        __atomic_store_n(&procs[cap].pid, me, __ATOMIC_RELEASE);
+                        ps = (uint32_t)(cap + 1u);
+                        cap = new_cap;
+                    } else {
+                        p = nullptr;
+                    }
+                } else {
+                    p = nullptr;
+                }
+            }
+        }
+        if (p) __atomic_store_n(&t->proc_cap, (uint32_t)cap, __ATOMIC_RELEASE);
+        if (!p || !ps) {
+            if (p) munmap(p, map_sz);
+            return;
+        }
         shm_cur = t;
+        shm_cur_map_sz = map_sz;
         shm_cur_fd = fd; /* pin fd open for process lifetime so LOCK_SH protects the table from sweep_stale_tables */
-        uint32_t ps = (__atomic_fetch_add(&t->next_proc, 1u, __ATOMIC_RELAXED) % 63u) + 1u;
+        my_proc_slot = ps;
+        my_cur_pid = me;
+        my_cur_start = my_start;
         __atomic_store_n(&my_icon_base, ICON_BASE + (uintptr_t)ps * ICON_STRIDE, __ATOMIC_RELEASE);
-    } else {
-        munmap(p, sizeof(shm_cursor_table));
-        close(fd);
+        wr_guard.keep = true;
+        ok_init = true;
     }
+    if (ok_init) atexit(shm_cur_atexit);
 }
 static shm_cursor_table *shm_cur_get(void)
 {
@@ -220,77 +483,192 @@ static inline HICON icon_handle(size_t idx)
 static inline bool shm_valid_handle(HICON h)
 {
     uintptr_t v = (uintptr_t)h;
-    return v >= ICON_BASE && v < ICON_BASE + 64u * ICON_STRIDE && (v & 3u) == 0;
+    return v >= ICON_BASE && v < ICON_MAX_END && (v & 3u) == 0;
 }
 
+static int shm_publish_blob(HICON h, const icon_obj *o, uint32_t pid, uint64_t start)
+{
+    size_t px = 0, argb_sz = 0;
+    if (!tt::checked_mul((size_t)o->w, (size_t)o->h, &px) || !tt::checked_mul(px, 4u, &argb_sz)) return -1;
+    bool has_color = o->xor_mono.empty();
+    size_t argb_bytes = (has_color && o->argb.size() >= px) ? argb_sz : 0;
+    size_t and_bytes = o->and_mask.size() >= px ? px : 0;
+    size_t xor_bytes = (!has_color && o->xor_mono.size() >= px) ? px : 0;
+    if (argb_bytes > UINT32_MAX || and_bytes > UINT32_MAX || xor_bytes > UINT32_MAX) return -1;
+    int dfd = cur_open_blob_dir(true);
+    if (dfd < 0) return -1;
+    uint32_t hv = (uint32_t)(uintptr_t)h;
+    char dst[16], tmp[48];
+    snprintf(dst, sizeof dst, "%08x", hv);
+    snprintf(tmp, sizeof tmp, "%08x.t%u.%llu", hv, (unsigned)pid, (unsigned long long)o->gen);
+    int fd;
+    do { fd = openat(dfd, tmp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600); }
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) { close(dfd); return -1; }
+    shm_cursor_blob_hdr hdr = {};
+    hdr.magic = SHM_CUR_BLOB_MAGIC;
+    hdr.owner_pid = pid;
+    hdr.owner_start = start;
+    hdr.handle = hv;
+    hdr.w = o->w; hdr.h = o->h; hdr.hx = o->hx; hdr.hy = o->hy; hdr.mask_h = o->mask_h;
+    hdr.is_icon = o->is_icon ? 1 : 0;
+    hdr.has_color = has_color ? 1 : 0;
+    hdr.alpha = o->alpha ? 1 : 0;
+    hdr.argb_bytes = (uint32_t)argb_bytes;
+    hdr.and_bytes = (uint32_t)and_bytes;
+    hdr.xor_bytes = (uint32_t)xor_bytes;
+    bool ok = cur_write_all(fd, &hdr, sizeof hdr) &&
+              (!argb_bytes || cur_write_all(fd, o->argb.data(), argb_bytes)) &&
+              (!and_bytes || cur_write_all(fd, o->and_mask.data(), and_bytes)) &&
+              (!xor_bytes || cur_write_all(fd, o->xor_mono.data(), xor_bytes));
+    close(fd);
+    if (!ok || renameat(dfd, tmp, dfd, dst) != 0) {
+        unlinkat(dfd, tmp, 0);
+        close(dfd);
+        return -1;
+    }
+    close(dfd);
+    return SHM_SLOT_BLOB;
+}
 static int shm_publish(HICON h, const icon_obj *o)
 {
     shm_cursor_table *t = shm_cur_get();
-    if (!t || !o || o->shared || o->w <= 0 || o->h <= 0 || o->w > SHM_CUR_MAX_DIM || o->h > SHM_CUR_MAX_DIM) return -1;
-    uint32_t pid = (uint32_t)getpid();
+    if (!t || !o || o->shared || o->w <= 0 || o->h <= 0) return -1;
+    uint32_t pid = tt_self_pid();
+    uint64_t start = tt_proc_start((pid_t)pid);
     uint32_t hv = (uint32_t)(uintptr_t)h;
-    for (size_t i = 0; i < SHM_CUR_SLOTS; i++) {
-        shm_cursor_slot &s = t->slots[i];
-        uint32_t cur = __atomic_load_n(&s.owner_pid, __ATOMIC_ACQUIRE);
-        if (cur != 0 && (cur == pid || kill((pid_t)cur, 0) == 0)) continue;
-        if (!__atomic_compare_exchange_n(&s.owner_pid, &cur, pid, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
-        uint32_t seq = __atomic_load_n(&s.seq, __ATOMIC_RELAXED);
-        __atomic_store_n(&s.seq, (seq & ~1u) + 1u, __ATOMIC_RELEASE);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        __atomic_store_n(&s.handle, hv, __ATOMIC_RELAXED);
-        s.w = o->w; s.h = o->h; s.hx = o->hx; s.hy = o->hy; s.mask_h = o->mask_h;
-        s.is_icon = o->is_icon ? 1 : 0;
-        s.has_color = o->xor_mono.empty() ? 1 : 0;
-        s.alpha = o->alpha ? 1 : 0;
-        size_t px = (size_t)o->w * (size_t)o->h;
-        if (o->argb.size() >= px) memcpy(s.argb, o->argb.data(), px * 4);
-        if (o->and_mask.size() >= px) memcpy(s.and_mask, o->and_mask.data(), px);
-        if (!o->xor_mono.empty() && o->xor_mono.size() >= px) memcpy(s.xor_mono, o->xor_mono.data(), px);
-        __atomic_store_n(&s.seq, (seq & ~1u) + 2u, __ATOMIC_RELEASE);
-        return (int)i;
+    if (o->w <= SHM_CUR_MAX_DIM && o->h <= SHM_CUR_MAX_DIM) {
+        for (size_t i = 0; i < SHM_CUR_SLOTS; i++) {
+            shm_cursor_slot &s = t->slots[i];
+            uint32_t s1 = __atomic_load_n(&s.seq, __ATOMIC_ACQUIRE);
+            if (s1 & 1u) continue;
+            uint32_t cur = __atomic_load_n(&s.owner_pid, __ATOMIC_RELAXED);
+            uint64_t cur_start = __atomic_load_n(&s.owner_start, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&s.seq, __ATOMIC_ACQUIRE) != s1) continue;
+            if (cur != 0 && (cur == pid || !cur_owner_dead(cur, cur_start))) continue;
+            if (!__atomic_compare_exchange_n(&s.seq, &s1, s1 + 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+            __atomic_store_n(&s.owner_pid, pid, __ATOMIC_RELAXED);
+            __atomic_store_n(&s.owner_start, start, __ATOMIC_RELAXED);
+            __atomic_store_n(&s.handle, hv, __ATOMIC_RELAXED);
+            s.w = o->w; s.h = o->h; s.hx = o->hx; s.hy = o->hy; s.mask_h = o->mask_h;
+            s.is_icon = o->is_icon ? 1 : 0;
+            s.has_color = o->xor_mono.empty() ? 1 : 0;
+            s.alpha = o->alpha ? 1 : 0;
+            size_t px = (size_t)o->w * (size_t)o->h;
+            if (o->argb.size() >= px) memcpy(s.argb, o->argb.data(), px * 4);
+            if (o->and_mask.size() >= px) memcpy(s.and_mask, o->and_mask.data(), px);
+            if (!o->xor_mono.empty() && o->xor_mono.size() >= px) memcpy(s.xor_mono, o->xor_mono.data(), px);
+            __atomic_store_n(&s.seq, s1 + 2u, __ATOMIC_RELEASE);
+            return (int)i;
+        }
     }
-    return -1;
+    return shm_publish_blob(h, o, pid, start);
 }
-static void shm_unpublish(int slot)
+static void shm_unpublish(int slot, HICON h)
 {
+    if (slot == SHM_SLOT_BLOB) {
+        int dfd = cur_open_blob_dir(false);
+        if (dfd >= 0) {
+            char dst[16];
+            snprintf(dst, sizeof dst, "%08x", (uint32_t)(uintptr_t)h);
+            unlinkat(dfd, dst, 0);
+            close(dfd);
+        }
+        return;
+    }
     if (slot < 0 || (size_t)slot >= SHM_CUR_SLOTS || !shm_cur) return;
     shm_cursor_slot &s = shm_cur->slots[slot];
-    uint32_t pid = (uint32_t)getpid();
+    uint32_t pid = tt_self_pid();
     if (__atomic_load_n(&s.owner_pid, __ATOMIC_ACQUIRE) == pid) {
         uint32_t seq = __atomic_load_n(&s.seq, __ATOMIC_RELAXED);
         __atomic_store_n(&s.seq, (seq & ~1u) + 1u, __ATOMIC_RELEASE);
         __atomic_thread_fence(__ATOMIC_RELEASE);
         __atomic_store_n(&s.handle, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&s.owner_start, 0ull, __ATOMIC_RELAXED);
+        __atomic_store_n(&s.owner_pid, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&s.seq, (seq & ~1u) + 2u, __ATOMIC_RELEASE);
-        __atomic_store_n(&s.owner_pid, 0u, __ATOMIC_RELEASE);
     }
+}
+static bool shm_read_blob(HICON h, shm_foreign_icon *out)
+{
+    int dfd = cur_open_blob_dir(false);
+    if (dfd < 0) return false;
+    uint32_t hv = (uint32_t)(uintptr_t)h;
+    char dst[16];
+    snprintf(dst, sizeof dst, "%08x", hv);
+    int fd;
+    do { fd = openat(dfd, dst, O_RDONLY | O_NOFOLLOW | O_CLOEXEC); }
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) { close(dfd); return false; }
+    struct stat st = {};
+    shm_cursor_blob_hdr hdr = {};
+    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 077) == 0 &&
+              cur_read_all(fd, &hdr, sizeof hdr) &&
+              hdr.magic == SHM_CUR_BLOB_MAGIC && hdr.handle == hv && hdr.owner_pid != 0;
+    if (!ok) { close(fd); close(dfd); return false; }
+    uint32_t me = tt_self_pid();
+    if (hdr.owner_pid == me) { close(fd); close(dfd); return false; }
+    if (cur_owner_dead(hdr.owner_pid, hdr.owner_start)) {
+        close(fd);
+        close(dfd);
+        return false;
+    }
+    if (!out) { close(fd); close(dfd); return true; }
+    size_t px = 0, argb_need = 0;
+    uint64_t expected_sz = (uint64_t)sizeof hdr + hdr.argb_bytes + hdr.and_bytes + hdr.xor_bytes;
+    if (hdr.w <= 0 || hdr.h <= 0 ||
+        !tt::checked_mul((size_t)hdr.w, (size_t)hdr.h, &px) ||
+        !tt::checked_mul(px, 4u, &argb_need) ||
+        (hdr.argb_bytes != 0 && hdr.argb_bytes != argb_need) ||
+        (hdr.and_bytes != 0 && hdr.and_bytes != px) ||
+        (hdr.xor_bytes != 0 && hdr.xor_bytes != px) ||
+        (uint64_t)st.st_size != expected_sz) {
+        close(fd); close(dfd); return false;
+    }
+    out->w = hdr.w; out->h = hdr.h; out->hx = hdr.hx; out->hy = hdr.hy; out->mask_h = hdr.mask_h;
+    out->is_icon = hdr.is_icon != 0;
+    out->has_color = hdr.has_color != 0;
+    out->alpha = hdr.alpha != 0;
+    bool read_ok = true;
+    if (out->has_color) {
+        read_ok = out->argb.assign_zero(px) && (!hdr.argb_bytes || cur_read_all(fd, out->argb.data(), hdr.argb_bytes));
+    } else if (hdr.argb_bytes) {
+        read_ok = lseek(fd, (off_t)hdr.argb_bytes, SEEK_CUR) >= 0;
+    }
+    if (read_ok) read_ok = out->and_mask.assign_zero(px) && (!hdr.and_bytes || cur_read_all(fd, out->and_mask.data(), hdr.and_bytes));
+    if (read_ok && !out->has_color) read_ok = out->xor_mono.assign_zero(px) && (!hdr.xor_bytes || cur_read_all(fd, out->xor_mono.data(), hdr.xor_bytes));
+    close(fd);
+    close(dfd);
+    return read_ok;
 }
 static bool shm_has_foreign(HICON h)
 {
     if (!shm_valid_handle(h)) return false;
     shm_cursor_table *t = shm_cur_get();
     if (!t) return false;
-    uint32_t pid = (uint32_t)getpid();
+    uint32_t pid = tt_self_pid();
     uint32_t hv = (uint32_t)(uintptr_t)h;
     for (size_t i = 0; i < SHM_CUR_SLOTS; i++) {
         shm_cursor_slot &s = t->slots[i];
         uint32_t s1 = __atomic_load_n(&s.seq, __ATOMIC_ACQUIRE);
         if (s1 & 1u) continue;
         uint32_t op = __atomic_load_n(&s.owner_pid, __ATOMIC_RELAXED);
+        uint64_t os = __atomic_load_n(&s.owner_start, __ATOMIC_RELAXED);
         uint32_t sh = __atomic_load_n(&s.handle, __ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         uint32_t s2 = __atomic_load_n(&s.seq, __ATOMIC_ACQUIRE);
-        if (s1 == s2 && op != 0 && op != pid && sh == hv && kill((pid_t)op, 0) == 0)
+        if (s1 == s2 && op != 0 && op != pid && sh == hv && !cur_owner_dead(op, os))
             return true;
     }
-    return false;
+    return shm_read_blob(h, nullptr);
 }
-static bool shm_read_foreign(HICON h, shm_cursor_slot *out)
+static bool shm_read_foreign(HICON h, shm_foreign_icon *out)
 {
     if (!shm_valid_handle(h) || !out) return false;
     shm_cursor_table *t = shm_cur_get();
     if (!t) return false;
-    uint32_t pid = (uint32_t)getpid();
+    uint32_t pid = tt_self_pid();
     uint32_t hv = (uint32_t)(uintptr_t)h;
     for (size_t i = 0; i < SHM_CUR_SLOTS; i++) {
         shm_cursor_slot &s = t->slots[i];
@@ -301,16 +679,29 @@ static bool shm_read_foreign(HICON h, shm_cursor_slot *out)
             if (s1 & 1u) continue;
             if (__atomic_load_n(&s.handle, __ATOMIC_RELAXED) != hv ||
                 __atomic_load_n(&s.owner_pid, __ATOMIC_RELAXED) != op) break;
-            memcpy(out, &s, sizeof *out);
+            uint64_t os = __atomic_load_n(&s.owner_start, __ATOMIC_RELAXED);
+            int32_t w = s.w, hh = s.h, hx = s.hx, hy = s.hy, mask_h = s.mask_h;
+            uint8_t is_icon = s.is_icon, has_color = s.has_color, alpha = s.alpha;
+            if (w <= 0 || w > SHM_CUR_MAX_DIM || hh <= 0 || hh > SHM_CUR_MAX_DIM) break;
+            size_t px = (size_t)w * (size_t)hh;
+            if (!out->and_mask.assign_zero(px)) return false;
+            if (has_color ? !out->argb.assign_zero(px) : !out->xor_mono.assign_zero(px)) return false;
+            if (has_color) memcpy(out->argb.data(), s.argb, px * 4);
+            else memcpy(out->xor_mono.data(), s.xor_mono, px);
+            memcpy(out->and_mask.data(), s.and_mask, px);
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             uint32_t s2 = __atomic_load_n(&s.seq, __ATOMIC_ACQUIRE);
-            if (s1 == s2 && out->owner_pid == op && out->handle == hv &&
-                out->w > 0 && out->w <= SHM_CUR_MAX_DIM && out->h > 0 && out->h <= SHM_CUR_MAX_DIM &&
-                kill((pid_t)op, 0) == 0)
+            if (s1 == s2 && __atomic_load_n(&s.owner_pid, __ATOMIC_RELAXED) == op &&
+                __atomic_load_n(&s.handle, __ATOMIC_RELAXED) == hv && !cur_owner_dead(op, os)) {
+                out->w = w; out->h = hh; out->hx = hx; out->hy = hy; out->mask_h = mask_h;
+                out->is_icon = is_icon != 0;
+                out->has_color = has_color != 0;
+                out->alpha = alpha != 0;
                 return true;
+            }
         }
     }
-    return false;
+    return shm_read_blob(h, out);
 }
 
 static bool icon_alloc_slot_locked(icon_obj *o, size_t *out_idx)
@@ -396,7 +787,7 @@ icon_ref get_icon(HICON h)
 icon_ref icon_take_locked(size_t i)
 {
     icon_obj *o = icons[i];
-    shm_unpublish(o->shm_slot);
+    shm_unpublish(o->shm_slot, icon_handle(i));
     o->shm_slot = -1;
     icon_clear_slot_locked(i);
     return icon_ref(o);
@@ -819,7 +1210,7 @@ void drop_temp(HICON h)
         tt::ScopedWrLock lk(icons_lock);
         icon_obj *o = i < icons.size() ? icons[i] : nullptr;
         if (o) {
-            shm_unpublish(o->shm_slot);
+            shm_unpublish(o->shm_slot, h);
             o->shm_slot = -1;
             icon_clear_slot_locked(i);
             if (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0) del = o;
@@ -1309,7 +1700,7 @@ HANDLE tt_cursoricon_copy(HANDLE h, UINT type, int cx, int cy, UINT flags)
                 if (idx < icons.size() && icons[idx] && !icons[idx]->shared) {
                     icon_obj *o = icons[idx];
                     gone_gen = o->gen;
-                    shm_unpublish(o->shm_slot);
+                    shm_unpublish(o->shm_slot, (HICON)h);
                     o->shm_slot = -1;
                     icon_clear_slot_locked(idx);
                     detach_frames_locked(o, del_frames, inval);
@@ -1356,7 +1747,7 @@ static WINAPI BOOL destroy(HICON h)
         if (!shared) {
             icon_obj *o = icons[idx];
             gone_gen = o->gen;
-            shm_unpublish(o->shm_slot);
+            shm_unpublish(o->shm_slot, h);
             o->shm_slot = -1;
             icon_clear_slot_locked(idx);
             detach_frames_locked(o, del_frames, inval);
@@ -1418,30 +1809,21 @@ static WINAPI BOOL tt_GetIconInfo(HICON h, ICONINFO_ *ii)
     icon_ref o = get_icon(h);
     if (!o) {
         if (!is_stock(h)) {
-            shm_cursor_slot *snap = (shm_cursor_slot *)malloc(sizeof *snap);
-            bool foreign = snap && shm_read_foreign(h, snap);
-            if (foreign) {
-                ii->fIcon = snap->is_icon ? TRUE : FALSE;
-                ii->xHotspot = (DWORD)snap->hx;
-                ii->yHotspot = (DWORD)snap->hy;
-                if (!snap->has_color) {
-                    ii->hbmMask = make_mono(snap->w, snap->h, snap->and_mask, snap->xor_mono);
+            shm_foreign_icon snap;
+            if (shm_read_foreign(h, &snap)) {
+                ii->fIcon = snap.is_icon ? TRUE : FALSE;
+                ii->xHotspot = (DWORD)snap.hx;
+                ii->yHotspot = (DWORD)snap.hy;
+                if (!snap.has_color) {
+                    ii->hbmMask = make_mono(snap.w, snap.h, snap.and_mask.data(), snap.xor_mono.data());
                     ii->hbmColor = nullptr;
-                    free(snap);
                     if (!ii->hbmMask) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                     return TRUE;
                 } else {
-                    size_t px = 0;
-                    px_buf<uint32_t> c;
-                    if (!tt::checked_mul((size_t)snap->w, (size_t)snap->h, &px) || !c.assign_zero(px)) {
-                        free(snap); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
-                    }
-                    memcpy(c.data(), snap->argb, px * sizeof(uint32_t));
-                    if (!snap->alpha) for (uint32_t &p : c) p &= 0xFFFFFF;
-                    ii->hbmMask = make_mono(snap->w, snap->h, snap->and_mask, nullptr);
-                    if (!ii->hbmMask) { free(snap); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-                    ii->hbmColor = api<HBITMAP (WINAPI *)(int, int, UINT, UINT, const void *)>("gdi32", "CreateBitmap")(snap->w, snap->h, 1, 32, c.data());
-                    free(snap);
+                    if (!snap.alpha) for (uint32_t &p : snap.argb) p &= 0xFFFFFF;
+                    ii->hbmMask = make_mono(snap.w, snap.h, snap.and_mask.data(), nullptr);
+                    if (!ii->hbmMask) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                    ii->hbmColor = api<HBITMAP (WINAPI *)(int, int, UINT, UINT, const void *)>("gdi32", "CreateBitmap")(snap.w, snap.h, 1, 32, snap.argb.data());
                     if (!ii->hbmColor) {
                         api<BOOL (WINAPI *)(HGDIOBJ)>("gdi32", "DeleteObject")(ii->hbmMask);
                         ii->hbmMask = nullptr;
@@ -1451,7 +1833,6 @@ static WINAPI BOOL tt_GetIconInfo(HICON h, ICONINFO_ *ii)
                     return TRUE;
                 }
             }
-            free(snap);
             tt_set_last_error(ERROR_INVALID_CURSOR_HANDLE_);
             return FALSE;
         }
