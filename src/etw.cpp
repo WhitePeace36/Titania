@@ -14,6 +14,7 @@
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
+#include "util/io_threads.h"
 #include "util/read_once.h"
 #include "util/try_alloc.h"
 #include "com.h"
@@ -1228,7 +1229,7 @@ static bool unregister_provider(ULONGLONG h)
     provider_clear_name_locked(providers[idx]);
     uint32_t self_depth = tt_pin_count(&providers[idx]);
     while (providers[idx].cb_active > self_depth && !tt_process_is_shutting_down())   /* (ExitProcess ended the others: UNDO-2) */
-        pthread_cond_wait(&etw_cb_done, &etw_lock);
+        tt_cond_wait_look(&etw_cb_done, &etw_lock);
     providers_release_hint_locked(idx);
     return true;
 }

@@ -5734,12 +5734,13 @@ HRESULT WINAPI DomNode::GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, 
         }
     }
     if (type_ == DOM_NODE_ELEMENT && name_ == u"SELECT" && !nm.empty()) {
+        constexpr int64_t kMaxSelectIdx = (int64_t)INT32_MAX - 0x50000000;
         bool all_digits = true;
-        long idx = 0;
+        int64_t idx = 0;
         for (char16_t c : nm) {
             if (c < u'0' || c > u'9') { all_digits = false; break; }
             idx = idx * 10 + (c - u'0');
-            if (idx > 100000) { all_digits = false; break; }
+            if (idx > kMaxSelectIdx) { all_digits = false; break; }
         }
         if (all_digits) {
             ids[0] = (DISPID)(0x50000000 + idx);
@@ -5818,7 +5819,7 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
         return S_OK;
     }
 
-    if (id >= 0x50000000 && id < 0x50100000 && type_ == DOM_NODE_ELEMENT && name_ == u"SELECT") {
+    if (id >= 0x50000000 && type_ == DOM_NODE_ELEMENT && name_ == u"SELECT") {
         if (is_get && res) {
             size_t want = (size_t)(id - 0x50000000);
             DomNode *opt = nullptr;
@@ -13232,11 +13233,16 @@ HRESULT tt_mshtml_dom_get_stylesheets(const std::shared_ptr<DomTree> &tree, void
 
 static LONG parse_px_u16(const std::u16string &s, LONG def_val)
 {
-    long v = 0;
+    int64_t v = 0;
     bool any = false;
     for (char16_t c : s) {
-        if (c >= u'0' && c <= u'9') { v = v * 10 + (c - u'0'); any = true; if (v > 100000) break; }
-        else if (any) break;
+        if (c >= u'0' && c <= u'9') {
+            any = true;
+            if (v < INT32_MAX) {
+                v = v * 10 + (c - u'0');
+                if (v > INT32_MAX) v = INT32_MAX;
+            }
+        } else if (any) break;
     }
     return any ? (LONG)v : def_val;
 }

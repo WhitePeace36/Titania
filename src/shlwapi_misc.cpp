@@ -11,6 +11,7 @@
 #include "util/com_box.h"
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
+#include "util/io_threads.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
@@ -440,7 +441,7 @@ static WINAPI void tt_SetProcessReference(IUnknown *obj)
     uint32_t own = tt_pin_count(&g_process_ref);
     g_pref_waiters++;
     while (g_pref_readers > own && !tt_process_only_exiter())
-        pthread_cond_wait(&g_pref_cv, &g_pref_mu);
+        tt_cond_wait_look(&g_pref_cv, &g_pref_mu);
     g_pref_waiters--;
 }
 static WINAPI HRESULT tt_GetProcessReference(IUnknown **out)

@@ -3299,7 +3299,10 @@ static HRESULT ds_disp_get_ids(const DsDispEntry *tbl, size_t ntbl, const GUID &
     if (!(*piid == GUID_NULL_)) return (HRESULT)0x80020001u /* DISP_E_UNKNOWNINTERFACE */;
     if (!names || !ids) return E_POINTER;
     if (n == 0) return E_INVALIDARG;
-    if (n > 256 || !tt_mem_readable(names, (size_t)n * sizeof(WCHAR *)) || !tt_mem_writable(ids, (size_t)n * sizeof(DISPID)))
+    size_t names_bytes = 0, ids_bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(WCHAR *), &names_bytes) ||
+        !tt::checked_mul((size_t)n, sizeof(DISPID), &ids_bytes) ||
+        !tt_mem_readable(names, names_bytes) || !tt_mem_writable(ids, ids_bytes))
         return E_POINTER;
     HRESULT hr = S_OK;
     for (UINT i = 0; i < n; ++i) {
@@ -3319,7 +3322,7 @@ static bool ds_disp_get_var_arg(DISPPARAMS *p, UINT idx, VARIANT *out)
     if (!p || !tt_mem_readable(p, sizeof(*p))) return false;
     DISPPARAMS dp{};
     memcpy(&dp, p, sizeof(dp));
-    if (dp.cArgs > 256u || idx >= dp.cArgs || !dp.rgvarg) return false;
+    if (idx >= dp.cArgs || !dp.rgvarg) return false;
     size_t total = 0;
     if (!tt::checked_mul((size_t)dp.cArgs, sizeof(VARIANT), &total) || !tt_mem_readable(dp.rgvarg, total)) return false;
     UINT slot = dp.cArgs - 1u - idx;

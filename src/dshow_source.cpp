@@ -22,6 +22,7 @@
 #include "util/com_slots.h"
 #include "util/dib.h"
 #include "util/file_url.h"
+#include "util/io_threads.h"
 #include "util/locked_copy.h"
 #include "util/plain_lock.h"
 #include "util/unwind_lock.h"
@@ -380,12 +381,14 @@ HRESULT AsyncReader::WaitForNext(DWORD timeout, IMediaSample_ **s, DWORD_PTR *us
     *s = nullptr; *user = 0;
     AsyncReaderFilter *f = (AsyncReaderFilter *)pin_->filter_;
     pthread_mutex_lock(&f->io_lock_);
-    const uint64_t deadline = tt_monotonic_100ns() + (uint64_t)timeout * 10000;
+    int64_t deadline_ns = -1;
+    if (timeout != 0xFFFFFFFF) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + (int64_t)timeout * 1000000LL;
+    }
     while (f->done_.empty() && !f->flushing_ && !tt_process_only_exiter()) {
-        uint64_t n = tt_monotonic_100ns();
-        if (timeout != 0xFFFFFFFF && n >= deadline) break;
-        if (timeout == 0xFFFFFFFF) pthread_cond_wait(&f->io_cond_, &f->io_lock_);
-        else cond_wait_ms(&f->io_cond_, &f->io_lock_, (DWORD)((deadline - n) / 10000 + 1));
+        if (!tt_cond_wait_look(&f->io_cond_, &f->io_lock_, deadline_ns)) break;
     }
     const bool got = !f->done_.empty();
     std::pair<IMediaSample_ *, DWORD_PTR> d{ nullptr, 0 };

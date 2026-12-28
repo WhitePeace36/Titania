@@ -33,6 +33,7 @@
 #include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/io_threads.h"
 #include "util/live_com.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
@@ -5845,7 +5846,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
             player_stop_ = true;
             player_gen_++;
             pthread_cond_broadcast(&player_cv_);
-            while (player_spawning_ && !tt_process_in_exit_process()) pthread_cond_wait(&player_cv_, &mtx_);
+            while (player_spawning_ && !tt_process_in_exit_process()) tt_cond_wait_look(&player_cv_, &mtx_);
             thr = player_thr_;
             player_thr_ = nullptr;
         }

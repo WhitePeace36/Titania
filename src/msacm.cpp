@@ -1699,9 +1699,8 @@ static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
             /* in the driver's own procedure (bug: waited for itself for good; inferred for messages other than the recorded ones). Before any
              * wait: the acmDriverRemove of another thread may be waiting for this very call (bug: both waited for good) */
             if (tt_pin_count(fd)) return MMSYSERR_ALLOCATED;
-            const bool ending = tt_process_is_shutting_down();   /* who we would wait for is stopped for good (bug: it waited until the process was ended by force) */
             fd->waiters++;   /* (a thread that is ended in this wait: the driver's few bytes stay) */
-            while (!ending && !fd->gone && fd->remover && fd->remover != me) pthread_cond_wait(&idle, &lock);
+            while (!tt_process_is_shutting_down() && !fd->gone && fd->remover && fd->remover != me) tt_cond_wait_look(&idle, &lock);
             fd->waiters--;
             if (fd->gone) { forget_removed(fd); return MMSYSERR_INVALHANDLE; }
             if (fd->opens) { tt_set_last_error(0); return MMSYSERR_ALLOCATED; }   /* (recorded: q1440.acm.acmDriverRemove.driver_is_open) */
@@ -1709,7 +1708,7 @@ static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
             fd->remover = me;
             fd->removes++;
             on_unwind.held(fd);
-            while (!ending && fd->users && fd->remover == me) pthread_cond_wait(&idle, &lock);
+            while (!tt_process_is_shutting_down() && fd->users && fd->remover == me) tt_cond_wait_look(&idle, &lock);
             if (fd->remover != me) { remove_done(fd); on_unwind.end(); return MMSYSERR_ALLOCATED; }   /* one of them was an acmDriverOpen (bug: its HACMDRIVER kept a driver that was freed) */
         } else if (drv_id(hadid)) {
             if (flags) return MMSYSERR_INVALFLAG;

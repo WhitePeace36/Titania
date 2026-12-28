@@ -1763,7 +1763,7 @@ HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessStreamState(UINT stream, UIN
     DXVAHD_STREAM_STATE_DESTINATION_RECT_DATA_ dst_rect = {};
     DXVAHD_STREAM_STATE_ALPHA_DATA_ alpha = {};
     DXVAHD_STREAM_STATE_PALETTE_DATA_ palette = {};
-    std::vector<DWORD> pal_entries;
+    DWORD pal_buf[256];
     DXVAHD_STREAM_STATE_LUMA_KEY_DATA_ luma_key = {};
     DXVAHD_STREAM_STATE_ASPECT_RATIO_DATA_ aspect = {};
     DXVAHD_STREAM_STATE_FILTER_DATA_ filter_data = {};
@@ -1821,9 +1821,8 @@ HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessStreamState(UINT stream, UIN
         if (palette.Count > 256 || (palette.Count && !palette.pEntries)) return E_INVALIDARG;
         if (palette.Count) {
             if (!tt_mem_readable(palette.pEntries, (size_t)palette.Count * sizeof(DWORD))) return E_POINTER;
-            pal_entries.resize(palette.Count);
-            memcpy(pal_entries.data(), palette.pEntries, (size_t)palette.Count * sizeof(DWORD));
-            palette.pEntries = pal_entries.data();
+            memcpy(pal_buf, palette.pEntries, (size_t)palette.Count * sizeof(DWORD));
+            palette.pEntries = pal_buf;
         }
         local_data = &palette;
         break;
@@ -1871,7 +1870,7 @@ HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessStreamState(UINT stream, UIN
     case 5: s.dst_rect = dst_rect; break;
     case 6: s.alpha = alpha; break;
     case 7:
-        s.palette = std::move(pal_entries);
+        s.palette.assign(pal_buf, pal_buf + palette.Count);
         break;
     case 8: s.luma_key = luma_key; break;
     case 9: s.aspect = aspect; break;

@@ -690,11 +690,17 @@ public:
     HRESULT WINAPI UpdateNodeAttributes(ULONGLONG id, DWORD count, MFTOPONODE_ATTRIBUTE_UPDATE_ *attr_updates) override
     {
         if (!count) return S_OK;
-        if (count > 1024) return E_INVALIDARG;
-        if (!attr_updates || !tt_mem_readable(attr_updates, (size_t)count * sizeof(*attr_updates)))
-            return E_POINTER;
-        std::vector<MFTOPONODE_ATTRIBUTE_UPDATE_> updates(attr_updates, attr_updates + count);
+        if (!attr_updates) return E_POINTER;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)count, sizeof(*attr_updates), &bytes)) return E_INVALIDARG;
+        if (!tt_mem_readable(attr_updates, bytes)) return E_POINTER;
         tt::CallRefs refs;
+        auto *updates = new (std::nothrow) std::vector<MFTOPONODE_ATTRIBUTE_UPDATE_>();
+        if (!updates) return E_OUTOFMEMORY;
+        refs.hold(updates, [](void *q) { delete static_cast<std::vector<MFTOPONODE_ATTRIBUTE_UPDATE_> *>(q); });
+        if (!tt::try_vec_grow(*updates, count)) return E_OUTOFMEMORY;
+        updates->resize(count);
+        if (!tt_peek_copy(updates->data(), attr_updates, bytes)) return E_POINTER;
         auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
         IMFTopology_ *topo = owned_topo_;
         if (!topo) {
@@ -717,7 +723,7 @@ public:
         { tt::AppCall app; id_hr = topo->GetTopologyID(&cur_id); }
         if (id_hr >= 0 && id != 0 && cur_id != id) return MF_E_NOT_FOUND;
         HRESULT hr = S_OK;
-        for (const auto &u : updates) {
+        for (const auto &u : *updates) {
             IMFTopologyNode_ *node = nullptr;
             { tt::AppCall app; hr = topo->GetNodeByID(u.NodeId, &node); }
             if (hr < 0 || !node) { hr = hr < 0 ? hr : MF_E_NOT_FOUND; break; }
@@ -950,8 +956,10 @@ public:
     HRESULT WINAPI RegisterMFTs(MFT_REGISTRATION_INFO_ *info, DWORD count) override
     {
         if (!count) return S_OK;
-        if (count > 256) return E_INVALIDARG;
-        if (!info || !tt_mem_readable(info, (size_t)count * sizeof(*info))) return E_POINTER;
+        if (!info) return E_POINTER;
+        size_t info_bytes = 0;
+        if (!tt::checked_mul((size_t)count, sizeof(*info), &info_bytes)) return E_INVALIDARG;
+        if (!tt_mem_readable(info, info_bytes)) return E_POINTER;
         typedef HRESULT (WINAPI *reg_t)(const GUID &, const GUID &, const WCHAR *, UINT32,
                                         UINT32, const MFT_REGISTER_TYPE_INFO_ *,
                                         UINT32, const MFT_REGISTER_TYPE_INFO_ *);
@@ -960,10 +968,14 @@ public:
             const MFT_REGISTRATION_INFO_ &r = info[i];
             std::u16string nm;
             if (!read_wstr_opt(r.pszName, nm)) return E_POINTER;
-            if (r.cInTypes > 256 || r.cOutTypes > 256) return E_INVALIDARG;
-            if (r.cInTypes && (!r.pInTypes || !tt_mem_readable(r.pInTypes, (size_t)r.cInTypes * sizeof(MFT_REGISTER_TYPE_INFO_))))
+            size_t in_bytes = 0, out_bytes = 0;
+            if (r.cInTypes && !tt::checked_mul((size_t)r.cInTypes, sizeof(MFT_REGISTER_TYPE_INFO_), &in_bytes))
+                return E_INVALIDARG;
+            if (r.cInTypes && (!r.pInTypes || !tt_mem_readable(r.pInTypes, in_bytes)))
                 return E_POINTER;
-            if (r.cOutTypes && (!r.pOutTypes || !tt_mem_readable(r.pOutTypes, (size_t)r.cOutTypes * sizeof(MFT_REGISTER_TYPE_INFO_))))
+            if (r.cOutTypes && !tt::checked_mul((size_t)r.cOutTypes, sizeof(MFT_REGISTER_TYPE_INFO_), &out_bytes))
+                return E_INVALIDARG;
+            if (r.cOutTypes && (!r.pOutTypes || !tt_mem_readable(r.pOutTypes, out_bytes)))
                 return E_POINTER;
             if (fn) {
                 HRESULT hr = fn(r.clsid, r.guidCategory, r.pszName ? r.pszName : (const WCHAR *)u"",
@@ -2600,8 +2612,10 @@ public:
         if (!params || !tt_mem_readable(params, sizeof(*params))) return E_POINTER;
         MFBYTESTREAM_BUFFERING_PARAMS_ p{};
         if (!tt_peek_copy(&p, params, sizeof(p))) return E_POINTER;
-        if (p.cBuckets > 64) return E_INVALIDARG;
-        if (p.cBuckets && (!p.prgBuckets || !tt_mem_readable(p.prgBuckets, (size_t)p.cBuckets * sizeof(MF_LEAKY_BUCKET_PAIR_))))
+        size_t bucket_bytes = 0;
+        if (p.cBuckets && !tt::checked_mul((size_t)p.cBuckets, sizeof(MF_LEAKY_BUCKET_PAIR_), &bucket_bytes))
+            return E_INVALIDARG;
+        if (p.cBuckets && (!p.prgBuckets || !tt_mem_readable(p.prgBuckets, bucket_bytes)))
             return E_POINTER;
         p.prgBuckets = nullptr;
         p.cBuckets = 0;

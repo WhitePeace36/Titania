@@ -24,6 +24,7 @@
 #include "util/code_ptr.h"
 #include "util/win_id.h"
 #include "util/guest_copy.h"
+#include "util/io_threads.h"
 #include "util/try_alloc.h"
 #include <linux/futex.h>
 #include <sys/mman.h>
@@ -455,7 +456,7 @@ static WINAPI NTSTATUS_ tt_RtlUnsubscribeWnfNotificationWaitForCompletion(void *
     }
     uint64_t state = s->state;
     s->dead = true;
-    while (running == s && !on_watcher && !tt_process_is_shutting_down()) pthread_cond_wait(&sub_cond, &sub_lock);
+    while (running == s && !on_watcher && !tt_process_is_shutting_down()) tt_cond_wait_look(&sub_cond, &sub_lock);
     if (state != WNF_SHEL_FOREGROUND && subs) {   /* never on the watcher's list walk: freed now */
         for (size_t i = 0; i < subs->size(); i++) {
             if ((*subs)[i] == s) {

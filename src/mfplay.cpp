@@ -24,6 +24,7 @@
 #include "util/com_box.h"
 #include "util/endian.h"
 #include "util/guest_copy.h"
+#include "util/io_threads.h"
 #include "util/unwind_undo.h"
 #include <climits>
 #include <cmath>
@@ -634,7 +635,7 @@ public:
         {
             tt::ScopedLock l(lock_);
             while (io_busy_ && !shutdown_ && !pthread_equal(io_owner_, self) && !tt_process_only_exiter())
-                pthread_cond_wait(&io_cv_, &lock_);
+                tt_cond_wait_look(&io_cv_, &lock_);
             if (shutdown_ || (io_busy_ && !pthread_equal(io_owner_, self))) return MF_E_SHUTDOWN;
             if (!started_) return MF_E_MEDIA_SOURCE_WRONGSTATE;
             if (cursor_ >= data_size_) {

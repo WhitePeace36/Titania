@@ -15,6 +15,7 @@
 #include "util/poll_eintr.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/io_threads.h"
 #include "util/random.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -1642,7 +1643,7 @@ static WINAPI DWORD tt_WlanCloseHandle(HANDLE hClientHandle, void *pReserved)
     e->cb_epoch++;
     e->waiters++;
     while (st.handles[idx].gen == my_gen && has_other_cb_locked(st.handles[idx]) && !tt_process_only_exiter())
-        pthread_cond_wait(&st.cb_cond, &st.lock);
+        tt_cond_wait_look(&st.cb_cond, &st.lock);
     st.handles[idx].waiters--;
     return ERR_SUCCESS_;
 }
@@ -1704,7 +1705,7 @@ static WINAPI DWORD tt_WlanRegisterNotification(HANDLE hClientHandle, DWORD dwNo
             while (st.handles[idx].gen == my_gen &&
                    has_other_cb_locked(st.handles[idx], true, drain_epoch) &&
                    !tt_process_only_exiter())
-                pthread_cond_wait(&st.cb_cond, &st.lock);
+                tt_cond_wait_look(&st.cb_cond, &st.lock);
             st.handles[idx].waiters--;
         }
     }

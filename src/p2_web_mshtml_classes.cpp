@@ -2728,6 +2728,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             { tt::AppCall app; hr = reinterpret_cast<fn_clone>(vt[15])(dn, VARIANT_FALSE, &cloned); }
             if (err_hr(hr) || !cloned) return err_hr(hr) ? hr : E_FAIL;
             refs.hold(cloned, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            if (!tt_probe_com_slots(cloned, {0})) return E_INVALIDARG;
             IHTMLElement_m *el = nullptr;
             { tt::AppCall app; hr = cloned->QueryInterface(kIID_Elem, reinterpret_cast<void **>(&el)); }
             if (err_hr(hr) || !el) return err_hr(hr) ? hr : E_NOINTERFACE;

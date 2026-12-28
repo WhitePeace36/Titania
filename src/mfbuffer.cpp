@@ -1009,13 +1009,17 @@ public:
     }
     HRESULT WINAPI UninitializeSampleAllocator() override
     {
-        std::deque<IMFSample_ *> pruned;
+        auto *pruned = new (std::nothrow) std::deque<IMFSample_ *>();
+        auto *nr = new (std::nothrow) tt::ComBox<IMFVideoSampleAllocatorNotify_>();
+        if (!pruned) { delete nr; return E_OUTOFMEMORY; }
         IMFMediaType_ *old_type = nullptr;
         IMFAttributes_ *old_attrs = nullptr;
-        auto *nr = new (std::nothrow) tt::ComBox<IMFVideoSampleAllocatorNotify_>();
+        tt::CallRefs refs;
+        refs.hold(pruned, [](void *p) { delete static_cast<std::deque<IMFSample_ *> *>(p); });
+        if (nr) refs.hold(nr, [](void *p) { delete static_cast<tt::ComBox<IMFVideoSampleAllocatorNotify_> *>(p); });
         {
             tt::ScopedLock l(lock_);
-            pruned.swap(free_);
+            pruned->swap(free_);
             used_.clear();
             cold_ = 0;
             init_gen_++;
@@ -1025,11 +1029,9 @@ public:
             attrs_ = nullptr;
             if (nr) *nr = notify_;
         }
-        tt::CallRefs refs;
-        if (nr) refs.hold(nr, [](void *p) { delete static_cast<tt::ComBox<IMFVideoSampleAllocatorNotify_> *>(p); });
         if (old_type) refs.hold(old_type, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
         if (old_attrs) refs.hold(old_attrs, [](void *p) { tt::com_release_safe(static_cast<IMFAttributes_ *>(p)); });
-        for (auto *s : pruned) refs.hold(s);
+        for (auto *s : *pruned) refs.hold(s);
         if (old_type) refs.undo(old_type);
         if (old_attrs) refs.undo(old_attrs);
         tt_mf_ifaces::IMFVideoSampleAllocatorNotifyEx_ *nex = nullptr;
@@ -1044,7 +1046,7 @@ public:
             }
         }
         if (nex) refs.hold(nex, [](void *p) { tt::com_release_safe(static_cast<tt_mf_ifaces::IMFVideoSampleAllocatorNotifyEx_ *>(p)); });
-        for (auto *s : pruned) {
+        for (auto *s : *pruned) {
             if (nex) { tt::AppCall app; nex->NotifyPrune(s); }
             refs.undo(s);
         }

@@ -3749,12 +3749,16 @@ static HRESULT walk_vb_sax_node(xmlNodePtr node,
                     if (hr < 0) return hr;
                 }
             }
-            std::u16string uri = (use_ns && cur->ns && cur->ns->href) ? utf8_to_u16(reinterpret_cast<const char *>(cur->ns->href)) : std::u16string();
-            std::u16string local = cur->name ? utf8_to_u16(reinterpret_cast<const char *>(cur->name)) : std::u16string();
-            std::u16string qname = local;
-            if (cur->ns && cur->ns->prefix) {
-                qname = utf8_to_u16(reinterpret_cast<const char *>(cur->ns->prefix)) + u":" + local;
-            }
+            auto elem_uri = [&]() -> std::u16string {
+                return (use_ns && cur->ns && cur->ns->href) ? utf8_to_u16(reinterpret_cast<const char *>(cur->ns->href)) : std::u16string();
+            };
+            auto elem_local = [&]() -> std::u16string {
+                return cur->name ? utf8_to_u16(reinterpret_cast<const char *>(cur->name)) : std::u16string();
+            };
+            auto elem_qname = [&]() -> std::u16string {
+                std::u16string l = elem_local();
+                return (cur->ns && cur->ns->prefix) ? (utf8_to_u16(reinterpret_cast<const char *>(cur->ns->prefix)) + u":" + l) : l;
+            };
             if (vb_ch) {
                 auto *bag_raw = new (std::nothrow) StandaloneSAXAttributes();
                 if (!bag_raw) return E_OUTOFMEMORY_;
@@ -3778,7 +3782,7 @@ static HRESULT walk_vb_sax_node(xmlNodePtr node,
                 IVBSAXAttributes *vb_atts = nullptr;
                 bag->QueryInterface(IID_IVBSAXAttributes, (void **)&vb_atts);
                 ScopedCom<IVBSAXAttributes> vb_atts_g(vb_atts);
-                BstrGuard bu(uri), bl(local), bq(qname);
+                BstrGuard bu(elem_uri()), bl(elem_local()), bq(elem_qname());
                 HRESULT hr = E_FAIL_;
                 { tt::AppCall app; hr = vb_ch->startElement(&bu.b, &bl.b, &bq.b, vb_atts); }
                 if (hr < 0) return hr;
@@ -3788,7 +3792,7 @@ static HRESULT walk_vb_sax_node(xmlNodePtr node,
                 if (hr < 0) return hr;
             }
             if (vb_ch) {
-                BstrGuard bu(uri), bl(local), bq(qname);
+                BstrGuard bu(elem_uri()), bl(elem_local()), bq(elem_qname());
                 HRESULT hr = E_FAIL_;
                 { tt::AppCall app; hr = vb_ch->endElement(&bu.b, &bl.b, &bq.b); }
                 if (hr < 0) return hr;
@@ -3819,17 +3823,22 @@ static HRESULT walk_vb_sax_node(xmlNodePtr node,
             if (sax_lex) { HRESULT hr; { tt::AppCall app; hr = sax_lex->endCDATA(); } if (hr < 0) return hr; }
             if (vb_lex)  { HRESULT hr; { tt::AppCall app; hr = vb_lex->endCDATA();  } if (hr < 0) return hr; }
         } else if (cur->type == XML_COMMENT_NODE) {
-            std::u16string c = cur->content ? utf8_to_u16(reinterpret_cast<const char *>(cur->content)) : std::u16string();
             if (sax_lex) {
                 tt::CallRefs crefs;
-                WCHAR *gc = stage_guest_wstr_i(crefs, c);
+                WCHAR *gc = nullptr;
+                int32_t clen = 0;
+                {
+                    std::u16string c = cur->content ? utf8_to_u16(reinterpret_cast<const char *>(cur->content)) : std::u16string();
+                    clen = (int32_t)c.size();
+                    gc = stage_guest_wstr_i(crefs, c);
+                }
                 if (!gc) return E_OUTOFMEMORY_;
                 HRESULT hr = E_FAIL_;
-                { tt::AppCall app; hr = sax_lex->comment(gc, (int32_t)c.size()); }
+                { tt::AppCall app; hr = sax_lex->comment(gc, clen); }
                 if (hr < 0) return hr;
             }
             if (vb_lex) {
-                BstrGuard bc(c);
+                BstrGuard bc(cur->content ? utf8_to_u16(reinterpret_cast<const char *>(cur->content)) : std::u16string());
                 HRESULT hr = E_FAIL_;
                 { tt::AppCall app; hr = vb_lex->comment(&bc.b); }
                 if (hr < 0) return hr;
@@ -5370,26 +5379,30 @@ public:
     {
         if (!ppunk || !tt_mem_writable(ppunk, sizeof(void *))) return E_POINTER_;
         SelfPinI<ParseErrorCollectionObj> self_pin(this);
-        std::vector<IUnknown *> raw;
-        pthread_mutex_lock(&mu_);
-        for (auto &it : items_) raw.push_back(it.get());
-        pthread_mutex_unlock(&mu_);
-        std::vector<IDispatch *> raw_disp;
         tt::CallRefs refs;
-        for (auto *u : raw) {
+        auto *raw = new (std::nothrow) std::vector<IUnknown *>();
+        auto *raw_disp = new (std::nothrow) std::vector<IDispatch *>();
+        if (!raw || !raw_disp) { delete raw; delete raw_disp; return E_OUTOFMEMORY_; }
+        refs.hold(raw, [](void *p) { delete static_cast<std::vector<IUnknown *> *>(p); });
+        refs.hold(raw_disp, [](void *p) { delete static_cast<std::vector<IDispatch *> *>(p); });
+        pthread_mutex_lock(&mu_);
+        raw->reserve(items_.size());
+        for (auto &it : items_) raw->push_back(it.get());
+        pthread_mutex_unlock(&mu_);
+        for (auto *u : *raw) {
             IDispatch *d = nullptr;
             if (u && probe_vtable(u, 3)) {
                 HRESULT qhr = E_NOINTERFACE_;
                 { tt::AppCall app; qhr = u->QueryInterface(StackGuid(IID_IDispatch_), (void **)&d); }
                 if (qhr >= 0 && d) {
                     refs.hold(d, [](void *p) { tt::com_release_safe(static_cast<IDispatch *>(p)); });
-                    raw_disp.push_back(d);
+                    raw_disp->push_back(d);
                 }
             }
         }
         std::vector<ComRef<IDispatch>> disp;
-        disp.reserve(raw_disp.size());
-        for (auto *d : raw_disp) {
+        disp.reserve(raw_disp->size());
+        for (auto *d : *raw_disp) {
             refs.give(d);
             disp.emplace_back(d, false);
         }
@@ -5784,21 +5797,27 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
     /* DTD declarations (startDTD / notationDecl / entityDecl / endDTD) */
     xmlDtdPtr dtd = xmlGetIntSubset(doc);
     if (dtd && (sax_lex || vb_lex || sax_decl || vb_decl || sax_dtd || vb_dtd)) {
-        std::u16string dname = dtd->name ? utf8_to_u16(reinterpret_cast<const char *>(dtd->name)) : std::u16string();
-        std::u16string dpub  = dtd->ExternalID ? utf8_to_u16(reinterpret_cast<const char *>(dtd->ExternalID)) : std::u16string();
-        std::u16string dsys  = dtd->SystemID ? utf8_to_u16(reinterpret_cast<const char *>(dtd->SystemID)) : std::u16string();
+        auto u16_xml = [](const xmlChar *s) -> std::u16string {
+            return s ? utf8_to_u16(reinterpret_cast<const char *>(s)) : std::u16string();
+        };
+        auto stage_xml = [&](tt::CallRefs &r, const xmlChar *s, int32_t &len) -> WCHAR * {
+            std::u16string tmp = u16_xml(s);
+            len = (int32_t)tmp.size();
+            return stage_guest_wstr_i(r, tmp);
+        };
         if (sax_lex) {
             tt::CallRefs srefs;
-            WCHAR *gn = stage_guest_wstr_i(srefs, dname);
-            WCHAR *gp = stage_guest_wstr_i(srefs, dpub);
-            WCHAR *gs = stage_guest_wstr_i(srefs, dsys);
+            int32_t ln = 0, lp = 0, ls = 0;
+            WCHAR *gn = stage_xml(srefs, dtd->name, ln);
+            WCHAR *gp = stage_xml(srefs, dtd->ExternalID, lp);
+            WCHAR *gs = stage_xml(srefs, dtd->SystemID, ls);
             if (!gn || !gp || !gs) return E_OUTOFMEMORY_;
             HRESULT hr = E_FAIL_;
-            { tt::AppCall app; hr = sax_lex->startDTD(gn, (int32_t)dname.size(), gp, (int32_t)dpub.size(), gs, (int32_t)dsys.size()); }
+            { tt::AppCall app; hr = sax_lex->startDTD(gn, ln, gp, lp, gs, ls); }
             if (hr < 0) return hr;
         }
         if (vb_lex) {
-            BstrGuard bn(dname), bp(dpub), bs(dsys);
+            BstrGuard bn(u16_xml(dtd->name)), bp(u16_xml(dtd->ExternalID)), bs(u16_xml(dtd->SystemID));
             HRESULT hr = E_FAIL_;
             { tt::AppCall app; hr = vb_lex->startDTD(&bn.b, &bp.b, &bs.b); }
             if (hr < 0) return hr;
@@ -5806,42 +5825,39 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
         for (xmlNodePtr dc = dtd->children; dc; dc = dc->next) {
             if (dc->type == XML_ENTITY_DECL) {
                 xmlEntityPtr ent = reinterpret_cast<xmlEntityPtr>(dc);
-                std::u16string en = ent->name ? utf8_to_u16(reinterpret_cast<const char *>(ent->name)) : std::u16string();
                 if (ent->etype == XML_INTERNAL_GENERAL_ENTITY || ent->etype == XML_INTERNAL_PARAMETER_ENTITY) {
-                    std::u16string ev = ent->content ? utf8_to_u16(reinterpret_cast<const char *>(ent->content)) : std::u16string();
                     if (sax_decl) {
                         tt::CallRefs srefs;
-                        WCHAR *gn = stage_guest_wstr_i(srefs, en);
-                        WCHAR *gv = stage_guest_wstr_i(srefs, ev);
+                        int32_t ln = 0, lv = 0;
+                        WCHAR *gn = stage_xml(srefs, ent->name, ln);
+                        WCHAR *gv = stage_xml(srefs, ent->content, lv);
                         if (!gn || !gv) return E_OUTOFMEMORY_;
                         HRESULT hr = E_FAIL_;
-                        { tt::AppCall app; hr = sax_decl->internalEntityDecl(gn, (int32_t)en.size(), gv, (int32_t)ev.size()); }
+                        { tt::AppCall app; hr = sax_decl->internalEntityDecl(gn, ln, gv, lv); }
                         if (hr < 0) return hr;
                     }
                     if (vb_decl) {
-                        BstrGuard bn(en), bv(ev);
+                        BstrGuard bn(u16_xml(ent->name)), bv(u16_xml(ent->content));
                         HRESULT hr = E_FAIL_;
                         { tt::AppCall app; hr = vb_decl->internalEntityDecl(&bn.b, &bv.b); }
                         if (hr < 0) return hr;
                     }
                 } else {
-                    std::u16string ep = ent->ExternalID ? utf8_to_u16(reinterpret_cast<const char *>(ent->ExternalID)) : std::u16string();
-                    std::u16string es = ent->SystemID ? utf8_to_u16(reinterpret_cast<const char *>(ent->SystemID)) : std::u16string();
                     if (ent->etype == XML_EXTERNAL_GENERAL_UNPARSED_ENTITY) {
-                        std::u16string nt = ent->content ? utf8_to_u16(reinterpret_cast<const char *>(ent->content)) : std::u16string();
                         if (sax_dtd) {
                             tt::CallRefs srefs;
-                            WCHAR *gn = stage_guest_wstr_i(srefs, en);
-                            WCHAR *gp = stage_guest_wstr_i(srefs, ep);
-                            WCHAR *gs = stage_guest_wstr_i(srefs, es);
-                            WCHAR *gnt = stage_guest_wstr_i(srefs, nt);
+                            int32_t ln = 0, lp = 0, ls = 0, lnt = 0;
+                            WCHAR *gn = stage_xml(srefs, ent->name, ln);
+                            WCHAR *gp = stage_xml(srefs, ent->ExternalID, lp);
+                            WCHAR *gs = stage_xml(srefs, ent->SystemID, ls);
+                            WCHAR *gnt = stage_xml(srefs, ent->content, lnt);
                             if (!gn || !gp || !gs || !gnt) return E_OUTOFMEMORY_;
                             HRESULT hr = E_FAIL_;
-                            { tt::AppCall app; hr = sax_dtd->unparsedEntityDecl(gn, (int32_t)en.size(), gp, (int32_t)ep.size(), gs, (int32_t)es.size(), gnt, (int32_t)nt.size()); }
+                            { tt::AppCall app; hr = sax_dtd->unparsedEntityDecl(gn, ln, gp, lp, gs, ls, gnt, lnt); }
                             if (hr < 0) return hr;
                         }
                         if (vb_dtd) {
-                            BstrGuard bn(en), bp(ep), bs(es), bnt(nt);
+                            BstrGuard bn(u16_xml(ent->name)), bp(u16_xml(ent->ExternalID)), bs(u16_xml(ent->SystemID)), bnt(u16_xml(ent->content));
                             HRESULT hr = E_FAIL_;
                             { tt::AppCall app; hr = vb_dtd->unparsedEntityDecl(&bn.b, &bp.b, &bs.b, &bnt.b); }
                             if (hr < 0) return hr;
@@ -5849,16 +5865,17 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
                     } else {
                         if (sax_decl) {
                             tt::CallRefs srefs;
-                            WCHAR *gn = stage_guest_wstr_i(srefs, en);
-                            WCHAR *gp = stage_guest_wstr_i(srefs, ep);
-                            WCHAR *gs = stage_guest_wstr_i(srefs, es);
+                            int32_t ln = 0, lp = 0, ls = 0;
+                            WCHAR *gn = stage_xml(srefs, ent->name, ln);
+                            WCHAR *gp = stage_xml(srefs, ent->ExternalID, lp);
+                            WCHAR *gs = stage_xml(srefs, ent->SystemID, ls);
                             if (!gn || !gp || !gs) return E_OUTOFMEMORY_;
                             HRESULT hr = E_FAIL_;
-                            { tt::AppCall app; hr = sax_decl->externalEntityDecl(gn, (int32_t)en.size(), gp, (int32_t)ep.size(), gs, (int32_t)es.size()); }
+                            { tt::AppCall app; hr = sax_decl->externalEntityDecl(gn, ln, gp, lp, gs, ls); }
                             if (hr < 0) return hr;
                         }
                         if (vb_decl) {
-                            BstrGuard bn(en), bp(ep), bs(es);
+                            BstrGuard bn(u16_xml(ent->name)), bp(u16_xml(ent->ExternalID)), bs(u16_xml(ent->SystemID));
                             HRESULT hr = E_FAIL_;
                             { tt::AppCall app; hr = vb_decl->externalEntityDecl(&bn.b, &bp.b, &bs.b); }
                             if (hr < 0) return hr;
@@ -5866,19 +5883,18 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
                     }
                 }
             } else if (dc->type == XML_ELEMENT_DECL) {
-                std::u16string en = dc->name ? utf8_to_u16(reinterpret_cast<const char *>(dc->name)) : std::u16string();
-                std::u16string em = u"ANY";
                 if (sax_decl) {
                     tt::CallRefs srefs;
-                    WCHAR *gn = stage_guest_wstr_i(srefs, en);
-                    WCHAR *gm = stage_guest_wstr_i(srefs, em);
+                    int32_t ln = 0;
+                    WCHAR *gn = stage_xml(srefs, dc->name, ln);
+                    WCHAR *gm = stage_guest_wstr_i(srefs, u"ANY");
                     if (!gn || !gm) return E_OUTOFMEMORY_;
                     HRESULT hr = E_FAIL_;
-                    { tt::AppCall app; hr = sax_decl->elementDecl(gn, (int32_t)en.size(), gm, (int32_t)em.size()); }
+                    { tt::AppCall app; hr = sax_decl->elementDecl(gn, ln, gm, 3); }
                     if (hr < 0) return hr;
                 }
                 if (vb_decl) {
-                    BstrGuard bn(en), bm(em);
+                    BstrGuard bn(u16_xml(dc->name)), bm(std::u16string(u"ANY"));
                     HRESULT hr = E_FAIL_;
                     { tt::AppCall app; hr = vb_decl->elementDecl(&bn.b, &bm.b); }
                     if (hr < 0) return hr;
@@ -5887,7 +5903,10 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
         }
         if (dtd->notations && (sax_dtd || vb_dtd)) {
             struct NotItem { std::u16string name, pub, sys; };
-            std::vector<NotItem> notations;
+            tt::CallRefs not_refs;
+            auto *notations = new (std::nothrow) std::vector<NotItem>();
+            if (!notations) return E_OUTOFMEMORY_;
+            not_refs.hold(notations, [](void *p) { delete static_cast<std::vector<NotItem> *>(p); });
             xmlHashScan(reinterpret_cast<xmlHashTablePtr>(dtd->notations), [](void *payload, void *data, const xmlChar *) {
                 auto *out = static_cast<std::vector<NotItem> *>(data);
                 xmlNotationPtr nt = static_cast<xmlNotationPtr>(payload);
@@ -5897,8 +5916,8 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
                     nt->PublicID ? utf8_to_u16(reinterpret_cast<const char *>(nt->PublicID)) : std::u16string(),
                     nt->SystemID ? utf8_to_u16(reinterpret_cast<const char *>(nt->SystemID)) : std::u16string()
                 });
-            }, &notations);
-            for (const auto &nt : notations) {
+            }, notations);
+            for (const auto &nt : *notations) {
                 if (sax_dtd) {
                     tt::CallRefs nrefs;
                     WCHAR *gn = stage_guest_wstr_i(nrefs, nt.name);
