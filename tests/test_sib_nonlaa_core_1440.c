@@ -157,7 +157,7 @@ static void test_dxva2_physical_monitors(void)
 
     SetLastError(0);
     ok = get_num((HMONITOR)(uintptr_t)0xDEAD, &cnt);
-    CHECK(!ok && GetLastError() == ERROR_INVALID_HANDLE, "dxva2 bad HMONITOR");
+    CHECK(!ok && GetLastError() == ERROR_INVALID_MONITOR_HANDLE, "dxva2 bad HMONITOR");
 }
 
 /* ================================================================== 4. SIB-BA-23: ntdll!toupper */

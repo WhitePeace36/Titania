@@ -279,7 +279,7 @@ static void test_mf_wfx(void)
     CHECK(MFInitMediaTypeFromWaveFormatEx(mt, &w, 16) == E_INVALIDARG, "size 16");
     w.cbSize = 4;
     CHECK(MFInitMediaTypeFromWaveFormatEx(mt, &w, sizeof w) == E_INVALIDARG, "cbSize past size");
-    CHECK(MFInitMediaTypeFromWaveFormatEx(mt, NULL, sizeof w) == E_INVALIDARG, "NULL format");
+    CHECK(MFInitMediaTypeFromWaveFormatEx(mt, NULL, sizeof w) == E_POINTER, "NULL format");
     w.cbSize = 0;
     /* zero rate and alignment are left out */
     CHECK(MFInitMediaTypeFromWaveFormatEx(mt, &w, sizeof w) == S_OK, "init");
