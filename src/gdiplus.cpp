@@ -1028,8 +1028,9 @@ static WINAPI GpStatus tt_GdipGetImagePaletteSize(GpImage *img, INT *size)
 }
 static WINAPI GpStatus tt_GdipGetImagePalette(GpImage *img, UINT *pal, INT size)
 {
+    if (!img || !pal || size < 0) return InvalidParameter;
+    if (img->type == ImageTypeMetafile) return GenericError;
     GpBitmap *b = (GpBitmap *)img;
-    if (!b || !pal || size < 0) return InvalidParameter;
     size_t n = b->pal.size(), eb = 0, need = 0;
     if (!tt::checked_mul(n, (size_t)4, &eb) || !tt::checked_add((size_t)8, eb, &need) || (size_t)size < need) return InvalidParameter;
     if (!tt_mem_writable(pal, need)) return InvalidParameter;
@@ -1040,6 +1041,7 @@ static WINAPI GpStatus tt_GdipGetImagePalette(GpImage *img, UINT *pal, INT size)
 static WINAPI GpStatus tt_GdipSetImagePalette(GpImage *img, const UINT *pal)
 {
     if (!gp_obj_valid(img, GP_KIND_IMAGE) || !pal || !tt_mem_readable(pal, 8)) return InvalidParameter;
+    if (img->type == ImageTypeMetafile) return GenericError;
     UINT flags = 0, cnt = 0;
     tt_read_once(flags, pal);
     tt_read_once(cnt, pal + 1);

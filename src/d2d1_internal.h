@@ -12,10 +12,13 @@
 #include <type_traits>
 #include <unordered_map>
 #include <pthread.h>
+#include "util/box_vec.h"
+#include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 
@@ -183,11 +186,13 @@ namespace d3d {
 template <class R, class... A> inline R call(void *obj, int slot, A... a)
 {
     typedef R (WINAPI *fn_t)(void *, A...);
+    tt::AppCall app;
     return ((fn_t)(*(void ***)obj)[slot])(obj, a...);
 }
-inline ULONG release(void *p) { return p ? ((tt::IUnknown *)p)->Release() : 0; }
-inline void addref(void *p) { if (p) ((tt::IUnknown *)p)->AddRef(); }
-inline HRESULT qi(void *p, const GUID &iid, void **out) { *out = nullptr; return ((tt::IUnknown *)p)->QueryInterface(iid, out); }
+inline ULONG release(void *p);
+inline void rel_unwind(void *p);
+inline void addref(void *p) { if (!p) return; tt::AppCall app; ((tt::IUnknown *)p)->AddRef(); }
+inline HRESULT qi(void *p, const GUID &iid, void **out) { *out = nullptr; if (!p) return E_POINTER; tt::AppCall app; return ((tt::IUnknown *)p)->QueryInterface(iid, out); }
 struct TEX2D_DESC { UINT Width, Height, MipLevels, ArraySize, Format, SampleCount, SampleQuality, Usage, BindFlags, CPUAccessFlags, MiscFlags; };
 struct BUFFER_DESC { UINT ByteWidth, Usage, BindFlags, CPUAccessFlags, MiscFlags, StructureByteStride; };
 struct SUBRESOURCE_DATA { const void *pSysMem; UINT SysMemPitch, SysMemSlicePitch; };
@@ -935,6 +940,28 @@ struct FUnlock {
     FUnlock &operator=(const FUnlock &) = delete;
 };
 
+/* Release a guest D3D11/DXGI COM pointer under tt::AppCall; if FLock is currently held,
+ * defer to Factory::dropped_faces so guest Release() never runs under FLock. */
+inline ULONG d3d::release(void *p)
+{
+    if (!p) return 0;
+    if (Factory *f = t_flock_factory) {
+        if (tt::try_vec_grow(f->dropped_faces, f->dropped_faces.size() + 1)) {
+            f->dropped_faces.push_back(static_cast<tt::IUnknown *>(p));
+            return 1;
+        }
+        FUnlock u(f);
+        tt::AppCall app;
+        return static_cast<tt::IUnknown *>(p)->Release();
+    }
+    tt::AppCall app;
+    return static_cast<tt::IUnknown *>(p)->Release();
+}
+inline void d3d::rel_unwind(void *p)
+{
+    if (p && !tt_unwind_ending && tt_probe_com_iface(p, 3, true)) d3d::release(p);
+}
+
 struct Multithread final : tt::Com<Multithread, ID2D1Multithread> {
     Factory *f;
     explicit Multithread(Factory *f_) : f(f_) { f->AddRef(); }
@@ -987,8 +1014,10 @@ template <class K> struct BytesHash {
     }
 };
 enum : size_t { MASK_CACHE_BYTES = 32u << 20, MASK_CACHE_MAX_AREA = 2048 * 2048, MASK_CACHE_ENTRIES = 4096 };
-void d2d_own_ctx_enter(uintptr_t fp, unsigned *at_out);
-void d2d_own_ctx_leave(unsigned at);
+void d2d_ctx_lock_enter(pthread_mutex_t *mu, uintptr_t fp, unsigned *at_out);
+void d2d_ctx_lock_leave(pthread_mutex_t *mu, unsigned at);
+struct SubmitBatch;
+void d2d_drop_submit_queue(SubmitBatch *head);
 
 struct Device final : tt::Com<Device, ID2D1Device7> {
     Factory *factory;
@@ -1013,7 +1042,15 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     struct Cmd { UINT op; void *res, *srv, *samp, *mask; int x0, y0, x1, y1; UINT blend, inst; size_t off, len; float col[4]; };
     std::vector<Cmd> cmds;
     std::vector<uint8_t> data;
+    std::vector<tt::IUnknown *> batch_owners;  /* Titania Bitmap/GradientStops refs keeping cmds' SRVs/RTVs alive without guest AddRef under FLock */
+    pthread_mutex_t q_mu = PTHREAD_MUTEX_INITIALIZER; /* leaf lock: submit_head/tail, active_submits, has_cmds, mask_retire */
+    pthread_mutex_t ctx_mu = PTHREAD_MUTEX_INITIALIZER; /* recursive unwind-safe lock serializing ctx on !own devices */
+    SubmitBatch *submit_head = nullptr, *submit_tail = nullptr;
+    uint32_t active_submits = 0;
+    bool has_cmds = false;
+    std::vector<void *> mask_retire;           /* evicted mask textures/SRVs retired once active_submits == 0 && !has_cmds */
     int mask_x = 0, mask_y = 0, mask_h = 0;   /* shelf packing of this batch's masks */
+    void keep_owner(tt::IUnknown *o) { if (o) { o->AddRef(); batch_owners.push_back(o); } }
     size_t push_data(const void *p, size_t n)
     {
         size_t o = data.size();
@@ -1023,7 +1060,7 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     }
     Cmd &record(UINT op, void *res = nullptr, void *srv = nullptr, void *samp = nullptr, void *mask_ = nullptr)
     {
-        for (void *p : { res, srv, samp, mask_ }) d3d::addref(p);
+        if (cmds.empty()) { tt::ScopedLock ql(q_mu); has_cmds = true; }
         Cmd c = {};
         c.op = op; c.res = res; c.srv = srv; c.samp = samp; c.mask = mask_;
         cmds.push_back(c);
@@ -1031,12 +1068,21 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     }
     void drop_cmds()
     {
-        for (Cmd &c : cmds) for (void *p : { c.res, c.srv, c.samp, c.mask }) d3d::release(p);
         cmds.clear();
         data.clear();
         if (data.capacity() > (64u << 20)) data.shrink_to_fit();
+        std::vector<tt::IUnknown *> owners;
+        owners.swap(batch_owners);
+        std::vector<void *> retire;
+        {
+            tt::ScopedLock ql(q_mu);
+            has_cmds = false;
+            if (active_submits == 0 && !mask_retire.empty()) retire.swap(mask_retire);
+        }
         mask_x = mask_y = mask_h = 0;
         bound = nullptr;
+        for (tt::IUnknown *o : owners) o->Release();
+        for (void *p : retire) d3d::release(p);
     }
     void setup_pipeline();
     bool opacity_pipeline();
@@ -1070,10 +1116,24 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     void mask_erase(std::unordered_map<MaskKey, MaskSlot, BytesHash<MaskKey>>::iterator it)
     {
         mask_bytes -= it->second.bytes();
-        d3d::release(it->second.srv);
-        d3d::release(it->second.tex);
+        void *srv = it->second.srv, *tex = it->second.tex;
         lru.erase(it->second.pos);
         masks.erase(it);
+        bool defer = false;
+        {
+            tt::ScopedLock ql(q_mu);
+            if (has_cmds || active_submits > 0) {
+                if (srv) mask_retire.push_back(srv);
+                if (tex) mask_retire.push_back(tex);
+                defer = true;
+            }
+        }
+        if (!defer) {
+            tt::UnwindUndo tex_u(tex, d3d::rel_unwind);
+            d3d::release(srv);
+            tex_u.end();
+            d3d::release(tex);
+        }
     }
     MaskSlot &mask_insert(const MaskKey &k, const MaskSlot &slot)
     {
@@ -1104,7 +1164,15 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
         while ((mask_bytes > budget || masks.size() >= MASK_CACHE_ENTRIES) && !lru.empty()) mask_erase(masks.find(lru.front()));
     }
     UINT64 max_texture_memory = ~0ull;
-    Device(Factory *f, bool own_) : factory(f), own(own_) { f->AddRef(); }
+    Device(Factory *f, bool own_) : factory(f), own(own_)
+    {
+        pthread_mutexattr_t a;
+        pthread_mutexattr_init(&a);
+        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&ctx_mu, &a);
+        pthread_mutexattr_destroy(&a);
+        f->AddRef();
+    }
     /* the factory's shared device is found by Factory::shared_device under the factory lock: the
      * last Release happens under it too */
     ULONG WINAPI Release() override
@@ -1128,11 +1196,21 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
         for (void *p : { state, vs, ps, ps_op, cb_op, ps_fx, ps_kernel, rs, cb, mask, mask_srv }) d3d::release(p);
         for (void *b : blend) d3d::release(b);
         for (auto &a : samplers) for (auto &b : a) for (void *s : b) d3d::release(s);
+        SubmitBatch *leftover = nullptr;
+        {
+            tt::ScopedLock ql(q_mu);
+            leftover = submit_head;
+            submit_head = submit_tail = nullptr;
+            active_submits = 0;
+        }
+        if (leftover) d2d_drop_submit_queue(leftover);
         drop_cmds();
         atlas_reset();
         masks_trim(0);
         for (void *p : { atlas_srv, atlas, gbuf_srv, gbuf }) d3d::release(p);
         d3d::release(ctx1); d3d::release(ctx); d3d::release(dev);
+        pthread_mutex_destroy(&ctx_mu);
+        pthread_mutex_destroy(&q_mu);
         factory->Release();
     }
     HRESULT init(void *d3d_dev);
@@ -1161,32 +1239,40 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     HRESULT WINAPI CreateDeviceContext6(UINT32 o, ID2D1DeviceContext6 **out) override { return CreateDeviceContext1(o, (ID2D1DeviceContext1 **)out); }
     HRESULT WINAPI CreateDeviceContext7(UINT32 o, ID2D1DeviceContext7 **out) override { return CreateDeviceContext1(o, (ID2D1DeviceContext1 **)out); }
     /* the contexts of a device share one batch: submitting it flushes all that draw into the bitmap */
-    void WINAPI FlushDeviceContexts(ID2D1Bitmap *) override { FLock l(factory); submit(); }
+    void WINAPI FlushDeviceContexts(ID2D1Bitmap *) override { submit(); }
     HRESULT WINAPI GetDxgiDevice(tt::IUnknown **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (own) return D2DERR_INVALID_CALL;   /* Windows: a device a render target made for itself does not hand its device out */
-        return d3d::qi(dev, IID_IDXGIDevice_, (void **)out);
+        AddRef();
+        tt::UnwindUndo self_u(static_cast<ID2D1Device7 *>(this), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+        HRESULT hr = d3d::qi(dev, IID_IDXGIDevice_, (void **)out);
+        self_u.end();
+        Release();
+        return hr;
     }
     /* shortcut: only kept (colour glyphs are not drawn); Windows does not document its default, this is the mask cache's budget */
     UINT64 color_glyph_cache = MASK_CACHE_BYTES;
     void WINAPI SetMaximumColorGlyphCacheMemory(UINT64 n) override { FLock l(factory); color_glyph_cache = n; }
     UINT64 WINAPI GetMaximumColorGlyphCacheMemory() override { FLock l(factory); return color_glyph_cache; }
 };
-/* Serializes ID3D11DeviceContext use on shared internal D2D1 devices; non-region mutex registered
- * in tt_unwind_locks (matching FLock) so guest SEH faults/unwinds never abort or leak the lock. */
+/* Serializes ID3D11DeviceContext use on both shared internal devices (global g_internal_ctx_mu)
+ * and application-supplied devices (per-device Device::ctx_mu); recursive non-region mutex
+ * registered in tt_unwind_locks (matching FLock) so guest SEH unwinds never leak the lock. */
 struct OwnCtxLock {
-    bool own;
+    pthread_mutex_t *mu;
+    bool active;
     unsigned at;
     __attribute__((always_inline)) explicit OwnCtxLock(const Device *d)
-        : own(d && d->own), at(0xFFFFFFFFu)
+        : mu(d && !d->own ? const_cast<pthread_mutex_t *>(&d->ctx_mu) : nullptr),
+          active(d != nullptr), at(0xFFFFFFFFu)
     {
-        if (own) d2d_own_ctx_enter((uintptr_t)__builtin_frame_address(0), &at);
+        if (active) d2d_ctx_lock_enter(mu, (uintptr_t)__builtin_frame_address(0), &at);
     }
     __attribute__((always_inline)) ~OwnCtxLock()
     {
-        if (own) d2d_own_ctx_leave(at);
+        if (active) d2d_ctx_lock_leave(mu, at);
     }
     OwnCtxLock(const OwnCtxLock &) = delete;
     OwnCtxLock &operator=(const OwnCtxLock &) = delete;
@@ -1246,7 +1332,7 @@ struct Bitmap final : Com<Bitmap, ID2D1Bitmap1> {
     UINT32 w = 0, h = 0, options = 0;
     D2D1_PIXEL_FORMAT pf = {};
     float dpix = 96, dpiy = 96;
-    bool mapped = false;
+    uint8_t map_state = 0;   /* 0=unmapped, 1=mapping, 2=mapped */
     bool wic_target = false;
     ColorContext *color = nullptr;
     tt::IUnknown *shared_lock = nullptr;
@@ -1256,7 +1342,7 @@ struct Bitmap final : Com<Bitmap, ID2D1Bitmap1> {
     ~Bitmap()
     {
         unpublish();
-        if (shared_lock) { tt::AppCall ac; shared_lock->Release(); }
+        d3d::release(shared_lock);
         if (color) color->Release();
         d3d::release(rtv); d3d::release(srv); d3d::release(tex);
         dev->Release();
@@ -1283,11 +1369,16 @@ struct Bitmap final : Com<Bitmap, ID2D1Bitmap1> {
     UINT32 WINAPI GetOptions() override { return options; }
     HRESULT WINAPI GetSurface(tt::IUnknown **s) override
     {
-        if (!s) return E_POINTER;
+        if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER;
         *s = nullptr;
         if (wic_target) return E_FAIL;
         if (!tex || dev->own) return D2DERR_INVALID_CALL;
-        return d3d::qi(tex, IID_IDXGISurface_, (void **)s);
+        AddRef();
+        tt::UnwindUndo self_u(static_cast<ID2D1Bitmap1 *>(this), [](void *p) { static_cast<ID2D1Bitmap1 *>(p)->Release(); });
+        HRESULT hr = d3d::qi(tex, IID_IDXGISurface_, (void **)s);
+        self_u.end();
+        Release();
+        return hr;
     }
     HRESULT WINAPI Map(UINT32 opts, D2D1_MAPPED_RECT *m) override;
     HRESULT WINAPI Unmap() override;
@@ -1376,13 +1467,52 @@ struct GradientStops final : Com<GradientStops, ID2D1GradientStopCollection1> {
         }
         d3d::TEX2D_DESC td = { 256, 1, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM_, 1, 0, d3d::USAGE_DEFAULT, d3d::BIND_SHADER_RESOURCE, 0, 0 };
         d3d::SUBRESOURCE_DATA init = { px, sizeof px, 0 };
-        Ramp r = { d->dev, nullptr, nullptr };
-        if (FAILED(d3d::create_tex2d(d->dev, &td, &init, &r.tex)) || FAILED(d3d::create_srv(d->dev, r.tex, &r.srv))) {
-            d3d::release(r.tex);
-            return nullptr;
+        void *ddev = d->dev;
+        Ramp r = { ddev, nullptr, nullptr };
+        AddRef();
+        tt::UnwindUndo self_u(static_cast<ID2D1GradientStopCollection1 *>(this), [](void *p) { static_cast<ID2D1GradientStopCollection1 *>(p)->Release(); });
+        d->AddRef();
+        tt::UnwindUndo dev_u(static_cast<ID2D1Device7 *>(d), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+        {
+            FUnlock unl(factory);
+            tt::UnwindUndo tex_u(nullptr, d3d::rel_unwind), srv_u(nullptr, d3d::rel_unwind), ddev_u(nullptr, d3d::rel_unwind);
+            if (SUCCEEDED(d3d::create_tex2d(ddev, &td, &init, &r.tex)) && r.tex) {
+                tex_u.held(r.tex);
+                if (SUCCEEDED(d3d::create_srv(ddev, r.tex, &r.srv)) && r.srv) {
+                    srv_u.held(r.srv);
+                    d3d::addref(ddev);
+                    ddev_u.held(ddev);
+                    ddev_u.end();
+                    srv_u.end();
+                    tex_u.end();
+                } else {
+                    tex_u.end();
+                    d3d::release(r.tex);
+                    r.tex = r.srv = nullptr;
+                }
+            } else {
+                r.tex = r.srv = nullptr;
+            }
         }
-        d3d::addref(r.dev);
+        dev_u.end();
+        d->Release();
+        if (!r.srv) { self_u.end(); Release(); return nullptr; }
+        for (auto &ex : ramps) {
+            if (ex.dev == ddev) {
+                tt::UnwindUndo dev_ru(r.dev, d3d::rel_unwind), tex_ru(r.tex, d3d::rel_unwind);
+                d3d::release(r.srv);
+                tex_ru.end();
+                d3d::release(r.tex);
+                dev_ru.end();
+                d3d::release(r.dev);
+                self_u.end();
+                Release();
+                return ex.srv;
+            }
+        }
         ramps.push_back(r);
+        self_u.end();
+        Release();
         return r.srv;
     }
 };

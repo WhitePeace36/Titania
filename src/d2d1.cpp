@@ -131,31 +131,32 @@ struct InternalD3dSlot {
 static pthread_mutex_t g_internal_d3d_mu = PTHREAD_MUTEX_INITIALIZER;
 static InternalD3dSlot *g_internal_d3d = nullptr;
 static pthread_mutex_t g_internal_ctx_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-static void d2d_own_ctx_unlock_cb(void *) { pthread_mutex_unlock(&g_internal_ctx_mu); }
-void d2d_own_ctx_enter(uintptr_t fp, unsigned *at_out)
+static void d2d_ctx_unlock_cb(void *p) { pthread_mutex_unlock(p ? static_cast<pthread_mutex_t *>(p) : &g_internal_ctx_mu); }
+void d2d_ctx_lock_enter(pthread_mutex_t *mu, uintptr_t fp, unsigned *at_out)
 {
+    pthread_mutex_t *m = mu ? mu : &g_internal_ctx_mu;
     auto publish = [&]() {
         unsigned n = tt_unwind_locks.n;
         *at_out = n;
         if (n < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
-            tt_unwind_locks.e[n] = { fp, nullptr, d2d_own_ctx_unlock_cb, ++tt_unwind_seq };
+            tt_unwind_locks.e[n] = { fp, mu, d2d_ctx_unlock_cb, ++tt_unwind_seq };
             tt_unwind_locks.n = n + 1;
         }
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
     };
     {
         tt::NoStop ns;
-        if (!pthread_mutex_trylock(&g_internal_ctx_mu)) { publish(); return; }
+        if (!pthread_mutex_trylock(m)) { publish(); return; }
     }
     tt::may_end();
     tt::NoStop ns;
-    tt_mutex_lock_blocked(&g_internal_ctx_mu);
+    tt_mutex_lock_blocked(m);
     publish();
 }
-void d2d_own_ctx_leave(unsigned at)
+void d2d_ctx_lock_leave(pthread_mutex_t *mu, unsigned at)
 {
     tt::NoStop ns;
-    pthread_mutex_unlock(&g_internal_ctx_mu);
+    pthread_mutex_unlock(mu ? mu : &g_internal_ctx_mu);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
 }
@@ -188,8 +189,12 @@ Factory::~Factory()
     pthread_mutex_destroy(&lock);
 }
 
+static void internal_d3d_detach_keep(void *p) { internal_d3d_detach(static_cast<InternalD3dSlot *>(p), false); }
+
 HRESULT Factory::internal_device(void **out)
 {
+    AddRef();
+    tt::UnwindUndo self_u(static_cast<ID2D1Factory1 *>(this), [](void *p) { static_cast<ID2D1Factory1 *>(p)->Release(); });
     InternalD3dSlot *cur = nullptr;
     {
         FLock l(this);
@@ -200,10 +205,14 @@ HRESULT Factory::internal_device(void **out)
         }
     }
     if (cur) {
+        tt::UnwindUndo cur_u(cur, internal_d3d_detach_keep);
         if (d3d::removed_reason(cur->dev) == S_OK) {
             d3d::addref(cur->dev);
             *out = cur->dev;
+            cur_u.end();
             internal_d3d_detach(cur, false);
+            self_u.end();
+            Release();
             return S_OK;
         }
         InternalD3dSlot *stale = nullptr;
@@ -211,6 +220,7 @@ HRESULT Factory::internal_device(void **out)
             FLock l(this);
             if (d3d_slot == cur) { stale = d3d_slot; d3d_slot = nullptr; }
         }
+        cur_u.end();
         if (stale) internal_d3d_detach(stale, true);
         internal_d3d_detach(cur, true);
     }
@@ -225,7 +235,9 @@ HRESULT Factory::internal_device(void **out)
             cand->holders++;
         }
     }
+    tt::UnwindUndo cand_u(cand, internal_d3d_detach_keep);
     if (cand && d3d::removed_reason(cand->dev) != S_OK) {
+        cand_u.held(nullptr);
         internal_d3d_detach(cand, true);
         cand = nullptr;
     }
@@ -233,22 +245,29 @@ HRESULT Factory::internal_device(void **out)
         /* Load d3d11.dll and create the D3D11 device outside FLock to avoid AB/BA with tt_loader_lock. */
         typedef HRESULT (WINAPI *create_t)(void *, UINT, HMODULE, UINT, const UINT *, UINT, UINT, void **, UINT *, void **);
         auto create = (create_t)native_proc("d3d11.dll", "D3D11CreateDevice");
-        if (!create) return D2DERR_NO_HARDWARE_DEVICE;
+        if (!create) { self_u.end(); Release(); return D2DERR_NO_HARDWARE_DEVICE; }
         static const UINT levels[] = { 0xb000, 0xa100, 0xa000 };
         UINT fl = 0;
         void *fresh = nullptr;
-        HRESULT hr = create(nullptr, 1 /* HARDWARE */, nullptr, 0x20 /* BGRA_SUPPORT */, levels, 3, 7, &fresh, &fl, nullptr);
-        if (FAILED(hr)) return hr;
+        HRESULT hr;
+        {
+            tt::AppCall ac;
+            hr = create(nullptr, 1 /* HARDWARE */, nullptr, 0x20 /* BGRA_SUPPORT */, levels, 3, 7, &fresh, &fl, nullptr);
+        }
+        if (FAILED(hr) || !fresh) { self_u.end(); Release(); return FAILED(hr) ? hr : E_FAIL; }
+        tt::UnwindUndo fresh_u(fresh, d3d::rel_unwind);
         /* Enable D3D11 multithread protection so concurrent IDXGISwapChain::Present/ResizeBuffers
          * across factories sharing this internal device safely synchronize with Device::ctx calls. */
         static const GUID IID_ID3D10Multithread_ = { 0x9b7e4e00, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 } };
         void *mt = nullptr;
         if (SUCCEEDED(d3d::qi(fresh, IID_ID3D10Multithread_, &mt)) && mt) {
+            tt::UnwindUndo mt_u(mt, d3d::rel_unwind);
             d3d::call<BOOL>(mt, 5, (BOOL)TRUE);
+            mt_u.end();
             d3d::release(mt);
         }
         auto *ns = new (std::nothrow) InternalD3dSlot{ fresh, 1 };
-        if (!ns) { d3d::release(fresh); return E_OUTOFMEMORY; }
+        if (!ns) { fresh_u.end(); d3d::release(fresh); self_u.end(); Release(); return E_OUTOFMEMORY; }
         void *loser = nullptr;
         {
             tt::ScopedLock l(g_internal_d3d_mu);
@@ -262,6 +281,8 @@ HRESULT Factory::internal_device(void **out)
                 ns = nullptr;
             }
         }
+        fresh_u.end();
+        cand_u.held(cand);
         if (ns) delete ns;
         if (loser) d3d::release(loser);
     }
@@ -281,10 +302,17 @@ HRESULT Factory::internal_device(void **out)
             use->holders++;   /* temporary pin for off-lock AddRef below */
         }
     }
+    cand_u.end();
+    tt::UnwindUndo use_u(use, internal_d3d_detach_keep);
+    tt::UnwindUndo drop_u(drop_cand, internal_d3d_detach_keep);
     d3d::addref(use->dev);
     *out = use->dev;
+    drop_u.end();
+    use_u.end();
     internal_d3d_detach(use, false);
     if (drop_cand) internal_d3d_detach(drop_cand, false);
+    self_u.end();
+    Release();
     return S_OK;
 }
 
@@ -323,8 +351,10 @@ HRESULT Device::init(void *d3d_dev)
         /* Direct2D's own pipeline state on the application's device */
         void *dev1 = nullptr;
         if (SUCCEEDED(d3d::qi(dev, IID_ID3D11Device1_, &dev1)) && dev1) {
+            tt::UnwindUndo dev1_u(dev1, d3d::rel_unwind);
             if (SUCCEEDED(d3d::qi(ctx, IID_ID3D11DeviceContext1_, &ctx1)) && ctx1 && FAILED(d3d::create_state(dev1, d3d::feature_level(dev), &state)))
                 state = nullptr;
+            dev1_u.end();
             d3d::release(dev1);
         }
         if (!state) TT_FIXME("d2d1: no ID3DDeviceContextState: Direct2D changes the application's D3D11 state\n");
@@ -335,8 +365,7 @@ void Device::setup_pipeline()
 {
     /* D2D's own state object keeps the pipeline between batches; anywhere else it is bound for
      * every batch (a few calls), whatever else used the context in between */
-    if (pipeline_set) return;
-    if (state) pipeline_set = true;
+    if (__atomic_load_n(&pipeline_set, __ATOMIC_ACQUIRE)) return;
     void *c = ctx;
     d3d::ia_topology(c, 5 /* TRIANGLESTRIP */);
     d3d::ia_layout(c);
@@ -348,14 +377,44 @@ void Device::setup_pipeline()
     d3d::ps_cb(c, cb);
     d3d::rs_state(c, rs);
     d3d::om_ds(c);
+    if (state) __atomic_store_n(&pipeline_set, true, __ATOMIC_RELEASE);
 }
 /* the shader for draws with an opacity brush and its constants, on first use */
 bool Device::opacity_pipeline()
 {
-    if (!ps_op && FAILED(d3d::create_ps(dev, d2d1_ps_op, sizeof d2d1_ps_op, &ps_op))) ps_op = nullptr;
-    d3d::BUFFER_DESC bd = { sizeof(Params), d3d::USAGE_DYNAMIC, d3d::BIND_CONSTANT_BUFFER, d3d::CPU_WRITE, 0, 0 };
-    if (!cb_op && FAILED(d3d::create_buffer(dev, &bd, &cb_op))) cb_op = nullptr;
-    return ps_op && cb_op;
+    if (ps_op && cb_op) return true;
+    bool need_ps = !ps_op, need_cb = !cb_op;
+    void *nps = nullptr, *ncb = nullptr;
+    AddRef();
+    tt::UnwindUndo self_u(static_cast<ID2D1Device7 *>(this), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+    {
+        FUnlock unl(factory);
+        tt::UnwindUndo ps_u(nullptr, d3d::rel_unwind), cb_u(nullptr, d3d::rel_unwind);
+        if (need_ps) {
+            if (SUCCEEDED(d3d::create_ps(dev, d2d1_ps_op, sizeof d2d1_ps_op, &nps)) && nps) ps_u.held(nps);
+            else nps = nullptr;
+        }
+        if (need_cb) {
+            d3d::BUFFER_DESC bd = { sizeof(Params), d3d::USAGE_DYNAMIC, d3d::BIND_CONSTANT_BUFFER, d3d::CPU_WRITE, 0, 0 };
+            if (SUCCEEDED(d3d::create_buffer(dev, &bd, &ncb)) && ncb) cb_u.held(ncb);
+            else ncb = nullptr;
+        }
+        cb_u.end();
+        ps_u.end();
+    }
+    void *drop_ps = nullptr, *drop_cb = nullptr;
+    if (nps) { if (!ps_op) ps_op = nps; else drop_ps = nps; }
+    if (ncb) { if (!cb_op) cb_op = ncb; else drop_cb = ncb; }
+    if (drop_ps || drop_cb) {
+        tt::UnwindUndo cb_ru(drop_cb, d3d::rel_unwind);
+        if (drop_ps) d3d::release(drop_ps);
+        cb_ru.end();
+        if (drop_cb) d3d::release(drop_cb);
+    }
+    bool ok = ps_op && cb_op;
+    self_u.end();
+    Release();
+    return ok;
 }
 /* the blend state of a composite mode (premultiplied source and destination); plain source over on failure */
 UINT Device::composite_blend(UINT32 mode)
@@ -364,101 +423,255 @@ UINT Device::composite_blend(UINT32 mode)
     static const UINT f[13][2] = { { ONE, INV_SRC_A }, { INV_DST_A, ONE }, { DST_A, ZERO }, { ZERO, SRC_A }, { INV_DST_A, ZERO }, { ZERO, INV_SRC_A },
         { DST_A, INV_SRC_A }, { INV_DST_A, SRC_A }, { INV_DST_A, INV_SRC_A }, { ONE, ONE }, { ONE, ZERO }, { ONE, ZERO }, { INV_DST_COLOR, INV_SRC_A } };
     if (mode == 0 || mode >= 13) return 0;
-    void *&s = blend[5 + mode];
-    if (!s) {
-        bool invert_mode = mode == D2D1_COMPOSITE_MODE_MASK_INVERT;   /* changes colours only */
-        d3d::BLEND_DESC b = {};
-        b.RenderTarget[0] = { TRUE, f[mode][0], f[mode][1], 1 /* ADD */, invert_mode ? (UINT)ZERO : f[mode][0], invert_mode ? (UINT)ONE : f[mode][1], 1, 0xf };
-        if (FAILED(d3d::create_blend(dev, &b, &s))) { s = nullptr; return 0; }
+    if (blend[5 + mode]) return 5 + mode;
+    bool invert_mode = mode == D2D1_COMPOSITE_MODE_MASK_INVERT;   /* changes colours only */
+    d3d::BLEND_DESC b = {};
+    b.RenderTarget[0] = { TRUE, f[mode][0], f[mode][1], 1 /* ADD */, invert_mode ? (UINT)ZERO : f[mode][0], invert_mode ? (UINT)ONE : f[mode][1], 1, 0xf };
+    void *nb = nullptr;
+    AddRef();
+    tt::UnwindUndo self_u(static_cast<ID2D1Device7 *>(this), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+    {
+        FUnlock unl(factory);
+        if (FAILED(d3d::create_blend(dev, &b, &nb))) nb = nullptr;
     }
-    return 5 + mode;
+    if (nb) { if (!blend[5 + mode]) blend[5 + mode] = nb; else d3d::release(nb); }
+    UINT res = blend[5 + mode] ? (5 + mode) : 0;
+    self_u.end();
+    Release();
+    return res;
+}
+struct SubmitBatch {
+    SubmitBatch *next = nullptr;
+    Device *dev = nullptr;
+    std::vector<Device::Cmd> cmds;
+    std::vector<uint8_t> data;
+    std::vector<tt::IUnknown *> owners;
+    std::vector<void *> retire;
+    void *blends[5 + 13] = {};
+    void *prev_state = nullptr;
+    void *mapped_res = nullptr;
+    bool state_swapped = false;
+    bool counted = false;
+    size_t owner_i = 0;
+    size_t retire_i = 0;
+};
+static void submit_batch_cleanup(void *p)
+{
+    auto *b = static_cast<SubmitBatch *>(p);
+    if (!b) return;
+    tt::UnwindUndo again(b, submit_batch_cleanup);
+    if (b->mapped_res) {
+        void *mr = b->mapped_res;
+        b->mapped_res = nullptr;
+        if (!tt_unwind_ending && b->dev) { OwnCtxLock cl(b->dev); d3d::unmap(b->dev->ctx, mr); }
+    }
+    if (b->state_swapped) {
+        b->state_swapped = false;
+        if (!tt_unwind_ending && b->dev) { OwnCtxLock cl(b->dev); d3d::swap_state(b->dev->ctx1, b->prev_state, nullptr); }
+    }
+    if (b->prev_state) {
+        void *ps = b->prev_state;
+        b->prev_state = nullptr;
+        if (!tt_unwind_ending) d3d::release(ps);
+    }
+    while (b->owner_i < b->owners.size()) {
+        tt::IUnknown *o = b->owners[b->owner_i++];
+        if (o && !tt_unwind_ending) o->Release();
+    }
+    if (b->counted && b->dev) {
+        b->counted = false;
+        tt::ScopedLock ql(b->dev->q_mu);
+        if (b->dev->active_submits) b->dev->active_submits--;
+        if (b->dev->active_submits == 0 && !b->dev->has_cmds && !b->dev->mask_retire.empty())
+            b->retire.swap(b->dev->mask_retire);
+    }
+    while (b->retire_i < b->retire.size()) {
+        void *r = b->retire[b->retire_i++];
+        if (r && !tt_unwind_ending) d3d::release(r);
+    }
+    if (b->dev) {
+        Device *d = b->dev;
+        b->dev = nullptr;
+        if (!tt_unwind_ending) d->Release();
+    }
+    again.end();
+    delete b;
+}
+void d2d_drop_submit_queue(SubmitBatch *head)
+{
+    while (head) {
+        SubmitBatch *b = head;
+        head = b->next;
+        b->next = nullptr;
+        b->counted = false;
+        b->dev = nullptr;
+        submit_batch_cleanup(b);
+    }
 }
 void Device::submit()
 {
-    fx_work = 0;
-    fx_bytes = 0;
-    if (cmds.empty()) { bound = nullptr; return; }
-    OwnCtxLock cl(this);
-    void *c = ctx;
-    if (state) d3d::swap_state(ctx1, state, &prev_state);
-    setup_pipeline();
-    void *cur_blend = nullptr, *cur_samp = nullptr;
-    bool no_constants = false;   /* until C_OPACITY_END: the shader would run with stale ones (an effect's loop counts) */
-    for (Cmd &k : cmds) {
-        if (no_constants && k.op == C_DRAW) continue;
-        switch (k.op) {
-        case C_TARGET: {
-            d3d::ps_srv(c, nullptr, nullptr);
-            d3d::om_rt(c, k.res);
-            d3d::VIEWPORT vp = { 0, 0, (float)k.x1, (float)k.y1, 0, 1 };
-            d3d::rs_viewport(c, &vp);
-            break;
-        }
-        case C_CLEAR: d3d::clear_rtv(c, k.res, k.col); break;
-        case C_UPDATE: {
-            d3d::BOX box = { (UINT)k.x0, (UINT)k.y0, 0, (UINT)k.x1, (UINT)k.y1, 1 };
-            d3d::update(c, k.res, &box, &data[k.off], k.inst);
-            break;
-        }
-        case C_DRAW: {
-            d3d::MAPPED m;
-            if (FAILED(d3d::map(c, cb, d3d::MAP_WRITE_DISCARD, &m))) break;
-            memcpy(m.pData, &data[k.off], sizeof(Params));
-            d3d::unmap(c, cb);
-            if (k.inst) {
-                if (FAILED(d3d::map(c, gbuf, d3d::MAP_WRITE_DISCARD, &m))) break;
-                memcpy(m.pData, &data[k.off + sizeof(Params)], k.len);
-                d3d::unmap(c, gbuf);
+    bool need_drain = false;
+    {
+        FLock l(factory);
+        fx_work = 0;
+        fx_bytes = 0;
+        if (!cmds.empty()) {
+            auto *b = new (std::nothrow) SubmitBatch();
+            if (!b) {
+                drop_cmds();
+            } else {
+                b->cmds.swap(cmds);
+                b->data.swap(data);
+                b->owners.swap(batch_owners);
+                memcpy(b->blends, blend, sizeof blend);
+                b->counted = true;
+                mask_x = mask_y = mask_h = 0;
+                bound = nullptr;
+                tt::ScopedLock ql(q_mu);
+                if (submit_tail) submit_tail->next = b;
+                else submit_head = b;
+                submit_tail = b;
+                active_submits++;
+                has_cmds = false;
+                need_drain = true;
             }
-            d3d::ps_srv(c, k.srv, k.mask);
-            if (k.samp != cur_samp) { d3d::ps_sampler(c, k.samp); cur_samp = k.samp; }
-            if (blend[k.blend] != cur_blend) { d3d::om_blend(c, blend[k.blend]); cur_blend = blend[k.blend]; }
-            d3d::D3DRECT r = { k.x0, k.y0, k.x1, k.y1 };
-            d3d::rs_scissor(c, &r);
-            if (k.inst) { d3d::vs_srv(c, gbuf_srv); d3d::draw_instanced(c, 4, k.inst); }
-            else d3d::draw(c, 4);
-            break;
-        }
-        case C_OPACITY: {
-            d3d::MAPPED m;
-            no_constants = FAILED(d3d::map(c, cb_op, d3d::MAP_WRITE_DISCARD, &m));
-            if (no_constants) break;
-            memcpy(m.pData, &data[k.off], sizeof(Params));
-            d3d::unmap(c, cb_op);
-            d3d::ps_shader(c, k.res ? k.res : ps_op);   /* an effect's shader has its constants and second input there too */
-            d3d::ps_opacity(c, cb_op, k.srv, k.samp);
-            break;
-        }
-        case C_OPACITY_END:
-            no_constants = false;
-            d3d::ps_shader(c, ps);
-            d3d::ps_opacity(c, cb_op, nullptr, nullptr);
-            break;
+        } else {
+            bound = nullptr;
+            tt::ScopedLock ql(q_mu);
+            need_drain = (submit_head != nullptr || active_submits > 0);
         }
     }
-    d3d::ps_srv(c, nullptr, nullptr);
-    d3d::vs_srv(c, nullptr);
-    d3d::om_rt(c, nullptr);
-    if (state) { d3d::swap_state(ctx1, prev_state, nullptr); d3d::release(prev_state); prev_state = nullptr; }
-    drop_cmds();
+    if (!need_drain) return;
+    AddRef();
+    tt::UnwindUndo dev_pin(static_cast<ID2D1Device7 *>(this), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+    {
+        FUnlock unl(factory);
+        for (;;) {
+            SubmitBatch *b = nullptr;
+            tt::UnwindUndo bu(nullptr, submit_batch_cleanup);
+            {
+                OwnCtxLock cl(this);
+                {
+                    tt::ScopedLock ql(q_mu);
+                    b = submit_head;
+                    if (b) {
+                        submit_head = b->next;
+                        if (!submit_head) submit_tail = nullptr;
+                        b->next = nullptr;
+                        b->dev = this;
+                        AddRef();
+                        bu.held(b);
+                    }
+                }
+                if (!b) break;
+                void *c = ctx;
+                if (state) {
+                    d3d::swap_state(ctx1, state, &b->prev_state);
+                    b->state_swapped = true;
+                }
+                setup_pipeline();
+                void *cur_blend = nullptr, *cur_samp = nullptr;
+                bool no_constants = false;   /* until C_OPACITY_END: the shader would run with stale ones (an effect's loop counts) */
+                for (Cmd &k : b->cmds) {
+                    if (no_constants && k.op == C_DRAW) continue;
+                    switch (k.op) {
+                    case C_TARGET: {
+                        d3d::ps_srv(c, nullptr, nullptr);
+                        d3d::om_rt(c, k.res);
+                        d3d::VIEWPORT vp = { 0, 0, (float)k.x1, (float)k.y1, 0, 1 };
+                        d3d::rs_viewport(c, &vp);
+                        break;
+                    }
+                    case C_CLEAR: d3d::clear_rtv(c, k.res, k.col); break;
+                    case C_UPDATE: {
+                        d3d::BOX box = { (UINT)k.x0, (UINT)k.y0, 0, (UINT)k.x1, (UINT)k.y1, 1 };
+                        d3d::update(c, k.res, &box, &b->data[k.off], k.inst);
+                        break;
+                    }
+                    case C_DRAW: {
+                        d3d::MAPPED m;
+                        if (FAILED(d3d::map(c, cb, d3d::MAP_WRITE_DISCARD, &m))) break;
+                        b->mapped_res = cb;
+                        memcpy(m.pData, &b->data[k.off], sizeof(Params));
+                        b->mapped_res = nullptr;
+                        d3d::unmap(c, cb);
+                        if (k.inst) {
+                            if (FAILED(d3d::map(c, gbuf, d3d::MAP_WRITE_DISCARD, &m))) break;
+                            b->mapped_res = gbuf;
+                            memcpy(m.pData, &b->data[k.off + sizeof(Params)], k.len);
+                            b->mapped_res = nullptr;
+                            d3d::unmap(c, gbuf);
+                        }
+                        d3d::ps_srv(c, k.srv, k.mask);
+                        if (k.samp != cur_samp) { d3d::ps_sampler(c, k.samp); cur_samp = k.samp; }
+                        if (b->blends[k.blend] != cur_blend) { d3d::om_blend(c, b->blends[k.blend]); cur_blend = b->blends[k.blend]; }
+                        d3d::D3DRECT r = { k.x0, k.y0, k.x1, k.y1 };
+                        d3d::rs_scissor(c, &r);
+                        if (k.inst) { d3d::vs_srv(c, gbuf_srv); d3d::draw_instanced(c, 4, k.inst); }
+                        else d3d::draw(c, 4);
+                        break;
+                    }
+                    case C_OPACITY: {
+                        d3d::MAPPED m;
+                        no_constants = FAILED(d3d::map(c, cb_op, d3d::MAP_WRITE_DISCARD, &m));
+                        if (no_constants) break;
+                        b->mapped_res = cb_op;
+                        memcpy(m.pData, &b->data[k.off], sizeof(Params));
+                        b->mapped_res = nullptr;
+                        d3d::unmap(c, cb_op);
+                        d3d::ps_shader(c, k.res ? k.res : ps_op);   /* an effect's shader has its constants and second input there too */
+                        d3d::ps_opacity(c, cb_op, k.srv, k.samp);
+                        break;
+                    }
+                    case C_OPACITY_END:
+                        no_constants = false;
+                        d3d::ps_shader(c, ps);
+                        d3d::ps_opacity(c, cb_op, nullptr, nullptr);
+                        break;
+                    }
+                }
+                d3d::ps_srv(c, nullptr, nullptr);
+                d3d::vs_srv(c, nullptr);
+                d3d::om_rt(c, nullptr);
+                if (b->state_swapped) {
+                    b->state_swapped = false;
+                    d3d::swap_state(ctx1, b->prev_state, nullptr);
+                }
+            }
+            bu.end();
+            submit_batch_cleanup(b);
+        }
+        dev_pin.end();
+        Release();
+    }
 }
 void *Device::sampler(bool linear, UINT ex, UINT ey)
 {
     ex = std::min(ex, 3u); ey = std::min(ey, 3u);
-    void *&s = samplers[linear][ex][ey];
-    if (!s) {
-        static const UINT addr[4] = { 3 /* CLAMP */, 1 /* WRAP */, 2 /* MIRROR */, 4 /* BORDER */ };
-        d3d::SAMPLER_DESC d = { linear ? 0x15u : 0u, addr[ex], addr[ey], 3, 0, 1, 1 /* NEVER */, { 0, 0, 0, 0 }, 0, 0 };
-        if (FAILED(d3d::create_sampler(dev, &d, &s))) s = nullptr;
+    if (void *s = samplers[linear][ex][ey]) return s;
+    static const UINT addr[4] = { 3 /* CLAMP */, 1 /* WRAP */, 2 /* MIRROR */, 4 /* BORDER */ };
+    d3d::SAMPLER_DESC d = { linear ? 0x15u : 0u, addr[ex], addr[ey], 3, 0, 1, 1 /* NEVER */, { 0, 0, 0, 0 }, 0, 0 };
+    void *ns = nullptr;
+    AddRef();
+    tt::UnwindUndo self_u(static_cast<ID2D1Device7 *>(this), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+    {
+        FUnlock unl(factory);
+        if (FAILED(d3d::create_sampler(dev, &d, &ns))) ns = nullptr;
     }
-    return s;
+    if (ns) { if (!samplers[linear][ex][ey]) samplers[linear][ex][ey] = ns; else d3d::release(ns); }
+    void *res = samplers[linear][ex][ey];
+    self_u.end();
+    Release();
+    return res;
 }
 HRESULT make_device(Factory *f, void *d3d_dev, bool own, Device **out)
 {
     *out = nullptr;
     auto *d = new (std::nothrow) Device(f, own);
     if (!d) return E_OUTOFMEMORY;
+    tt::UnwindUndo d_u(static_cast<ID2D1Device7 *>(d), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
     HRESULT hr = d->init(d3d_dev);
+    d_u.end();
     if (FAILED(hr)) { d->Release(); return hr; }
     *out = d;
     return S_OK;
@@ -471,6 +684,7 @@ HRESULT Factory::shared_device(Device **out)
     void *d3dev = nullptr;
     HRESULT hr = internal_device(&d3dev);
     if (FAILED(hr)) return hr;
+    tt::UnwindUndo d3dev_u(d3dev, d3d::rel_unwind);
     {
         FLock l(this);
         if (idev && idev->dev == d3dev) {
@@ -497,6 +711,7 @@ HRESULT Factory::shared_device(Device **out)
             if (loser) loser->Release();
         }
     }
+    d3dev_u.end();
     d3d::release(d3dev);
     return hr;
 }
@@ -539,9 +754,15 @@ HRESULT bitmap_create(Device *d, D2D1_SIZE_U size, const void *data, UINT32 pitc
             if (options & D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE) td.MiscFlags |= 0x200;
         }
         d3d::SUBRESOURCE_DATA init = { data, pitch, 0 };
-        HRESULT hr = d3d::create_tex2d(d->dev, &td, data ? &init : nullptr, &b->tex);
-        if (SUCCEEDED(hr) && (td.BindFlags & d3d::BIND_SHADER_RESOURCE)) hr = d3d::create_srv(d->dev, b->tex, &b->srv);
-        if (SUCCEEDED(hr) && (td.BindFlags & d3d::BIND_RENDER_TARGET)) hr = d3d::create_rtv(d->dev, b->tex, &b->rtv);
+        HRESULT hr;
+        tt::UnwindUndo b_u(static_cast<ID2D1Bitmap1 *>(b), [](void *p) { static_cast<ID2D1Bitmap1 *>(p)->Release(); });
+        {
+            FUnlock unl(d->factory);
+            hr = d3d::create_tex2d(d->dev, &td, data ? &init : nullptr, &b->tex);
+            if (SUCCEEDED(hr) && (td.BindFlags & d3d::BIND_SHADER_RESOURCE)) hr = d3d::create_srv(d->dev, b->tex, &b->srv);
+            if (SUCCEEDED(hr) && (td.BindFlags & d3d::BIND_RENDER_TARGET)) hr = d3d::create_rtv(d->dev, b->tex, &b->rtv);
+        }
+        b_u.end();
         if (FAILED(hr)) { b->Release(); return hr; }
     }
     b->publish();
@@ -552,22 +773,39 @@ HRESULT bitmap_create(Device *d, D2D1_SIZE_U size, const void *data, UINT32 pitc
 HRESULT bitmap_wrap(Device *d, void *tex, D2D1_PIXEL_FORMAT pf, float dx, float dy, Bitmap **out)
 {
     *out = nullptr;
-    d3d::TEX2D_DESC td;
-    d3d::tex_desc(tex, &td);
-    if (pf.format == DXGI_FORMAT_UNKNOWN_) pf.format = td.Format;
-    if (pf.alphaMode == D2D1_ALPHA_MODE_UNKNOWN) pf.alphaMode = pf.format == DXGI_FORMAT_B8G8R8X8_UNORM_ ? D2D1_ALPHA_MODE_IGNORE : D2D1_ALPHA_MODE_PREMULTIPLIED;
-    if (pf.format != td.Format || !format_ok(pf)) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
-    if (td.SampleCount > 1) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
-    auto *b = new (std::nothrow) Bitmap(d);
-    if (!b) return E_OUTOFMEMORY;
-    b->tex = tex; d3d::addref(tex);
-    b->w = td.Width; b->h = td.Height; b->pf = pf; b->dpix = dx; b->dpiy = dy;
+    d->AddRef();
+    tt::UnwindUndo d_u(static_cast<ID2D1Device7 *>(d), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+    Bitmap *b = nullptr;
     HRESULT hr = S_OK;
-    if (td.BindFlags & d3d::BIND_SHADER_RESOURCE) hr = d3d::create_srv(d->dev, tex, &b->srv);
-    else b->options |= D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
-    if (SUCCEEDED(hr) && (td.BindFlags & d3d::BIND_RENDER_TARGET)) { hr = d3d::create_rtv(d->dev, tex, &b->rtv); b->options |= D2D1_BITMAP_OPTIONS_TARGET; }
-    if (td.Usage == d3d::USAGE_STAGING && (td.CPUAccessFlags & d3d::CPU_READ)) b->options |= D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
-    if (FAILED(hr)) { b->Release(); return hr; }
+    {
+        FUnlock unl(d->factory);
+        d3d::TEX2D_DESC td = {};
+        d3d::tex_desc(tex, &td);
+        if (pf.format == DXGI_FORMAT_UNKNOWN_) pf.format = td.Format;
+        if (pf.alphaMode == D2D1_ALPHA_MODE_UNKNOWN) pf.alphaMode = pf.format == DXGI_FORMAT_B8G8R8X8_UNORM_ ? D2D1_ALPHA_MODE_IGNORE : D2D1_ALPHA_MODE_PREMULTIPLIED;
+        if (pf.format != td.Format || !format_ok(pf) || td.SampleCount > 1) {
+            hr = D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+        } else {
+            b = new (std::nothrow) Bitmap(d);
+            if (!b) {
+                hr = E_OUTOFMEMORY;
+            } else {
+                tt::UnwindUndo b_u(static_cast<ID2D1Bitmap1 *>(b), [](void *p) { static_cast<ID2D1Bitmap1 *>(p)->Release(); });
+                d3d::addref(tex);
+                b->tex = tex;
+                b->w = td.Width; b->h = td.Height; b->pf = pf; b->dpix = dx; b->dpiy = dy;
+                if (td.BindFlags & d3d::BIND_SHADER_RESOURCE) hr = d3d::create_srv(d->dev, tex, &b->srv);
+                else b->options |= D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+                if (SUCCEEDED(hr) && (td.BindFlags & d3d::BIND_RENDER_TARGET)) { hr = d3d::create_rtv(d->dev, tex, &b->rtv); b->options |= D2D1_BITMAP_OPTIONS_TARGET; }
+                if (td.Usage == d3d::USAGE_STAGING && (td.CPUAccessFlags & d3d::CPU_READ)) b->options |= D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+                b_u.end();
+                if (FAILED(hr)) { b->Release(); b = nullptr; }
+            }
+        }
+    }
+    d_u.end();
+    d->Release();
+    if (FAILED(hr)) return hr;
     b->publish();
     *out = b;
     return S_OK;
@@ -597,9 +835,7 @@ HRESULT WINAPI Bitmap::CopyFromMemory(const D2D1_RECT_U *dst, const void *data, 
     if (options & D2D1_BITMAP_OPTIONS_CPU_READ) return D2DERR_INVALID_CALL;   /* staging: read-only */
     uint64_t need = (uint64_t)(rows - 1) * pitch + row_bytes;
     if (need > (uint64_t)SIZE_MAX || !tt_mem_readable(data, (size_t)need)) return E_INVALIDARG;
-    FLock l(dev->factory);
     d3d::BOX box = { r.left, r.top, 0, r.right, r.bottom, 1 };
-    tt::AppCall ac;
     dev->submit();   /* after the recorded draws that read the old pixels */
     { OwnCtxLock cl(dev); d3d::update(dev->ctx, tex, &box, data, pitch); }
     return S_OK;
@@ -607,7 +843,7 @@ HRESULT WINAPI Bitmap::CopyFromMemory(const D2D1_RECT_U *dst, const void *data, 
 HRESULT Bitmap::copy_in(UINT x, UINT y, const d3d::BOX &box, void *src_tex)
 {
     if (box.right > box.left && box.bottom > box.top) {
-        tt::AppCall ac;
+        FUnlock unl(dev->factory);
         dev->submit();
         OwnCtxLock cl(dev);
         d3d::copy_region(dev->ctx, tex, x, y, src_tex, &box);
@@ -623,61 +859,76 @@ HRESULT WINAPI Bitmap::CopyFromBitmap(const D2D1_POINT_2U *dst, ID2D1Bitmap *bmp
     D2D1_RECT_U sr = src ? *src : D2D1_RECT_U{};
     auto s = bitmap_of(bmp);
     if (!s) return E_INVALIDARG;
-    FLock l(dev->factory);
-    if (s->dev->factory != dev->factory) return D2DERR_WRONG_FACTORY;
-    if (s->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
-    if (s->pf.format != pf.format) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
-    D2D1_RECT_U r = src ? sr : D2D1_RECT_U{ 0, 0, s->w, s->h };
+    ComPin src_pin(static_cast<ID2D1Bitmap1 *>(s.get()));
+    s.reset();
+    Bitmap *sb = static_cast<Bitmap *>(src_pin.u);
+    if (sb->dev->factory != dev->factory) return D2DERR_WRONG_FACTORY;
+    if (sb->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
+    if (sb->pf.format != pf.format) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+    D2D1_RECT_U r = src ? sr : D2D1_RECT_U{ 0, 0, sb->w, sb->h };
     if (r.left >= r.right || r.top >= r.bottom) return S_OK;
-    if (r.right > s->w || r.bottom > s->h || p.x > w || p.y > h) return E_INVALIDARG;
+    if (r.right > sb->w || r.bottom > sb->h || p.x > w || p.y > h) return E_INVALIDARG;
     if (src && (r.right - r.left > w - p.x || r.bottom - r.top > h - p.y)) return E_INVALIDARG;
     UINT32 cw = std::min(r.right - r.left, w - p.x);
     UINT32 ch = std::min(r.bottom - r.top, h - p.y);
-    if (!cw || !ch || !tex || !s->tex) return S_OK;
-    return copy_in(p.x, p.y, { r.left, r.top, 0, r.left + cw, r.top + ch, 1 }, s->tex);
+    if (!cw || !ch || !tex || !sb->tex) return S_OK;
+    return copy_in(p.x, p.y, { r.left, r.top, 0, r.left + cw, r.top + ch, 1 }, sb->tex);
 }
 HRESULT WINAPI Bitmap::Map(UINT32 opts, D2D1_MAPPED_RECT *m)
 {
     ComPin self_pin(static_cast<ID2D1Bitmap1 *>(this));
     D2D1_MAPPED_RECT zero = {};
     if (!m || !tt_poke_copy(m, &zero, sizeof zero)) return E_INVALIDARG;
-    D2D1_MAPPED_RECT out = {};
+    if (!(options & D2D1_BITMAP_OPTIONS_CPU_READ) || !tex) return E_INVALIDARG;
+    if (!opts || (opts & ~7u)) return E_INVALIDARG;
+    if (opts & 4u /* D2D1_MAP_OPTIONS_DISCARD */) return E_INVALIDARG;   /* staging textures do not support DISCARD */
+    d3d::TEX2D_DESC td = {};
+    d3d::tex_desc(tex, &td);
+    if ((opts & D2D1_MAP_OPTIONS_READ) && !(td.CPUAccessFlags & d3d::CPU_READ)) return E_INVALIDARG;
+    if ((opts & D2D1_MAP_OPTIONS_WRITE) && !(td.CPUAccessFlags & d3d::CPU_WRITE)) return E_INVALIDARG;
+    UINT d3d_map = (opts == (D2D1_MAP_OPTIONS_READ | D2D1_MAP_OPTIONS_WRITE)) ? 3u /* MAP_READ_WRITE */
+                 : (opts == D2D1_MAP_OPTIONS_WRITE) ? (UINT)d3d::MAP_WRITE : (UINT)d3d::MAP_READ;
     {
         FLock l(dev->factory);
-        if (!(options & D2D1_BITMAP_OPTIONS_CPU_READ) || !tex) return E_INVALIDARG;
-        if (!opts || (opts & ~7u)) return E_INVALIDARG;
-        if (opts & 4u /* D2D1_MAP_OPTIONS_DISCARD */) return E_INVALIDARG;   /* staging textures do not support DISCARD */
-        d3d::TEX2D_DESC td;
-        { tt::AppCall ac; d3d::tex_desc(tex, &td); }
-        if ((opts & D2D1_MAP_OPTIONS_READ) && !(td.CPUAccessFlags & d3d::CPU_READ)) return E_INVALIDARG;
-        if ((opts & D2D1_MAP_OPTIONS_WRITE) && !(td.CPUAccessFlags & d3d::CPU_WRITE)) return E_INVALIDARG;
-        if (mapped) return D2DERR_WRONG_STATE;
-        UINT d3d_map = (opts == (D2D1_MAP_OPTIONS_READ | D2D1_MAP_OPTIONS_WRITE)) ? 3u /* MAP_READ_WRITE */
-                     : (opts == D2D1_MAP_OPTIONS_WRITE) ? (UINT)d3d::MAP_WRITE : (UINT)d3d::MAP_READ;
-        d3d::MAPPED mp;
-        HRESULT hr;
-        { tt::AppCall ac; dev->submit(); OwnCtxLock cl(dev); hr = d3d::map(dev->ctx, tex, d3d_map, &mp); }
-        if (FAILED(hr)) return hr;
-        out.pitch = mp.RowPitch; out.bits = (BYTE *)mp.pData;
-        mapped = true;
+        if (map_state != 0) return D2DERR_WRONG_STATE;
+        map_state = 1;
     }
-    if (!tt_poke_copy(m, &out, sizeof out)) {
+    tt::UnwindUndo map_undo(this, [](void *p) {
+        auto *bm = static_cast<Bitmap *>(p);
+        FLock l(bm->dev->factory);
+        if (bm->map_state == 1) bm->map_state = 0;
+    });
+    d3d::MAPPED mp = {};
+    HRESULT hr;
+    dev->submit();
+    { OwnCtxLock cl(dev); hr = d3d::map(dev->ctx, tex, d3d_map, &mp); }
+    if (FAILED(hr)) {
+        map_undo.end();
         FLock l(dev->factory);
-        if (mapped) {
-            { tt::AppCall ac; OwnCtxLock cl(dev); d3d::unmap(dev->ctx, tex); }
-            mapped = false;
-        }
+        map_state = 0;
+        return hr;
+    }
+    D2D1_MAPPED_RECT out = { mp.RowPitch, (BYTE *)mp.pData };
+    if (!tt_poke_copy(m, &out, sizeof out)) {
+        { OwnCtxLock cl(dev); d3d::unmap(dev->ctx, tex); }
+        map_undo.end();
+        FLock l(dev->factory);
+        map_state = 0;
         return E_INVALIDARG;
     }
+    map_undo.end();
+    { FLock l(dev->factory); map_state = 2; }
     return S_OK;
 }
 HRESULT WINAPI Bitmap::Unmap()
 {
     ComPin self_pin(static_cast<ID2D1Bitmap1 *>(this));
-    FLock l(dev->factory);
-    if (!mapped) return D2DERR_WRONG_STATE;
-    { tt::AppCall ac; OwnCtxLock cl(dev); d3d::unmap(dev->ctx, tex); }
-    mapped = false;
+    {
+        FLock l(dev->factory);
+        if (map_state != 2) return D2DERR_WRONG_STATE;
+        map_state = 0;
+    }
+    { OwnCtxLock cl(dev); d3d::unmap(dev->ctx, tex); }
     return S_OK;
 }
 
@@ -1688,28 +1939,33 @@ static WINAPI HRESULT tt_D2D1CreateDeviceContext(tt::IUnknown *surface, const D2
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
-    if (!surface) return E_INVALIDARG;
+    if (!surface || !tt_probe_com_iface(surface, 8, true)) return E_INVALIDARG;
     D2D1_CREATION_PROPERTIES pv = {};
     if (props) {
         if (!tt_mem_readable(props, sizeof(*props))) return E_INVALIDARG;
         memcpy(&pv, props, sizeof(pv));
     }
+    tt::CallRefs refs;
     tt::IUnknown *dxgidev = nullptr;
     HRESULT hr = d3d::surface_device(surface, IID_IDXGIDevice_, (void **)&dxgidev);
     if (FAILED(hr) || !dxgidev) return FAILED(hr) ? hr : E_INVALIDARG;
+    refs.hold(dxgidev, d3d::rel_unwind);
     ID2D1Device *dev = nullptr;
     hr = tt_D2D1CreateDevice(dxgidev, props ? &pv : nullptr, &dev);
-    dxgidev->Release();
+    refs.undo(dxgidev);
     if (FAILED(hr)) return hr;
+    refs.hold(dev);
     ID2D1DeviceContext *ctx = nullptr;
     hr = dev->CreateDeviceContext(props ? pv.options : 0, &ctx);
-    dev->Release();
+    refs.undo(dev);
     if (FAILED(hr)) return hr;
+    refs.hold(ctx);
     ID2D1Bitmap1 *b = nullptr;
     hr = ctx->CreateBitmapFromDxgiSurface(surface, nullptr, &b);
-    if (FAILED(hr)) { ctx->Release(); return hr; }
+    if (FAILED(hr)) return hr;
     ctx->SetTarget(b);
     b->Release();
+    refs.give(ctx);
     *out = ctx;
     return S_OK;
 }

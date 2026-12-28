@@ -734,9 +734,38 @@ const size_t MAX_PENDING = 256u << 20;
 bool effect_pipeline(Device *d)
 {
     if (!d->opacity_pipeline()) return false;
-    if (!d->ps_fx && FAILED(d3d::create_ps(d->dev, d2d1_ps_fx, sizeof d2d1_ps_fx, &d->ps_fx))) d->ps_fx = nullptr;
-    if (!d->ps_kernel && FAILED(d3d::create_ps(d->dev, d2d1_ps_kernel, sizeof d2d1_ps_kernel, &d->ps_kernel))) d->ps_kernel = nullptr;
-    return d->ps_fx && d->ps_kernel;
+    if (d->ps_fx && d->ps_kernel) return true;
+    bool need_fx = !d->ps_fx, need_k = !d->ps_kernel;
+    void *nfx = nullptr, *nk = nullptr;
+    d->AddRef();
+    tt::UnwindUndo dev_u(static_cast<ID2D1Device7 *>(d), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+    {
+        FUnlock unl(d->factory);
+        tt::UnwindUndo fx_u(nullptr, d3d::rel_unwind), k_u(nullptr, d3d::rel_unwind);
+        if (need_fx) {
+            if (SUCCEEDED(d3d::create_ps(d->dev, d2d1_ps_fx, sizeof d2d1_ps_fx, &nfx)) && nfx) fx_u.held(nfx);
+            else nfx = nullptr;
+        }
+        if (need_k) {
+            if (SUCCEEDED(d3d::create_ps(d->dev, d2d1_ps_kernel, sizeof d2d1_ps_kernel, &nk)) && nk) k_u.held(nk);
+            else nk = nullptr;
+        }
+        k_u.end();
+        fx_u.end();
+    }
+    void *drop_fx = nullptr, *drop_k = nullptr;
+    if (nfx) { if (!d->ps_fx) d->ps_fx = nfx; else drop_fx = nfx; }
+    if (nk) { if (!d->ps_kernel) d->ps_kernel = nk; else drop_k = nk; }
+    if (drop_fx || drop_k) {
+        tt::UnwindUndo k_ru(drop_k, d3d::rel_unwind);
+        if (drop_fx) d3d::release(drop_fx);
+        k_ru.end();
+        if (drop_k) d3d::release(drop_k);
+    }
+    bool ok = d->ps_fx && d->ps_kernel;
+    dev_u.end();
+    d->Release();
+    return ok;
 }
 /* rect's coordinates in the result's texels */
 void to_texels(const EffectResult &o, const Box &r, float out[4])
@@ -830,15 +859,18 @@ struct Renderer {
         int w = (int)o.b->w, ht = (int)o.b->h;
         dev->fx_charge(per_texel * (q.r - q.l) * (q.b - q.t), 0);
         if (dev->full()) dev->submit();
+        dev->keep_owner(o.b);
         auto &t = dev->record(Device::C_TARGET, o.b->rtv);
         t.x1 = w; t.y1 = ht;
         dev->bound = nullptr;   /* whoever draws next sets its own target again */
         size_t off = dev->push_data(&fx, sizeof fx);
+        if (in1 && in1->b) dev->keep_owner(in1->b);
         dev->record(Device::C_OPACITY, ps, in1 && in1->b ? in1->b->srv : nullptr, samp1).off = off;
         Params p = {};
         p.vp[0] = 2.f / w; p.vp[1] = -2.f / ht;
         p.quad[0] = (float)q.l; p.quad[1] = (float)q.t; p.quad[2] = (float)q.r; p.quad[3] = (float)q.b;
         off = dev->push_data(&p, sizeof p);
+        if (in0 && in0->b) dev->keep_owner(in0->b);
         auto &c = dev->record(Device::C_DRAW, nullptr, in0 && in0->b ? in0->b->srv : nullptr, samp0 ? samp0 : dev->sampler(false, CLAMP, CLAMP));
         c.off = off;
         c.blend = blend;
@@ -1033,47 +1065,89 @@ struct Renderer {
         if (!c) return D2D1_COLOR_SPACE_SRGB;
         return c->space;
     }
+    struct CpuReadState {
+        Device *dev = nullptr;
+        Bitmap *src = nullptr;
+        void *stg = nullptr;
+        bool mapped = false;
+    };
+    static void cpu_read_cleanup(void *p)
+    {
+        auto *cs = static_cast<CpuReadState *>(p);
+        if (!cs) return;
+        tt::UnwindUndo again(cs, cpu_read_cleanup);
+        if (cs->mapped) {
+            cs->mapped = false;
+            if (!tt_unwind_ending && cs->dev && cs->stg) { OwnCtxLock cl(cs->dev); d3d::unmap(cs->dev->ctx, cs->stg); }
+        }
+        if (cs->stg) {
+            void *s = cs->stg;
+            cs->stg = nullptr;
+            if (!tt_unwind_ending) d3d::release(s);
+        }
+        if (cs->src) {
+            Bitmap *b = cs->src;
+            cs->src = nullptr;
+            if (!tt_unwind_ending) b->Release();
+        }
+        if (cs->dev) {
+            Device *d = cs->dev;
+            cs->dev = nullptr;
+            if (!tt_unwind_ending) d->Release();
+        }
+        again.end();
+        delete cs;
+    }
     bool cpu_read(const EffectResult &src, std::vector<float> &rgba)
     {
         if (!src.b || !src.b->tex || !src.b->w || !src.b->h) return false;
-        UINT32 w = src.b->w, h0 = src.b->h;
+        UINT32 w = src.b->w, h0 = src.b->h, fmt = src.b->pf.format;
         size_t px = 0, nfloats = 0;
         if (!tt::checked_mul((size_t)w, (size_t)h0, &px) || !tt::checked_mul(px, (size_t)4, &nfloats) || !tt::try_vec_grow(rgba, nfloats)) return false;
         rgba.assign(nfloats, 0.f);
-        d3d::TEX2D_DESC td = { w, h0, 1, 1, src.b->pf.format, 1, 0, d3d::USAGE_STAGING, 0, d3d::CPU_READ, 0 };
-        void *stg = nullptr;
-        if (FAILED(d3d::create_tex2d(dev->dev, &td, nullptr, &stg)) || !stg) return false;
-        dev->submit();
-        d3d::MAPPED m = {};
-        HRESULT mhr;
+        auto *cs = new (std::nothrow) CpuReadState();
+        if (!cs) return false;
+        cs->dev = dev; dev->AddRef();
+        cs->src = src.b; src.b->AddRef();
+        tt::UnwindUndo csu(cs, cpu_read_cleanup);
+        HRESULT mhr = E_FAIL;
         {
-            OwnCtxLock cl(dev);
-            d3d::copy_resource(dev->ctx, stg, src.b->tex);
-            mhr = d3d::map(dev->ctx, stg, d3d::MAP_READ, &m);
-            if (SUCCEEDED(mhr)) {
-                bool is_f16 = (src.b->pf.format == (UINT32)FMT_RGBA16F);
-                bool is_bgra = (src.b->pf.format == (UINT32)DXGI_FORMAT_B8G8R8A8_UNORM_ || src.b->pf.format == (UINT32)DXGI_FORMAT_B8G8R8X8_UNORM_);
-                for (UINT32 y = 0; y < h0; y++) {
-                    const BYTE *row = (const BYTE *)m.pData + (size_t)y * m.RowPitch;
-                    float *dst = &rgba[(size_t)y * w * 4u];
-                    for (UINT32 x = 0; x < w; x++) {
-                        if (is_f16) {
-                            uint16_t q[4]; memcpy(q, row + (size_t)x * 8, 8);
-                            dst[x * 4 + 0] = f16_unpack(q[0]); dst[x * 4 + 1] = f16_unpack(q[1]);
-                            dst[x * 4 + 2] = f16_unpack(q[2]); dst[x * 4 + 3] = f16_unpack(q[3]);
-                        } else {
-                            const BYTE *px = row + (size_t)x * 4;
-                            dst[x * 4 + 0] = px[is_bgra ? 2 : 0] / 255.f;
-                            dst[x * 4 + 1] = px[1] / 255.f;
-                            dst[x * 4 + 2] = px[is_bgra ? 0 : 2] / 255.f;
-                            dst[x * 4 + 3] = px[3] / 255.f;
+            FUnlock unl(dev->factory);
+            d3d::TEX2D_DESC td = { w, h0, 1, 1, fmt, 1, 0, d3d::USAGE_STAGING, 0, d3d::CPU_READ, 0 };
+            if (SUCCEEDED(d3d::create_tex2d(cs->dev->dev, &td, nullptr, &cs->stg)) && cs->stg) {
+                cs->dev->submit();
+                d3d::MAPPED m = {};
+                OwnCtxLock cl(cs->dev);
+                d3d::copy_resource(cs->dev->ctx, cs->stg, cs->src->tex);
+                mhr = d3d::map(cs->dev->ctx, cs->stg, d3d::MAP_READ, &m);
+                if (SUCCEEDED(mhr)) {
+                    cs->mapped = true;
+                    bool is_f16 = (fmt == (UINT32)FMT_RGBA16F);
+                    bool is_bgra = (fmt == (UINT32)DXGI_FORMAT_B8G8R8A8_UNORM_ || fmt == (UINT32)DXGI_FORMAT_B8G8R8X8_UNORM_);
+                    for (UINT32 y = 0; y < h0; y++) {
+                        const BYTE *row = (const BYTE *)m.pData + (size_t)y * m.RowPitch;
+                        float *dst = &rgba[(size_t)y * w * 4u];
+                        for (UINT32 x = 0; x < w; x++) {
+                            if (is_f16) {
+                                uint16_t q[4]; memcpy(q, row + (size_t)x * 8, 8);
+                                dst[x * 4 + 0] = f16_unpack(q[0]); dst[x * 4 + 1] = f16_unpack(q[1]);
+                                dst[x * 4 + 2] = f16_unpack(q[2]); dst[x * 4 + 3] = f16_unpack(q[3]);
+                            } else {
+                                const BYTE *pxp = row + (size_t)x * 4;
+                                dst[x * 4 + 0] = pxp[is_bgra ? 2 : 0] / 255.f;
+                                dst[x * 4 + 1] = pxp[1] / 255.f;
+                                dst[x * 4 + 2] = pxp[is_bgra ? 0 : 2] / 255.f;
+                                dst[x * 4 + 3] = pxp[3] / 255.f;
+                            }
                         }
                     }
+                    cs->mapped = false;
+                    d3d::unmap(cs->dev->ctx, cs->stg);
                 }
-                d3d::unmap(dev->ctx, stg);
             }
+            csu.end();
+            cpu_read_cleanup(cs);
         }
-        d3d::release(stg);
         return SUCCEEDED(mhr);
     }
     void cpu_write(const EffectResult &o, const std::vector<float> &rgba)
@@ -1086,11 +1160,11 @@ struct Renderer {
         size_t total = 0;
         if (pitch64 > UINT32_MAX || !tt::checked_mul((size_t)pitch64, (size_t)h0, &total)) { hr = E_OUTOFMEMORY; return; }
         UINT32 pitch = (UINT32)pitch64;
-        std::vector<BYTE> out_bytes;
-        if (!tt::try_vec_grow(out_bytes, total)) { hr = E_OUTOFMEMORY; return; }
-        out_bytes.resize(total);
+        tt::BoxVec<BYTE> out_bytes;
+        if (!out_bytes.v || !tt::try_vec_grow(*out_bytes.v, total)) { hr = E_OUTOFMEMORY; return; }
+        out_bytes.v->resize(total);
         for (UINT32 y = 0; y < h0; y++) {
-            BYTE *row = out_bytes.data() + (size_t)y * pitch;
+            BYTE *row = out_bytes.v->data() + (size_t)y * pitch;
             const float *src = &rgba[(size_t)y * w * 4u];
             for (UINT32 x = 0; x < w; x++) {
                 if (is_f16) {
@@ -1098,17 +1172,30 @@ struct Renderer {
                     memcpy(row + (size_t)x * 8, q, 8);
                 } else {
                     auto u8 = [](float v) -> BYTE { return (BYTE)std::clamp((int)lrintf(v * 255.f), 0, 255); };
-                    BYTE *px = row + (size_t)x * 4;
-                    px[is_bgra ? 2 : 0] = u8(src[x * 4 + 0]);
-                    px[1] = u8(src[x * 4 + 1]);
-                    px[is_bgra ? 0 : 2] = u8(src[x * 4 + 2]);
-                    px[3] = u8(src[x * 4 + 3]);
+                    BYTE *pxp = row + (size_t)x * 4;
+                    pxp[is_bgra ? 2 : 0] = u8(src[x * 4 + 0]);
+                    pxp[1] = u8(src[x * 4 + 1]);
+                    pxp[is_bgra ? 0 : 2] = u8(src[x * 4 + 2]);
+                    pxp[3] = u8(src[x * 4 + 3]);
                 }
             }
         }
-        dev->submit();
-        OwnCtxLock cl(dev);
-        d3d::update(dev->ctx, o.b->tex, nullptr, out_bytes.data(), pitch);
+        Device *d = dev;
+        Bitmap *dst_b = o.b;
+        d->AddRef();
+        tt::UnwindUndo dev_u(static_cast<ID2D1Device7 *>(d), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+        dst_b->AddRef();
+        tt::UnwindUndo dst_u(static_cast<ID2D1Bitmap1 *>(dst_b), [](void *p) { static_cast<ID2D1Bitmap1 *>(p)->Release(); });
+        {
+            FUnlock unl(d->factory);
+            d->submit();
+            OwnCtxLock cl(d);
+            d3d::update(d->ctx, dst_b->tex, nullptr, out_bytes.v->data(), pitch);
+        }
+        dst_u.end();
+        dst_b->Release();
+        dev_u.end();
+        d->Release();
     }
     static void sample_buf(const std::vector<float> &buf, const EffectResult &src, double px, double py, float out[4])
     {
@@ -1184,8 +1271,9 @@ struct Renderer {
         UINT32 ow = o.b->w, oh = o.b->h;
         size_t out_n = 0;
         if (!tt::checked_mul((size_t)ow, (size_t)oh, &out_n) || !tt::checked_mul(out_n, (size_t)4, &out_n)) { hr = E_OUTOFMEMORY; return; }
-        std::vector<float> out_buf;
-        if (!tt::try_vec_grow(out_buf, out_n)) { hr = E_OUTOFMEMORY; return; }
+        tt::BoxVec<float> out_buf_box;
+        if (!out_buf_box.v || !tt::try_vec_grow(*out_buf_box.v, out_n)) { hr = E_OUTOFMEMORY; return; }
+        std::vector<float> &out_buf = *out_buf_box.v;
         out_buf.assign(out_n, 0.f);
         if (ext == FX_EXT_BITMAP_SOURCE) {
             cpu_write(o, out_buf);
@@ -1216,7 +1304,9 @@ struct Renderer {
             cpu_write(o, out_buf);
             return;
         }
-        std::vector<float> in0, in1;
+        tt::BoxVec<float> in0_box, in1_box;
+        if (!in0_box.v || !in1_box.v) { hr = E_OUTOFMEMORY; return; }
+        std::vector<float> &in0 = *in0_box.v, &in1 = *in1_box.v;
         cpu_read(a, in0);
         if (b && b->b) cpu_read(*b, in1);
         tt::IUnknown *lut_pin = nullptr;
@@ -1474,21 +1564,28 @@ struct Renderer {
             ColorContext *sc = e.entries[0].color, *dc = e.entries[2].color;
             UINT32 from = color_space(e, 0), to = color_space(e, 2);
             if (from == D2D1_COLOR_SPACE_CUSTOM || to == D2D1_COLOR_SPACE_CUSTOM) {
-                IccRgbModel sm = (from == D2D1_COLOR_SPACE_CUSTOM && sc && sc->profile && sc->profile_size >= 128)
+                tt::BoxVec<IccRgbModel> icc_box;
+                if (!icc_box.v || !tt::try_vec_grow(*icc_box.v, 2)) { hr = E_OUTOFMEMORY; return; }
+                icc_box.v->resize(2);
+                IccRgbModel &sm = (*icc_box.v)[0], &dm = (*icc_box.v)[1];
+                sm = (from == D2D1_COLOR_SPACE_CUSTOM && sc && sc->profile && sc->profile_size >= 128)
                     ? IccRgbModel::parse(sc->profile.get(), sc->profile_size)
                     : IccRgbModel::make_srgb(from == D2D1_COLOR_SPACE_SCRGB);
-                IccRgbModel dm = (to == D2D1_COLOR_SPACE_CUSTOM && dc && dc->profile && dc->profile_size >= 128)
+                dm = (to == D2D1_COLOR_SPACE_CUSTOM && dc && dc->profile && dc->profile_size >= 128)
                     ? IccRgbModel::parse(dc->profile.get(), dc->profile_size)
                     : IccRgbModel::make_srgb(to == D2D1_COLOR_SPACE_SCRGB);
-                std::vector<float> in0;
+                tt::BoxVec<float> in0_box;
+                if (!in0_box.v) { hr = E_OUTOFMEMORY; return; }
+                std::vector<float> &in0 = *in0_box.v;
                 if (cpu_read(a, in0)) {
                     UINT32 ow = o.b->w, oh = o.b->h;
                     size_t npix = 0, nfloats = 0;
                     if (!tt::checked_mul((size_t)ow, (size_t)oh, &npix) || !tt::checked_mul(npix, (size_t)4, &nfloats)) {
                         hr = E_OUTOFMEMORY; return;
                     }
-                    std::vector<float> out_buf;
-                    if (!tt::try_vec_grow(out_buf, nfloats)) { hr = E_OUTOFMEMORY; return; }
+                    tt::BoxVec<float> out_buf_box;
+                    if (!out_buf_box.v || !tt::try_vec_grow(*out_buf_box.v, nfloats)) { hr = E_OUTOFMEMORY; return; }
+                    std::vector<float> &out_buf = *out_buf_box.v;
                     out_buf.assign(nfloats, 0.f);
                     bool straight = (e.u(4) == 2);
                     if (!sm.valid || !dm.valid) {
@@ -1499,10 +1596,12 @@ struct Renderer {
                         const BYTE *dp_ptr = (to == D2D1_COLOR_SPACE_CUSTOM && dc && dc->profile) ? dc->profile.get() : srgb_p;
                         UINT32 dp_sz = (to == D2D1_COLOR_SPACE_CUSTOM && dc && dc->profile) ? dc->profile_size : srgb_sz;
                         size_t nrgb = 0;
-                        std::vector<BYTE> rgb;
-                        std::vector<float> alpha;
-                        if (sp_ptr && dp_ptr && tt::checked_mul(npix, (size_t)3, &nrgb) &&
-                            tt::try_vec_grow(rgb, nrgb) && tt::try_vec_grow(alpha, npix)) {
+                        tt::BoxVec<BYTE> rgb_box;
+                        tt::BoxVec<float> alpha_box;
+                        if (sp_ptr && dp_ptr && rgb_box.v && alpha_box.v && tt::checked_mul(npix, (size_t)3, &nrgb) &&
+                            tt::try_vec_grow(*rgb_box.v, nrgb) && tt::try_vec_grow(*alpha_box.v, npix)) {
+                            std::vector<BYTE> &rgb = *rgb_box.v;
+                            std::vector<float> &alpha = *alpha_box.v;
                             rgb.resize(nrgb);
                             alpha.resize(npix);
                             for (UINT32 y = 0; y < oh; y++) {
@@ -1685,29 +1784,67 @@ HRESULT effect_bounds(const EffectHost &h, Effect *e, D2D1_RECT_F *out)
     *out = SUCCEEDED(hr) ? to_units(h, g.nodes.back().bounds) : D2D1_RECT_F{ 0, 0, 0, 0 };
     return hr;
 }
+struct RenderState {
+    Device *dev = nullptr;
+    Graph g;
+    bool depth_inc = false;
+};
+static void render_state_cleanup(void *p)
+{
+    auto *rs = static_cast<RenderState *>(p);
+    if (!rs) return;
+    tt::UnwindUndo again(rs, render_state_cleanup);
+    if (rs->depth_inc && rs->dev) {
+        rs->depth_inc = false;
+        FLock l(rs->dev->factory);
+        rs->dev->fx_depth--;
+    }
+    if (!tt_unwind_ending) {
+        for (Node &n : rs->g.nodes) {
+            Bitmap *b = n.res.b;
+            n.res.b = nullptr;
+            if (b && b != n.bmp) b->Release();
+        }
+    }
+    again.end();
+    delete rs;
+}
 HRESULT effect_render(EffectHost &h, Effect *e, const D2D1_RECT_F &region, EffectResult *out)
 {
-    Graph g;
+    auto *rs = new (std::nothrow) RenderState();
+    if (!rs) return E_OUTOFMEMORY;
+    rs->dev = h.dev;
+    tt::UnwindUndo rs_u(rs, render_state_cleanup);
+    Graph &g = rs->g;
     HRESULT hr = g.build(e, h.dev);
     if (SUCCEEDED(hr)) hr = g.measure(h);
-    if (FAILED(hr)) return hr;
-    for (const Node &n : g.nodes) if (h.is_target(n.bmp)) return D2DERR_BITMAP_BOUND_AS_TARGET;
-    if (!isfinite(region.left) || !isfinite(region.top) || !isfinite(region.right) || !isfinite(region.bottom)) return S_OK;
-    if (!(h.sx() > 0 && h.sy() > 0 && isfinite(h.sx()) && isfinite(h.sy()))) return S_OK;   /* SetDpi takes infinity */
+    if (FAILED(hr)) { rs_u.end(); delete rs; return hr; }
+    for (const Node &n : g.nodes) if (h.is_target(n.bmp)) { rs_u.end(); delete rs; return D2DERR_BITMAP_BOUND_AS_TARGET; }
+    if (!isfinite(region.left) || !isfinite(region.top) || !isfinite(region.right) || !isfinite(region.bottom)) { rs_u.end(); delete rs; return S_OK; }
+    if (!(h.sx() > 0 && h.sy() > 0 && isfinite(h.sx()) && isfinite(h.sy()))) { rs_u.end(); delete rs; return S_OK; }   /* SetDpi takes infinity */
     g.request(h, { region.left, region.top, region.right, region.bottom });
-    if (!effect_pipeline(h.dev)) return E_FAIL;
+    if (!effect_pipeline(h.dev)) { rs_u.end(); delete rs; return E_FAIL; }
     Device *d = h.dev;
     if (d->fx_depth == 0) { d->fx_spent = 0; d->fx_passes = 0; }   /* the budget of the outermost draw */
     Renderer r(h, g);
-    tt::UnwindUndo fx_undo(d, [](void *p) { ((Device *)p)->fx_depth--; });
     d->fx_depth++;
+    rs->depth_inc = true;
     r.run();
-    fx_undo.end();
+    rs->depth_inc = false;
     d->fx_depth--;
     Node &root = g.nodes.back();
-    if (FAILED(r.hr)) { r.drop(root); return r.hr; }
+    if (FAILED(r.hr)) {
+        r.drop(root);
+        HRESULT rhr = r.hr;
+        rs_u.end();
+        delete rs;
+        return rhr;
+    }
     for (Node &n : g.nodes) if (n.e) { n.e->dirty.clear(); n.e->dirty_all = false; }
     *out = root.res;
+    root.res.b = nullptr;
+    rs_u.end();
+    delete rs;
     return S_OK;
 }
 HRESULT effect_required(const EffectHost &h, Effect *e, const D2D1_RECT_F &region, const EffectInput *in, D2D1_RECT_F *out, UINT32 n)
@@ -1781,8 +1918,15 @@ void Device::fx_charge(double fetches, size_t bytes)
 {
     if (fx_work + fetches > WORK_PER_SUBMIT || fx_bytes > MAX_PENDING || bytes > MAX_PENDING - fx_bytes) {
         submit();
-        OwnCtxLock cl(this);
-        d3d::flush(ctx);   /* a submission of its own on the GPU, not one with what comes next */
+        AddRef();
+        tt::UnwindUndo self_u(static_cast<ID2D1Device7 *>(this), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+        {
+            FUnlock unl(factory);
+            OwnCtxLock cl(this);
+            d3d::flush(ctx);   /* a submission of its own on the GPU, not one with what comes next */
+        }
+        self_u.end();
+        Release();
     }
     fx_work += fetches;
     fx_bytes = bytes > SIZE_MAX - fx_bytes ? SIZE_MAX : fx_bytes + bytes;

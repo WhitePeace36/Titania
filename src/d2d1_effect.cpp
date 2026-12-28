@@ -2111,13 +2111,20 @@ public:
             FLock l(dev_->factory);
             for (const auto &s : dev_->loaded_shaders) if (s.id == g) return S_OK;
         }
-        FallibleVec<BYTE> copy;
-        if (!copy.assign(buf, size)) return E_OUTOFMEMORY;
-        if (!dxbc_is_stage(copy.data(), size, stage)) return E_INVALIDARG;
+        tt::BoxVec<BYTE> copy;
+        if (!copy.v || !tt::try_vec_grow(*copy.v, size)) return E_OUTOFMEMORY;
+        copy.v->assign(buf, buf + size);
+        if (!dxbc_is_stage(copy.v->data(), size, stage)) return E_INVALIDARG;
         void *ps = nullptr;
         if (stage == 0 && dev_->dev) {
-            if (FAILED(d3d::create_ps(dev_->dev, copy.data(), size, &ps))) ps = nullptr;
+            Device *d = dev_;
+            d->AddRef();
+            tt::UnwindUndo dev_u(static_cast<ID2D1Device7 *>(d), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+            if (FAILED(d3d::create_ps(d->dev, copy.v->data(), size, &ps))) ps = nullptr;
+            dev_u.end();
+            d->Release();
         }
+        tt::UnwindUndo ps_u(ps, d3d::rel_unwind);
         bool dup = false;
         {
             FLock l(dev_->factory);
@@ -2126,7 +2133,8 @@ public:
             }
             if (!dup) dev_->loaded_shaders.push_back({ g, stage, ps });
         }
-        if (dup && ps) static_cast<tt::IUnknown *>(ps)->Release();
+        ps_u.end();
+        if (dup && ps) d3d::release(ps);
         return S_OK;
     }
     HRESULT WINAPI LoadPixelShader(const GUID &id, const BYTE *buf, UINT32 size) override { return load_shader_common(id, buf, size, 0); }
@@ -3313,9 +3321,10 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
                 in0 = bitmap_of(ce->inputs[0]->img, ce->dev->factory).detach();
             }
         }
+        tt::UnwindUndo in0_u(static_cast<ID2D1Bitmap1 *>(in0), [](void *p) { if (p) static_cast<ID2D1Bitmap1 *>(p)->Release(); });
         if (in0) {
-            if (in0->dev->factory != ce->dev->factory) { in0->Release(); return D2DERR_WRONG_FACTORY; }
-            if (in0->dev->dev != ce->dev->dev) { in0->Release(); return D2DERR_WRONG_RESOURCE_DOMAIN; }
+            if (in0->dev->factory != ce->dev->factory) { in0_u.end(); in0->Release(); return D2DERR_WRONG_FACTORY; }
+            if (in0->dev->dev != ce->dev->dev) { in0_u.end(); in0->Release(); return D2DERR_WRONG_RESOURCE_DOMAIN; }
         }
         int64_t w = (int64_t)out_r.right - (int64_t)out_r.left;
         int64_t ht = (int64_t)out_r.bottom - (int64_t)out_r.top;
@@ -3325,11 +3334,13 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
             D2D1_PIXEL_FORMAT pf = { DXGI_FORMAT_B8G8R8A8_UNORM_, D2D1_ALPHA_MODE_PREMULTIPLIED };
             hr = bitmap_create(ce->dev, { bw, bh }, nullptr, 0, pf, h.dpix, h.dpiy, D2D1_BITMAP_OPTIONS_TARGET, &tmp);
             if (SUCCEEDED(hr)) {
+                tt::UnwindUndo tmp_u(static_cast<ID2D1Bitmap1 *>(tmp), [](void *p) { if (p) static_cast<ID2D1Bitmap1 *>(p)->Release(); });
                 bool drew = false;
                 {
                     FLock l(ce->dev->factory);
                     if (tmp->rtv && ce->dev->opacity_pipeline()) {
                         if (ce->dev->full()) ce->dev->submit();
+                        ce->dev->keep_owner(tmp);
                         auto &t = ce->dev->record(Device::C_TARGET, tmp->rtv);
                         t.x1 = (int)bw; t.y1 = (int)bh;
                         ce->dev->bound = nullptr;
@@ -3340,6 +3351,7 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
                         p.vp[0] = 2.f / bw; p.vp[1] = -2.f / bh;
                         p.quad[0] = 0; p.quad[1] = 0; p.quad[2] = (float)bw; p.quad[3] = (float)bh;
                         size_t off = ce->dev->push_data(&p, sizeof p);
+                        if (in0) ce->dev->keep_owner(in0);
                         auto &c = ce->dev->record(Device::C_DRAW, nullptr, in0 ? in0->srv : nullptr, ce->dev->sampler(false, 0, 0));
                         c.off = off;
                         c.blend = D2D1_PRIMITIVE_BLEND_COPY;
@@ -3349,11 +3361,14 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
                     }
                 }
                 if (drew) dc->DrawImage(tmp, &offset, nullptr, interp, composite);
+                tmp_u.end();
                 tmp->Release();
             }
+            in0_u.end();
             if (in0) in0->Release();
             return hr;
         }
+        in0_u.end();
         if (in0) in0->Release();
     }
     ID2D1ComputeTransform *ct = nullptr;

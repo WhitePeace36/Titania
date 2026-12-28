@@ -280,7 +280,10 @@ struct RT {
     std::shared_ptr<VertexBufferCache> vb_cache = tt::try_make_shared<VertexBufferCache>();
     bool opacity = false;   /* the current draw has an opacity brush: */
     Params op;
-    void *op_srv, *op_samp;
+    void *op_srv = nullptr, *op_samp = nullptr;
+    tt::IUnknown *srv_own = nullptr, *op_own = nullptr;
+    void set_srv_own(tt::IUnknown *o) { if (o) o->AddRef(); if (srv_own) srv_own->Release(); srv_own = o; }
+    void set_op_own(tt::IUnknown *o) { if (o) o->AddRef(); if (op_own) op_own->Release(); op_own = o; }
     /* HWND */
     HWND hwnd = nullptr;
     void *swapchain = nullptr;
@@ -349,6 +352,7 @@ struct RT {
     void enter()
     {
         if (dev->bound == this) return;
+        if (target) dev->keep_owner(target);
         auto &c = dev->record(Device::C_TARGET, target ? target->rtv : nullptr);
         c.x1 = (int)width(); c.y1 = (int)height();
         dev->bound = this;
@@ -385,6 +389,7 @@ struct RT {
         q = { std::max(q.l, ci.sc.l), std::max(q.t, ci.sc.t), std::min(q.r, ci.sc.r), std::min(q.b, ci.sc.b) };
         if (q.l >= q.r || q.t >= q.b) return;
         if (dev->full()) dev->submit();
+        if (!target || !target->rtv) return;
         enter();
         p.vp[0] = 2.0f / width(); p.vp[1] = -2.0f / height();
         p.quad[0] = (float)q.l; p.quad[1] = (float)q.t; p.quad[2] = (float)q.r; p.quad[3] = (float)q.b;
@@ -393,9 +398,11 @@ struct RT {
         size_t off = dev->push_data(&p, sizeof p);
         if (instances) dev->push_data(inst, instances * 32);
         if (__builtin_expect(opacity, 0)) {
+            if (op_srv) dev->keep_owner(op_own);
             size_t ooff = dev->push_data(&op, sizeof op);
             dev->record(Device::C_OPACITY, nullptr, op_srv, op_samp).off = ooff;
         }
+        if (srv) dev->keep_owner(srv_own);
         auto &c = dev->record(Device::C_DRAW, nullptr, srv, samp ? samp : dev->sampler(false, 0, 0),
                               mask_srv ? mask_srv : p.mode[1] == 1 ? dev->mask_srv : nullptr);
         c.off = off;
@@ -431,10 +438,11 @@ struct RT {
             }
     }
     /* the brush into the constant buffer; false: nothing to draw */
-    bool setup_brush(ID2D1Brush *b, Params &p, void **srv, void **samp)
+    bool setup_brush(ID2D1Brush *b, Params &p, void **srv, void **samp, bool for_op = false)
     {
         memset(&p, 0, sizeof p);
         *srv = nullptr; *samp = nullptr;
+        if (for_op) set_op_own(nullptr); else set_srv_own(nullptr);
         auto c = brush_core(b);
         if (!c) { set_error(E_INVALIDARG); return false; }
         if (c->factory != factory) { set_error(D2DERR_WRONG_FACTORY); return false; }
@@ -458,6 +466,7 @@ struct RT {
             p.mode[2] = c->stops->extend;
             *srv = c->stops->srv_for(dev);
             *samp = dev->sampler(true, 0, 0);
+            if (*srv) { if (for_op) set_op_own(c->stops); else set_srv_own(c->stops); }
             return *srv != nullptr;
         }
         case BR_RADIAL: {
@@ -473,22 +482,23 @@ struct RT {
             p.mode[2] = c->stops->extend;
             *srv = c->stops->srv_for(dev);
             *samp = dev->sampler(true, 0, 0);
+            if (*srv) { if (for_op) set_op_own(c->stops); else set_srv_own(c->stops); }
             return *srv != nullptr;
         }
-        case BR_BITMAP: return bitmap_brush(c.get(), c->bmp, m, p, srv, samp);
+        case BR_BITMAP: return bitmap_brush(c.get(), c->bmp, m, p, srv, samp, for_op);
         case BR_IMAGE: {
             auto bm = bitmap_of(c->img, factory);
             if (bm && c->src.left == 0 && c->src.top == 0 && c->src.right == bm->w * 96.f / bm->dpix && c->src.bottom == bm->h * 96.f / bm->dpiy)
-                return bitmap_brush(c.get(), bm.get(), m, p, srv, samp);
+                return bitmap_brush(c.get(), bm.get(), m, p, srv, samp, for_op);
             Mat t;
             Bitmap *tile = image_tile(*c, m, &t);
-            return tile && bitmap_brush(c.get(), tile, mul(t, m), p, srv, samp);
+            return tile && bitmap_brush(c.get(), tile, mul(t, m), p, srv, samp, for_op);
         }
         }
         return false;
     }
     /* m: the bitmap's DIPs to device pixels */
-    bool bitmap_brush(const BrushCore *c, Bitmap *bm, const Mat &m, Params &p, void **srv, void **samp)
+    bool bitmap_brush(const BrushCore *c, Bitmap *bm, const Mat &m, Params &p, void **srv, void **samp, bool for_op = false)
     {
         Mat inv;
         if (!bm) return false;
@@ -506,6 +516,7 @@ struct RT {
         p.misc[3] = fmt_linear(bm->pf.format) ? 1.f : 0.f;
         *srv = bm->srv;
         *samp = dev->sampler(c->interp != 0, c->exx, c->exy);
+        if (for_op) set_op_own(bm); else set_srv_own(bm);
         return true;
     }
     Bitmap *image_tile(const BrushCore &c, const Mat &m, Mat *to_brush);
@@ -515,7 +526,7 @@ struct RT {
      * false: nothing to draw */
     bool setup_opacity(ID2D1Brush *b, Params &p)
     {
-        if (!setup_brush(b, op, &op_srv, &op_samp)) return false;
+        if (!setup_brush(b, op, &op_srv, &op_samp, true)) return false;
         if (op.mode[0] == 0) { p.misc[0] *= op.misc[0] * op.color[3]; return true; }   /* solid: only a factor */
         return use_opacity();
     }
@@ -714,14 +725,49 @@ struct RT {
             Mask mk;
             IRect all = { -(1 << 24), -(1 << 24), 1 << 24, 1 << 24 };
             slot.empty = polys.empty() || !rasterize(polys, stroke_it || path.fill_mode == D2D1_FILL_MODE_WINDING, all, aa == D2D1_ANTIALIAS_MODE_ALIASED, mk);
+            polys.clear();
+            polys.shrink_to_fit();
             if (!slot.empty) {
+                tt::BoxVec<uint8_t> mkb;
+                if (!mkb.v) return false;
+                mkb.v->swap(mk.a);
                 d3d::TEX2D_DESC td = { (UINT)mk.w, (UINT)mk.h, 1, 1, DXGI_FORMAT_R8_UNORM_, 1, 0, d3d::USAGE_DEFAULT, d3d::BIND_SHADER_RESOURCE, 0, 0 };
-                d3d::SUBRESOURCE_DATA init = { mk.a.data(), (UINT)mk.w, 0 };
-                if (FAILED(d3d::create_tex2d(dev->dev, &td, &init, &slot.tex)) || FAILED(d3d::create_srv(dev->dev, slot.tex, &slot.srv))) {
-                    d3d::release(slot.tex);
-                    return false;
+                d3d::SUBRESOURCE_DATA init = { mkb.v->data(), (UINT)mk.w, 0 };
+                Device *d = dev;
+                d->AddRef();
+                tt::UnwindUndo dev_u(static_cast<ID2D1Device7 *>(d), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+                bool ok = false;
+                {
+                    FUnlock unl(factory);
+                    tt::UnwindUndo tex_u(nullptr, d3d::rel_unwind);
+                    if (SUCCEEDED(d3d::create_tex2d(d->dev, &td, &init, &slot.tex)) && slot.tex) {
+                        tex_u.held(slot.tex);
+                        if (SUCCEEDED(d3d::create_srv(d->dev, slot.tex, &slot.srv)) && slot.srv) {
+                            tex_u.end();
+                            ok = true;
+                        } else {
+                            tex_u.end();
+                            d3d::release(slot.tex);
+                            slot.tex = slot.srv = nullptr;
+                        }
+                    }
                 }
+                dev_u.end();
+                d->Release();
+                if (!ok) return false;
                 slot.x0 = mk.x0; slot.y0 = mk.y0; slot.w = mk.w; slot.h = mk.h;
+                auto ex = dev->masks.find(k);
+                if (ex != dev->masks.end()) {
+                    if (!ex->second.seen && !ex->second.big) {
+                        tt::UnwindUndo tex_ru(slot.tex, d3d::rel_unwind);
+                        d3d::release(slot.srv);
+                        tex_ru.end();
+                        d3d::release(slot.tex);
+                        dev->lru.splice(dev->lru.end(), dev->lru, ex->second.pos);
+                        return draw_slot(ex->second, ix, iy, b, opacity_brush);
+                    }
+                    dev->mask_erase(ex);
+                }
             }
             return draw_slot(dev->mask_insert(k, slot), ix, iy, b, opacity_brush);
         }
@@ -750,6 +796,7 @@ struct RT {
         if (!can_draw() || !setup_bitmap(bmp, dst, src, p, &d, &bm)) return;
         p.misc[0] = std::clamp(alpha, 0.f, 1.f);
         if (tint) { p.grad[0] = 1 - tint->r * tint->a; p.grad[1] = 1 - tint->g * tint->a; p.grad[2] = 1 - tint->b * tint->a; p.grad[3] = 1 - tint->a; }
+        set_srv_own(bm.get());
         fill_rect_params(d, p, bm->srv, dev->sampler(linear, 0, 0));
     }
     /* the bitmap's src rectangle stretched to dst (NULL: all of it, at its size) as a brush; false: nothing to draw */
@@ -796,6 +843,7 @@ struct RT {
         Params p; void *srv, *samp; D2D1_RECT_F d; Pin<Bitmap> bm;
         if (!setup_brush(b, p, &srv, &samp) || !setup_bitmap(mask, dst, src, op, &d, &bm)) return;
         op_srv = bm->srv;
+        set_op_own(bm.get());
         op_samp = dev->sampler(true, 0, 0);
         if (use_opacity()) fill_rect_params(d, p, srv, samp);
         opacity = false;
@@ -897,7 +945,7 @@ struct RT {
         if (!n || n > (1u << 24) || !run->glyphIndices) return false;
         struct { UINT16 upem, rest[9]; } fm = {};
         if (!run->glyphAdvances) {
-            { FUnlock u(factory); tt::AppCall ac; d3d::call<void>(run->fontFace, 8 /* GetMetrics */, (void *)&fm); }
+            { FUnlock u(factory); d3d::call<void>(run->fontFace, 8 /* GetMetrics */, (void *)&fm); }
             if (!fm.upem) return false;
             if (!can_draw() || !setup_brush(b, p, &srv, &samp)) return true;
         }
@@ -948,7 +996,7 @@ struct RT {
             } else {
                 flush();
                 HRESULT hr;
-                { FUnlock u(factory); tt::AppCall ac; hr = d3d::call<HRESULT>(run->fontFace, 10 /* GetDesignGlyphMetrics */, gbuf, cn, gm, FALSE); }
+                { FUnlock u(factory); hr = d3d::call<HRESULT>(run->fontFace, 10 /* GetDesignGlyphMetrics */, gbuf, cn, gm, FALSE); }
                 if (FAILED(hr)) {
                     if (!base) return false;
                     set_error(hr); return true;
@@ -1084,6 +1132,7 @@ struct RT {
         float a = ignore_alpha ? 1.f : c.a;
         float v[4] = { c.r * a, c.g * a, c.b * a, a };
         if (clips.empty()) {
+            dev->keep_owner(target);
             auto &k = dev->record(Device::C_CLEAR, target->rtv);
             if (fmt_linear(target->pf.format)) {   /* ClearRenderTargetView takes linear values there */
                 float l[4] = { srgb_to_linear(c.r) * a, srgb_to_linear(c.g) * a, srgb_to_linear(c.b) * a, a };
@@ -1134,7 +1183,7 @@ struct RT {
             return D2DERR_WRONG_STATE;
         }
         leave();
-        { OwnCtxLock cl(dev); d3d::flush(dev->ctx); }
+        { FUnlock unl(factory); OwnCtxLock cl(dev); d3d::flush(dev->ctx); }
         HRESULT hr = error;
         if (t1) *t1 = FAILED(hr) ? etag1 : 0;
         if (t2) *t2 = FAILED(hr) ? etag2 : 0;
@@ -1197,6 +1246,7 @@ void RT::push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer, UINT ble
         HRESULT hr = bitmap_create(dev, { width(), height() }, nullptr, 0, f, dpix, dpiy, D2D1_BITMAP_OPTIONS_TARGET, &t);
         if (FAILED(hr)) { if (lo) { lo->in_use = false; lo->Release(); } set_error(hr); return; }
     }
+    dev->keep_owner(t);
     dev->record(Device::C_CLEAR, t->rtv);   /* transparent */
     if (ob) {
         e.opacity_brush = brush_clone(*ob);
@@ -1239,6 +1289,7 @@ void RT::unwind_layer(ClipEntry &e, bool composite)
         }
         if (visible && clip_info(ci, false)) {
             void *samp = dev->sampler(false, 0, 0);
+            set_srv_own(layer_tex);
             if (e.has_mask) draw_mask(p, layer_tex->srv, samp, ci, e.mask);
             else draw_quad(p, layer_tex->srv, samp, ci, ci.sc);
         }
@@ -1277,6 +1328,8 @@ RT::~RT()
         for (Bitmap *b : tiles) b->Release();
         effects.trim(0, 0);
         scratch_release(scratch);
+        set_srv_own(nullptr);
+        set_op_own(nullptr);
         old_target = target; target = nullptr;
         old_list = swap_list(nullptr);
         old_params = std::move(params);
@@ -1299,29 +1352,88 @@ RT::~RT()
     if (factory) factory->Release();
 }
 
-/* the target's pixels (B8G8R8A8 rows) through a staging copy */
+/* the target's pixels (B8G8R8A8 rows) through a staging copy; runs D3D11 calls off FLock with UnwindUndo */
+struct ReadbackState {
+    Device *dev = nullptr;
+    Bitmap *tgt = nullptr;
+    void *stg = nullptr;
+    bool mapped = false;
+};
+static void readback_state_cleanup(void *p)
+{
+    auto *rs = static_cast<ReadbackState *>(p);
+    if (!rs) return;
+    tt::UnwindUndo again(rs, readback_state_cleanup);
+    if (rs->mapped) {
+        rs->mapped = false;
+        if (!tt_unwind_ending && rs->dev && rs->stg) { OwnCtxLock cl(rs->dev); d3d::unmap(rs->dev->ctx, rs->stg); }
+    }
+    if (rs->stg) {
+        void *s = rs->stg;
+        rs->stg = nullptr;
+        if (!tt_unwind_ending) d3d::release(s);
+    }
+    if (rs->tgt) {
+        Bitmap *t = rs->tgt;
+        rs->tgt = nullptr;
+        if (!tt_unwind_ending) t->Release();
+    }
+    if (rs->dev) {
+        Device *d = rs->dev;
+        rs->dev = nullptr;
+        if (!tt_unwind_ending) d->Release();
+    }
+    again.end();
+    delete rs;
+}
 HRESULT RT::readback(BYTE *dst, UINT pitch)
 {
     if (!target || !target->tex) return D2DERR_WRONG_STATE;
-    if (!staging) {
-        d3d::TEX2D_DESC td = { width(), height(), 1, 1, target->pf.format, 1, 0, d3d::USAGE_STAGING, 0, d3d::CPU_READ, 0 };
-        HRESULT hr = d3d::create_tex2d(dev->dev, &td, nullptr, &staging);
-        if (FAILED(hr)) { staging = nullptr; return hr; }
-    }
-    UINT h = height(), w = width();
+    UINT h = height(), w = width(), fmt = target->pf.format;
     if (h && w) {
         uint64_t need = (uint64_t)(h - 1) * pitch + (uint64_t)w * 4u;
         if (need > (uint64_t)SIZE_MAX || !tt_mem_writable(dst, (size_t)need)) return E_INVALIDARG;
     }
-    dev->submit();
-    OwnCtxLock cl(dev);
-    d3d::copy_resource(dev->ctx, staging, target->tex);
-    d3d::MAPPED m;
-    HRESULT hr = d3d::map(dev->ctx, staging, d3d::MAP_READ, &m);
-    if (FAILED(hr)) return hr;
-    for (UINT y = 0; y < h; y++) memcpy(dst + (size_t)y * pitch, (BYTE *)m.pData + (size_t)y * m.RowPitch, (size_t)w * 4);
-    d3d::unmap(dev->ctx, staging);
-    return S_OK;
+    auto *rs = new (std::nothrow) ReadbackState();
+    if (!rs) return E_OUTOFMEMORY;
+    Bitmap *tgt_ptr = target;
+    rs->dev = dev; dev->AddRef();
+    rs->tgt = target; target->AddRef();
+    rs->stg = staging; staging = nullptr;
+    tt::UnwindUndo rsu(rs, readback_state_cleanup);
+    void *keep_stg = nullptr;
+    HRESULT hr = S_OK;
+    {
+        FUnlock unl(factory);
+        if (!rs->stg) {
+            d3d::TEX2D_DESC td = { w, h, 1, 1, fmt, 1, 0, d3d::USAGE_STAGING, 0, d3d::CPU_READ, 0 };
+            hr = d3d::create_tex2d(rs->dev->dev, &td, nullptr, &rs->stg);
+            if (FAILED(hr)) rs->stg = nullptr;
+        }
+        if (SUCCEEDED(hr) && rs->stg) {
+            rs->dev->submit();
+            OwnCtxLock cl(rs->dev);
+            d3d::copy_resource(rs->dev->ctx, rs->stg, rs->tgt->tex);
+            d3d::MAPPED m = {};
+            hr = d3d::map(rs->dev->ctx, rs->stg, d3d::MAP_READ, &m);
+            if (SUCCEEDED(hr)) {
+                rs->mapped = true;
+                for (UINT y = 0; y < h; y++) memcpy(dst + (size_t)y * pitch, (BYTE *)m.pData + (size_t)y * m.RowPitch, (size_t)w * 4);
+                rs->mapped = false;
+                d3d::unmap(rs->dev->ctx, rs->stg);
+            }
+        }
+        if (SUCCEEDED(hr)) { keep_stg = rs->stg; rs->stg = nullptr; }
+        rsu.end();
+        readback_state_cleanup(rs);
+    }
+    if (keep_stg) {
+        if (!staging && target == tgt_ptr && width() == w && height() == h && target->pf.format == fmt)
+            staging = keep_stg;
+        else
+            d3d::release(keep_stg);
+    }
+    return hr;
 }
 
 typedef BOOL (WINAPI *bitblt_t)(HDC, int, int, int, int, HDC, int, int, DWORD);
@@ -1347,7 +1459,14 @@ void RT::begin_draw()
         gdi_user().BitBlt(memdc, 0, 0, dib_w, dib_h, hdc, dc_rect.left, dc_rect.top, SRCCOPY_);
         if (pf.alphaMode == D2D1_ALPHA_MODE_IGNORE)
             for (size_t i = 0; i < (size_t)dib_w * dib_h; i++) bits[i * 4 + 3] = 0xff;
-        { OwnCtxLock cl(dev); d3d::update(dev->ctx, target->tex, nullptr, bits, dib_w * 4); }
+        Bitmap *tgt = target;
+        BYTE *bptr = bits;
+        UINT32 bw = dib_w;
+        tgt->AddRef();
+        tt::UnwindUndo tgt_u(static_cast<ID2D1Bitmap1 *>(tgt), [](void *p) { static_cast<ID2D1Bitmap1 *>(p)->Release(); });
+        { FUnlock unl(factory); OwnCtxLock cl(dev); d3d::update(dev->ctx, tgt->tex, nullptr, bptr, bw * 4); }
+        tgt_u.end();
+        tgt->Release();
     } else if (kind == RT_WIC) {
         if (wic_lock) {
             IWICBitmapLock_ *old = wic_lock;
@@ -1405,7 +1524,21 @@ void RT::begin_draw()
                 hr = wic_lock_fits(width(), height(), stride, size, data);
                 if (SUCCEEDED(hr) && target->tex) {
                     if (!tt_mem_readable(data, size)) set_error(E_INVALIDARG);
-                    else { OwnCtxLock cl(dev); d3d::update(dev->ctx, target->tex, nullptr, data, stride); }
+                    else {
+                        Bitmap *tgt = target;
+                        tgt->AddRef();
+                        tt::UnwindUndo tgt_u(static_cast<ID2D1Bitmap1 *>(tgt), [](void *p) { static_cast<ID2D1Bitmap1 *>(p)->Release(); });
+                        {
+                            FUnlock unl(factory);
+                            tt::CallRefs lrefs;
+                            { tt::AppCall ac; lk->AddRef(); }
+                            lrefs.hold(lk, [](void *p) { if (p && tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; static_cast<IWICBitmapLock_ *>(p)->Release(); } });
+                            OwnCtxLock cl(dev);
+                            d3d::update(dev->ctx, tgt->tex, nullptr, data, stride);
+                        }
+                        tgt_u.end();
+                        tgt->Release();
+                    }
                 }
                 else if (FAILED(hr)) set_error(hr);
             } else {
@@ -1432,7 +1565,11 @@ HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
         set_error(D2DERR_PUSH_POP_UNBALANCED);
     }
     leave();
-    drawing = false;
+    set_srv_own(nullptr);
+    set_op_own(nullptr);
+    /* Keep drawing = true across off-FLock present/readback/flush so concurrent BeginDraw()/BindDC()
+     * cannot race with frame teardown; draw_u clears drawing under FLock if guest COM throws SEH. */
+    tt::UnwindUndo draw_u(this, [](void *p) { auto *rt = static_cast<RT *>(p); FLock l(rt->factory); rt->drawing = false; });
     effects_end_frame();
     HRESULT frame_err = error;
     D2D1_TAG et1 = etag1, et2 = etag2;
@@ -1445,21 +1582,27 @@ HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
          * IsIconic itself, so the state ends when the window comes back */
         if (iconic && iconic(hwnd)) {}
         else {
-            void *back = nullptr;
-            GUID iid_tex = IID_ID3D11Texture2D_;
-            HRESULT hr = d3d::sc_buffer(swapchain, iid_tex, &back);
-            if (SUCCEEDED(hr)) {
-                { OwnCtxLock cl(dev); d3d::copy_resource(dev->ctx, back, target->tex); }
-                d3d::release(back);
-                void *sc = swapchain;
-                UINT sync = present & D2D1_PRESENT_OPTIONS_IMMEDIATELY ? 0 : 1;
-                d3d::addref(sc);
-                {
-                    FUnlock u(factory);
+            void *sc = swapchain;
+            UINT sync = present & D2D1_PRESENT_OPTIONS_IMMEDIATELY ? 0 : 1;
+            Bitmap *tgt = target;
+            tgt->AddRef();
+            tt::UnwindUndo tgt_u(static_cast<ID2D1Bitmap1 *>(tgt), [](void *p) { static_cast<ID2D1Bitmap1 *>(p)->Release(); });
+            HRESULT hr = S_OK;
+            {
+                FUnlock u(factory);
+                void *back = nullptr;
+                GUID iid_tex = IID_ID3D11Texture2D_;
+                hr = d3d::sc_buffer(sc, iid_tex, &back);
+                if (SUCCEEDED(hr) && back) {
+                    tt::UnwindUndo back_u(back, d3d::rel_unwind);
+                    { OwnCtxLock cl(dev); d3d::copy_resource(dev->ctx, back, tgt->tex); }
+                    back_u.end();
+                    d3d::release(back);
                     hr = d3d::sc_present(sc, sync, 0);
-                    d3d::release(sc);
                 }
             }
+            tgt_u.end();
+            tgt->Release();
             occluded = hr == d3d::DXGI_STATUS_OCCLUDED;
             if (hr == d3d::DXGI_ERROR_DEVICE_REMOVED || hr == d3d::DXGI_ERROR_DEVICE_RESET || hr == d3d::DXGI_ERROR_DEVICE_HUNG) note_err(D2DERR_RECREATE_TARGET);
             else if (FAILED(hr)) note_err(hr);
@@ -1497,8 +1640,12 @@ HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
             }
             if (FAILED(hr)) note_err(hr);
         }
-    } else { OwnCtxLock cl(dev); d3d::flush(dev->ctx); }
-    if (d3d::removed_reason(dev->dev) != S_OK) { frame_err = D2DERR_RECREATE_TARGET; et1 = tag1; et2 = tag2; }
+    } else { FUnlock u(factory); OwnCtxLock cl(dev); d3d::flush(dev->ctx); }
+    HRESULT rem_hr;
+    { FUnlock u(factory); rem_hr = d3d::removed_reason(dev->dev); }
+    drawing = false;
+    draw_u.end();
+    if (rem_hr != S_OK) { frame_err = D2DERR_RECREATE_TARGET; et1 = tag1; et2 = tag2; }
     if (t1) *t1 = FAILED(frame_err) ? et1 : 0;
     if (t2) *t2 = FAILED(frame_err) ? et2 : 0;
     return frame_err;
@@ -1689,7 +1836,7 @@ void RT::draw_text_layout(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1
         RenderingParamsPin rp_pin(rp, factory);
         if (*rp && tt_probe_com_iface(rp->get(), 8, true)) {
             int rm;
-            { FUnlock u(factory); tt::AppCall ac; rm = d3d::call<int>(rp->get(), 7 /* IDWriteRenderingParams::GetRenderingMode */); }
+            { FUnlock u(factory); rm = d3d::call<int>(rp->get(), 7 /* IDWriteRenderingParams::GetRenderingMode */); }
             rp_pin.release_now();
             bool bad = (taa == 1 /* CLEARTYPE */ && (rm == 1 /* ALIASED */ || rm == 6 /* OUTLINE */))
                     || (taa == 2 /* GRAYSCALE */ && rm == 1 /* ALIASED */)
@@ -1704,7 +1851,6 @@ void RT::draw_text_layout(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1
         FUnlock u(factory);
         tt::CallRefs refs;
         refs.hold(r);
-        tt::AppCall ac;
         hr = d3d::call<HRESULT>(layout, 58 /* IDWriteTextLayout::Draw */, (void *)nullptr, (IDWriteTextRenderer *)r, origin.x, origin.y);
     }
     if (FAILED(hr)) { FLock l(factory); set_error(hr); }
@@ -1727,7 +1873,6 @@ void RT::draw_text(const WCHAR *s, UINT32 n, IDWriteTextFormat *fmt, const D2D1_
     HRESULT hr;
     {
         FUnlock u(factory);
-        tt::AppCall ac;
         hr = d3d::call<HRESULT>(f, 18 /* IDWriteFactory::CreateTextLayout */, s, n, (tt::IUnknown *)fmt,
                                 fmaxf(rv.right - rv.left, 0.f), fmaxf(rv.bottom - rv.top, 0.f), &layout);
     }
@@ -1780,9 +1925,15 @@ static HRESULT rt_create_bitmap(RT *r, D2D1_SIZE_U size, const void *data, UINT3
             if (options & D2D1_BITMAP_OPTIONS_TARGET) td.BindFlags |= d3d::BIND_RENDER_TARGET;
             if (options & D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE) td.MiscFlags |= 0x200;
         }
-        HRESULT thr = d3d::create_tex2d(r->dev->dev, &td, nullptr, &b->tex);
-        if (SUCCEEDED(thr) && (td.BindFlags & d3d::BIND_SHADER_RESOURCE)) thr = d3d::create_srv(r->dev->dev, b->tex, &b->srv);
-        if (SUCCEEDED(thr) && (td.BindFlags & d3d::BIND_RENDER_TARGET)) thr = d3d::create_rtv(r->dev->dev, b->tex, &b->rtv);
+        HRESULT thr;
+        tt::UnwindUndo b_u(static_cast<ID2D1Bitmap1 *>(b), [](void *p) { static_cast<ID2D1Bitmap1 *>(p)->Release(); });
+        {
+            FUnlock unl(r->factory);
+            thr = d3d::create_tex2d(r->dev->dev, &td, nullptr, &b->tex);
+            if (SUCCEEDED(thr) && (td.BindFlags & d3d::BIND_SHADER_RESOURCE)) thr = d3d::create_srv(r->dev->dev, b->tex, &b->srv);
+            if (SUCCEEDED(thr) && (td.BindFlags & d3d::BIND_RENDER_TARGET)) thr = d3d::create_rtv(r->dev->dev, b->tex, &b->rtv);
+        }
+        b_u.end();
         if (FAILED(thr)) { b->Release(); *out = nullptr; return thr; }
     }
     return hr;
@@ -1842,8 +1993,13 @@ HRESULT bitmap_from_wic(Device *d, IWICBitmapSource_ *src, const D2D1_PIXEL_FORM
     const GUID &read_fmt = (pf.format == DXGI_FORMAT_R8G8B8A8_UNORM_) ? GUID_WICPixelFormat32bppPRGBA : GUID_WICPixelFormat32bppPBGRA;
     HRESULT hr = wic_read_source(src, wic_pf_find(read_fmt), buf, w, h, stride);
     if (FAILED(hr)) return hr;
+    BYTE *px = buf.p;
+    buf.p = nullptr;
+    tt::UnwindUndo buf_u(px, free);
     Bitmap *bm = nullptr;
-    { FLock l(d->factory); hr = bitmap_create(d, { w, h }, buf.p, stride, pf, dx, dy, options, &bm); }
+    hr = bitmap_create(d, { w, h }, px, stride, pf, dx, dy, options, &bm);
+    buf_u.end();
+    free(px);
     *out = bm;
     return hr;
 }
@@ -1923,6 +2079,7 @@ template <class I> struct RTFront : I {
         if (pf.format == DXGI_FORMAT_UNKNOWN_) { RTL; pf.format = r->pf.format; }
         if (pf.alphaMode == D2D1_ALPHA_MODE_UNKNOWN) pf.alphaMode = pf.format == DXGI_FORMAT_B8G8R8X8_UNORM_ ? D2D1_ALPHA_MODE_IGNORE : D2D1_ALPHA_MODE_PREMULTIPLIED;
         if (!probe_bitmap_data(size, data, pitch, pf)) return E_INVALIDARG;
+        ComPin pin(r->self);
         Bitmap *bm = nullptr;
         HRESULT hr;
         { RTL; hr = rt_create_bitmap(r, size, data, pitch, pf, dx, dy, 0, &bm); }
@@ -1964,6 +2121,7 @@ template <class I> struct RTFront : I {
         if (g == IID_ID2D1Bitmap || g == IID_ID2D1Bitmap1) {
             auto b = bitmap_of((ID2D1Bitmap *)data);
             if (!b) return E_INVALIDARG;
+            ComPin pin(r->self);
             Bitmap *bm = nullptr;
             HRESULT hr;
             {
@@ -1981,14 +2139,12 @@ template <class I> struct RTFront : I {
                 return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
             ComPin pin(r->self);
             void *tex = nullptr;
-            HRESULT qhr;
             GUID iid_tex = IID_ID3D11Texture2D_;
-            { tt::AppCall ac; qhr = d3d::qi(data, iid_tex, &tex); }
+            HRESULT qhr = d3d::qi(data, iid_tex, &tex);
             if (FAILED(qhr) || !tex) return E_INVALIDARG;
             tt::UnwindUndo tex_undo(tex, safe_guest_rel);
             if (!tt_probe_com_iface(tex, 11, true)) { tex_undo.end(); safe_guest_rel(tex); return E_INVALIDARG; }
-            void *d = nullptr;
-            { tt::AppCall ac; d = d3d::device_of(tex); }
+            void *d = d3d::device_of(tex);
             tt::UnwindUndo d_undo(d, safe_guest_rel);
             Bitmap *bm = nullptr;
             HRESULT hr;
@@ -2133,6 +2289,7 @@ template <class I> struct RTFront : I {
         D2D1_SIZE_F sv; D2D1_SIZE_U pv; D2D1_PIXEL_FORMAT fv;
         const D2D1_SIZE_F *sp = nullptr; const D2D1_SIZE_U *pp = nullptr; const D2D1_PIXEL_FORMAT *fp = nullptr;
         if (!probe_opt(size, sv, sp) || !probe_opt(px, pv, pp) || !probe_opt(fmt, fv, fp)) return E_INVALIDARG;
+        ComPin pin(r->self);
         tt::IUnknown *o = nullptr;
         HRESULT hr;
         { RTL; hr = make_compatible_rt(r, sp, pp, fp, options, &o); }
@@ -2154,6 +2311,7 @@ template <class I> struct RTFront : I {
     HRESULT WINAPI CreateMesh(tt::IUnknown **out) override { return create_mesh(r->factory, out); }
     void WINAPI DrawLine(D2D1_POINT_2F p0, D2D1_POINT_2F p1, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s) override
     {
+        ComPin pin(r->self);
         auto bp_ = pin_brush(b);
         RTL;
         RECORD(line(p0, p1, b, w, s));
@@ -2170,6 +2328,7 @@ template <class I> struct RTFront : I {
         if (!rc || !tt_mem_readable(rc, sizeof *rc)) { RTL; r->set_error(E_INVALIDARG); return; }
         memcpy(&v_, rc, sizeof v_);
         rc = &v_;
+        ComPin pin(r->self);
         auto bp_ = pin_brush(b);
         RTL;
         RECORD(rectangle(*rc, b, w, s));
@@ -2190,6 +2349,7 @@ template <class I> struct RTFront : I {
         if (!rc || !tt_mem_readable(rc, sizeof *rc)) { RTL; r->set_error(E_INVALIDARG); return; }
         memcpy(&v_, rc, sizeof v_);
         rc = &v_;
+        ComPin pin(r->self);
         auto bp_ = pin_brush(b);
         RTL;
         r->fill_rect(*rc, b);
@@ -2211,6 +2371,7 @@ template <class I> struct RTFront : I {
         if (!rr || !tt_mem_readable(rr, sizeof *rr)) { RTL; r->set_error(E_INVALIDARG); return; }
         memcpy(&v_, rr, sizeof v_);
         rr = &v_;
+        ComPin pin(r->self);
         auto bp_ = pin_brush(b);
         RTL;
         RECORD_SHAPE(rr, nullptr, false, b, w, s);
@@ -2248,6 +2409,7 @@ template <class I> struct RTFront : I {
         if (!rr || !tt_mem_readable(rr, sizeof *rr)) { RTL; r->set_error(E_INVALIDARG); return; }
         memcpy(&v_, rr, sizeof v_);
         rr = &v_;
+        ComPin pin(r->self);
         auto bp_ = pin_brush(b);
         RTL;
         RECORD_SHAPE(rr, nullptr, true, b, 0, nullptr);
@@ -2263,6 +2425,7 @@ template <class I> struct RTFront : I {
         if (!e || !tt_mem_readable(e, sizeof *e)) { RTL; r->set_error(E_INVALIDARG); return; }
         memcpy(&v_, e, sizeof v_);
         e = &v_;
+        ComPin pin(r->self);
         auto bp_ = pin_brush(b);
         RTL;
         RECORD_SHAPE(nullptr, e, false, b, w, s);
@@ -2293,6 +2456,7 @@ template <class I> struct RTFront : I {
         if (!e || !tt_mem_readable(e, sizeof *e)) { RTL; r->set_error(E_INVALIDARG); return; }
         memcpy(&v_, e, sizeof v_);
         e = &v_;
+        ComPin pin(r->self);
         auto bp_ = pin_brush(b);
         RTL;
         RECORD_SHAPE(nullptr, e, true, b, 0, nullptr);
@@ -2304,38 +2468,47 @@ template <class I> struct RTFront : I {
     }
     void WINAPI DrawGeometry(ID2D1Geometry *g, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s) override
     {
+        ComPin pin(r->self);
         auto bp_ = pin_brush(b);
         RTL;
         RECORD(geometry(g, b, w, s));
         GeometryImpl *gi = geometry_impl(g);
         if (!gi) { r->set_error(E_INVALIDARG); return; }
+        tt::UnwindUndo gi_u(gi, [](void *p) { geometry_release(static_cast<GeometryImpl *>(p)); });
         ID2D1Factory *gf = nullptr;
         g->GetFactory(&gf);
-        if (gf != r->factory) r->set_error(D2DERR_WRONG_FACTORY);
+        bool same_f = (gf == r->factory);
+        if (gf) gf->Release();
+        if (!same_f) r->set_error(D2DERR_WRONG_FACTORY);
         else if (!r->can_draw()) {}
         else if (!r->draw_cached(gi, b, true, w, s)) r->stroke_path(geometry_path(gi), b, w, s);
-        if (gf) gf->Release();
+        gi_u.end();
         geometry_release(gi);
     }
     void WINAPI FillGeometry(ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *opacity) override
     {
+        ComPin pin(r->self);
         auto bp_ = pin_brush(b);
         auto op_ = pin_brush(opacity);
         RTL;
         RECORD(fill_geometry(g, b, opacity));
         GeometryImpl *gi = geometry_impl(g);
         if (!gi) { r->set_error(E_INVALIDARG); return; }
+        tt::UnwindUndo gi_u(gi, [](void *p) { geometry_release(static_cast<GeometryImpl *>(p)); });
         ID2D1Factory *gf = nullptr;
         g->GetFactory(&gf);
-        if (gf != r->factory) r->set_error(D2DERR_WRONG_FACTORY);
+        bool same_f = (gf == r->factory);
+        if (gf) gf->Release();
+        if (!same_f) r->set_error(D2DERR_WRONG_FACTORY);
         else if (!r->can_draw()) {}
         else if (opacity && bp_ && bp_->kind != BR_BITMAP) r->set_error(D2DERR_INCOMPATIBLE_BRUSH_TYPES);   /* only bitmap brushes take an opacity brush */
         else if (!r->draw_cached(gi, b, false, 0, nullptr, opacity)) r->fill_path(geometry_path(gi), b, r->aa == D2D1_ANTIALIAS_MODE_ALIASED, opacity);
-        if (gf) gf->Release();
+        gi_u.end();
         geometry_release(gi);
     }
     void WINAPI FillMesh(tt::IUnknown *mesh, ID2D1Brush *b) override
     {
+        ComPin pin(r->self);
         auto mp_ = live_pin<tt::IUnknown>(mesh, ObjKind::Mesh);
         auto bp_ = pin_brush(b);
         RTL;
@@ -2358,6 +2531,7 @@ template <class I> struct RTFront : I {
     {
         D2D1_RECT_F dv, sv;
         if (!probe_opt(dst, dv, dst) || !probe_opt(src, sv, src)) { RTL; r->set_error(E_INVALIDARG); return; }
+        ComPin pin(r->self);
         auto bp_ = pin_brush(b);
         RTL;
         if (content > 2) { r->set_error(E_INVALIDARG); return; }
@@ -2368,6 +2542,7 @@ template <class I> struct RTFront : I {
     {
         D2D1_RECT_F dv, sv;
         if (!probe_opt(dst, dv, dst) || !probe_opt(src, sv, src)) { RTL; r->set_error(E_INVALIDARG); return; }
+        ComPin pin(r->self);
         RTL;
         if (interp > 1) { r->set_error(E_INVALIDARG); return; }
         RECORD(bitmap(bmp, dst, opacity, interp, src, nullptr));
@@ -2469,14 +2644,16 @@ template <class I> struct RTFront : I {
         if (!p || !tt_mem_readable(p, sizeof(*p))) { RTL; r->set_error(E_INVALIDARG); return; }
         D2D1_LAYER_PARAMETERS q = *p;
         q.layerOptions = 0;   /* D2D1_LAYER_OPTIONS (ClearType) is not D2D1_LAYER_OPTIONS1 */
+        ComPin pin(r->self);
         auto op_ = pin_brush(q.opacityBrush);
         RTL;
         r->push_layer(&q, layer);
     }
-    void WINAPI PopLayer() override { RTL; r->pop_layer(); }
+    void WINAPI PopLayer() override { ComPin pin(r->self); RTL; r->pop_layer(); }
     HRESULT WINAPI Flush(D2D1_TAG *t1, D2D1_TAG *t2) override
     {
         if ((t1 && !tt_mem_writable(t1, sizeof *t1)) || (t2 && !tt_mem_writable(t2, sizeof *t2))) return E_POINTER;
+        ComPin pin(r->self);
         D2D1_TAG a = 0, b = 0;
         HRESULT hr;
         { RTL; hr = r->flush(&a, &b); }
@@ -2522,18 +2699,18 @@ template <class I> struct RTFront : I {
     {
         D2D1_COLOR_F v;
         if (!probe_opt(c, v, c)) { RTL; r->set_error(E_INVALIDARG); return; }
+        ComPin pin(r->self);
         RTL;
         r->clear(c);
     }
-    void WINAPI BeginDraw() override { this->AddRef(); { RTL; r->begin_draw(); } this->Release(); }
+    void WINAPI BeginDraw() override { ComPin pin(r->self); RTL; r->begin_draw(); }
     HRESULT WINAPI EndDraw(D2D1_TAG *t1, D2D1_TAG *t2) override
     {
         if ((t1 && !tt_mem_writable(t1, sizeof *t1)) || (t2 && !tt_mem_writable(t2, sizeof *t2))) return E_POINTER;
-        this->AddRef();
+        ComPin pin(r->self);
         D2D1_TAG a = 0, b = 0;
         HRESULT hr;
         { RTL; hr = r->end_draw(&a, &b); }
-        this->Release();
         if (t1) *t1 = a;
         if (t2) *t2 = b;
         return hr;
@@ -2584,6 +2761,7 @@ template <class I> struct DCFront : RTFront<I> {
         if (!dpi_pair(p.dpiX, p.dpiY, &dx, &dy, def_dx, def_dy)) return E_INVALIDARG;
         if (pf.alphaMode == D2D1_ALPHA_MODE_UNKNOWN) pf.alphaMode = pf.format == DXGI_FORMAT_B8G8R8X8_UNORM_ ? D2D1_ALPHA_MODE_IGNORE : D2D1_ALPHA_MODE_PREMULTIPLIED;
         if (!probe_bitmap_data(size, data, pitch, pf)) return E_INVALIDARG;
+        ComPin pin(r->self);
         ID2D1Bitmap1 *bm = nullptr;
         HRESULT hr;
         { RTL; hr = rt_create_bitmap(r, size, data, pitch, pf, dx, dy, p.bitmapOptions, (Bitmap **)&bm); }
@@ -2624,14 +2802,12 @@ template <class I> struct DCFront : RTFront<I> {
         if (pp && (!std::isfinite(pp->dpiX) || !std::isfinite(pp->dpiY))) return E_INVALIDARG;
         ComPin pin(r->self);
         void *tex = nullptr;
-        HRESULT qhr;
         GUID iid_tex = IID_ID3D11Texture2D_;
-        { tt::AppCall ac; qhr = d3d::qi(surface, iid_tex, &tex); }
+        HRESULT qhr = d3d::qi(surface, iid_tex, &tex);
         if (FAILED(qhr) || !tex) return E_INVALIDARG;
         tt::UnwindUndo tex_undo(tex, safe_guest_rel);
         if (!tt_probe_com_iface(tex, 11, true)) { tex_undo.end(); safe_guest_rel(tex); return E_INVALIDARG; }
-        void *d = nullptr;
-        { tt::AppCall ac; d = d3d::device_of(tex); }
+        void *d = d3d::device_of(tex);
         tt::UnwindUndo d_undo(d, safe_guest_rel);
         float dx = pp ? pp->dpiX : 96.0f, dy = pp ? pp->dpiY : 96.0f;
         ID2D1Bitmap1 *bm_out = nullptr;
@@ -2645,7 +2821,7 @@ template <class I> struct DCFront : RTFront<I> {
         if (SUCCEEDED(hr) && pp) {
             UINT32 req = pp->bitmapOptions;
             d3d::TEX2D_DESC td = {};
-            { tt::AppCall ac; d3d::tex_desc(tex, &td); }
+            d3d::tex_desc(tex, &td);
             bool bad = (req & ~0xFu) != 0
                 || ((req & D2D1_BITMAP_OPTIONS_TARGET) && !(td.BindFlags & d3d::BIND_RENDER_TARGET))
                 || (!(req & D2D1_BITMAP_OPTIONS_CANNOT_DRAW) && !(td.BindFlags & d3d::BIND_SHADER_RESOURCE))
@@ -2870,6 +3046,7 @@ template <class I> struct DCFront : RTFront<I> {
     void WINAPI TT_NOSP GetDevice(ID2D1Device **d) override { if (!d || !tt_mem_writable(d, sizeof *d)) return; *d = r->dev; r->dev->AddRef(); }
     void WINAPI SetTarget(ID2D1Image *img) override
     {
+        ComPin pin(r->self);
         Bitmap *old_target = nullptr;
         CommandList *old_list = nullptr;
         auto l = img ? list_of(img) : Pin<CommandList>{};
@@ -3176,6 +3353,7 @@ template <class I> struct DCFront : RTFront<I> {
     }
     void WINAPI DrawGeometryRealization(ID2D1GeometryRealization *gr, ID2D1Brush *b) override
     {
+        ComPin pin(r->self);
         auto z = live_pin<Realization>(gr, ObjKind::Realization);
         auto bp_ = this->pin_brush(b);
         {
@@ -3204,6 +3382,7 @@ template <class I> struct DCFront : RTFront<I> {
     {
         D2D1_RECT_F dv, sv; D2D1_MATRIX_4X4_F pv;
         if (!this->probe_opt(dst, dv, dst) || !this->probe_opt(src, sv, src) || !this->probe_opt(persp, pv, persp)) { RTL; r->set_error(E_INVALIDARG); return; }
+        ComPin pin(r->self);
         RTL;
         if (interp > 5) { r->set_error(E_INVALIDARG); return; }
         RECORD(bitmap(bmp, dst, opacity, interp, src, persp));
@@ -3237,12 +3416,14 @@ template <class I> struct DCFront : RTFront<I> {
         for (int i = 0; i < 4; i++)
             for (int j = 0; j < 4; j++)
                 for (int k = 0; k < 4; k++) tot[i][j] += sd[i][k] * pm[k][j];
+        tt::CallRefs fx_refs;
         tt::IUnknown *crop_u = nullptr, *xf_u = nullptr, *op_u = nullptr;
         ID2D1Image *in_img = bmp;
         HRESULT hr = S_OK;
         if (src) {
             hr = effect_create(r->dev, CLSID_D2D1Crop_, &crop_u);
             if (SUCCEEDED(hr)) {
+                fx_refs.hold(crop_u);
                 auto ce = effect_of(crop_u);
                 ce->SetInput(0, bmp, FALSE);
                 float cr[4] = { s.left, s.top, s.right, s.bottom };
@@ -3254,6 +3435,7 @@ template <class I> struct DCFront : RTFront<I> {
         }
         if (SUCCEEDED(hr)) hr = effect_create(r->dev, CLSID_D2D13DTransform_, &xf_u);
         if (SUCCEEDED(hr)) {
+            fx_refs.hold(xf_u);
             auto xe = effect_of(xf_u);
             xe->SetInput(0, in_img, FALSE);
             UINT32 im = std::min(interp, 4u), hard = 1;
@@ -3263,6 +3445,7 @@ template <class I> struct DCFront : RTFront<I> {
             Effect *top = xe.get();
             float a = std::clamp(opacity, 0.f, 1.f);
             if (a < 1.f && SUCCEEDED(effect_create(r->dev, CLSID_D2D1Opacity_, &op_u))) {
+                fx_refs.hold(op_u);
                 auto oe = effect_of(op_u);
                 oe->SetInput(0, &xe->output, FALSE);
                 oe->SetValue(0, 0, (const BYTE *)&a, sizeof a);
@@ -3270,14 +3453,12 @@ template <class I> struct DCFront : RTFront<I> {
             }
             draw_effect(top, { 0, 0 }, nullptr, interp, D2D1_COMPOSITE_MODE_SOURCE_OVER);
         } else r->set_error(hr);
-        if (op_u) op_u->Release();
-        if (xf_u) xf_u->Release();
-        if (crop_u) crop_u->Release();
     }
     void WINAPI PushLayer1(const D2D1_LAYER_PARAMETERS *p, ID2D1Layer *layer) override
     {
         if (!p || !tt_mem_readable(p, sizeof(*p))) { RTL; r->set_error(E_INVALIDARG); return; }
         D2D1_LAYER_PARAMETERS q = *p;
+        ComPin pin(r->self);
         auto op_ = this->pin_brush(q.opacityBrush);
         RTL;
         r->push_layer(&q, layer);
@@ -3373,6 +3554,7 @@ template <class I> struct DCFront : RTFront<I> {
     {
         D2D1_RECT_F dv, sv;
         if (!this->probe_opt(dst, dv, dst) || !this->probe_opt(src, sv, src)) { RTL; r->set_error(E_INVALIDARG); return; }
+        ComPin pin(r->self);
         auto bp_ = this->pin_brush(b);
         RTL;
         RECORD(opacity_mask(mask, b, dst, src));
@@ -3459,6 +3641,7 @@ template <class I> struct DCFront : RTFront<I> {
     /* the nib swept along the Beziers, filled like a geometry */
     void WINAPI DrawInk(tt::IUnknown *ink, ID2D1Brush *b, tt::IUnknown *style) override
     {
+        ComPin pin(r->self);
         auto bp_ = this->pin_brush(b);
         RTL;
         RECORD(ink(ink, b, style));
@@ -3471,6 +3654,7 @@ template <class I> struct DCFront : RTFront<I> {
     }
     void WINAPI DrawGradientMesh(tt::IUnknown *mesh) override
     {
+        ComPin self_pin(r->self);
         tt::ComPtr<tt::IUnknown> pin;
         RTL;
         RECORD(gradient_mesh(mesh));
@@ -3537,6 +3721,7 @@ template <class I> struct DCFront : RTFront<I> {
      * its source rectangle); a clamp in the bitmap shader would do it */
     void WINAPI DrawSpriteBatch(tt::IUnknown *batch, UINT32 start, UINT32 n, ID2D1Bitmap *bmp, UINT32 interp, UINT32 options) override
     {
+        ComPin self_pin(r->self);
         tt::ComPtr<tt::IUnknown> sb_pin;
         auto bm = bitmap_of(bmp);
         RTL;
@@ -3568,11 +3753,13 @@ template <class I> struct DCFront : RTFront<I> {
                 if (sl < sr && st < sb && (sl > 0 || st > 0 || sr < bm->w || sb < bm->h)) {
                     Bitmap *sub = nullptr;
                     if (SUCCEEDED(bitmap_create(r->dev, { sr - sl, sb - st }, nullptr, 0, bm->pf, bm->dpix, bm->dpiy, 0, &sub)) && sub) {
+                        tt::UnwindUndo sub_u(static_cast<ID2D1Bitmap1 *>(sub), [](void *p) { static_cast<ID2D1Bitmap1 *>(p)->Release(); });
                         d3d::BOX bx = { sl, st, 0, sr, sb, 1 };
                         r->dev->submit();
-                        { OwnCtxLock cl(r->dev); d3d::copy_region(r->dev->ctx, sub->tex, 0, 0, bm->tex, &bx); }
+                        { FUnlock unl(r->factory); OwnCtxLock cl(r->dev); d3d::copy_region(r->dev->ctx, sub->tex, 0, 0, bm->tex, &bx); }
                         r->draw_bitmap(sub, &sp.dst, 1, true, nullptr, &sp.color);
                         r->dev->submit();
+                        sub_u.end();
                         sub->Release();
                         continue;
                     }
@@ -3649,6 +3836,7 @@ template <class I> struct DCFront : RTFront<I> {
     void WINAPI DrawColorBitmapGlyphRun(UINT32 format, D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, UINT32 measuring, UINT32 snap) override
     {
         (void)measuring; (void)snap;
+        ComPin pin(r->self);
         DWRITE_GLYPH_RUN rv;
         if (!run || !tt_peek_copy(&rv, run, sizeof rv) || !rv.fontFace) { not_ours(); return; }
         if (!rv.glyphCount) return;
@@ -3683,6 +3871,7 @@ template <class I> struct DCFront : RTFront<I> {
     void WINAPI DrawSvgGlyphRun(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, ID2D1Brush *b, tt::IUnknown *svg_style, UINT32 palette, UINT32 measuring) override
     {
         (void)measuring;
+        ComPin pin(r->self);
         HRESULT hr = svg_glyph_style_check(svg_style, r->factory);
         if (FAILED(hr)) { RTL; r->set_error(hr); return; }
         DWRITE_GLYPH_RUN rv;
@@ -3727,6 +3916,7 @@ template <class I> struct DCFront : RTFront<I> {
         if (world && !tt_peek_copy(&wm, world, sizeof wm)) return E_INVALIDARG;
         constexpr UINT32 BMP_FORMATS = 0x08u | 0x10u | 0x20u | 0x80u; /* PNG|JPEG|TIFF|PREMULTIPLIED_B8G8R8A8 */
         if (!format || (format & ~BMP_FORMATS) || (format & (format - 1u))) return E_INVALIDARG;
+        ComPin pin(r->self);
         UINT32 ppem = (UINT32)fmaxf(1.0f, roundf(em * fmaxf(dpix, dpiy) / 96.0f));
         GlyphImageData_ gdata; void *ctx = nullptr; tt::IUnknown *ff4 = nullptr;
         HRESULT hr = query_glyph_image_data(face, glyph, ppem, format, &gdata, &ctx, &ff4);
@@ -3803,6 +3993,7 @@ template <class I> struct DCFront : RTFront<I> {
         if (!glyph_xf || !tt_mem_writable(glyph_xf, sizeof(*glyph_xf)) || !face || !(em > 0.0f)) return E_INVALIDARG;
         D2D1_MATRIX_3X2_F wm = IDENTITY;
         if (world && !tt_peek_copy(&wm, world, sizeof wm)) return E_INVALIDARG;
+        ComPin pin(r->self);
         GlyphImageData_ gdata; void *ctx = nullptr; tt::IUnknown *ff4 = nullptr;
         HRESULT hr = query_glyph_image_data(face, glyph, (UINT32)fmaxf(1.0f, roundf(em)), 0x04u /* SVG */, &gdata, &ctx, &ff4);
         if (FAILED(hr)) return hr;
@@ -3854,6 +4045,7 @@ template <class I> struct DCFront : RTFront<I> {
     }
     void WINAPI DrawSvgDocument(tt::IUnknown *doc) override
     {
+        ComPin pin(r->self);
         HRESULT hr = svg_draw_document(this, r->factory, doc);
         if (FAILED(hr)) { RTL; r->set_error(hr); }
     }
@@ -3888,22 +4080,30 @@ template <class I> struct DCFront : RTFront<I> {
         D2D1_SIZE_U size = { (UINT32)(x1 - x0), (UINT32)(y1 - y0) };
         D2D1_PIXEL_FORMAT f = { r->target->pf.format, D2D1_ALPHA_MODE_PREMULTIPLIED };
         if (f.format == DXGI_FORMAT_B8G8R8X8_UNORM_) f.format = DXGI_FORMAT_B8G8R8A8_UNORM_;
+        tt::CallRefs brefs;
         Bitmap *dst = nullptr, *src = nullptr;
         tt::IUnknown *fx = nullptr;
         hr = bitmap_create(r->dev, size, nullptr, 0, r->target->pf, r->dpix, r->dpiy, 0, &dst);
         if (SUCCEEDED(hr)) {
+            brefs.hold(static_cast<ID2D1Bitmap1 *>(dst));
             D2D1_POINT_2U at = { 0, 0 };
             D2D1_RECT_U from = { (UINT32)x0, (UINT32)y0, (UINT32)x1, (UINT32)y1 };
             hr = dst->CopyFromBitmap(&at, r->target, &from);
         }
-        if (SUCCEEDED(hr)) hr = bitmap_create(r->dev, size, nullptr, 0, f, r->dpix, r->dpiy, D2D1_BITMAP_OPTIONS_TARGET, &src);
+        if (SUCCEEDED(hr)) {
+            hr = bitmap_create(r->dev, size, nullptr, 0, f, r->dpix, r->dpiy, D2D1_BITMAP_OPTIONS_TARGET, &src);
+            if (SUCCEEDED(hr)) brefs.hold(static_cast<ID2D1Bitmap1 *>(src));
+        }
         float sx = r->unit == D2D1_UNIT_MODE_PIXELS ? 1 : r->dpix / 96, sy = r->unit == D2D1_UNIT_MODE_PIXELS ? 1 : r->dpiy / 96;
         Mat xf = r->xf;
         if (SUCCEEDED(hr)) hr = r->on_texture(src, [&](auto &c) {
             c.core.xf = mul(xf, Mat{ 1, 0, 0, 1, -x0 / sx, -y0 / sy });   /* the box's corner at the texture's */
             c.DrawImage(img, offset, rect, interp, D2D1_COMPOSITE_MODE_SOURCE_OVER);
         });
-        if (SUCCEEDED(hr)) hr = effect_create(r->dev, CLSID_D2D1Blend_, &fx);
+        if (SUCCEEDED(hr)) {
+            hr = effect_create(r->dev, CLSID_D2D1Blend_, &fx);
+            if (SUCCEEDED(hr)) brefs.hold(fx);
+        }
         if (SUCCEEDED(hr)) {
             auto e = effect_of(fx);
             e->SetInput(0, dst, FALSE);
@@ -3920,9 +4120,6 @@ template <class I> struct DCFront : RTFront<I> {
             r->xf = xf;
             r->unit = unit;
         }
-        if (fx) fx->Release();
-        if (src) src->Release();
-        if (dst) dst->Release();
         if (FAILED(hr)) r->set_error(hr);
     }
     /* ---- ID2D1DeviceContext7 ---- */
@@ -4009,14 +4206,29 @@ void RT::gdi_free()
     gdi_dc = nullptr; gdi_dib = gdi_old = nullptr; gdi_bits = nullptr;
     gdi_destroy_dc(dc, old, dib);
 }
-/* Called off FLock: creates the GDI DC/DIB outside FLock (no FLock -> gdi_lock nesting), then installs under FLock. */
+struct GdiDcCleanup {
+    HDC dc = nullptr;
+    void *old = nullptr, *dib = nullptr;
+    Bitmap *tgt = nullptr;
+};
+static void gdi_dc_cleanup(void *p)
+{
+    auto *g = static_cast<GdiDcCleanup *>(p);
+    if (!g) return;
+    HDC dc = g->dc; void *old = g->old, *dib = g->dib;
+    Bitmap *tgt = g->tgt;
+    delete g;
+    if (dc || dib) gdi_destroy_dc(dc, old, dib);
+    if (tgt && !tt_unwind_ending) tgt->Release();
+}
+/* Called off FLock: creates the GDI DC/DIB and runs D3D11 queries/readback outside FLock, then installs under FLock. */
 HRESULT RT::get_dc(UINT32 mode, HDC *out)
 {
     if (mode > 1u) return E_INVALIDARG;
+    if (d3d::removed_reason(dev->dev) != S_OK) return D2DERR_RECREATE_TARGET;
     UINT32 w = 0, h = 0;
     {
         FLock l(factory);
-        if (d3d::removed_reason(dev->dev) != S_OK) return D2DERR_RECREATE_TARGET;
         if (gdi_dc || !target) return D2DERR_WRONG_STATE;   /* a DC is out, or a DC target is not bound yet */
         if (!(target->options & D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE) || !target->tex ||
             (target->pf.format != DXGI_FORMAT_B8G8R8A8_UNORM_ && target->pf.format != DXGI_FORMAT_B8G8R8X8_UNORM_))
@@ -4032,6 +4244,9 @@ HRESULT RT::get_dc(UINT32 mode, HDC *out)
     void *dib = gu.CreateDIBSection(dc, &bi, 0, &bits, nullptr, 0);
     void *old = dib ? gu.SelectObject(dc, dib) : nullptr;
     if (!dib || !bits) { gdi_destroy_dc(dc, old, dib); return E_OUTOFMEMORY; }
+    auto *gc = new (std::nothrow) GdiDcCleanup{ dc, old, dib, nullptr };
+    if (!gc) { gdi_destroy_dc(dc, old, dib); return E_OUTOFMEMORY; }
+    tt::UnwindUndo gcu(gc, gdi_dc_cleanup);
     HDC res = nullptr;
     HRESULT hr = S_OK;
     {
@@ -4042,22 +4257,32 @@ HRESULT RT::get_dc(UINT32 mode, HDC *out)
         } else {
             /* CLEAR: a new DIB section is zero, transparent black */
             if (mode == 0 /* D2D1_DC_INITIALIZE_MODE_COPY */) hr = readback((BYTE *)bits, w * 4);
+            if (SUCCEEDED(hr) && (gdi_dc || !target || !drawing || width() != w || height() != h ||
+                !(target->options & D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE) || !target->tex)) {
+                hr = D2DERR_WRONG_STATE;
+            }
             if (SUCCEEDED(hr)) {
                 gdi_dc = dc; gdi_old = old; gdi_dib = dib; gdi_bits = (BYTE *)bits;
                 res = dc;
-                dc = nullptr; old = dib = nullptr;
+                gc->dc = nullptr; gc->old = gc->dib = nullptr;
             }
         }
     }
-    if (dc) { gdi_destroy_dc(dc, old, dib); return hr; }
+    gcu.end();
+    gdi_dc_cleanup(gc);
+    if (FAILED(hr)) return hr;
     *out = res;
     return S_OK;
 }
-/* Called off FLock: updates texture and detaches GDI handles under FLock, then destroys GDI DC/DIB off FLock. */
+/* Called off FLock: detaches GDI handles under FLock, then submits/updates D3D11 texture and destroys GDI DC/DIB off FLock. */
 HRESULT RT::release_dc(const RECT *update)
 {
     HDC old_dc = nullptr;
     void *old_obj = nullptr, *old_dib = nullptr;
+    Bitmap *tgt = nullptr;
+    d3d::BOX box = {};
+    BYTE *src_bits = nullptr;
+    UINT src_pitch = 0;
     {
         FLock l(factory);
         if (!gdi_dc) return D2DERR_WRONG_STATE;
@@ -4071,14 +4296,26 @@ HRESULT RT::release_dc(const RECT *update)
                     for (LONG x = r.left; x < r.right; x++) row[(size_t)x * 4u + 3u] = 0xffu;
                 }
             }
-            d3d::BOX box = { (UINT)r.left, (UINT)r.top, 0, (UINT)r.right, (UINT)r.bottom, 1 };
-            dev->submit();   /* after the draws recorded before GetDC */
-            { OwnCtxLock cl(dev); d3d::update(dev->ctx, target->tex, &box, gdi_bits + ((size_t)r.top * (size_t)w + (size_t)r.left) * 4, (UINT)w * 4); }
+            box = { (UINT)r.left, (UINT)r.top, 0, (UINT)r.right, (UINT)r.bottom, 1 };
+            src_bits = gdi_bits + ((size_t)r.top * (size_t)w + (size_t)r.left) * 4;
+            src_pitch = (UINT)w * 4;
+            tgt = target;
+            tgt->AddRef();
         }
         old_dc = gdi_dc; old_obj = gdi_old; old_dib = gdi_dib;
         gdi_dc = nullptr; gdi_dib = gdi_old = nullptr; gdi_bits = nullptr;
     }
-    gdi_destroy_dc(old_dc, old_obj, old_dib);
+    if (tgt) {
+        auto *gc = new (std::nothrow) GdiDcCleanup{ old_dc, old_obj, old_dib, tgt };
+        tt::UnwindUndo gcu(gc, gdi_dc_cleanup);
+        dev->submit();   /* after the draws recorded before GetDC */
+        { OwnCtxLock cl(dev); d3d::update(dev->ctx, tgt->tex, &box, src_bits, src_pitch); }
+        gcu.end();
+        if (gc) gdi_dc_cleanup(gc);
+        else { gdi_destroy_dc(old_dc, old_obj, old_dib); tgt->Release(); }
+    } else {
+        gdi_destroy_dc(old_dc, old_obj, old_dib);
+    }
     return S_OK;
 }
 TT_GUID(IID_ID2D1GdiInteropRenderTarget_, 0xe0db51c3, 0x6f77, 0x4bae, 0xb3, 0xd5, 0xe4, 0x75, 0x09, 0xb3, 0x58, 0x38);
@@ -4125,6 +4362,7 @@ struct GdiTearOff final : ID2D1GdiInteropRenderTarget {
     {
         if (!dc || !tt_mem_writable(dc, sizeof *dc)) return E_POINTER;
         *dc = nullptr;
+        ComPin pin(outer);
         HDC v = nullptr;
         HRESULT hr = r->get_dc(mode, &v);
         *dc = v;
@@ -4137,6 +4375,7 @@ struct GdiTearOff final : ID2D1GdiInteropRenderTarget {
             if (!tt_mem_readable(update, sizeof *update)) return E_INVALIDARG;
             memcpy(&u, update, sizeof u);
         }
+        ComPin pin(outer);
         return r->release_dc(update ? &u : nullptr);
     }
 };
@@ -4236,11 +4475,13 @@ struct HwndRTObj final : Com<HwndRTObj, RTFront<ID2D1HwndRenderTarget>> {
         core.staging = nullptr;
         void *sc = core.swapchain;
         if (!sc) { abort_frame(); return E_FAIL; }
-        d3d::addref(sc);
         HRESULT hr;
         {
             FUnlock u(core.factory);
+            d3d::addref(sc);
+            tt::UnwindUndo sc_u(sc, d3d::rel_unwind);
             hr = d3d::sc_resize(sc, px.width, px.height);
+            sc_u.end();
             d3d::release(sc);
         }
         if (FAILED(hr)) { abort_frame(); return hr; }
@@ -4411,6 +4652,7 @@ HRESULT WINAPI DCRTObj::BindDC(HDC dc, const RECT *rc)
     if (!dc || !rc) return E_INVALIDARG;
     RECT r;
     memcpy(&r, rc, sizeof r);   /* Win11 26100 faults on bad rc before FLock */
+    ComPin self_pin(static_cast<ID2D1DCRenderTarget *>(this));
     FLock l(core.factory);
     const auto &gu = gdi_user();
     if (gu.GetObjectType) { DWORD ot = gu.GetObjectType(dc); if (ot != 3 /* OBJ_DC */ && ot != 10 /* OBJ_MEMDC */ && ot != 12 /* OBJ_ENHMETADC */) return E_INVALIDARG; }
@@ -4518,20 +4760,18 @@ HRESULT WINAPI Factory::CreateDxgiSurfaceRenderTarget(tt::IUnknown *surface, con
     if (!rt_props(&rp, &dx, &dy)) return E_INVALIDARG;
     ComPin pin(static_cast<ID2D1Factory1 *>(this));
     void *tex = nullptr;
-    HRESULT qhr;
     GUID iid_tex = IID_ID3D11Texture2D_;
-    { tt::AppCall ac; qhr = d3d::qi(surface, iid_tex, &tex); }
+    HRESULT qhr = d3d::qi(surface, iid_tex, &tex);
     if (FAILED(qhr) || !tex) return E_INVALIDARG;
     tt::UnwindUndo tex_undo(tex, safe_guest_rel);
     if (!tt_probe_com_iface(tex, 11, true)) { tex_undo.end(); safe_guest_rel(tex); return E_INVALIDARG; }
     bool need_gdi = (rp.usage & D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE) != 0;
     if (need_gdi) {
         d3d::TEX2D_DESC td = {};
-        { tt::AppCall ac; d3d::tex_desc(tex, &td); }
+        d3d::tex_desc(tex, &td);
         if (!(td.MiscFlags & 0x200)) { tex_undo.end(); safe_guest_rel(tex); return E_INVALIDARG; }
     }
-    void *dd = nullptr;
-    { tt::AppCall ac; dd = d3d::device_of(tex); }
+    void *dd = d3d::device_of(tex);
     if (!dd || !safe_com_vtable(dd)) {
         tt::UnwindUndo dd_bad_undo(dd, safe_guest_rel);
         dd_bad_undo.end();
@@ -4545,26 +4785,26 @@ HRESULT WINAPI Factory::CreateDxgiSurfaceRenderTarget(tt::IUnknown *surface, con
     Device *dev = nullptr;
     Bitmap *b = nullptr;
     PlainRTObj *o = nullptr;
-    {
-        FLock l(this);
-        hr = make_device(this, dd, false, &dev);
-        if (SUCCEEDED(hr)) hr = bitmap_wrap(dev, tex, rp.pixelFormat, dx, dy, &b);
-        if (SUCCEEDED(hr) && need_gdi) b->options |= D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE;
-        if (SUCCEEDED(hr) && !b->rtv) { b->Release(); b = nullptr; hr = E_INVALIDARG; }
-        if (SUCCEEDED(hr)) {
-            o = new (std::nothrow) PlainRTObj();
-            if (!o) { b->Release(); b = nullptr; hr = E_OUTOFMEMORY; }
-            else {
-                rt_setup(o->core, this, dev, RT_DXGI, dx, dy);
-                o->core.rt_type = rp.type == D2D1_RENDER_TARGET_TYPE_SOFTWARE ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_HARDWARE;
-                o->core.usage = rp.usage;
-                o->core.pf = b->pf;
-                o->core.set_target(b);
-                b->Release();
-                b = nullptr;
-            }
+    hr = make_device(this, dd, false, &dev);
+    tt::UnwindUndo dev_u(static_cast<ID2D1Device7 *>(dev), [](void *p) { if (p) static_cast<ID2D1Device7 *>(p)->Release(); });
+    if (SUCCEEDED(hr)) hr = bitmap_wrap(dev, tex, rp.pixelFormat, dx, dy, &b);
+    if (SUCCEEDED(hr) && need_gdi) b->options |= D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE;
+    if (SUCCEEDED(hr) && !b->rtv) { b->Release(); b = nullptr; hr = E_INVALIDARG; }
+    if (SUCCEEDED(hr)) {
+        o = new (std::nothrow) PlainRTObj();
+        if (!o) { b->Release(); b = nullptr; hr = E_OUTOFMEMORY; }
+        else {
+            rt_setup(o->core, this, dev, RT_DXGI, dx, dy);
+            dev_u.end();
+            o->core.rt_type = rp.type == D2D1_RENDER_TARGET_TYPE_SOFTWARE ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_HARDWARE;
+            o->core.usage = rp.usage;
+            o->core.pf = b->pf;
+            o->core.set_target(b);
+            b->Release();
+            b = nullptr;
         }
     }
+    dev_u.end();
     tt::IUnknown *created = o ? static_cast<tt::IUnknown *>(static_cast<ID2D1RenderTarget *>(o))
                               : static_cast<tt::IUnknown *>(static_cast<ID2D1Device1 *>(dev));
     tt::UnwindUndo res_undo(created, [](void *p) { if (p) ((tt::IUnknown *)p)->Release(); });
@@ -4606,28 +4846,43 @@ HRESULT WINAPI Factory::CreateHwndRenderTarget(const D2D1_RENDER_TARGET_PROPERTI
     }
     if (size.width > MAX_BITMAP || size.height > MAX_BITMAP) return D2DERR_EXCEEDS_MAX_BITMAP_SIZE;
     /* Acquire shared_device and create DXGI swapchain outside FLock (may enter DXVK/Wayland/user32). */
+    ComPin pin(static_cast<ID2D1Factory1 *>(this));
     Device *dev = nullptr;
     HRESULT hr = shared_device(&dev);
     if (FAILED(hr)) return hr;
+    tt::CallRefs refs;
+    refs.hold(static_cast<ID2D1Device7 *>(dev));
     HwndRTObj *o = nullptr;
     void *sc = nullptr;
     {
         void *d3dev = dev->dev;
         d3d::addref(d3dev);
+        refs.hold(d3dev, d3d::rel_unwind);
         void *dxgidev = nullptr, *adapter = nullptr, *dxgif = nullptr;
         GUID iid_dxgi = IID_IDXGIDevice_;
         hr = d3d::qi(d3dev, iid_dxgi, &dxgidev);
-        if (SUCCEEDED(hr)) hr = d3d::dxgi_adapter(dxgidev, &adapter);
-        if (SUCCEEDED(hr)) { GUID iid_fac = IID_IDXGIFactory_; hr = d3d::dxgi_parent(adapter, iid_fac, &dxgif); }
+        if (SUCCEEDED(hr) && dxgidev) refs.hold(dxgidev, d3d::rel_unwind);
+        if (SUCCEEDED(hr)) {
+            hr = d3d::dxgi_adapter(dxgidev, &adapter);
+            if (SUCCEEDED(hr) && adapter) refs.hold(adapter, d3d::rel_unwind);
+        }
+        if (SUCCEEDED(hr)) {
+            GUID iid_fac = IID_IDXGIFactory_;
+            hr = d3d::dxgi_parent(adapter, iid_fac, &dxgif);
+            if (SUCCEEDED(hr) && dxgif) refs.hold(dxgif, d3d::rel_unwind);
+        }
         if (SUCCEEDED(hr)) {
             d3d::SWAP_CHAIN_DESC sd = { std::max(size.width, 1u), std::max(size.height, 1u), 0, 0, pf.format, 0, 0, 1, 0, 0x20 /* RENDER_TARGET_OUTPUT */, 2,
                                         rhp.hwnd, TRUE, 4 /* FLIP_DISCARD */, 0 };
             hr = d3d::dxgi_create_swapchain(dxgif, d3dev, &sd, &sc);
+            if (SUCCEEDED(hr) && sc) refs.hold(sc, d3d::rel_unwind);
         }
-        d3d::release(dxgif); d3d::release(adapter); d3d::release(dxgidev); d3d::release(d3dev);
+        if (dxgif) refs.undo(dxgif);
+        if (adapter) refs.undo(adapter);
+        if (dxgidev) refs.undo(dxgidev);
+        refs.undo(d3dev);
     }
     if (SUCCEEDED(hr)) {
-        FLock l(this);
         /* D2D draws into its own texture, copied to the back buffer at EndDraw: the contents stay
          * between frames (D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS, partial WM_PAINT updates) and the
          * application never holds a swap chain buffer that would make ResizeBuffers fail */
@@ -4640,6 +4895,7 @@ HRESULT WINAPI Factory::CreateHwndRenderTarget(const D2D1_RENDER_TARGET_PROPERTI
             if (!o) { b->Release(); hr = E_OUTOFMEMORY; }
             else {
                 rt_setup(o->core, this, dev, RT_HWND, dx, dy);
+                refs.give(static_cast<ID2D1Device7 *>(dev));
                 dev = nullptr;
                 o->core.rt_type = rp.type == D2D1_RENDER_TARGET_TYPE_SOFTWARE ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_HARDWARE;
                 o->core.usage = rp.usage;
@@ -4647,6 +4903,7 @@ HRESULT WINAPI Factory::CreateHwndRenderTarget(const D2D1_RENDER_TARGET_PROPERTI
                 o->core.gdi_compat = (rp.usage & D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE) != 0;
                 o->core.hwnd = rhp.hwnd;
                 o->core.swapchain = sc;
+                if (sc) refs.give(sc);
                 sc = nullptr;
                 o->core.present = rhp.presentOptions;
                 o->core.set_target(b);
@@ -4654,8 +4911,6 @@ HRESULT WINAPI Factory::CreateHwndRenderTarget(const D2D1_RENDER_TARGET_PROPERTI
             }
         }
     }
-    if (sc) d3d::release(sc);
-    if (dev) dev->Release();
     if (FAILED(hr)) return hr;
     o->publish();
     *out = o;
@@ -4737,7 +4992,6 @@ HRESULT WINAPI Factory::CreateWicBitmapRenderTarget(IWICBitmap_ *bmp, const D2D1
     PlainRTObj *o = nullptr;
     if (SUCCEEDED(hr)) {
         tt::UnwindUndo dev_undo(dev, [](void *p) { if (p) ((Device *)p)->Release(); });
-        FLock l(this);
         Bitmap *b = nullptr;
         hr = bitmap_create(dev, { w, h }, nullptr, 0, pf, dx, dy, D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW | rt_gdi(&rp), &b);
         if (SUCCEEDED(hr)) {
@@ -4798,9 +5052,8 @@ HRESULT WINAPI Factory::CreateDevice1(tt::IUnknown *dxgi_device, ID2D1Device1 **
     if (!safe_com_vtable(dxgi_device)) return E_INVALIDARG;
     ComPin pin(static_cast<ID2D1Factory1 *>(this));
     void *d = nullptr;
-    HRESULT hr;
     GUID iid_d11 = IID_ID3D11Device_;
-    { tt::AppCall ac; hr = d3d::qi(dxgi_device, iid_d11, &d); }
+    HRESULT hr = d3d::qi(dxgi_device, iid_d11, &d);
     if (FAILED(hr) || !d) return E_INVALIDARG;
     tt::UnwindUndo d_undo(d, safe_guest_rel);
     Device *dev = nullptr;

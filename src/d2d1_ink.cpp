@@ -697,6 +697,36 @@ static bool ycbcr_space_params(UINT32 space, bool &studio, float &rv, float &gu,
     return true;
 }
 
+struct YcbcrRead {
+    Device *dev = nullptr;
+    void *staging[3] = {};
+    UINT32 n = 0;
+    UINT32 mapped = 0;
+    BYTE *px = nullptr;
+};
+static void ycbcr_read_cleanup(void *p)
+{
+    auto *yr = static_cast<YcbcrRead *>(p);
+    if (!yr) return;
+    tt::UnwindUndo again(yr, ycbcr_read_cleanup);
+    while (yr->mapped) {
+        UINT32 idx = --yr->mapped;
+        if (!tt_unwind_ending && yr->dev && yr->staging[idx]) { OwnCtxLock cl(yr->dev); d3d::unmap(yr->dev->ctx, yr->staging[idx]); }
+    }
+    for (UINT32 i = 0; i < yr->n; i++) {
+        void *s = yr->staging[i];
+        yr->staging[i] = nullptr;
+        if (s && !tt_unwind_ending) d3d::release(s);
+    }
+    if (yr->px) {
+        BYTE *px = yr->px;
+        yr->px = nullptr;
+        free(px);
+    }
+    again.end();
+    delete yr;
+}
+
 /* Convert NV12, P010, or 2/3-surface planar YCbCr (R8+R8G8, R16+R16G16, 3xR8, 3xR16) into opaque B8G8R8A8 */
 static HRESULT ycbcr_to_bitmap(Device *d, void *const tex[3], const UINT fmt[3], UINT32 n, UINT32 space, Bitmap **out)
 {
@@ -732,35 +762,40 @@ static HRESULT ycbcr_to_bitmap(Device *d, void *const tex[3], const UINT fmt[3],
         !tt::can_alloc_hw(px_bytes))
         return E_OUTOFMEMORY;
 
-    void *staging[3] = {};
+    auto *yr = new (std::nothrow) YcbcrRead();
+    if (!yr) return E_OUTOFMEMORY;
+    yr->dev = d;
+    yr->n = n;
+    tt::UnwindUndo yru(yr, ycbcr_read_cleanup);
+
     HRESULT hr = S_OK;
     for (UINT32 i = 0; i < n && SUCCEEDED(hr); i++) {
         d3d::TEX2D_DESC st = td[i];
         st.MipLevels = st.ArraySize = 1;
         st.SampleCount = 1; st.SampleQuality = 0;
         st.Usage = d3d::USAGE_STAGING; st.BindFlags = 0; st.CPUAccessFlags = d3d::CPU_READ; st.MiscFlags = 0;
-        hr = d3d::create_tex2d(d->dev, &st, nullptr, &staging[i]);
+        hr = d3d::create_tex2d(d->dev, &st, nullptr, &yr->staging[i]);
     }
     if (FAILED(hr)) {
-        for (UINT32 i = 0; i < n; i++) d3d::release(staging[i]);
+        yru.end(); ycbcr_read_cleanup(yr);
         return hr;
     }
-    BYTE *px = (BYTE *)malloc(px_bytes);
-    if (!px) {
-        for (UINT32 i = 0; i < n; i++) d3d::release(staging[i]);
+    yr->px = (BYTE *)malloc(px_bytes);
+    if (!yr->px) {
+        yru.end(); ycbcr_read_cleanup(yr);
         return E_OUTOFMEMORY;
     }
+    BYTE *px = yr->px;
 
+    d->submit();
     {
-        FLock l(d->factory);   /* the immediate context is the device's */
         OwnCtxLock cl(d);
         d3d::MAPPED m[3] = {};
-        UINT32 mapped = 0;
         for (UINT32 i = 0; i < n && SUCCEEDED(hr); i++) {
-            d3d::copy_region(d->ctx, staging[i], 0, 0, tex[i], nullptr);   /* subresource 0 */
-            hr = d3d::map(d->ctx, staging[i], d3d::MAP_READ, &m[i]);
+            d3d::copy_region(d->ctx, yr->staging[i], 0, 0, tex[i], nullptr);   /* subresource 0 */
+            hr = d3d::map(d->ctx, yr->staging[i], d3d::MAP_READ, &m[i]);
             if (SUCCEEDED(hr)) {
-                mapped++;
+                yr->mapped++;
                 size_t min_pitch = (size_t)td[i].Width * (is_16 ? 2u : 1u) * ((n == 2 && i == 1) ? 2u : 1u);
                 if (!m[i].pData || m[i].RowPitch < min_pitch) hr = E_FAIL;
             }
@@ -824,11 +859,19 @@ static HRESULT ycbcr_to_bitmap(Device *d, void *const tex[3], const UINT fmt[3],
                 }
             }
         }
-        for (UINT32 i = 0; i < mapped; i++) d3d::unmap(d->ctx, staging[i]);
+        while (yr->mapped) {
+            UINT32 idx = --yr->mapped;
+            d3d::unmap(d->ctx, yr->staging[idx]);
+        }
     }
-    for (UINT32 i = 0; i < n; i++) d3d::release(staging[i]);
+    for (UINT32 i = 0; i < n; i++) {
+        void *s = yr->staging[i];
+        yr->staging[i] = nullptr;
+        d3d::release(s);
+    }
     if (SUCCEEDED(hr)) hr = bitmap_create(d, { w, h }, px, w * 4, { DXGI_FORMAT_B8G8R8A8_UNORM_, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96, 96, 0, out);
-    free(px);
+    yru.end();
+    ycbcr_read_cleanup(yr);
     return hr;
 }
 
@@ -850,18 +893,13 @@ HRESULT image_source_from_dxgi(Device *d, tt::IUnknown **surfaces, UINT32 n, UIN
     auto end_u = [&](UINT32 i) { if (i == 0) u0.end(); else if (i == 1) u1.end(); else u2.end(); };
     for (UINT32 i = 0; i < n && SUCCEEDED(hr); i++) {
         if (!safe_com_vtable(surfs[i])) { hr = E_INVALIDARG; break; }
-        HRESULT qhr;
-        { tt::AppCall ac; qhr = d3d::qi(surfs[i], IID_ID3D11Texture2D_, &tex[i]); }
+        HRESULT qhr = d3d::qi(surfs[i], IID_ID3D11Texture2D_, &tex[i]);
         if (FAILED(qhr) || !tex[i]) { hr = E_INVALIDARG; break; }
         set_u(i, tex[i]);
         if (!tt_probe_com_iface(tex[i], 11, true)) { hr = E_INVALIDARG; break; }
         d3d::TEX2D_DESC td = {};
-        void *dd = nullptr;
-        {
-            tt::AppCall ac;
-            d3d::tex_desc(tex[i], &td);
-            dd = d3d::device_of(tex[i]);
-        }
+        d3d::tex_desc(tex[i], &td);
+        void *dd = d3d::device_of(tex[i]);
         if (dd) safe_guest_rel(dd);   /* only compared */
         fmt[i] = td.Format;
         if (dd != d->dev) hr = D2DERR_WRONG_RESOURCE_DOMAIN;
