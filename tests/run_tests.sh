@@ -8081,10 +8081,14 @@ if x64:
             dll = mode + ".dll"
             if "V19_ARMED ntdll.so pfx=1 wine_main=1 needed=0 pre_pe=0" not in ltxt or "V19_PE_BEFORE_NTSO" in ltxt or "V19_HOOKED " + mode not in ltxt:
                 fail("EAC v1.9.0 hook (%s, %s) bad log: %r" % (mode, r_pre, ltxt))
-            mm = [l for l in ltxt.splitlines() if l.startswith("V19_MMAP " + dll + " ") and " prot=3 fixed=1" in l]
-            has_hdr = any(" off=0x0 " in l for l in mm)
-            has_txt = any(" off=0x1000 " in l for l in mm)
-            has_ro = any(int(l.split(" off=")[1].split()[0], 16) > 0x1000 for l in mm)
+            all_mm = [l for l in ltxt.splitlines() if l.startswith("V19_MMAP " + dll + " ")]
+            bad_mm = [l for l in all_mm if " prot=3 fixed=1" not in l]
+            if bad_mm:
+                fail("EAC v1.9.0 unexpected non-RW/unfixed mmap probe for %s: %r" % (dll, bad_mm))
+            mm = all_mm
+            has_hdr = len(mm) >= 1 and " off=0x0 " in mm[0]
+            has_txt = any(" off=0x1000 " in l for l in mm[1:])
+            has_ro = any(int(l.split(" off=")[1].split()[0], 16) > 0x1000 for l in mm[1:])
             if not (has_hdr and has_txt and has_ro):
                 fail("EAC v1.9.0 per-section RW mmaps missing for %s: %r" % (dll, mm))
         finally:
@@ -8337,6 +8341,118 @@ run "test_h23_s4_p0_1440 caps (Bug Hunt 23 Slice 4 P2-2: MemoryPropertyStore > 6
 run "test_h23_sys_c2_1440 (Bug Hunt 23 Class 2 UnwindUndo at_end=false TerminateThread/SEH + mfreader IMFMediaType vtable probes)" "TEST_H23_SYS_C2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h23_sys_c2_1440.exe
 run "test_h23_s5_p0_1440 (Bug Hunt 23 Slice 5 P0/P1/P2 media fixes: mfengine WIC stride overflow, StreamByteStream TerminateThread/SEH/BoxVec, DmoWrapperFilter TerminateThread/vtable probe, dshow BasePin Connect TerminateThread & SetSink probe, mftransform/mfwriter COM buffer/2D/finalizable probes)" "TEST_H23_S5_P0_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 ../titania test_h23_s5_p0_1440.exe
 run "test_h23_sys_c1_1440 (Bug Hunt 23 Class 1 stack-pointer UnwindUndo & SEH leaks + Class 4 AppCall callbacks: dcomp, dplay, imm, p2_inst_ext WIM, user32_events WM_PRINT, usrmarshal VT_RECORD, loader_api EnumResource, marshal STA/extconn, user32 TIMERPROC/dual_dispatch)" "TEST_H23_SYS_C1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h23_sys_c1_1440.exe
+run "test_bodycam_eac_1440 (Bodycam/EAC v1.9.0 P242: Makefile ntdll.so PF_X+__wine_main dep + file_back_one_dll fstatvfs no PROT_EXEC mmap probe)" "TEST_BODYCAM_EAC_1440 OK" python3 -I -c '
+import os, shutil, struct, subprocess, sys, tempfile
+x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
+arch = "x86_64" if x64 else "i386"
+bdir = "build" if x64 else "build32"
+ntso = os.path.abspath("../ntdll.so")
+ntso_u = os.path.abspath("../%s-unix/ntdll.so" % arch)
+def fail(msg):
+    print("FAIL: " + msg); sys.exit(1)
+# 1. Verify ntdll.so & <arch>-unix/ntdll.so are hardlinked with PT_LOAD PF_X, exported __wine_main, zero DT_NEEDED/TEXTREL.
+if os.stat(ntso).st_ino != os.stat(ntso_u).st_ino:
+    fail("%s and %s are not hard-linked" % (ntso, ntso_u))
+b = open(ntso_u, "rb").read()
+if b[:4] != b"\x7fELF" or b[4] != (2 if x64 else 1):
+    fail("%s bad ELF header" % ntso_u)
+phoff, shoff = struct.unpack_from("<QQ" if x64 else "<II", b, 32 if x64 else 28)
+phent, phnum, shent, shnum = struct.unpack_from("<HHHH", b, 54 if x64 else 42)
+has_pfx = False
+for i in range(phnum):
+    off = phoff + i * phent
+    pt, pf = struct.unpack_from("<II", b, off) if x64 else (struct.unpack_from("<I", b, off)[0], struct.unpack_from("<I", b, off + 24)[0])
+    if pt == 1 and (pf & 1): has_pfx = True
+if not has_pfx: fail("%s missing PT_LOAD PF_X" % ntso_u)
+shs, dynsym_sh, dyn_sh = [], None, None
+for i in range(shnum):
+    off = shoff + i * shent
+    _, st, _, _, soff, ssz, slink, _, _, sentsz = struct.unpack_from("<IIQQQQIIQQ" if x64 else "<IIIIIIIIII", b, off)
+    shs.append((st, soff, ssz, slink, sentsz))
+    if st == 11: dynsym_sh = (soff, ssz, slink, sentsz)
+    if st == 6: dyn_sh = (soff, ssz, sentsz)
+if not dynsym_sh or not dyn_sh: fail("%s missing DYNSYM/DYNAMIC" % ntso_u)
+strtab = b[shs[dynsym_sh[2]][1]:shs[dynsym_sh[2]][1] + shs[dynsym_sh[2]][2]]
+found_wm = False
+for o in range(dynsym_sh[0], dynsym_sh[0] + dynsym_sh[1], dynsym_sh[3]):
+    if x64: st_name, st_info, _, st_shndx, _, _ = struct.unpack_from("<IBBHQQ", b, o)
+    else:   st_name, _, _, st_info, _, st_shndx = struct.unpack_from("<IIIBBH", b, o)
+    if strtab[st_name:strtab.find(b"\0", st_name)] == b"__wine_main" and st_shndx != 0 and (st_info >> 4) in (1, 2):
+        found_wm = True
+if not found_wm: fail("%s missing exported __wine_main" % ntso_u)
+for o in range(dyn_sh[0], dyn_sh[0] + dyn_sh[1], dyn_sh[2]):
+    tag, val = struct.unpack_from("<qQ" if x64 else "<iI", b, o)
+    if tag == 0: break
+    if tag == 1: fail("%s has DT_NEEDED" % ntso_u)
+    if tag == 22 or (tag == 30 and (val & 4)): fail("%s has TEXTREL" % ntso_u)
+# 2. Verify Makefile declares Makefile prerequisite on $(BUILD)/ntdll.so and refreshes <arch>-unix/ntdll.so via ln -f.
+mk = subprocess.run(["make", "-n", "-W", "Makefile", "-C", "../..", "ARCH=" + arch,
+                     "%s/ntdll.so" % bdir, "%s/%s-unix/ntdll.so" % (bdir, arch)],
+                    capture_output=True, text=True)
+if mk.returncode != 0 or "__wine_main" not in mk.stdout or "ln -f" not in mk.stdout:
+    fail("Makefile ntdll.so rebuild check failed rc=%d out=%r err=%r" % (mk.returncode, mk.stdout, mk.stderr))
+# 3. Verify file_back_one_dll() maps ntdll/kernelbase/kernel32 cleanly without throwaway PROT_EXEC mmap probes (x64 cold + warm + noexec; i386 smoke).
+td = tempfile.mkdtemp(prefix="tt-bodycam-eac-")
+try:
+    pfx = os.path.join(td, "pfx"); os.makedirs(pfx)
+    exe = os.path.abspath("test_bodycam_eac_1440.exe")
+    base_env = os.environ.copy()
+    base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server",
+                     "TITANIA_VCREDIST": "0", "TITANIA_SHORTCUTS": "0", "TITANIA_PROTON": "0", "TITANIA_BUNDLED": "0",
+                     "TITANIA_PREFIX": pfx})
+    if not x64:
+        r32 = subprocess.run([os.path.abspath("../titania"), exe], env=base_env, capture_output=True, text=True)
+        if r32.returncode != 0 or "TEST_BODYCAM_EAC_1440 OK" not in r32.stdout:
+            fail("i386 run failed rc=%d out=%r err=%r" % (r32.returncode, r32.stdout, r32.stderr))
+    else:
+        v19hook = os.path.abspath("anticheat_fix/eac_v19_hook.so")
+        cmd = [os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"), exe]
+        base_env.update({"LD_PRELOAD": v19hook, "TITANIA_ANTICHEAT": "1", "EAC_LAUNCHERDIR": "/nowhere"})
+        for phase in ("cold", "warm"):
+            lg = os.path.join(td, "v19-%s.log" % phase)
+            env = base_env.copy(); env["TT_V19_LOG"] = lg
+            r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            ltxt = open(lg).read() if os.path.exists(lg) else ""
+            if r.returncode != 0 or "TEST_BODYCAM_EAC_1440 OK" not in r.stdout:
+                fail("%s run failed rc=%d out=%r err=%r log=%r" % (phase, r.returncode, r.stdout, r.stderr, ltxt))
+            if "V19_ARMED ntdll.so pfx=1 wine_main=1 needed=0 pre_pe=0" not in ltxt or "V19_PE_BEFORE_NTSO" in ltxt:
+                fail("%s bad x64 arm log: %r" % (phase, ltxt))
+            by_dll = {}
+            for line in ltxt.splitlines():
+                if not line.startswith("V19_MMAP "): continue
+                parts = line.split()
+                dll = parts[1]
+                kv = dict(p.split("=", 1) for p in parts[2:])
+                off, prot, fixed = int(kv["off"], 16), int(kv["prot"]), int(kv["fixed"])
+                if (prot & 4) or fixed != 1 or prot != 3:
+                    fail("%s spurious mmap on %s: %r" % (phase, dll, line))
+                by_dll.setdefault(dll, []).append((off, prot, fixed))
+            for dll in ("ntdll.dll", "kernelbase.dll", "kernel32.dll"):
+                ent = by_dll.get(dll, [])
+                if len(ent) != 3 or ent[0][0] != 0 or ent[1][0] != 0x1000 or ent[2][0] <= 0x1000:
+                    fail("%s unexpected mmap sequence for %s: %r" % (phase, dll, ent))
+        # 4. Verify noexec mount fallback via fstatvfs(ST_NOEXEC): anonymous execution works with zero PE DLL mmaps.
+        nx = os.path.join(td, "noexec"); os.makedirs(nx)
+        if subprocess.run(["unshare", "-rm", "sh", "-c", "mount -t tmpfs -o noexec tt \"$1\"", "_", nx],
+                          capture_output=True).returncode == 0:
+            lg_nx = os.path.join(td, "v19-noexec.log")
+            env_nx = base_env.copy()
+            env_nx["TITANIA_PREFIX"] = os.path.join(nx, "pfx")
+            env_nx["TT_V19_LOG"] = lg_nx
+            env_nx["TITANIA_DEBUG"] = "1"
+            r_nx = subprocess.run(["unshare", "-rm", "sh", "-c",
+                                   "mount -t tmpfs -o noexec tt \"$1\" && mkdir -p \"$1/pfx\" && shift && exec \"$@\"",
+                                   "_", nx] + cmd + ["--noexec"],
+                                  env=env_nx, capture_output=True, text=True)
+            ltxt_nx = open(lg_nx).read() if os.path.exists(lg_nx) else ""
+            if r_nx.returncode != 0 or "TEST_BODYCAM_EAC_1440 OK" not in r_nx.stdout:
+                fail("noexec fallback failed rc=%d out=%r err=%r" % (r_nx.returncode, r_nx.stdout, r_nx.stderr))
+            if "V19_MMAP " in ltxt_nx:
+                fail("noexec mount unexpectedly mmapped base PE DLL: %r" % ltxt_nx)
+finally:
+    shutil.rmtree(td, ignore_errors=True)
+print("TEST_BODYCAM_EAC_1440 OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

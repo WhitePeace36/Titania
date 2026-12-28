@@ -5646,6 +5646,14 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
                 log_file_back_skip(n, path, "size mismatch");
                 close(fd);
                 fd = -1;
+            } else {
+                /* Check mount exec capability via fstatvfs (never a throwaway PROT_EXEC mmap, which trips EAC's mmap hook). */
+                struct statvfs sv;
+                if (fstatvfs(fd, &sv) != 0 || (sv.f_flag & ST_NOEXEC)) {
+                    log_file_back_skip(n, path, "noexec mount or fstatvfs failed");
+                    close(fd);
+                    fd = -1;
+                }
             }
         }
     }
@@ -5659,44 +5667,40 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
     if (pre && L.stubs == (stub_set(n) >= 0) &&
         L.dir_rva == pre->dir_rva[sidx] && L.data_rva == pre->data_rva[sidx] && L.table_rva == pre->table_rva[sidx] &&
         __atomic_load_n(&d.state, __ATOMIC_ACQUIRE) == 0) {
-        void *probe = mmap(NULL, 0x1000, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, LAZY_TEXT_AT);
-        if (probe != MAP_FAILED) {
-            munmap(probe, 0x1000);
-            tt_nosuspend_enter();
-            int zero = 0;
-            if (__atomic_compare_exchange_n(&d.state, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                memcpy(hdr, d.base, sizeof hdr);
-                std::vector<saved_text_page> saved_text;
-                bool read_ok = !published || save_prebuilt_text_pages(d.base, fd, L, saved_text);
-                if (!read_ok) log_file_back_skip(n, path, "failed to read disk image");
-                bool ok = read_ok && mprotect(d.table, L.table_span, PROT_READ | PROT_WRITE) == 0;
-                if (ok) {
-                    const base_eat_tbl *te = (const base_eat_tbl *)(const void *)(tt_base_eat_blob + pre->tbl_off);
-                    for (uint32_t k = 0; k < pre->n_tbl; k++) {
-                        void *fn = base_eat_fn(te[k].fn_off);
-                        memcpy(d.table + sizeof(void *) * te[k].idx, &fn, sizeof fn);
-                    }
-                    const uint32_t iat_lo = L.kb_imp_rva ? (L.kb_imp_rva + KB_IMP_IAT_OFF) : 0u;
-                    uint64_t iat[KB_NT_SLOTS + 1] = {};
-                    if (iat_lo)
-                        for (uint32_t i = 0; i < KB_NT_SLOTS; i++) iat[i] = (uint64_t)(uintptr_t)kb_iat_addr(i);
-                    int e = 0;
-                    ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? iat : nullptr, saved_text, &e);
-                    close(fd);
-                    fd = -1;
-                    if (!ok) tt_log("file-back %s from %s failed: %s\n", mod_name, path, strerror(e));
+        tt_nosuspend_enter();
+        int zero = 0;
+        if (__atomic_compare_exchange_n(&d.state, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            memcpy(hdr, d.base, sizeof hdr);
+            std::vector<saved_text_page> saved_text;
+            bool read_ok = !published || save_prebuilt_text_pages(d.base, fd, L, saved_text);
+            if (!read_ok) log_file_back_skip(n, path, "failed to read disk image");
+            bool ok = read_ok && mprotect(d.table, L.table_span, PROT_READ | PROT_WRITE) == 0;
+            if (ok) {
+                const base_eat_tbl *te = (const base_eat_tbl *)(const void *)(tt_base_eat_blob + pre->tbl_off);
+                for (uint32_t k = 0; k < pre->n_tbl; k++) {
+                    void *fn = base_eat_fn(te[k].fn_off);
+                    memcpy(d.table + sizeof(void *) * te[k].idx, &fn, sizeof fn);
                 }
-                if (!ok) lazy_dir_build(d, false);
-                chain_late(d);
-                __atomic_store_n(&d.state, 2, __ATOMIC_RELEASE);
-                __atomic_sub_fetch(&lazy_unbuilt_count, 1, __ATOMIC_ACQ_REL);
-                syscall(SYS_futex, &d.state, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
-                tt_nosuspend_leave();
-                if (fd >= 0) close(fd);
-                return;
+                const uint32_t iat_lo = L.kb_imp_rva ? (L.kb_imp_rva + KB_IMP_IAT_OFF) : 0u;
+                uint64_t iat[KB_NT_SLOTS + 1] = {};
+                if (iat_lo)
+                    for (uint32_t i = 0; i < KB_NT_SLOTS; i++) iat[i] = (uint64_t)(uintptr_t)kb_iat_addr(i);
+                int e = 0;
+                ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? iat : nullptr, saved_text, &e);
+                close(fd);
+                fd = -1;
+                if (!ok) tt_log("file-back %s from %s failed: %s\n", mod_name, path, strerror(e));
             }
+            if (!ok) lazy_dir_build(d, false);
+            chain_late(d);
+            __atomic_store_n(&d.state, 2, __ATOMIC_RELEASE);
+            __atomic_sub_fetch(&lazy_unbuilt_count, 1, __ATOMIC_ACQ_REL);
+            syscall(SYS_futex, &d.state, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
             tt_nosuspend_leave();
+            if (fd >= 0) close(fd);
+            return;
         }
+        tt_nosuspend_leave();
     }
     tt_lazy_export_dir(d.base + L.dir_rva, 1);
     if (fd < 0) return;
@@ -5732,14 +5736,6 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
         return;
     }
     if (!proof) tt_builtin_image_proof(n, fd, st, true);
-    /* Probe an executable mapping first so a noexec mount cannot leave the module unmapped. */
-    void *probe = mmap(NULL, 0x1000, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, LAZY_TEXT_AT);
-    if (probe == MAP_FAILED) {
-        log_file_back_skip(n, path, "PROT_EXEC mmap failed (noexec mount?)");
-        close(fd);
-        return;
-    }
-    munmap(probe, 0x1000);
     /* When proof==1 skipped the full memcmp and the DLL was already published, preserve any patched
      * .text pages (e.g. early inline hooks) across MAP_FIXED so they stay intact and file-backed. */
     std::vector<saved_text_page> saved_text;
